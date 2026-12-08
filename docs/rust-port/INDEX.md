@@ -1,12 +1,12 @@
 # Rust port campaign index
 
-**Latest status page:** none published yet.
+**Latest status page:** https://artifact.harm.org/cs3gyv/index.html (public snapshot, 2026-12-08 14:22 PST)
 
 Cairn campaign: `nanovna-rust-port`. Lead: `role/nanovna-rust-port/root`.
 Assignments, blockers and decisions are tracked in the Cairn campaign ledger (`cairn ledger get --campaign nanovna-rust-port`).
 This file is the status record of the campaign. The documentarian keeps it current on `master`. It is not a reviewed scope.
 
-Snapshot: 2026-12-08 14:20 PST, `master` at `1287628`.
+Snapshot: 2026-12-08 14:22 PST, code on `master` at `1287628`.
 
 - Architecture: [DECISION.md](DECISION.md) revision 3 is approved (R03, `0371d49`): the Rust application runs on the retained C board support on both targets. Revision 4 (`bdef7b2` on `wt/rp-lead`) is in review R09 and is not approved.
 - Process: a different model reviews a change at a pinned commit before it lands. Commits that landed earlier are reviewed on `master` and fixed forward.
@@ -57,20 +57,20 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | Key | Outcome | Depends on | Session | State | Detail |
 |---|---|---|---|---|---|
 | T01 | Workspace, hardware boundary, board glue, size and RAM experiments | none | agent-3611 | changes required | First parts landed before the review rule. RV-A asks for changes. The author's fixes and new measurements are on the branch (`df98c14`). |
-| A10 | One-thread version of the hardware boundary and board glue | R09 (not yet approved) | agent-3611 | in progress | Started before review R09 finished. No commit yet. |
+| A10 | One-thread version of the hardware boundary and board glue | R09 (not yet approved) | agent-3611 | in progress | Started before review R09 finished. First commit at 14:21 (`212adf9`), not reviewed. |
 | T02 | Verification plan and C reference oracle | none | agent-3609 | in progress | No commit yet. |
 | T03 | Feature inventory, compatibility list, C baseline, test matrix | none | agent-3610 | landed | Landed as `5106210`. Three new C-defect entries are in review R04c. |
 | T04 | Math and signal processing | T01 workspace | agent-3614 | changes required | R06 asks for changes (`b5200e2`). A fix and a short re-check are owed. |
 | T05 | First storage and calibration port | T01 workspace | agent-3615 | landed | Landed before review (`c981549`, `5a64e72`, `238eeb0`). T05b replaces it. |
 | T05b | Storage and calibration at the size of C | T05 | agent-3615 | in review | R07 in review (`b6e9a4a`). A newer candidate (`0be1b0d`) is not named in a review. |
 | T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | in progress | Application state landed (`1287628`). A layout change is on the branch (`abe310c`). Sweep engine in progress. |
-| T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | in review | Formatter: R10 pending. Console: on a branch, too large, waits for rework. |
+| T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | in review | Formatter: R10 pending. A one-thread console rework is on the branch (`4e58d74`), not reviewed. |
 | T08a | Display driver, text and drawing | T01 boundary | agent-3620 | on a branch | Not in review. A size pass is running. |
 | T08b | Plot | T04, T07 formatter, T08a | agent-3618 | in progress | No commit yet. |
 | T08c | User interface and menus | T06, T08a, T08b | not assigned | planned | Not assigned. |
 | T08d | Measurement functions | T04, T08b | agent-3614 | in progress | No commit yet. |
 | T09a | SD card driver and FatFs wrapper | T01 boundary | agent-3619 | in review | R08 pending (`b67854c`). A newer commit (`ef0aafe`) exists. |
-| T09b | Touchstone and calibration files | T05b | agent-3615 | on a branch | Not in review (`03f3a87`). |
+| T09b | Touchstone and calibration files | T05b | agent-3615 | on a branch | Complete by the author's account (`03f3a87`). Too large: no review before a size pass. |
 | T10 | Synthesizer and audio codec drivers | T01 boundary | agent-3619 | on a branch | Review waits for the architecture decision. |
 | T11 | Host instrument simulator | T01 boundary, T02 | not assigned | planned | A first simulator crate is part of T01 (reviewed in RV-A). |
 | T12 | Target code under a CPU emulator | T02, T04 | not assigned | planned |  |
@@ -147,11 +147,12 @@ F072 (thumbv6m) bytes, Rust against the C it replaces. The C firmware uses 96,40
 | Display driver | ≈ 2,076 | 1,434 | ≈ −642 | `3e42c24` | Author | No |
 | Display text and drawing | ≈ 750 | 2,250 | ≈ +1,500 | `3e42c24` | Author | No |
 
-In total, these nine parts are about 2,800 B larger in Rust than in C. This is a simple sum of the table, not a projection of the final image. With the lower C estimate for the display code (see the notes), the difference is about 3,300 B.
+In total, these nine parts are about 2,800 B larger in Rust than in C. This is a simple sum of the table, not a projection of the final image. With the lower C estimate for the display code (see the notes), the difference is about 3,300 B. The two largest overruns, the console and the file code, are not in this sum.
 
 - The figures for the synthesizer, codec and display code are from experiment branches that use the proposed one-thread design (revision 4, not approved).
 - The two C estimates for the display code add to about 2,826 B. The lead also gives about 2,340 B for the same code. The two figures are not reconciled.
-- Not in the chart: the console as first written is 25,976 B against about 11,100 B of C (`707277e`, author). It uses `async` and waits for rework.
+- Not in the chart: the console as first written is 25,976 B against about 11,100 B of C (`707277e`, author). It used `async`. The size of the one-thread rework (`4e58d74`) is UNKNOWN.
+- Not in the chart: the file formats and file flows are about 11.1 KiB against about 3.5 KiB of C (`53c393d`, author). They wait for a size pass.
 
 Fixed code is the retained C, the board glue and the Rust run time. Gate E1 allows 24,000 B for it. The boundary author measured these figures (`df98c14`, branch only, not reviewed):
 
@@ -209,5 +210,6 @@ The compatibility-list entries for the first three are in review (R04c). The Rus
 
 - Display C size: the per-part estimates (about 2,076 B and 750 B) add to about 2,826 B. The lead's experiment summary gives about 2,340 B. `lcd.o` is 3,509 B in total and also holds the SD driver (`BASELINE.md`).
 - Math and DSP size: the author reported 2,514 B. R06 re-measured 2,530 B with the transform the H will use.
+- T06 landing: the lead's note of 14:16 said the application state had not landed. Git shows it on `master` as `1287628` (committed 14:13).
 - R06 commit: the lead's briefing named `e24b4b9`. The review and the ledger bind to `b5200e2`. `e24b4b9` (comments only) is not covered.
-- R10 is bound to `94c596d`, which is on no branch. `c68900c` on `wt/rp-t03` is the same patch.
+- R10 is bound to `94c596d`, which is on no branch. `5e391bc` on `wt/rp-t03` is the same patch.
