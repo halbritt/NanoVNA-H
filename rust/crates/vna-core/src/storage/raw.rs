@@ -1,0 +1,118 @@
+//! Checked views of padding-free C records.
+
+use core::{mem, ptr, slice};
+
+use super::{Config, H_POINTS, ImageError, MIN_SWEEP_POINTS, Properties, checksum_step};
+
+#[cfg(not(target_endian = "little"))]
+compile_error!("NanoVNA C records require a little-endian target");
+
+const _: () = {
+    assert!(mem::size_of::<u16>() == 2 && mem::align_of::<u16>() == 2);
+    assert!(mem::size_of::<u32>() == 4 && mem::align_of::<u32>() == 4);
+};
+
+/// A four-byte aligned C record consisting entirely of initialized bytes.
+/// Every bit pattern is valid. Magic and checksum are distinct first and last
+/// words respectively.
+///
+/// # Safety
+/// Implement only for fully initialized records with explicit padding,
+/// no implicit padding, and fields that accept all bit patterns. The full
+/// layout is asserted in format.rs.
+pub(super) unsafe trait Record: Sized {}
+
+// SAFETY: Config has only numeric scalars and arrays. The layout assertions
+// check its alignment, size, field offsets and absence of implicit padding.
+unsafe impl Record for Config {}
+// SAFETY: Properties contains numeric scalars and arrays, including Trace
+// and Marker whose layouts are checked separately. Each row adds a multiple
+// of four bytes, so POINTS cannot change the checked alignment or padding.
+unsafe impl<const POINTS: usize> Record for Properties<POINTS> {}
+
+pub(super) fn seal<T: Record>(record: &mut T, magic: u32) -> &[u16] {
+    const {
+        assert!(mem::align_of::<T>() == 4);
+        assert!(mem::size_of::<T>() >= 8 && mem::size_of::<T>().is_multiple_of(4));
+    }
+    let bytes = mem::size_of::<T>();
+    // SAFETY: The unique Record borrow covers bytes initialized without
+    // padding. Its alignment and size allow bytes / 4 words. Any bit patterns
+    // written through the view are valid values of the record fields.
+    let words =
+        unsafe { slice::from_raw_parts_mut(ptr::from_mut(record).cast::<u32>(), bytes / 4) };
+    let (checksum, payload) = words.split_last_mut().unwrap();
+    payload[0] = magic;
+    *checksum = checksum_step(0, payload);
+    // SAFETY: The word view covers bytes / 2 initialized, aligned halfwords
+    // with valid representations. The shared view retains the record borrow.
+    unsafe { slice::from_raw_parts(words.as_ptr().cast(), bytes / 2) }
+}
+
+fn checksum_bytes(seed: u32, payload: &[[u8; 4]]) -> u32 {
+    if !payload.as_ptr().cast::<u32>().is_aligned() {
+        return payload.iter().fold(seed, |sum, word| {
+            sum.rotate_left(1).wrapping_add(u32::from_le_bytes(*word))
+        });
+    }
+    // SAFETY: Each element is four initialized bytes with no padding, and
+    // every u32 bit pattern is valid. Alignment was checked, and the word
+    // count and shared borrow cover the same memory as payload.
+    let words = unsafe { slice::from_raw_parts(payload.as_ptr().cast(), payload.len()) };
+    checksum_step(seed, words)
+}
+
+pub(super) fn decode<T: Record>(
+    image: &[u8],
+    record: &mut T,
+    magic: u32,
+    max_sweep_points: u16,
+) -> Result<(), ImageError> {
+    decode_bytes(image, record_bytes(record), magic, max_sweep_points)
+}
+
+pub(super) fn record_bytes<T: Record>(record: &mut T) -> &mut [u8] {
+    // SAFETY: Record accepts all bit patterns and has no implicit padding.
+    // Bytes require only alignment one. The length is exactly the record's
+    // initialized size and the view preserves its unique borrow.
+    unsafe { slice::from_raw_parts_mut(ptr::from_mut(record).cast(), mem::size_of::<T>()) }
+}
+
+pub(super) fn decode_bytes(
+    image: &[u8],
+    record: &mut [u8],
+    magic: u32,
+    max_sweep_points: u16,
+) -> Result<(), ImageError> {
+    if image.len() != record.len() {
+        return Err(ImageError::Size);
+    }
+    let (words, _) = image.as_chunks::<4>();
+    let [header, payload @ .., checksum] = words else {
+        return Err(ImageError::Size);
+    };
+    if u32::from_le_bytes(*header) != magic {
+        return Err(ImageError::Magic);
+    }
+    if checksum_bytes(magic, payload) != u32::from_le_bytes(*checksum) {
+        return Err(ImageError::Checksum);
+    }
+    if max_sweep_points != 0 {
+        const SWEEP_POINTS: usize = mem::offset_of!(Properties<H_POINTS>, sweep_points);
+        let points = u16::from_le_bytes([image[SWEEP_POINTS], image[SWEEP_POINTS + 1]]);
+        if points < MIN_SWEEP_POINTS || points > max_sweep_points {
+            return Err(ImageError::SweepPoints);
+        }
+    }
+    for (dest, source) in record.iter_mut().zip(image) {
+        *dest = *source;
+    }
+    Ok(())
+}
+
+pub(super) fn bytes(words: &[u16]) -> &[u8] {
+    // SAFETY: Every halfword consists of two initialized bytes with no
+    // padding. All byte values are valid and require only alignment one.
+    // The length covers exactly the initialized slice under its shared borrow.
+    unsafe { slice::from_raw_parts(words.as_ptr().cast(), mem::size_of_val(words)) }
+}
