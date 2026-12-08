@@ -13,7 +13,16 @@ pub const SCRATCH_BYTES: usize = board::H.workspace_bytes / 2;
 pub type Scratch = [u8; SCRATCH_BYTES];
 // FatFs/ffconf_{072,303}.h and FatFs/ff.h. FILINFO adds a byte for NUL.
 pub const SAVE_NAME_BYTES: usize = 32;
+#[cfg(all(target_os = "none", target_arch = "arm", target_abi = "eabi"))]
+pub const ENTRY_NAME_BYTES: usize = 13;
+#[cfg(not(all(target_os = "none", target_arch = "arm", target_abi = "eabi")))]
 pub const ENTRY_NAME_BYTES: usize = SAVE_NAME_BYTES + 1;
+
+// FatFs uses DWORD on H, and QWORD on H4 where FF_FS_EXFAT is enabled.
+#[cfg(all(target_os = "none", target_arch = "arm", target_abi = "eabi"))]
+pub type FileSize = u32;
+#[cfg(not(all(target_os = "none", target_arch = "arm", target_abi = "eabi")))]
+pub type FileSize = u64;
 
 const _: () = {
     assert!(SCRATCH_BYTES == board::H4.workspace_bytes / 2);
@@ -37,16 +46,26 @@ pub enum Open {
 #[derive(Clone, Copy)]
 pub struct Entry {
     pub name: [u8; ENTRY_NAME_BYTES],
-    pub size: u64,
+    pub size: FileSize,
     pub directory: bool,
 }
 
 impl Entry {
+    pub const fn empty() -> Self {
+        Self {
+            name: [0; ENTRY_NAME_BYTES],
+            size: 0,
+            directory: false,
+        }
+    }
+
     pub fn name(&self) -> &[u8] {
-        self.name
-            .split(|&byte| byte == 0)
-            .next()
-            .unwrap_or_default()
+        let length = self
+            .name
+            .iter()
+            .position(|&byte| byte == 0)
+            .unwrap_or(ENTRY_NAME_BYTES);
+        self.name.get(..length).unwrap_or_default()
     }
 }
 
@@ -54,7 +73,9 @@ impl Entry {
 pub trait OpenFile {
     fn read(&mut self, destination: &mut [u8]) -> Result<usize, FsError>;
     fn write(&mut self, source: &[u8]) -> Result<usize, FsError>;
-    fn seek(&mut self, offset: u64) -> Result<(), FsError>;
+    /// T09b only seeks within the first 4 GiB. On H4 the adapter widens the
+    /// offset to FatFs's exFAT type.
+    fn seek(&mut self, offset: u32) -> Result<(), FsError>;
     fn sync(&mut self) -> Result<(), FsError>;
 }
 
@@ -79,7 +100,7 @@ pub trait FileSystem {
         &mut self,
         name: &[u8],
         mode: Open,
-        operation: &mut dyn FnMut(&mut dyn OpenFile, u64) -> Result<(), Error>,
+        operation: &mut dyn FnMut(&mut dyn OpenFile, FileSize) -> Result<(), Error>,
     ) -> Result<ClosedFile, FsError>;
     /// Visit entries in FatFs order and close the directory after EOF, read
     /// error, or the first false callback. None disables wildcard matching.
@@ -137,6 +158,7 @@ pub fn create(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
 pub enum Kind {
     S1p,
     S2p,
@@ -148,16 +170,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const fn extension(self) -> &'static [u8] {
-        match self {
-            Self::S1p => b"s1p",
-            Self::S2p => b"s2p",
-            Self::Bmp => b"bmp",
-            Self::Tiff => b"tif",
-            Self::Cal => b"cal",
-            Self::Bin => b"bin",
-            Self::Cmd => b"cmd",
-        }
+    pub const fn extension(self) -> &'static [u8; 3] {
+        const EXTENSIONS: [[u8; 3]; 7] = [
+            *b"s1p", *b"s2p", *b"bmp", *b"tif", *b"cal", *b"bin", *b"cmd",
+        ];
+        &EXTENSIONS[self as usize]
     }
 
     pub const fn screenshot(self) -> bool {
@@ -204,12 +221,13 @@ pub fn file_name<'a>(
 ) -> &'a [u8] {
     let limit = output.len() - 1;
     let n = match base {
-        FileName::Manual(name) => {
-            let name = name.splitn(2, |&byte| byte == 0).next().unwrap_or_default();
-            let len = name.len().min(limit);
-            output[..len].copy_from_slice(&name[..len]);
-            len
-        }
+        FileName::Manual(name) => output[..limit]
+            .iter_mut()
+            .zip(name.iter().take_while(|&&byte| byte != 0))
+            .fold(0, |count, (slot, &byte)| {
+                *slot = byte;
+                count + 1
+            }),
         FileName::FatTime(time) => {
             hex(&mut output[..8], time);
             8
@@ -222,16 +240,19 @@ pub fn file_name<'a>(
             17
         }
     };
-    let mut end = n;
-    for &byte in b".".iter().chain(kind.extension()) {
-        if end >= limit {
-            break;
+    let end = (n + 4).min(limit);
+    if let Some(suffix) = output.get_mut(n..=end) {
+        if let Some((nul, remainder)) = suffix.split_last_mut() {
+            for (dst, &byte) in remainder
+                .iter_mut()
+                .zip(b".".iter().chain(kind.extension()))
+            {
+                *dst = byte;
+            }
+            *nul = 0;
         }
-        output[end] = byte;
-        end += 1;
     }
-    output[end] = 0;
-    &output[..end]
+    output.get(..end).unwrap_or_default()
 }
 
 /// C writes the whole internal flash image in one f_write call.

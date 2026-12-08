@@ -26,8 +26,9 @@ const fn put32<const N: usize>(header: &mut [u8; N], offset: usize, value: u32) 
     put16(header, offset + 2, (value >> 16) as u16);
 }
 
-fn read16(input: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([input[offset], input[offset + 1]])
+#[inline]
+fn read16(input: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(*input.get(offset..)?.first_chunk()?))
 }
 
 const fn bmp_header(width: u32, height: u32) -> [u8; BMP_HEADER] {
@@ -112,37 +113,62 @@ impl Panel {
     };
 }
 
+type ImageFlow = fn(&mut dyn OpenFile, &Panel, &mut Scratch, &mut dyn Screen) -> Result<(), Error>;
+
+struct Codec {
+    save: ImageFlow,
+    load: ImageFlow,
+}
+
+const BMP: Codec = Codec {
+    save: save_bmp,
+    load: load_bmp,
+};
+const TIFF: Codec = Codec {
+    save: save_tiff,
+    load: load_tiff,
+};
+
+fn codec(kind: Kind) -> Result<&'static Codec, Error> {
+    match kind {
+        Kind::Bmp => Ok(&BMP),
+        Kind::Tiff => Ok(&TIFF),
+        _ => Err(Error::Format),
+    }
+}
+
 pub fn save(
     fs: &mut dyn FileSystem,
     name: &[u8],
     kind: Kind,
-    panel: Panel,
+    panel: &Panel,
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
-    if !kind.screenshot() {
-        return Err(Error::Format);
-    }
+    let writer = codec(kind)?.save;
     screen.prepare_save();
-    create(fs, name, &mut |fs| match kind {
-        Kind::Bmp => save_bmp(fs, panel, scratch, screen),
-        _ => save_tiff(fs, panel, scratch, screen),
-    })
+    create(fs, name, &mut |fs| writer(fs, panel, scratch, screen))
+}
+
+fn swap_row(row: &mut [u8]) {
+    for [high, low] in row.as_chunks_mut::<2>().0 {
+        core::mem::swap(high, low);
+    }
 }
 
 fn save_bmp(
     fs: &mut dyn OpenFile,
-    panel: Panel,
+    panel: &Panel,
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
     write_full(fs, panel.bmp)?;
-    let row = &mut scratch[..usize::from(panel.width) * 2];
+    let row = scratch
+        .get_mut(..usize::from(panel.width) * 2)
+        .ok_or(Error::Scratch)?;
     for y in (0..panel.height).rev() {
         screen.read_row(y, row)?;
-        for pair in row.chunks_exact_mut(2) {
-            pair.swap(0, 1);
-        }
+        swap_row(row);
         let result = write_full(fs, row);
         screen.progress(y);
         result?;
@@ -152,23 +178,33 @@ fn save_bmp(
 
 fn save_tiff(
     fs: &mut dyn OpenFile,
-    panel: Panel,
+    panel: &Panel,
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
     let width = usize::from(panel.width);
     write_full(fs, panel.tiff)?;
     for y in 0..panel.height {
-        screen.read_row(y, &mut scratch[..width * 2])?;
+        screen.read_row(y, scratch.get_mut(..width * 2).ok_or(Error::Scratch)?)?;
         for x in (0..width).rev() {
-            let color = u16::from_be_bytes([scratch[2 * x], scratch[2 * x + 1]]);
+            let pixel = scratch
+                .get(2 * x..2 * x + 2)
+                .and_then(<[u8]>::first_chunk)
+                .ok_or(Error::Scratch)?;
+            let color = u16::from_be_bytes(*pixel);
             let output = RGB_START + x * 3;
-            scratch[output] = (color >> 8) as u8 & 0xf8;
-            scratch[output + 1] = (color >> 3) as u8 & 0xfc;
-            scratch[output + 2] = (color << 3) as u8 & 0xf8;
+            let rgb = scratch
+                .get_mut(output..output + 3)
+                .and_then(<[u8]>::first_chunk_mut)
+                .ok_or(Error::Scratch)?;
+            *rgb = [
+                (color >> 8) as u8 & 0xf8,
+                (color >> 3) as u8 & 0xfc,
+                (color << 3) as u8 & 0xf8,
+            ];
         }
-        let len = packbits(scratch, width * 3);
-        let result = write_full(fs, &scratch[..len]);
+        let len = packbits(scratch, width * 3)?;
+        let result = write_full(fs, scratch.get(..len).ok_or(Error::Scratch)?);
         screen.progress(y);
         result?;
     }
@@ -177,111 +213,144 @@ fn save_tiff(
 
 /// C common.c:207 uses zero as the literal-packet sentinel. As a result the
 /// first packet, whose header is also at zero, completes after its first byte.
-fn packbits(scratch: &mut Scratch, bytes: usize) -> usize {
+fn packbits(scratch: &mut Scratch, bytes: usize) -> Result<usize, Error> {
     let mut input = RGB_START;
     let end = input + bytes;
     let mut output = 0;
     let mut header = 0;
     while input < end {
-        let available = (end - input).min(128);
-        let byte = scratch[input];
+        let (byte, suffix) = scratch
+            .get(input..end)
+            .and_then(<[u8]>::split_first)
+            .ok_or(Error::Scratch)?;
+        let byte = *byte;
         input += 1;
-        let mut repeats = 0;
-        while repeats + 1 < available && scratch[input + repeats] == byte {
-            repeats += 1;
-        }
+        let mut repeats = suffix
+            .iter()
+            .take(127)
+            .take_while(|&&next| next == byte)
+            .count();
         if header != 0 && repeats < 2 {
             repeats = 0;
         } else if header == 0 || repeats != 0 {
             header = output;
             output += 1;
         }
-        scratch[output] = byte;
+        *scratch.get_mut(output).ok_or(Error::Scratch)? = byte;
         output += 1;
+        let size = scratch.get_mut(header).ok_or(Error::Scratch)?;
         if repeats != 0 {
             input += repeats;
-            scratch[header] = 0u8.wrapping_sub(repeats as u8);
+            *size = 0u8.wrapping_sub(repeats as u8);
         } else {
-            scratch[header] = (output - header - 2) as u8;
-            if scratch[header] < 127 {
+            *size = (output - header - 2) as u8;
+            if *size < 127 {
                 continue;
             }
         }
         header = 0;
     }
-    output
+    Ok(output)
 }
 
 pub fn load(
     fs: &mut dyn OpenFile,
     name: &[u8],
     kind: Kind,
-    panel: Panel,
+    panel: &Panel,
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
-    let (width, height) = (usize::from(panel.width), panel.height);
-    match kind {
-        Kind::Bmp => {
-            let header = &mut scratch[..BMP_HEADER];
-            read_full(fs, header).map_err(|_| Error::Format)?;
-            if read16(header, 18) != panel.width
-                || read16(header, 22) != height
-                || read16(header, 28) != 16
-            {
-                return Err(Error::Format);
-            }
-            let row = &mut scratch[..width * 2];
-            for y in (0..height).rev() {
-                read_full(fs, row).map_err(|_| Error::Format)?;
-                for pair in row.chunks_exact_mut(2) {
-                    pair.swap(0, 1);
-                }
-                screen.draw_row(y, row)?;
-            }
-        }
-        Kind::Tiff => {
-            let header = &mut scratch[..TIFF_HEADER];
-            read_full(fs, header).map_err(|_| Error::Format)?;
-            if read16(header, 0) != 0x4949
-                || read16(header, 18) != panel.width
-                || read16(header, 30) != height
-                || read16(header, 54) != 0x8005
-            {
-                return Err(Error::Format);
-            }
-            let row = &mut scratch[..width * 3];
-            for y in 0..height {
-                let mut offset = 0;
-                while offset < row.len() {
-                    let mut tag = [0; 2];
-                    read_full(fs, &mut tag).map_err(|_| Error::Format)?;
-                    let count = tag[0] as i8;
-                    row[offset] = tag[1];
-                    offset += 1;
-                    let end = offset + usize::from(count.unsigned_abs());
-                    let rest = row.get_mut(offset..end).ok_or(Error::Format)?;
-                    if count > 0 {
-                        read_full(fs, rest).map_err(|_| Error::Format)?;
-                    } else {
-                        rest.fill(tag[1]);
-                    }
-                    offset = end;
-                }
-                for x in 0..width {
-                    let (r, g, b) = (row[x * 3], row[x * 3 + 1], row[x * 3 + 2]);
-                    let pixel = (u16::from(r & 0xf8) << 8)
-                        | (u16::from(g & 0xfc) << 3)
-                        | (u16::from(b) >> 3);
-                    let bytes = pixel.to_be_bytes();
-                    row[x * 2] = bytes[0];
-                    row[x * 2 + 1] = bytes[1];
-                }
-                screen.draw_row(y, &row[..width * 2])?;
-            }
-        }
-        _ => return Err(Error::Format),
-    }
+    let reader = codec(kind)?.load;
+    reader(fs, panel, scratch, screen)?;
     screen.label(name);
     Ok(())
+}
+
+fn load_bmp(
+    fs: &mut dyn OpenFile,
+    panel: &Panel,
+    scratch: &mut Scratch,
+    screen: &mut dyn Screen,
+) -> Result<(), Error> {
+    let header = scratch
+        .first_chunk_mut::<BMP_HEADER>()
+        .ok_or(Error::Scratch)?;
+    read_image(fs, header)?;
+    if read16(header, 18) != Some(panel.width)
+        || read16(header, 22) != Some(panel.height)
+        || read16(header, 28) != Some(16)
+    {
+        return Err(Error::Format);
+    }
+    let row = scratch
+        .get_mut(..usize::from(panel.width) * 2)
+        .ok_or(Error::Scratch)?;
+    for y in (0..panel.height).rev() {
+        read_image(fs, row)?;
+        swap_row(row);
+        screen.draw_row(y, row)?;
+    }
+    Ok(())
+}
+
+fn load_tiff(
+    fs: &mut dyn OpenFile,
+    panel: &Panel,
+    scratch: &mut Scratch,
+    screen: &mut dyn Screen,
+) -> Result<(), Error> {
+    let header = scratch
+        .first_chunk_mut::<TIFF_HEADER>()
+        .ok_or(Error::Scratch)?;
+    read_image(fs, header)?;
+    if read16(header, 0) != Some(0x4949)
+        || read16(header, 18) != Some(panel.width)
+        || read16(header, 30) != Some(panel.height)
+        || read16(header, 54) != Some(0x8005)
+    {
+        return Err(Error::Format);
+    }
+    let width = usize::from(panel.width);
+    let row = scratch.get_mut(..width * 3).ok_or(Error::Scratch)?;
+    for y in 0..panel.height {
+        let mut remaining = &mut *row;
+        while let Some((first, tail)) = remaining.split_first_mut() {
+            let mut tag = [0; 2];
+            read_image(fs, &mut tag)?;
+            let [count, byte] = tag;
+            let count = count as i8;
+            *first = byte;
+            let (rest, next) = tail
+                .split_at_mut_checked(usize::from(count.unsigned_abs()))
+                .ok_or(Error::Format)?;
+            if count > 0 {
+                read_image(fs, rest)?;
+            } else {
+                rest.fill(byte);
+            }
+            remaining = next;
+        }
+        for x in 0..width {
+            let input = x * 3;
+            let &[r, g, b] = row
+                .get(input..input + 3)
+                .and_then(<[u8]>::first_chunk)
+                .ok_or(Error::Scratch)?;
+            let pixel =
+                (u16::from(r & 0xf8) << 8) | (u16::from(g & 0xfc) << 3) | (u16::from(b) >> 3);
+            let output = x * 2;
+            let pair = row
+                .get_mut(output..output + 2)
+                .and_then(<[u8]>::first_chunk_mut)
+                .ok_or(Error::Scratch)?;
+            *pair = pixel.to_be_bytes();
+        }
+        screen.draw_row(y, row.get(..width * 2).ok_or(Error::Scratch)?)?;
+    }
+    Ok(())
+}
+
+fn read_image(fs: &mut dyn OpenFile, buf: &mut [u8]) -> Result<(), Error> {
+    read_full(fs, buf).map_err(|_| Error::Format)
 }

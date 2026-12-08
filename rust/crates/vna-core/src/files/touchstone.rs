@@ -1,6 +1,6 @@
 //! The NanoVNA S1P/S2P schema and two-pass import (ui.c:1476–1765).
 
-use super::{Error, FileSystem, OpenFile, Scratch, create, write_full};
+use super::{Error, FileSize, FileSystem, OpenFile, Scratch, create, write_full};
 use crate::cal::Sample;
 
 const HEADER: &[u8] = b"!File created by NanoVNA\r\n# Hz S RI R 50\r\n";
@@ -99,13 +99,21 @@ pub trait Import {
     fn finish(&mut self, start: u32, stop: u32, count: u16);
 }
 
+/// The shared formatter module converts a validated S-parameter token.
+pub type ParseFloat = fn(&[u8]) -> f32;
+
+struct ImportPass<'a> {
+    receiver: &'a mut dyn Import,
+    parse_float: ParseFloat,
+}
+
 #[derive(Default)]
 struct Pass {
     count: u16,
     start: u32,
     stop: u32,
     unit: Option<u8>,
-    bytes: u64,
+    bytes: FileSize,
 }
 
 struct Tokens<'a>(&'a [u8]);
@@ -114,10 +122,10 @@ impl<'a> Iterator for Tokens<'a> {
     type Item = &'a [u8];
 
     fn next(&mut self) -> Option<Self::Item> {
-        let remainder = self.0.trim_ascii_start();
-        let (&first, _) = remainder.split_first()?;
+        let remainder = trim_space(self.0);
+        let (&first, tail) = remainder.split_first()?;
         let quoted = first == b'"';
-        let body = if quoted { &remainder[1..] } else { remainder };
+        let body = if quoted { tail } else { remainder };
         let end = body
             .iter()
             .position(|&b| {
@@ -131,6 +139,13 @@ impl<'a> Iterator for Tokens<'a> {
         self.0 = body.get(end + 1..).unwrap_or_default();
         body.get(..end)
     }
+}
+
+fn trim_space(mut text: &[u8]) -> &[u8] {
+    while let Some((&(b' ' | b'\t'), rest)) = text.split_first() {
+        text = rest;
+    }
+    text
 }
 
 fn scaled_integer(token: &[u8], mut digits: u8) -> Option<u32> {
@@ -153,7 +168,9 @@ fn scaled_integer(token: &[u8], mut digits: u8) -> Option<u32> {
             }
             continue;
         }
-        if value > (MAX_HZ - digit) / 10 {
+        // MAX_HZ is divisible by ten. This bounds the next digit without
+        // dividing by ten for each byte.
+        if value > MAX_HZ / 10 || (value == MAX_HZ / 10 && digit != 0) {
             return None;
         }
         value = value * 10 + digit;
@@ -168,83 +185,6 @@ fn scaled_integer(token: &[u8], mut digits: u8) -> Option<u32> {
         value *= 10;
     }
     have_digit.then_some(value)
-}
-
-fn read_decimal(mut token: &[u8]) -> Result<f32, Error> {
-    let &first = token.first().ok_or(Error::Format)?;
-    if !first.is_ascii_digit() && !matches!(first, b'-' | b'+' | b'.') {
-        return Err(Error::Format);
-    }
-    if matches!(first, b'-' | b'+') {
-        token = &token[1..];
-    }
-    // my_atof calls my_atoi after consuming its sign. my_atoi handles a
-    // second sign itself, while my_atof advances only over decimal digits.
-    let signed_token = token.strip_prefix(b"-");
-    let digits = signed_token.unwrap_or(token);
-    let mut digits = digits.strip_prefix(b"+").unwrap_or(digits);
-    let unsigned_prefix = digits.len() == token.len();
-    let mut integer = 0i32;
-    while let Some((&byte, rest)) = digits.split_first() {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        integer = integer
-            .wrapping_mul(10)
-            .wrapping_add(i32::from(byte - b'0'));
-        digits = rest;
-    }
-    if unsigned_prefix {
-        token = digits;
-    }
-    let mut value = if signed_token.is_some() {
-        integer.wrapping_neg()
-    } else {
-        integer
-    } as f32;
-    if let Some((&(b'.' | b','), rest)) = token.split_first() {
-        token = rest;
-        let mut factor = 1.0f32;
-        while let Some((&byte, rest)) = token.split_first() {
-            if !byte.is_ascii_digit() {
-                break;
-            }
-            factor *= 0.1;
-            value += factor * f32::from(byte - b'0');
-            token = rest;
-        }
-    }
-    let exponent = match token.first().copied() {
-        Some(b'e' | b'E') => {
-            let rest = &token[1..];
-            let negative = rest.first() == Some(&b'-');
-            let digits = if matches!(rest.first(), Some(b'-' | b'+')) {
-                &rest[1..]
-            } else {
-                rest
-            };
-            let mut exp = 0;
-            for &digit in digits {
-                if !digit.is_ascii_digit() {
-                    break;
-                }
-                exp = (exp * 10 + i32::from(digit - b'0')).min(38);
-            }
-            if negative { -exp } else { exp }
-        }
-        Some(b'G') => 9,
-        Some(b'M') => 6,
-        Some(b'k') => 3,
-        Some(b'm') => -3,
-        Some(b'u') => -6,
-        Some(b'n') => -9,
-        Some(b'p') => -12,
-        _ => 0,
-    };
-    for _ in 0..exponent.abs() {
-        value *= if exponent < 0 { 0.1 } else { 10.0 };
-    }
-    Ok(if first == b'-' { -value } else { value })
 }
 
 fn header(line: &[u8], state: &mut Pass) -> Result<(), Error> {
@@ -268,12 +208,13 @@ fn header(line: &[u8], state: &mut Pass) -> Result<(), Error> {
             return Err(Error::Format);
         }
     }
-    let units: [&[u8]; 4] = [b"Hz", b"kHz", b"MHz", b"GHz"];
-    let digits = units
-        .iter()
-        .position(|letter| unit.eq_ignore_ascii_case(letter))
-        .map(|index| (index * 3) as u8)
-        .ok_or(Error::Format)?;
+    let digits = match unit {
+        [b'h' | b'H', b'z' | b'Z'] => 0,
+        [b'k' | b'K', b'h' | b'H', b'z' | b'Z'] => 3,
+        [b'm' | b'M', b'h' | b'H', b'z' | b'Z'] => 6,
+        [b'g' | b'G', b'h' | b'H', b'z' | b'Z'] => 9,
+        _ => return Err(Error::Format),
+    };
     if state.unit.is_some_and(|previous| previous != digits) {
         return Err(Error::Format);
     }
@@ -286,9 +227,9 @@ fn row(
     ports: Ports,
     state: &mut Pass,
     grid: &mut [[u8; 4]],
-    import: &mut Option<&mut dyn Import>,
+    import: &mut Option<ImportPass<'_>>,
 ) -> Result<(), Error> {
-    let line = line.trim_ascii_start();
+    let line = trim_space(line);
     if let Some(line) = line.strip_prefix(b"#") {
         return header(line, state);
     }
@@ -302,27 +243,30 @@ fn row(
     }
     let index = state.count as usize;
     let slot = grid.get_mut(index).ok_or(Error::Format)?;
-    let mut values = [[0.0; 2]; 2];
-    let channels = if ports == Ports::Two { 2 } else { 1 };
-    for channel in values.iter_mut().take(channels) {
-        for sample in channel {
-            let token = args.next().ok_or(Error::Format)?;
-            if import.is_some() {
-                *sample = read_decimal(token)?;
-            } else if !token
-                .first()
-                .is_some_and(|&byte| byte.is_ascii_digit() || matches!(byte, b'-' | b'+' | b'.'))
-            {
-                return Err(Error::Format);
-            }
+    let mut tokens = [&b""[..]; 4];
+    let samples = if ports == Ports::Two { 4 } else { 2 };
+    for slot in tokens.iter_mut().take(samples) {
+        let token = args.next().ok_or(Error::Format)?;
+        if !matches!(token.first(), Some(b'0'..=b'9' | b'-' | b'+' | b'.')) {
+            return Err(Error::Format);
         }
+        *slot = token;
     }
-    if let Some(receiver) = import.as_deref_mut() {
+    if let Some(ImportPass {
+        receiver,
+        parse_float,
+    }) = import
+    {
         if u32::from_le_bytes(*slot) != hz {
             return Err(Error::Format);
         }
         if index == 0 {
             receiver.begin();
+        }
+        let [a, b, c, d] = tokens;
+        let mut values = [[parse_float(a), parse_float(b)], [0.0, 0.0]];
+        if ports == Ports::Two {
+            values[1] = [parse_float(c), parse_float(d)];
         }
         receiver.sample(state.count, values);
     } else {
@@ -343,7 +287,7 @@ fn stream(
     line: &mut [u8],
     grid: &mut [[u8; 4]],
     state: &mut Pass,
-    mut import: Option<&mut dyn Import>,
+    mut import: Option<ImportPass<'_>>,
 ) -> Result<(), Error> {
     let mut used = 0;
     let mut comment = false;
@@ -353,28 +297,39 @@ fn stream(
         if bytes.is_empty() {
             break;
         }
-        state.bytes += size as u64;
+        state.bytes = state.bytes.wrapping_add(size as FileSize);
         for &byte in bytes {
             match byte {
                 b'\r' | b'\n' => {
                     comment = false;
                     if used != 0 {
-                        row(&line[..used], ports, state, grid, &mut import)?;
+                        row(
+                            line.get(..used).ok_or(Error::Format)?,
+                            ports,
+                            state,
+                            grid,
+                            &mut import,
+                        )?;
                         used = 0;
                     }
                 }
                 b'!' => comment = true,
                 _ if comment || (byte < 32 && byte != b'\t') => {}
-                _ if used < line.len() => {
-                    line[used] = byte;
+                _ => {
+                    *line.get_mut(used).ok_or(Error::Format)? = byte;
                     used += 1;
                 }
-                _ => return Err(Error::Format),
             }
         }
     }
     if used != 0 {
-        row(&line[..used], ports, state, grid, &mut import)?;
+        row(
+            line.get(..used).ok_or(Error::Format)?,
+            ports,
+            state,
+            grid,
+            &mut import,
+        )?;
     }
     if state.count < MIN_POINTS {
         return Err(Error::Format);
@@ -383,13 +338,19 @@ fn stream(
 }
 
 fn validate_grid(state: &Pass, grid: &[[u8; 4]]) -> Result<(), Error> {
-    let steps = u32::from(state.count - 1);
+    let steps = u32::from(state.count.saturating_sub(1));
     let span = state.stop - state.start;
-    let delta = span / steps;
-    let rem = span % steps;
-    for (index, stored) in grid.iter().take(steps as usize).enumerate().skip(1) {
-        let index = index as u32;
-        let nominal = state.start + delta * index + (steps / 2 + rem * index) / steps;
+    let delta = span.checked_div(steps).ok_or(Error::Format)?;
+    let rem = span - delta * steps;
+    let mut nominal = state.start;
+    let mut fraction = steps / 2;
+    for stored in grid.iter().take(steps as usize).skip(1) {
+        nominal += delta;
+        fraction += rem;
+        if fraction >= steps {
+            fraction -= steps;
+            nominal += 1;
+        }
         if u32::from_le_bytes(*stored).abs_diff(nominal) > 1 {
             return Err(Error::Format);
         }
@@ -399,11 +360,12 @@ fn validate_grid(state: &Pass, grid: &[[u8; 4]]) -> Result<(), Error> {
 
 pub fn load(
     fs: &mut dyn OpenFile,
-    size: u64,
+    size: FileSize,
     ports: Ports,
     max_points: u16,
     scratch: &mut Scratch,
     import: &mut dyn Import,
+    parse_float: ParseFloat,
 ) -> Result<(), Error> {
     let (buf, tail) = scratch.split_at_mut(CHUNK);
     let (line, tail) = tail.split_at_mut(LINE);
@@ -422,7 +384,18 @@ pub fn load(
     }
     fs.seek(0).map_err(|_| Error::Read)?;
     let mut loaded = Pass::default();
-    let result = stream(fs, ports, buf, line, grid, &mut loaded, Some(import));
+    let result = stream(
+        fs,
+        ports,
+        buf,
+        line,
+        grid,
+        &mut loaded,
+        Some(ImportPass {
+            receiver: import,
+            parse_float,
+        }),
+    );
     if result.is_err() || loaded.bytes != size || loaded.count != validated.count {
         return if loaded.count != 0 {
             Err(Error::PartialImport)
