@@ -50,7 +50,12 @@ pub fn load_cmd(
     executor: &mut dyn ScriptExecutor,
 ) -> Result<(), Error> {
     let (buf, rest) = scratch.split_at_mut(256);
-    stream(fs, buf, &mut rest[..127], executor)
+    stream(
+        fs,
+        buf,
+        rest.first_chunk_mut::<127>().ok_or(Error::Scratch)?,
+        executor,
+    )
 }
 
 pub fn load_config(
@@ -61,7 +66,12 @@ pub fn load_config(
     fs.mount()?;
     fs.with_file(b"config.ini", Open::Read, &mut |file, _| {
         let (buf, rest) = scratch.split_at_mut(512);
-        stream(file, buf, &mut rest[..63], executor)
+        stream(
+            file,
+            buf,
+            rest.first_chunk_mut::<63>().ok_or(Error::Scratch)?,
+            executor,
+        )
     })?
     .result()
 }
