@@ -702,6 +702,27 @@ fn card_types_csd_and_negative_controls() {
     ];
     assert_eq!(parse_csd_sectors(&csd_32gb), Some((0xEE7F + 1) << 10));
 
+    // CSD v2 C_SIZE = 0x3F_FFFF overflows u32 sector count -> None (not Some(0)).
+    let csd_v2_overflow: [u8; 16] = [
+        0x40, 0x0E, 0x00, 0x32, 0x5B, 0x59, 0x00, 0x3F, 0xFF, 0xFF, 0x7F, 0x80, 0x0A, 0x40, 0x40,
+        0x00,
+    ];
+    assert_eq!(parse_csd_sectors(&csd_v2_overflow), None);
+
+    let csd_v2_max: [u8; 16] = [
+        0x40, 0x0E, 0x00, 0x32, 0x5B, 0x59, 0x00, 0x3F, 0xFF, 0xFE, 0x7F, 0x80, 0x0A, 0x40, 0x40,
+        0x00,
+    ];
+    assert_eq!(parse_csd_sectors(&csd_v2_max), Some(0xFFFF_FC00));
+
+    // CSD v1 (bits [127:126] = 0): READ_BL_LEN=10, C_SIZE=1367 (0x557), C_SIZE_MULT=5
+    // shift = (10 + 5 + 2) - 9 = 8 => sectors = (1367 + 1) * 256 = 350,208.
+    let csd_v1: [u8; 16] = [
+        0x00, 0x26, 0x00, 0x32, 0x5F, 0x5A, 0x81, 0x55, 0xC0, 0x02, 0x80, 0x00, 0x00, 0x00, 0x00,
+        0x00,
+    ];
+    assert_eq!(parse_csd_sectors(&csd_v1), Some(350_208));
+
     // Check CRC7 matches SD CMD0 (0x95) and CMD8 (0x87)
     assert_eq!(crc7(&[0x40, 0, 0, 0, 0]) | 1, 0x95);
     assert_eq!(crc7(&[0x48, 0, 0, 1, 0xAA]) | 1, 0x87);

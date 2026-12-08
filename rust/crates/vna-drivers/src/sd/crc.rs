@@ -51,5 +51,5 @@ pub fn parse_csd_sectors(csd: &[u8; 16]) -> Option<u32> {
         }
         (sz, total - 9)
     };
-    (c_size.checked_add(1)?).checked_shl(shift)
+    1u32.checked_shl(shift)?.checked_mul(c_size.checked_add(1)?)
 }

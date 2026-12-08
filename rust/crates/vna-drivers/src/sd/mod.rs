@@ -67,7 +67,7 @@ fn wait_ready_cmd<T: SpiTransaction, C: Monotonic, const CRC: bool>(
 /// `CRC` is compile-time fixed (defaults to `false`, matching `lcd.c` without
 /// `SD_USE_COMMAND_CRC` / `SD_USE_DATA_CRC`, so CRC7/CRC16 tables and checks
 /// compile out of firmware).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SdCard<const CRC: bool = false> {
     status: u8,
     sectors: Option<u32>,
