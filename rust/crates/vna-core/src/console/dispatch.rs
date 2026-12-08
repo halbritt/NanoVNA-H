@@ -111,6 +111,7 @@ pub struct Activity {
     pub workspace_busy: bool,
     pub remote_modal: bool,
     pub measurement_io: bool,
+    pub console_command_active: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]

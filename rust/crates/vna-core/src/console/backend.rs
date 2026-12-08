@@ -7,28 +7,11 @@ pub enum Connection {
     Serial,
 }
 
-/// CDC input is polled without waiting. A nonempty output write blocks
-/// until it accepts at least one byte or the device disconnects.
-pub trait Usb {
-    fn connected(&self) -> bool;
-    fn try_read(&mut self) -> Result<Option<u8>, ()>;
-    fn write(&mut self, bytes: &[u8]) -> Result<usize, ()>;
-    fn reset_queues(&mut self);
-}
-
-/// USART1 input is polled for the console. The USB-to-USART command also
-/// performs blocking reads and writes with a timeout.
-pub trait Uart {
-    fn try_read(&mut self) -> Result<Option<u8>, ()>;
-    fn read(&mut self, dst: &mut [u8], timeout_ms: u32) -> Result<usize, ()>;
-    fn write(&mut self, src: &[u8], timeout_ms: Option<u32>) -> Result<usize, ()>;
-    fn set_baud(&mut self, baud: u32) -> Result<(), ()>;
-    fn reset_queues(&mut self);
-}
-
 pub trait DispatchControl {
     fn activity(&self) -> Activity;
     fn break_sweep(&mut self);
+    /// Reflect this flag in activity at every wait reached by the command.
+    fn set_console_command_active(&mut self, active: bool);
 }
 
 #[derive(Clone, Copy)]
