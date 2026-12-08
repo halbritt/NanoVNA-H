@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::gfx::{
@@ -521,7 +521,7 @@ fn run_c_gfx_oracle(target: &str) -> COracleOutput {
         .map(ToOwned::to_owned)
         .collect();
     let plot_cells = format!(
-        "#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\n#include \"icons_menu.c\"\n#include \"icons_marker.c\"\nstatic pixel_t *cell_buffer;\n{}\nvoid run_plot_cell_oracle(pixel_t *cell) {{\n  cell_buffer = cell;\n  lcd_set_colors(LCD_TRACE_3_COLOR, LCD_BG_COLOR);\n  cell_drawline(-4, -2, 20, 14, foreground_color);\n  cell_drawline(35, 2, 12, 34, foreground_color);\n  cell_blit_bitmap(2, 2, REFERENCE_WIDTH, REFERENCE_HEIGHT, reference_bitmap);\n  cell_blit_bitmap_shadow(6, 10, ICON_WIDTH, ICON_HEIGHT, ICON_GET_DATA(1));\n  cell_set_font(FONT_NORMAL);\n  cell_printf(1, 20, \"C:%d\", 7);\n#if _USE_FONT_ != _USE_SMALL_FONT_\n  cell_set_font(FONT_SMALL);\n  cell_printf(18, 2, \"S!\");\n  cell_set_font(FONT_NORMAL);\n#endif\n}}\n",
+        "#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\n#include \"icons_menu.c\"\n#include \"icons_marker.c\"\nstatic pixel_t *cell_buffer;\n{}\nvoid run_plot_cell_oracle(pixel_t *cell) {{\n  cell_buffer = cell;\n  lcd_set_colors(LCD_TRACE_3_COLOR, LCD_BG_COLOR);\n  cell_drawline(-4, -2, 20, 14, foreground_color);\n  cell_drawline(35, 2, 12, 34, foreground_color);\n  cell_drawline(31, 1, -2, 2, foreground_color);\n  cell_drawline(-40, 6, 70, 5, foreground_color);\n  cell_drawline(64, -1, 0, 3, foreground_color);\n  cell_drawline(-100, 15, 120, 17, foreground_color);\n  cell_blit_bitmap(2, 2, REFERENCE_WIDTH, REFERENCE_HEIGHT, reference_bitmap);\n  cell_blit_bitmap_shadow(6, 10, ICON_WIDTH, ICON_HEIGHT, ICON_GET_DATA(1));\n  cell_set_font(FONT_NORMAL);\n  cell_printf(1, 20, \"C:%d\", 7);\n#if _USE_FONT_ != _USE_SMALL_FONT_\n  cell_set_font(FONT_SMALL);\n  cell_printf(18, 2, \"S!\");\n  cell_set_font(FONT_NORMAL);\n#endif\n}}\n",
         plot_lines[229..375].join("\n")
     );
     let plot_cells_c = scratch.0.join("plot_cells_host.c");
@@ -700,6 +700,10 @@ fn run_rust_primitives(
     cell.set_colors(fg, shadow);
     cell.draw_line(CellPos::new(-4, -2), CellPos::new(20, 14), fg);
     cell.draw_line(CellPos::new(35, 2), CellPos::new(12, 34), fg);
+    cell.draw_line(CellPos::new(31, 1), CellPos::new(-2, 2), fg);
+    cell.draw_line(CellPos::new(-40, 6), CellPos::new(70, 5), fg);
+    cell.draw_line(CellPos::new(64, -1), CellPos::new(0, 3), fg);
+    cell.draw_line(CellPos::new(-100, 15), CellPos::new(120, 17), fg);
     cell.blit_bitmap(2, 2, u32::from(REFERENCE_WIDTH), u32::from(REFERENCE_HEIGHT), &REFERENCE_BITMAP);
     cell.blit_bitmap_shadow(6, 10, 11, 11, button_icon(1).unwrap());
     cell.set_font(&fonts.normal);
@@ -858,4 +862,255 @@ fn blit_bitmap_and_shadow_clip_negative_y_without_panic() {
     assert_eq!(cell.get_pixel(5, 1), Some(shadow));
     assert_eq!(cell.get_pixel(6, 1), Some(shadow));
     assert_eq!(cell.get_pixel(7, 1), Some(shadow));
+}
+
+#[test]
+fn cell_drawline_matches_c_linear_index_stop_for_far_endpoints() {
+    let fg = Pixel(0x1234);
+    let mut cell_buf = [0u8; CELL_BYTES];
+    let mut cell = CellSurface::new(&mut cell_buf).unwrap();
+
+    // Smallest shallow case matching plot.c:262 linear index termination:
+    // (31, 1) -> (-2, 2) reaches x0 + y0 * 32 == -2 + 2 * 32 == 62 at (30, 1) and stops.
+    cell.clear(Pixel::BLACK);
+    cell.draw_line(CellPos::new(31, 1), CellPos::new(-2, 2), fg);
+    for y in 0..CELL_HEIGHT {
+        for x in 0..CELL_WIDTH {
+            let expected = if y == 1 && (x == 30 || x == 31) {
+                fg
+            } else {
+                Pixel::BLACK
+            };
+            assert_eq!(cell.get_pixel(x, y), Some(expected), "pixel ({x}, {y})");
+        }
+    }
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn hash_cell_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for chunk in bytes.chunks_exact(8) {
+        let w = u64::from_le_bytes(chunk.try_into().unwrap());
+        h ^= w;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn generate_far_and_random_lines(count: usize) -> Vec<(i16, i16, i16, i16)> {
+    let mut lines = Vec::with_capacity(4 + count);
+    lines.push((31, 1, -2, 2));
+    lines.push((-40, 6, 70, 5));
+    lines.push((64, -1, 0, 3));
+    lines.push((-100, 15, 120, 17));
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    for i in 0..count {
+        let r0 = splitmix64(&mut rng);
+        let r1 = splitmix64(&mut rng);
+        let (x0, y0, x1, y1) = if i % 4 == 0 {
+            let x0 = ((r0 & 0xffff) % 289) as i32 - 128;
+            let x1 = (((r0 >> 16) & 0xffff) % 289) as i32 - 128;
+            let y0 = (((r0 >> 32) & 0xffff) % 65) as i32 - 16;
+            let dy = ((r1 & 0xffff) % 7) as i32 - 3;
+            (x0, y0, x1, y0 + dy)
+        } else {
+            let x0 = ((r0 & 0xffff) % 353) as i32 - 160;
+            let x1 = (((r0 >> 16) & 0xffff) % 353) as i32 - 160;
+            let y0 = (((r0 >> 32) & 0xffff) % 225) as i32 - 96;
+            let y1 = (((r1 & 0xffff) % 225) as i32) - 96;
+            (x0, y0, x1, y1)
+        };
+        lines.push((x0 as i16, y0 as i16, x1 as i16, y1 as i16));
+    }
+    lines
+}
+
+fn run_cb6427c_line_oracle(
+    archive_dir: &Path,
+    target: &str,
+    plot_slice: &str,
+    lines: &[(i16, i16, i16, i16)],
+) -> (usize, usize, Vec<u64>) {
+    let target_dir = archive_dir.join(format!("work-{target}"));
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("host_spi.h"), HOST_SPI_H).unwrap();
+    let plot_cells = format!(
+        "#include <stdint.h>\n#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\nstatic pixel_t *cell_buffer;\n{plot_slice}\nvoid c_draw_line_case(pixel_t *cell, int x0, int y0, int x1, int y1, pixel_t c) {{\n  cell_buffer = cell;\n  cell_drawline(x0, y0, x1, y1, c);\n}}\n"
+    );
+    let plot_cells_c = target_dir.join("plot_cells_cb6427c.c");
+    fs::write(&plot_cells_c, plot_cells).unwrap();
+
+    let driver_c = target_dir.join("line_oracle.c");
+    let driver_src = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "ch.h"
+#include "hal.h"
+#include "nanovna.h"
+
+void c_draw_line_case(pixel_t *cell, int x0, int y0, int x1, int y1, pixel_t c);
+
+static uint64_t hash_cell(const void *buf, size_t len) {
+  const uint8_t *p = (const uint8_t *)buf;
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (size_t i = 0; i + 8 <= len; i += 8) {
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    h ^= w;
+    h *= 0x100000001b3ULL;
+  }
+  return h;
+}
+
+int main(void) {
+  uint32_t dims[2] = { CELLWIDTH, CELLHEIGHT };
+  fwrite(dims, sizeof(uint32_t), 2, stdout);
+  pixel_t cell[CELLWIDTH * CELLHEIGHT];
+  int16_t pts[4];
+  while (fread(pts, sizeof(int16_t), 4, stdin) == 4) {
+    memset(cell, 0, sizeof(cell));
+    c_draw_line_case(cell, pts[0], pts[1], pts[2], pts[3], (pixel_t)0xBEEF);
+    uint64_t digest = hash_cell(cell, sizeof(cell));
+    fwrite(&digest, sizeof(uint64_t), 1, stdout);
+  }
+  return 0;
+}
+"#;
+    fs::write(&driver_c, driver_src).unwrap();
+    let exe = target_dir.join("line_oracle");
+
+    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    cc.current_dir(archive_dir)
+        .args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast", "-I"])
+        .arg(&target_dir)
+        .args(["-Itests/host/stubs", "-I."])
+        .arg(format!("-INANOVNA_STM32_{target}"))
+        .arg(&driver_c)
+        .arg(&plot_cells_c)
+        .arg("-o")
+        .arg(&exe);
+    if target == "F303" {
+        cc.arg("-DNANOVNA_F303");
+    }
+    let compiled = cc.output().unwrap();
+    assert!(
+        compiled.status.success(),
+        "cb6427c line oracle failed to compile ({target}): {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let lines_bin = target_dir.join("lines.bin");
+    {
+        let mut payload = Vec::with_capacity(lines.len() * 8);
+        for &(x0, y0, x1, y1) in lines {
+            payload.extend_from_slice(&x0.to_le_bytes());
+            payload.extend_from_slice(&y0.to_le_bytes());
+            payload.extend_from_slice(&x1.to_le_bytes());
+            payload.extend_from_slice(&y1.to_le_bytes());
+        }
+        fs::write(&lines_bin, payload).unwrap();
+    }
+    let out = Command::new(&exe)
+        .stdin(Stdio::from(fs::File::open(&lines_bin).unwrap()))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "cb6427c line oracle failed ({target}): {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let expected_bytes = 8 + lines.len() * 8;
+    assert_eq!(out.stdout.len(), expected_bytes);
+    let cw = u32::from_le_bytes(out.stdout[0..4].try_into().unwrap()) as usize;
+    let ch = u32::from_le_bytes(out.stdout[4..8].try_into().unwrap()) as usize;
+    let hashes = out.stdout[8..]
+        .chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    (cw, ch, hashes)
+}
+
+#[test]
+fn draw_line_100k_random_and_far_endpoints_match_cb6427c_and_negative_control_fails() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = crate_dir.join("../../..");
+    let test_bin = std::env::current_exe().unwrap();
+    let scratch_path = test_bin
+        .parent()
+        .unwrap()
+        .join(format!("t08a-cb6427c-lines-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch_path);
+    fs::create_dir_all(&scratch_path).unwrap();
+    let scratch = Scratch(scratch_path);
+
+    let archive_out = Command::new("git")
+        .current_dir(&repo)
+        .args(["archive", "--format=tar", "cb6427c"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let untar = Command::new("tar")
+        .arg("-xf")
+        .arg("-")
+        .arg("-C")
+        .arg(&scratch.0)
+        .stdin(archive_out.stdout.unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        untar.status.success(),
+        "git archive cb6427c failed: {}",
+        String::from_utf8_lossy(&untar.stderr)
+    );
+
+    let plot_lines: Vec<String> = fs::read_to_string(scratch.0.join("plot.c"))
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    let plot_slice = plot_lines[235..268].join("\n");
+    assert!(plot_slice.contains("static inline void cell_drawline("));
+    assert!(plot_slice.contains("x0 + y0 == y1 + x1"));
+
+    let lines = generate_far_and_random_lines(100_000);
+    let mut cell_buf = [0u8; CELL_BYTES];
+    let mut cell = CellSurface::new(&mut cell_buf).unwrap();
+
+    for target in ["F072", "F303"] {
+        let (cw, ch, c_hashes) = run_cb6427c_line_oracle(&scratch.0, target, &plot_slice, &lines);
+        assert_eq!((cw, ch), (CELL_WIDTH, CELL_HEIGHT), "cell size mismatch for {target}");
+
+        let mut legacy_mismatches = 0usize;
+        for (idx, (&(x0, y0, x1, y1), &c_hash)) in lines.iter().zip(&c_hashes).enumerate() {
+            cell.clear(Pixel::BLACK);
+            cell.draw_line(CellPos::new(x0, y0), CellPos::new(x1, y1), Pixel(0xBEEF));
+            let r_hash = hash_cell_bytes(cell.as_bytes());
+            assert_eq!(
+                r_hash, c_hash,
+                "draw_line diverged from cb6427c ({target}) on case #{idx}: ({x0}, {y0}) -> ({x1}, {y1})"
+            );
+
+            cell.clear(Pixel::BLACK);
+            cell.draw_line_coord_end_for_test(
+                CellPos::new(x0, y0),
+                CellPos::new(x1, y1),
+                Pixel(0xBEEF),
+            );
+            if hash_cell_bytes(cell.as_bytes()) != c_hash {
+                legacy_mismatches += 1;
+            }
+        }
+        assert!(
+            legacy_mismatches > 0,
+            "negative control (legacy coord end check) unexpectedly matched cb6427c ({target})"
+        );
+    }
 }
