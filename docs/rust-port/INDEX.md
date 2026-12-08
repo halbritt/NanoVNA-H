@@ -42,11 +42,11 @@ Substitution: T01 was first launched on account `codex-3`, which asked for an in
 
 | Key | Outcome | Depends on | State |
 |---|---|---|---|
-| T01 | Workspace skeleton, hardware boundary, board crates that link, E1 size experiment | none | dispatched to agent-3611 |
+| T01 | Workspace skeleton, hardware boundary, board crates that link, E1 size experiment | none | dispatched to agent-3611; M0 landed at 0fbfea0; boundary v1 agreed with amendments (ledger decision `T01-hal-v1`) |
 | T02 | Verification foundation: C reference oracle on host, fixtures, numerical acceptance policy, gamma probe audit | none | dispatched to agent-3609 |
-| T03 | Feature-by-target inventory, compatibility classification, C baseline resource measurements | none | dispatched to agent-3610 |
-| T04 | Math and DSP core (`vna_math`, `dsp`), E2 | T01 workspace | planned |
-| T05 | Storage formats, checksum, calibration math | T01 workspace | planned |
+| T03 | Feature-by-target inventory, compatibility classification, C baseline resource measurements | none | dispatched to agent-3610; BASELINE.md landed at 3465bee |
+| T04 | Math and DSP core (`vna_math`, `dsp`), E2 | T01 workspace | dispatched to agent-3614 (Claude Sonnet 5.5 max, `claude-harm`, worktree `rp-t04`) |
+| T05 | Storage formats, checksum, calibration math | T01 workspace | dispatched to agent-3615 (GPT-6.2 Sol xhigh, `codex-harm`, worktree `rp-t05`) |
 | T06 | Sweep engine and acquisition descriptor | T01 boundary, T04, T05 | planned |
 | T07 | Console protocol (text and binary) | T01 boundary, T03 | planned |
 | T08 | Plot, LCD drivers, UI and menus | T01 boundary, T03 | planned |
@@ -75,4 +75,7 @@ Kept in [MATRIX.md](MATRIX.md) once T03 delivers the feature-by-target inventory
 
 | Item | Needs | Owner |
 |---|---|---|
-| H4 (F303) physical board availability unknown | Bench facts from the hardware agent or the owner | lead |
+| No physical NanoVNA-H4 (F303) exists on the bench (bench agent-3602, 2026-12-08) | All F303 hardware checks are BLOCKED; software work continues; handoff document required | lead |
+| Owner approval covers only the named F072 C candidate window | New owner approval before any Rust image is written to the F072 unit (serial 400) | owner |
+| Bench has no scope or logic analyzer and no precision open/short/load/thru kit | Timing, I2S framing and calibrated RF accuracy cannot be qualified on this bench | owner |
+| Codex account `codex-3` asks for interactive sign-in | Owner sign-in | owner |
