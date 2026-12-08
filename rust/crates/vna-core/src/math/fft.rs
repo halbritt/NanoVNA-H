@@ -76,9 +76,11 @@ fn butterflies<const N: usize>(data: &mut [[f32; 2]; N], direction: Direction) {
                 let l = k + size;
                 let [kre, kim] = data[k];
                 let [lre, lim] = data[l];
-                // Compiled order of the C butterfly. The source computes
-                // `tpre = lre*c - lim*s` and then `kre -/+ tpre`; the build
-                // reassociates the real parts as below.
+                // Compiled order, not source order: the source computes
+                // `tpre = lre*c - lim*s` and then `kre -/+ tpre`; the F072
+                // build reassociates the real parts as below, and following it
+                // makes `fft_f072` bit-identical. Baseline H.elf `fft`,
+                // 0x080127c0..0x08012948: real parts at 0x080128a0..0x080128c0.
                 let re_c = lre * c;
                 let im_s = lim * s;
                 let tpim = lre * s + lim * c;

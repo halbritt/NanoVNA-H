@@ -9,6 +9,9 @@
 //! matches it. F303 C fuses multiply-add, so F303 results differ from it in the
 //! last places.
 //!
+//! "Baseline H.elf" addresses in comments belong to the F072 image of
+//! `docs/rust-port/BASELINE.md` (`H.bin` SHA-256 87858bc2...).
+//!
 //! The C header's `vna_fabsf`, `vna_isnanf` and `vna_isinff` are exactly
 //! `f32::abs`, `f32::is_nan` and `f32::is_infinite`.
 

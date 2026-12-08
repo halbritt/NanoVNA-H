@@ -19,7 +19,10 @@ pub fn cbrtf(x: f32) -> f32 {
         hx = hx / 3 + B1;
     }
     let mut t = f32::from_bits((u & 0x8000_0000) | hx);
-    // The source writes `x+r+r`; the compiled code adds `(r+r)+x`.
+    // Compiled order, not source order: the source writes `x+r+r`, the F072 build
+    // computes `(r+r)+x`, and following it makes the results bit-identical.
+    // Baseline H.elf `vna_cbrtf`, 0x08012a94..0x08012b64: the denominator
+    // additions are at 0x08012b04, 0x08012b0a and 0x08012b38, 0x08012b3e.
     let r = t * t * t;
     t *= ((x + x) + r) / ((r + r) + x);
     let r = t * t * t;

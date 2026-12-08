@@ -10,8 +10,11 @@ pub struct SinCosTable {
     entries: [[i16; 2]; FRAMES],
 }
 
-// `offset / AUDIO_ADC_FREQ` is compiled to a multiplication by this rounded
-// reciprocal (`-freciprocal-math`), which is not the same as dividing.
+// Compiled order, not source order: `offset / AUDIO_ADC_FREQ` is compiled to a
+// multiplication by this rounded reciprocal (`-freciprocal-math`), which is not
+// the same as dividing: dividing changes the table for some offsets.
+// Baseline H.elf `generate_DSP_Table`, 0x0800943c..0x080094a4: literal
+// 0x36aec33e at 0x08009498, multiplied at 0x08009446.
 const RECIPROCAL_ADC_FREQ: f32 = 1.0 / AUDIO_ADC_FREQ as f32;
 const _: () = assert!(RECIPROCAL_ADC_FREQ.to_bits() == 0x36ae_c33e);
 
