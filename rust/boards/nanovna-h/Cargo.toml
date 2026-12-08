@@ -1,0 +1,20 @@
+[package]
+name = "nanovna-h"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+build = "../build.rs"
+
+[[bin]]
+name = "nanovna-h"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+cortex-m-rt.workspace = true
+vna-core.workspace = true
+vna-hal.workspace = true
+vna-drivers.workspace = true
+vna-fatfs.workspace = true

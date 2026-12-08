@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")"
+workspace=$(basename "$(git rev-parse --show-toplevel)")
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/$workspace}
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+h=thumbv6m-none-eabi
+h4=thumbv7em-none-eabihf
+
+host_test() {
+    cargo test --locked --workspace --exclude nanovna-h --exclude nanovna-h4
+}
+
+build() {
+    cargo build --locked --release --target "$1" --package "$2"
+}
+
+sizes() {
+    build "$h" nanovna-h
+    build "$h4" nanovna-h4
+    "$arm_bin/arm-none-eabi-size" "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
+}
+
+case "${1:-}" in
+    test) host_test ;;
+    build-h) build "$h" nanovna-h ;;
+    build-h4) build "$h4" nanovna-h4 ;;
+    size) sizes ;;
+    check) host_test; sizes ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|check}" >&2; exit 2 ;;
+esac

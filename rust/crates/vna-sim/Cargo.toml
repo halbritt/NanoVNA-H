@@ -1,0 +1,12 @@
+[package]
+name = "vna-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+vna-core.workspace = true
+vna-hal.workspace = true
+vna-drivers.workspace = true
+vna-fatfs.workspace = true

@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "boards/nanovna-h", "boards/nanovna-h4"]
+default-members = ["crates/vna-core", "crates/vna-hal", "crates/vna-drivers", "crates/vna-fatfs"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+vna-core = { path = "crates/vna-core" }
+vna-hal = { path = "crates/vna-hal" }
+vna-drivers = { path = "crates/vna-drivers" }
+vna-fatfs = { path = "crates/vna-fatfs" }
+cortex-m-rt = "0.7.7"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
