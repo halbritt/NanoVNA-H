@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+workspace=$(basename "$(git rev-parse --show-toplevel)")
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/$workspace}
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+target=thumbv6m-none-eabi
+probe_dir="$CARGO_TARGET_DIR/$target/sd-f072-probe"
+elf="$probe_dir/sd-f072-probe"
+
+cargo build --locked --release --target "$target" -p vna-hal -p vna-drivers -p vna-fatfs
+
+mkdir -p "$probe_dir"
+cat > "$probe_dir/link.x" <<'EOF'
+ENTRY(vna_sd_size_probe_entry)
+MEMORY
+{
+  FLASH : ORIGIN = 0x08000000, LENGTH = 128K
+  RAM   : ORIGIN = 0x20000000, LENGTH = 16K
+}
+SECTIONS
+{
+  .text : {
+    KEEP(*(.text.vna_sd_size_probe_entry))
+    *(.text .text.*)
+  } > FLASH
+  .rodata : { *(.rodata .rodata.*) } > FLASH
+  .data : { *(.data .data.*) } > RAM AT > FLASH
+  .bss : { *(.bss .bss.*) } > RAM
+  /DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) }
+}
+EOF
+
+cat > "$probe_dir/probe.rs" <<'EOF'
+#![no_std]
+#![no_main]
+
+use core::hint::black_box;
+use core::panic::PanicInfo;
+use vna_drivers::sd::{Monotonic, SdCard, SpiBus, SpiMode, SpiTransaction, Ticks};
+use vna_fatfs::{DiskBackend, f072::MountedVolume, OpenMode, SdDisk};
+use vna_hal::workspace::HWorkspace;
+
+struct ProbeBus;
+struct ProbeTx;
+
+impl SpiTransaction for ProbeTx {
+    #[inline(never)]
+    fn set_display_data(&mut self, data: bool) {
+        let _ = black_box(data);
+    }
+    #[inline(never)]
+    fn write(&mut self, data: &[u8]) {
+        let _ = black_box(data);
+    }
+    #[inline(never)]
+    fn read(&mut self, dst: &mut [u8]) {
+        let _ = black_box(dst);
+    }
+    #[inline(never)]
+    fn fill(&mut self, word: u16, count: usize) {
+        let _ = black_box((word, count));
+    }
+    #[inline(never)]
+    fn transfer_in_place(&mut self, data: &mut [u8]) {
+        let _ = black_box(data);
+    }
+    #[inline(never)]
+    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) {
+        let _ = black_box(data);
+        render();
+    }
+}
+
+impl SpiBus for ProbeBus {
+    type Selected<'a> = ProbeTx where Self: 'a;
+
+    #[inline(never)]
+    fn select(&mut self, mode: SpiMode) -> Self::Selected<'_> {
+        let _ = black_box(mode);
+        ProbeTx
+    }
+
+    #[inline(never)]
+    fn idle_clocks(&mut self, bytes: usize, max_hz: u32) {
+        let _ = black_box((bytes, max_hz));
+    }
+
+    #[inline(never)]
+    fn take_fault(&mut self) -> bool {
+        black_box(false)
+    }
+}
+
+struct ProbeClock;
+
+impl Monotonic for ProbeClock {
+    #[inline(never)]
+    fn now(&self) -> Ticks {
+        black_box(Ticks::ZERO)
+    }
+
+    #[inline(never)]
+    fn delay(&self, duration: Ticks) {
+        let _ = black_box(duration);
+    }
+}
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vna_sd_size_probe_entry() {
+    let mut sector = black_box(0u32);
+    let mut buf = [0u8; 512];
+    let mut ws = HWorkspace::new();
+    let mut card = SdCard::c_compat();
+    let mut bus = ProbeBus;
+    let clock = ProbeClock;
+    let mut fattime = || black_box(0u32);
+    let mut disk = SdDisk::new(&mut card, &mut bus, &clock, &mut fattime);
+    let backend: &mut dyn DiskBackend = &mut disk;
+    let _ = black_box(backend.initialize());
+    let _ = black_box(backend.status());
+    let _ = black_box(backend.read(black_box(sector), &mut buf));
+    sector = black_box(sector);
+    let _ = black_box(backend.write(sector, &buf));
+    let _ = black_box(backend.sync());
+    let _ = black_box(backend.fattime());
+    let _ = black_box(backend.sector_count());
+    let mut storage = ws.storage();
+    if let Ok(mut mounted) = MountedVolume::mount(&mut storage, backend) {
+        let _ = black_box(mounted.free_clusters(backend));
+        let _ = black_box(mounted.with_file(backend, black_box(b"PROBE"), OpenMode::WRITE, &mut |f| {
+            let _ = black_box(f.write(black_box(&buf[..4])));
+        }));
+    }
+}
+EOF
+
+deps_dir="$CARGO_TARGET_DIR/$target/release/deps"
+rust_lld="$(dirname "$(rustc --print target-libdir --target "$target")")/bin/rust-lld"
+# Also search host rustc sysroot for rust-lld if target-libdir differs
+if [ ! -x "$rust_lld" ]; then
+    rust_lld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+fi
+
+# Find libc_nano + libgcc matching NanoVNA-H firmware flags (-mthumb -mcpu=cortex-m0)
+libc_nano=$("$arm_bin/arm-none-eabi-gcc" -mthumb -mcpu=cortex-m0 --specs=nano.specs -print-file-name=libc_nano.a)
+libgcc=$("$arm_bin/arm-none-eabi-gcc" -mthumb -mcpu=cortex-m0 -print-libgcc-file-name)
+
+rustc --edition 2024 --target "$target" \
+    -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort \
+    -C linker="$rust_lld" -C linker-flavor=ld.lld \
+    -C link-arg="-T$probe_dir/link.x" -C link-arg=--gc-sections \
+    -C link-arg="$libc_nano" -C link-arg="$libgcc" \
+    -L dependency="$deps_dir" -L native="$CARGO_TARGET_DIR/$target/release/build" \
+    --extern vna_hal="$CARGO_TARGET_DIR/$target/release/libvna_hal.rlib" \
+    --extern vna_drivers="$CARGO_TARGET_DIR/$target/release/libvna_drivers.rlib" \
+    --extern vna_fatfs="$CARGO_TARGET_DIR/$target/release/libvna_fatfs.rlib" \
+    "$probe_dir/probe.rs" -o "$elf"
+
+syms=$("$arm_bin/arm-none-eabi-nm" -S --size-sort "$elf")
+echo "$syms" | awk '
+/SdDisk|HookSlot|on_disk_|disk_initialize|disk_status|disk_read|disk_write|disk_ioctl|get_fattime|write_u32_le/ {
+    hooks += strtonum("0x" $2);
+    printf("  DISK %5d B  %s\n", strtonum("0x" $2), $4);
+    next;
+}
+/SdCard|send_cmd|rx_data_block|tx_data_block|wait_byte|wait_ready_cmd|rx_be32|rx_byte|finish_transfer/ {
+    bytes += strtonum("0x" $2);
+    printf("  SD   %5d B  %s\n", strtonum("0x" $2), $4);
+    next;
+}
+/ProbeBus|ProbeTx|ProbeClock/ {
+    hal += strtonum("0x" $2);
+    next;
+}
+END {
+    printf("Total SD helpers: %d B, SdDisk+Hooks (incl inlined SD): %d B, Combined: %d B (HAL stubs: %d B)\n", bytes, hooks, bytes + hooks, hal);
+}
+'
+
+if echo "$syms" | grep -E 'crc7|crc16_wire' >/dev/null; then
+    echo "ERROR: CRC helper compiled into SdCard::<false> probe binary" >&2
+    exit 1
+fi
+if "$arm_bin/arm-none-eabi-objdump" -d "$elf" | awk '
+    /<.*(SdCard|SdDisk|vna_drivers|vna_fatfs|disk_initialize|disk_status|disk_read|disk_write|disk_ioctl|get_fattime).*>/ { in_fn=1; next }
+    /^[0-9a-f]+ </ { in_fn=0 }
+    in_fn && /bl[[:space:]]+.*panic/ { print; found=1 }
+    END { exit found }
+'; then
+    echo "OK: compile-time CRC compiled out and 0 panic calls in SD/FatFs functions."
+else
+    echo "ERROR: panic call found in SD/FatFs probe disassembly" >&2
+    exit 1
+fi

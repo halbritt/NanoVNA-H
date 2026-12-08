@@ -5,8 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use vna_drivers::sd::{
     CT_BLOCK, CT_HS50, CT_MMC, CT_POWER_ON, CT_SD1, CT_SD2, DiskResult, Monotonic, STA_NOINIT,
-    SdCard, SdConfig, SdError, SpiBus, SpiMode, SpiTransaction, Ticks, crc7, crc16,
-    parse_csd_sectors,
+    SdCard, SdError, SpiBus, SpiMode, SpiTransaction, Ticks, crc7, crc16, parse_csd_sectors,
 };
 
 struct TraceState {
@@ -361,10 +360,65 @@ fn run_traces_at(
     ));
     let mut bus = StubBus(&state);
     let clock = StubClock(&state);
-    let mut card = SdCard::new(SdConfig {
-        command_crc: use_crc,
-        data_crc: use_crc,
-    });
+    fn exec_ops<const CRC: bool>(
+        mut card: SdCard<CRC>,
+        state: &RefCell<TraceState>,
+        bus: &mut StubBus<'_>,
+        clock: &StubClock<'_>,
+        rust_ops: &[Op],
+    ) {
+        for op in rust_ops {
+            match op {
+                Op::Init => {
+                    let d = card.initialize(bus, clock).unwrap();
+                    let pos = state.borrow().rx_pos;
+                    state.borrow_mut().log.push(format!(
+                        "RES INIT {} {} {pos}",
+                        d,
+                        card.status_bits()
+                    ));
+                }
+                Op::Status => {
+                    let d = card.disk_status();
+                    state
+                        .borrow_mut()
+                        .log
+                        .push(format!("RES STATUS {} {}", d, card.status_bits()));
+                }
+                Op::SetWrProt(wp) => {
+                    card.set_write_protected(*wp);
+                }
+                Op::Read(sec, cnt) => {
+                    let mut buf = vec![0u8; (*cnt as usize) * 512];
+                    let r = match card.read_sectors(bus, clock, *sec, &mut buf) {
+                        Ok(()) => DiskResult::Ok as u8,
+                        Err(SdError::Disk(e)) => e as u8,
+                        Err(SdError::Bus) => unreachable!(),
+                    };
+                    state
+                        .borrow_mut()
+                        .log
+                        .push(format!("RES READ {r} {}", hex_encode(&buf)));
+                }
+                Op::Write(sec, _cnt, data) => {
+                    let r = match card.write_sectors(bus, clock, *sec, data) {
+                        Ok(()) => DiskResult::Ok as u8,
+                        Err(SdError::Disk(e)) => e as u8,
+                        Err(SdError::Bus) => unreachable!(),
+                    };
+                    state.borrow_mut().log.push(format!("RES WRITE {r}"));
+                }
+                Op::Sync => {
+                    let r = match card.sync(bus, clock) {
+                        Ok(()) => DiskResult::Ok as u8,
+                        Err(SdError::Disk(e)) => e as u8,
+                        Err(SdError::Bus) => unreachable!(),
+                    };
+                    state.borrow_mut().log.push(format!("RES SYNC {r}"));
+                }
+            }
+        }
+    }
 
     for op in c_ops {
         match op {
@@ -379,55 +433,10 @@ fn run_traces_at(
         }
     }
 
-    for op in rust_ops {
-        match op {
-            Op::Init => {
-                let d = card.initialize(&mut bus, &clock).unwrap();
-                let pos = state.borrow().rx_pos;
-                state
-                    .borrow_mut()
-                    .log
-                    .push(format!("RES INIT {} {} {pos}", d, card.status_bits()));
-            }
-            Op::Status => {
-                let d = card.disk_status();
-                state
-                    .borrow_mut()
-                    .log
-                    .push(format!("RES STATUS {} {}", d, card.status_bits()));
-            }
-            Op::SetWrProt(wp) => {
-                card.set_write_protected(*wp);
-            }
-            Op::Read(sec, cnt) => {
-                let mut buf = vec![0u8; (*cnt as usize) * 512];
-                let r = match card.read_sectors(&mut bus, &clock, *sec, &mut buf) {
-                    Ok(()) => DiskResult::Ok as u8,
-                    Err(SdError::Disk(e)) => e as u8,
-                    Err(SdError::Bus) => unreachable!(),
-                };
-                state
-                    .borrow_mut()
-                    .log
-                    .push(format!("RES READ {r} {}", hex_encode(&buf)));
-            }
-            Op::Write(sec, _cnt, data) => {
-                let r = match card.write_sectors(&mut bus, &clock, *sec, data) {
-                    Ok(()) => DiskResult::Ok as u8,
-                    Err(SdError::Disk(e)) => e as u8,
-                    Err(SdError::Bus) => unreachable!(),
-                };
-                state.borrow_mut().log.push(format!("RES WRITE {r}"));
-            }
-            Op::Sync => {
-                let r = match card.sync(&mut bus, &clock) {
-                    Ok(()) => DiskResult::Ok as u8,
-                    Err(SdError::Disk(e)) => e as u8,
-                    Err(SdError::Bus) => unreachable!(),
-                };
-                state.borrow_mut().log.push(format!("RES SYNC {r}"));
-            }
-        }
+    if use_crc {
+        exec_ops(SdCard::with_crc(), &state, &mut bus, &clock, rust_ops);
+    } else {
+        exec_ops(SdCard::c_compat(), &state, &mut bus, &clock, rust_ops);
     }
 
     let c_trace = run_c_oracle(bin, &c_script);
@@ -711,7 +720,7 @@ fn card_types_csd_and_negative_controls() {
     let state = RefCell::new(TraceState::new(rx_csd, 100));
     let mut bus = StubBus(&state);
     let clock = StubClock(&state);
-    let mut card = SdCard::new(SdConfig::c_compat());
+    let mut card = SdCard::c_compat();
     assert_eq!(card.initialize(&mut bus, &clock), Ok(0));
     assert_eq!(
         state.borrow().bus_ops,
@@ -734,7 +743,7 @@ fn card_types_csd_and_negative_controls() {
     assert_eq!(card.sector_count(), Some((0xEE7F + 1) << 10));
 
     // Negative control 1: uninitialized status is STA_NOINIT and read/write/sync return NotReady
-    let uninit = SdCard::new(SdConfig::c_compat());
+    let uninit = SdCard::c_compat();
     assert_eq!(uninit.disk_status(), STA_NOINIT);
     let mut dummy = [0u8; 512];
     assert_eq!(
@@ -882,7 +891,7 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
     ));
     let mut bus_tw = StubBus(&st_tick_wrap);
     let clk_tw = StubClock(&st_tick_wrap);
-    let mut card_tw = SdCard::new(SdConfig::c_compat());
+    let mut card_tw = SdCard::c_compat();
     assert_eq!(card_tw.initialize(&mut bus_tw, &clk_tw), Ok(0));
     assert_eq!(
         card_tw.read_sectors(&mut bus_tw, &clk_tw, 1, &mut [0u8; 512]),
@@ -910,7 +919,7 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
         let st = RefCell::new(TraceState::new(rx_hs, 100));
         let mut bus = StubBus(&st);
         let clock = StubClock(&st);
-        let mut card = SdCard::new(SdConfig::c_compat());
+        let mut card = SdCard::c_compat();
         assert_eq!(card.initialize(&mut bus, &clock), Ok(0));
         st.borrow_mut().bus_ops.clear();
         st.borrow_mut().tx_bytes.clear();
@@ -936,7 +945,7 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
         st.borrow_mut().fail_after_bytes = Some(fail_at);
         let mut bus = StubBus(&st);
         let clock = StubClock(&st);
-        let mut card = SdCard::new(SdConfig::c_compat());
+        let mut card = SdCard::c_compat();
         assert_eq!(
             card.initialize(&mut bus, &clock),
             Err(vna_drivers::sd::BusFault)
@@ -953,7 +962,7 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
             let st = RefCell::new(TraceState::new(rx_ready.clone(), 100));
             let mut bus = StubBus(&st);
             let clock = StubClock(&st);
-            let mut card = SdCard::new(SdConfig::c_compat());
+            let mut card = SdCard::c_compat();
             assert_eq!(card.initialize(&mut bus, &clock), Ok(0));
             st.borrow_mut().fail_after_bytes = Some(fail_at);
             let mut buf = [0u8; 512];

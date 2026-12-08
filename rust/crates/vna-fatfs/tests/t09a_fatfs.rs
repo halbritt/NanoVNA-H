@@ -3,8 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vna_drivers::sd::{
-    DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SdConfig, SpiBus, SpiMode,
-    SpiTransaction, Ticks,
+    DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SpiBus, SpiMode, SpiTransaction, Ticks,
 };
 use vna_fatfs::{DiskBackend, FatError, OpenMode, SdDisk, attr, pack_fattime};
 use vna_fatfs::{f072, f303};
@@ -817,7 +816,7 @@ fn end_to_end_fatfs_hooks_through_sd_spi_driver() {
         let card_model = RefCell::new(ImageSpiCard::new(&mut sectors));
         let mut bus = SpiImgBus(&card_model);
         let clock = ImgClock(Cell::new(0));
-        let mut sd = SdCard::new(SdConfig::c_compat());
+        let mut sd = SdCard::c_compat();
         let mut time_fn = || pack_fattime(2026, 12, 8, 13, 45, 0);
         let mut disk = SdDisk::new(&mut sd, &mut bus, &clock, &mut time_fn);
 
