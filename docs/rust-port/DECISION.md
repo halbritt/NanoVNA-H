@@ -1,7 +1,7 @@
 # Rust port: architecture decision memo
 
-Status: revision 3, 2026-12-08, by the campaign lead (Cairn campaign `nanovna-rust-port`).
-Revision 1 (`76efd81c`) was rejected by independent review R01 (Gemini 4 Neon). Revision 2 (`8251a1e`) was approved with required changes by review R02; revision 3 applies them. The lead checked the reviewer's facts in source. Section 9 lists what changed.
+Status: revision 4, 2026-12-08, by the campaign lead (Cairn campaign `nanovna-rust-port`).
+Revision 1 (`76efd81c`) was rejected by independent review R01 (Gemini 4 Neon). Revision 2 (`8251a1e`) was approved with required changes by review R02; revision 3 (`0371d49`) applied them and was approved by R03. Revision 4 replaces the cooperative executor with one thread and blocking calls, after the first size measurements and boundary review RV-A. Section 9 lists what changed in each revision.
 
 Baseline C source: `master@cb6427c9c20002ebe26efd55808e50daee837bce` (firmware 1.2.50 plus the four landed C fixes). Measured figures come from [BASELINE.md](BASELINE.md) at that commit. The feasibility study used `72aabdc0`; its sizes are not used here.
 
@@ -12,7 +12,7 @@ Port the instrument to Rust above a low hardware boundary, and keep the existing
 - **Portable Rust core.** All instrument behavior is `no_std`, allocation-free Rust: DSP, sweep, calibration, storage formats, console protocol, Touchstone and CAL files, plot, UI, measurement modules, number formatting.
 - **Rust device drivers.** Si5351, TLV320AIC3204, LCD controllers, the SD card protocol and touch are Rust, written against bus-level traits (`vna-hal`), so they run in the host harness against device models.
 - **Low hardware boundary.** I2C, SPI, GPIO, audio sample blocks, flash, CDC byte pipe, ADC, DAC, RTC, input edges, system control and time. Ledger decisions `T01-hal-v1` and `hal-flash-view` record the agreed interface.
-- **One cooperative executor.** The sweep/UI flow and the console are two `async` tasks in one context. The same task code and scheduler run on the host under virtual time, so interleavings are controlled at await points.
+- **One thread, blocking calls.** The instrument runs as one flow on the ChibiOS main thread, shaped like the C sweep thread: sweep, console commands, UI, drawing. There is no executor and no `async`. A call into `vna-hal` returns when the operation is done. The console is not a second flow; its input is handled at service points (below). The same code runs on the host, where blocking calls advance virtual time.
 - **Retained C board support, both targets.** ChibiOS kernel and the HAL parts in use (USB low-level driver, CDC serial, the USART1 serial console, queues), `board.c`, the register-level drivers (I2C, I2S, ADC, DAC, RTC with its backup registers, EXTI, flash, GPIO, DMA), `hardware.c`, `usbcfg.c`, FatFs and the libgcc runtime.
 - **No edits to existing C files.** New C glue, linker scripts with storage assertions and build logic live under `rust/`.
 
@@ -22,19 +22,28 @@ Retained C calls Rust through these symbols, and no others:
 
 | Symbol | Caller | Rule |
 |---|---|---|
-| One entry function | C `main()` after board init | Runs the executor; never returns |
+| One entry function | C `main()` after board init | Runs the instrument loop; never returns |
 | `i2s_lld_serve_rx_interrupt` | Audio DMA interrupt | Lock-free; hands one half-buffer to the DSP accumulators |
 | `handle_button_interrupt` | EXTI interrupt | Records an input edge |
-| `handle_touch_interrupt` | ADC watchdog interrupt | Records the event and masks the watchdog until the executor has served it |
-| `disk_initialize`, `disk_status`, `disk_read`, `disk_write`, `disk_ioctl`, `get_fattime` | FatFs | Synchronous; use a blocking SPI path after the display DMA transfer has finished |
+| `handle_touch_interrupt` | ADC watchdog interrupt | Records the event and masks the watchdog until the instrument loop has served it |
+| `disk_initialize`, `disk_status`, `disk_read`, `disk_write`, `disk_ioctl`, `get_fattime` | FatFs | Synchronous; they use the same blocking SPI path as the display. No display transfer is in flight when a hook runs |
 | `config` (data) | `usbcfg.c` reads `_vna_mode`; the ADC drivers read `_vbat_offset` | Rust exports the object with the C layout of `config_t` |
 
 Rules for the glue:
 
-- Rust calls the retained queues and drivers only in their non-blocking forms (`TIME_IMMEDIATE`). The ChibiOS defaults block forever and would park both tasks.
-- The retained interrupt handlers do not know Rust wakers. When no task is ready, the executor masks interrupts, checks readiness (input queues, timers, interrupt flags), then waits for an interrupt.
-- The executor runs on the ChibiOS main stack. The build under `rust/` raises `USE_PROCESS_STACKSIZE` and does not create the C sweep thread; E5 sets the size.
-- The display and the SD card share SPI1 and its DMA channels. The SPI driver sits inside `lcd.c` today, so it becomes new code under `rust/`. FatFs hooks cannot await, so the driver has a blocking path beside the asynchronous display path, and the shared workspace owner must hold the bus before either runs.
+- Rust runs on the ChibiOS main thread and may use the blocking forms of the retained kernel and drivers, as the C application does: a thread sleep for a delay, a blocking write for console output. Console input is read only in the non-blocking form (`TIME_IMMEDIATE`).
+- The wait for audio blocks is a loop that checks a counter the interrupt updates and then waits for an interrupt, as C does (`DSP_WAIT`). Nothing needs a waker, and no interrupt handler calls into a scheduler.
+- A flag or counter shared with an interrupt is one machine word read and written whole, or it is guarded by the ChibiOS lock calls that save and restore the interrupt state. Rust does not hold its own interrupt mask across a ChibiOS call: on ARMv6-M the ChibiOS unlock enables interrupts unconditionally (RV-A, M2).
+- The instrument loop runs on the ChibiOS main stack. The build under `rust/` raises `USE_PROCESS_STACKSIZE` and does not create the C sweep thread; E5 sets the size.
+- The display and the SD card share SPI1 and its DMA channels. The SPI driver sits inside `lcd.c` today, so it becomes new code under `rust/`. It has one blocking path for both users. The display may start the transfer of one cell, render the next cell into the other half of the workspace, and then wait for the transfer, as `lcd.c` does; that is a start call and a finish call, and no transfer is in flight when the display code returns. The shared workspace owner must hold the bus before either user runs.
+
+### The console without a second thread
+
+C runs the console in the main thread and the instrument in a sweep thread. The console thread parses a line and then does one of three things (`main.c:3470-3500`): it answers `err: busy` at once, it runs the command itself, or it hands the command to the sweep thread, which runs it in its loop step (`main.c:288-303`). Rust keeps the three outcomes and the same flag tests in one thread:
+
+- A **service point** reads the input queue without blocking into the line buffer and echoes. On a complete line it applies the C dispatch rule: busy is answered there; a command that C runs in the console thread runs there; a command that C hands to the sweep thread is stored and runs in the loop step.
+- The service points are the loop step and the one wait function that every delay and the audio wait in the core go through. No other code reads console input, and no command runs while a frame is drawn or a filesystem call is in progress.
+- The wait function takes the application state by exclusive reference, so the compiler makes every caller treat the state as changed after a wait. The state has one owner and needs no lock or shared cell.
 
 ## 2. Why the board support stays in C
 
@@ -56,17 +65,32 @@ The Rust-owned share remains the application: 73,873 of the 96,404 bytes of the 
 2. **Incremental replacement inside the C application (the study's sequence).** Each step adds FFI across application data structures and leaves the C architecture's ownership problems in place. The chosen split puts the single FFI seam at the hardware boundary instead.
 3. **Full `embassy-stm32` HAL.** Released 0.6.0 omits F303 I2S, and `stm32-metapac` 21.0.0 lacks the F303 I2S registers.
 4. **RTIC.** RTIC runs priority tasks on one shared stack, so RAM is not the objection (revision 1 was wrong). It is not chosen because preemptive tasks make host scheduling non-deterministic and the retained ChibiOS interrupt setup already covers the hard-real-time parts.
-5. **Two preemptive threads as in C.** Keeps C's immediate busy replies during filesystem calls but gives up deterministic interleaving in the harness and brings back shared-state locking.
+5. **Two preemptive threads as in C.** Keeps C's immediate console response in every state, but the console thread and the sweep thread then share the application state at arbitrary instructions. C tolerates those races; Rust would need locks or atomics around the state, and the harness could not control the interleavings. One thread with service points keeps the C dispatch rule without sharing.
 6. **Mechanical C-to-Rust translation.** Unsafe, untestable, keeps the ownership problems.
 7. **Rust filesystem.** No mature `no_std` writable exFAT with long filenames.
+8. **One cooperative executor with two `async` tasks (revisions 1 to 3).** Withdrawn on measurement; the figures are author reports on unreviewed candidates, thumbv6m, release profile:
 
-## 4. Known behavior differences: filesystem calls
+   | Code | C | Rust with `async` | Rust without |
+   |---|---|---|---|
+   | Display driver, text and primitives (`lcd.c` part) | about 2,340 B | 7,738 B (`6e6205e`); each `async` method is 50 to 850 B larger than without | 3,684 B (`3e42c24`): driver 1,434 B, text and primitives 2,250 B |
+   | Si5351 and codec drivers | 2,290 B | 3,130 B (`629af28`); the tune path is 1,208 B against 736 B | 2,408 B (`a9d09f3`); the tune path is 912 B |
+   | Console and formatter | about 9 KiB and 1,880 B | 25,976 B, and a 2,936 B task future in RAM (`f4fd04b`) | not measured |
+   | Math and DSP (no `async` in either) | 2,560 B | | 2,514 B (`b5200e2`) |
+   | Application state (no `async` in either) | 2,218 B | | 2,278 B (`610ea19`) |
+   | Fixed cost F before the board methods | | 24,332 B against the 24,000 B gate | not yet measured (T01) |
 
-FatFs is synchronous. While one FatFs call runs, neither task runs. A card fault can hold a call for up to about one second.
+   An `async` display makes every function that draws a state machine, and that is most of the UI (22.6 KiB in C, already built for size). Review RV-A also found faults that belong to the executor and not to the boundary: the retained interrupt handlers cannot wake a task, and three scheduler mutants that lose wakeups pass the tests (M1); time is frozen inside one poll, so a time-bounded loop in a FatFs hook never ends on the host (H3); the cell overlap cannot be expressed under the borrowing rules (H4). One thread removes all three by construction.
 
-- **USB.** The retained stack keeps answering at interrupt level. When its 64-byte receive buffer is full the device stops accepting data and the host waits; nothing is dropped. A command that arrives in the window is served after the call returns. In C it gets an immediate busy reply.
-- **Serial console (USART1).** The receive queue holds 64 bytes, which is one full command line, and there is no flow control. Bytes beyond that which arrive during one FatFs call are dropped. In C the console thread drains the queue and answers busy.
-- **Modal UI waits** are not FatFs calls: the busy reply is immediate, as in C.
+## 4. Known behavior differences: the console
+
+Console input is seen only at service points. Between two service points there is a window in which C's console thread would have preempted the sweep thread. The windows are the stretches without a wait: the arithmetic of one sweep point, one frame redraw, and one FatFs call. A card fault can hold a FatFs call for up to about one second.
+
+- **Latency.** Echo, busy replies and the commands that C runs in the console thread are immediate in C. In Rust they happen at the next service point.
+- **USB.** The retained stack keeps answering at interrupt level. When its 64-byte receive buffer is full the device stops accepting data and the host waits; nothing is dropped.
+- **Serial console (USART1).** The receive queue holds 64 bytes, which is one full command line, and there is no flow control. Bytes beyond that which arrive inside one window are dropped. In C the console thread drains the queue at once.
+- **Filesystem calls.** A command that arrives during a FatFs call is dispatched after the call returns, against the state at that time. In C it is dispatched during the call and gets `err: busy`.
+- **Modal UI waits** go through the wait function, so the busy reply comes within one wait step, in the same states as in C.
+- **Reply output.** A reply is written with blocking writes, as in C. In C a host that stops reading stalls only the thread that runs the command, which is the sweep thread for most commands. In Rust it stalls the instrument until the host reads or disconnects.
 
 `COMPAT.md` classifies these windows and the verification contract tests them.
 
@@ -81,7 +105,7 @@ FatFs is synchronous. While one FatFs call runs, neither task runs. A card fault
 
 ## 6. Simulation
 
-- **Host instrument simulator** (`vna-sim`). Production Rust runs unchanged above `vna-hal` against models: synthesizer and codec feeding sample blocks from a device-under-test model, display framebuffer, SD block device with FAT and exFAT images, flash, CDC and UART pipes, buttons and touch, and virtual time. It covers sweeps, calibration, console sessions, UI flows, file export and import, fault injection and task interleavings. It does not model RF accuracy, USB enumeration or real interrupt timing.
+- **Host instrument simulator** (`vna-sim`). Production Rust runs unchanged above `vna-hal` against models: synthesizer and codec feeding sample blocks from a device-under-test model, display framebuffer, SD block device with FAT and exFAT images, flash, CDC and UART pipes, buttons and touch, and virtual time. Blocking calls advance virtual time and run the device models, so a run is one deterministic sequence: there is no scheduler and no interleaving to choose. It covers sweeps, calibration, console sessions with input arriving at chosen virtual times, UI flows, file export and import, and fault injection. It does not model RF accuracy, USB enumeration or real interrupt timing.
 - **Target-function execution** under Unicorn for both ABIs: numerics and code generation of selected functions, exact comparison with the C images, stack depth and instruction counts.
 - **Not simulated:** the retained C board support. Its evidence is unchanged source with field history, the link-time assertions, and hardware checks.
 - **Whole-MCU emulation** (E4) only if a named scenario needs it. No emulator is installed on the build host.
@@ -92,8 +116,9 @@ F072 flash, bytes, from the C map: retained C is 22,495 (startup 800, kernel 1,4
 
 | ID | Question | Gate |
 |---|---|---|
-| E1 | F072 fixed cost F: retained C, FFI glue, executor, SPI and DMA driver. Also: libgcc supplies every `__aeabi_*` routine and no second float runtime is linked | F ≤ 24,000 B. Above that, reopen. |
-| E5 | F072 RAM: size of the two task futures, main stack size, worst call depth with FatFs and nested interrupts, the idle thread area, overflow strategy, DFU magic slot kept clear | Static data, futures and measured worst stack ≤ 16,384 B with ≥ 128 B margin. |
+| E1 | F072 fixed cost F: retained C, FFI glue, SPI and DMA driver. Also: one arithmetic runtime only (no second float or division runtime; the `mem*` routines come from newlib as in C) | F ≤ 24,000 B. Above that, reopen. First result under revision 3: 24,332 B before the board methods. |
+| E5 | F072 RAM: one main stack (C has 1,024 B for the sweep thread and 640 B for main), worst call depth (a modal UI wait that runs a console command; FatFs under a UI or console command; nested interrupts), the idle thread area, overflow strategy, DFU magic slot kept clear | Static data and measured worst stack ≤ 16,384 B with ≥ 128 B margin. |
+| E7 | Is `async` the size cost? Synchronous variants of the Si5351 and codec drivers and of the display driver, with the same arithmetic, tables and tests | Done (section 3, item 8). Without `async` the synthesizer and codec drivers shrink by 23% to 1.05 times C, and the display code by 52%. The display driver itself is then smaller than its C; the display text and primitives are still about three times their C (2,250 B against about 750 B) for reasons that are not `async`, and need a density pass. |
 | E6 | Whole-image projection, first when at least 8 KiB of C code has a linked Rust replacement in the F072 image, then at every integration. Code and constant data are counted separately. `projected = F + ported Rust + unported C code × measured code ratio + unported C constant data` | projected ≤ 97,304 B (1,000 B reserve). Above: first the stable levers (no `core::fmt`, fewer generic instances, no duplicate runtime), then the standard library built with immediate-abort panics on a pinned nightly, then escalate to the owner with options (named modules stay in C on F072, or a scope decision). |
 | E2 | Audio interrupt path on thumbv6m including the float adds: exact accumulators, instruction count against 250 µs at 48 MHz | Within 10% of C's instruction count; above that, tune (per-crate optimization level, hand tuning) before acceptance. Hard limit: worst case ≤ 150 µs. |
 | E4 | Whole-MCU emulation | See section 6. |
@@ -124,3 +149,14 @@ E3 (register-level F303 I2S in Rust) is withdrawn with the pure-Rust board crate
 | No gates on experiments | | Gates in section 7 |
 
 Changes from revision 2 (review R02): the full list of symbols at the C seam and the glue rules; the serial console caveat; the F303 DFU fact; the simulation section restored; E6 changed from per-object ratios to a whole-image projection; E1 budget and reserve arithmetic corrected; pointers to the verification policy.
+
+Changes from revision 3:
+
+| Revision 3 | Finding | Revision 4 |
+|---|---|---|
+| One cooperative executor, two `async` tasks | Code with `async` measured at 1.4 to 3.3 times the C it replaces on thumbv6m, against 1,900 B of headroom; the same drivers without it are at 1.05 times C or below (section 3, item 8) | One thread, blocking calls |
+| Glue uses only non-blocking forms; the executor polls readiness | The retained handlers cannot wake tasks; lost wakeups were untested (RV-A M1) | Blocking forms on the main thread; no wakers |
+| Blocking SPI path beside the asynchronous display path | Two paths on one bus, and the cell overlap could not be expressed (RV-A H3, H4) | One blocking path; start and finish calls for the cell overlap |
+| The console is a task | A task future of 2,936 B, and the console could not answer during modal waits without sharing state | Service points with the C dispatch rule; the state has one owner |
+| Section 4 covered filesystem calls only | One thread adds latency windows | Section 4 lists every console difference |
+| E1 "libgcc supplies every `__aeabi_*`" | The `mem*` aliases come from newlib in C too | One arithmetic runtime (ledger `e1-arithmetic-rule`) |
