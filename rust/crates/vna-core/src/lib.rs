@@ -12,5 +12,3 @@ pub mod gfx;
 pub mod math;
 
 pub mod storage;
-
-pub mod runtime;

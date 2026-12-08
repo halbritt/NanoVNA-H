@@ -2,42 +2,19 @@
 
 pub mod commands;
 
+use core::convert::Infallible;
 use vna_hal::board::{self, DisplayController};
 use vna_hal::workspace::Workspace;
-use vna_hal::{Dac, GpioPin, SpiMode};
-
-/// Local synchronous SPI transaction trait (replaces async `SpiTransaction` for E7).
-pub trait SyncSpiTransaction {
-    type Error;
-    fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
-    fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error>;
-    fn fill(&mut self, word: u16, count: usize) -> Result<(), Self::Error>;
-    fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error>;
-    /// Start non-blocking TX DMA and return before waiting for completion.
-    fn start_write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
-    /// Wait for an in-flight [`Self::start_write`] DMA transfer to finish.
-    fn finish(&mut self) -> Result<(), Self::Error>;
-}
-
-/// Local synchronous SPI bus trait (replaces async `SpiBus` for E7).
-pub trait SyncSpiBus {
-    type Error;
-    type Selected<'a>: SyncSpiTransaction<Error = Self::Error>
-    where
-        Self: 'a;
-    fn select(&mut self, mode: SpiMode) -> Result<Self::Selected<'_>, Self::Error>;
-}
-
-/// Local synchronous microsecond delay trait (replaces async `Monotonic` for E7).
-pub trait SyncDelay {
-    fn delay_us(&mut self, us: u32);
-}
+use vna_hal::{Dac, GpioPin, Monotonic, SpiBus, SpiMode, SpiTransaction, Ticks};
 
 use commands::{
     BGR_ROTATIONS, CASET, DISPOFF, DISPON, ILI9341_INIT_SEQ, INVOFF, INVON, MADCTL, RAMRD, RAMWR,
     RASET, RDDID, SLPIN, SLPOUT, ST7789_ROTATIONS, ST7789P3_ID, ST7789V_ID, ST7789V_INIT_SEQ,
     ST7796S_INIT_SEQ, init_sequence, madctl_for_rotation,
 };
+
+const RESET_DELAY: Ticks = Ticks::from_ms(5);
+const INIT_CMD_DELAY: Ticks = Ticks::from_ms(2);
 
 /// Display rotation matching `DISPLAY_ROTATION_*` in `lcd.c`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,11 +46,9 @@ pub struct HLineSpan {
 
 /// LCD driver error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error<S, P> {
-    Spi(S),
-    Pin(P),
+pub enum Error {
+    SpiFault,
     BufferTooSmall,
-    InvalidGeometry,
 }
 
 /// Convert 8-bit `(r, g, b)` to C `RGB565(r, g, b)` (`pixel_t` byte-swapped encoding).
@@ -101,32 +76,18 @@ pub fn set_brightness<D: Dac>(
     dac.write(channel, brightness_dac_code(percent))
 }
 
-fn send_cmd_with_tx<T: SyncSpiTransaction, DC: GpioPin>(
-    tx: &mut T,
-    dc: &mut DC,
-    cmd: u8,
-    data: &[u8],
-) -> Result<(), Error<T::Error, DC::Error>> {
-    dc.set_high(false).map_err(Error::Pin)?;
-    tx.write(&[cmd]).map_err(Error::Spi)?;
-    dc.set_high(true).map_err(Error::Pin)?;
+fn send_cmd_with_tx<T: SpiTransaction>(tx: &mut T, cmd: u8, data: &[u8]) {
+    tx.set_display_data(false);
+    tx.write(&[cmd]);
+    tx.set_display_data(true);
     if !data.is_empty() {
-        tx.write(data).map_err(Error::Spi)?;
+        tx.write(data);
     }
-    Ok(())
 }
 
-fn write_window_cmd<T: SyncSpiTransaction, DC: GpioPin>(
-    tx: &mut T,
-    dc: &mut DC,
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-    cmd: u8,
-) -> Result<(), Error<T::Error, DC::Error>> {
-    let x_end = x.checked_add(w - 1).ok_or(Error::InvalidGeometry)?;
-    let y_end = y.checked_add(h - 1).ok_or(Error::InvalidGeometry)?;
+fn write_window_cmd<T: SpiTransaction>(tx: &mut T, x: u16, y: u16, w: u16, h: u16, cmd: u8) {
+    let x_end = x.saturating_add(w - 1);
+    let y_end = y.saturating_add(h - 1);
     let buf = [
         (x >> 8) as u8,
         x as u8,
@@ -144,37 +105,34 @@ fn write_window_cmd<T: SyncSpiTransaction, DC: GpioPin>(
             1 => (RASET, &buf[4..]),
             _ => (cmd, &[]),
         };
-        send_cmd_with_tx(tx, dc, c, data)?;
+        send_cmd_with_tx(tx, c, data);
         i += 1;
     }
-    Ok(())
 }
 
-fn fill_window_with_tx<T: SyncSpiTransaction, DC: GpioPin>(
+fn fill_window_with_tx<T: SpiTransaction>(
     tx: &mut T,
-    dc: &mut DC,
     x: u16,
     y: u16,
     window_w: u16,
     window_h: u16,
     word_be: u16,
     count: usize,
-) -> Result<(), Error<T::Error, DC::Error>> {
-    write_window_cmd(tx, dc, x, y, window_w, window_h, RAMWR)?;
-    tx.fill(word_be, count).map_err(Error::Spi)
+) {
+    write_window_cmd(tx, x, y, window_w, window_h, RAMWR);
+    tx.fill(word_be, count);
 }
 
-fn send_window_bytes<T: SyncSpiTransaction, DC: GpioPin>(
+fn send_window_bytes<T: SpiTransaction>(
     tx: &mut T,
-    dc: &mut DC,
     x: u16,
     y: u16,
     w: u16,
     h: u16,
     bytes: &[u8],
-) -> Result<(), Error<T::Error, DC::Error>> {
-    write_window_cmd(tx, dc, x, y, w, h, RAMWR)?;
-    tx.write(bytes).map_err(Error::Spi)
+) {
+    write_window_cmd(tx, x, y, w, h, RAMWR);
+    tx.write(bytes);
 }
 
 /// Compile-time controller family specialization so each board links only its panel support.
@@ -335,27 +293,21 @@ impl PanelFamily for DynamicPanel {
 }
 
 /// Stateful LCD controller handle that borrows the shared `SpiBus` only per operation.
-pub struct Lcd<DC, RST, Panel = DynamicPanel> {
+pub struct Lcd<P, Panel = DynamicPanel> {
     panel: Panel,
-    dc: DC,
-    rst: RST,
+    rst: P,
     flipped: bool,
     inverted: bool,
     sleeping: bool,
 }
 
-impl<DC, RST, P> Lcd<DC, RST, DynamicPanel>
-where
-    DC: GpioPin<Error = P>,
-    RST: GpioPin<Error = P>,
-{
+impl<P: GpioPin<Error = Infallible>> Lcd<P, DynamicPanel> {
     pub const fn new(
         controller: DisplayController,
         width: u16,
         height: u16,
         detect_panel: bool,
-        dc: DC,
-        rst: RST,
+        rst: P,
     ) -> Self {
         Self::with_panel(
             DynamicPanel {
@@ -364,55 +316,39 @@ where
                 height,
                 detect_panel,
             },
-            dc,
             rst,
         )
     }
 
-    pub const fn for_board(caps: &board::Capabilities, dc: DC, rst: RST) -> Self {
+    pub const fn for_board(caps: &board::Capabilities, rst: P) -> Self {
         Self::new(
             caps.controllers[0],
             caps.lcd_size.0,
             caps.lcd_size.1,
             caps.controllers.len() > 1,
-            dc,
             rst,
         )
     }
 }
 
-impl<DC, RST, P> Lcd<DC, RST, HPanel>
-where
-    DC: GpioPin<Error = P>,
-    RST: GpioPin<Error = P>,
-{
+impl<P: GpioPin<Error = Infallible>> Lcd<P, HPanel> {
     /// Specialized NanoVNA-H driver (ILI9341 + ST7789 only; dead-strips ST7796S).
-    pub const fn for_h(dc: DC, rst: RST) -> Self {
-        Self::with_panel(HPanel::new(), dc, rst)
+    pub const fn for_h(rst: P) -> Self {
+        Self::with_panel(HPanel::new(), rst)
     }
 }
 
-impl<DC, RST, P> Lcd<DC, RST, H4Panel>
-where
-    DC: GpioPin<Error = P>,
-    RST: GpioPin<Error = P>,
-{
+impl<P: GpioPin<Error = Infallible>> Lcd<P, H4Panel> {
     /// Specialized NanoVNA-H4 driver (ST7796S only; dead-strips ILI9341/ST7789).
-    pub const fn for_h4(dc: DC, rst: RST) -> Self {
-        Self::with_panel(H4Panel, dc, rst)
+    pub const fn for_h4(rst: P) -> Self {
+        Self::with_panel(H4Panel, rst)
     }
 }
 
-impl<DC, RST, P, Panel> Lcd<DC, RST, Panel>
-where
-    DC: GpioPin<Error = P>,
-    RST: GpioPin<Error = P>,
-    Panel: PanelFamily,
-{
-    pub const fn with_panel(panel: Panel, dc: DC, rst: RST) -> Self {
+impl<P: GpioPin<Error = Infallible>, Panel: PanelFamily> Lcd<P, Panel> {
+    pub const fn with_panel(panel: Panel, rst: P) -> Self {
         Self {
             panel,
-            dc,
             rst,
             flipped: false,
             inverted: false,
@@ -451,14 +387,14 @@ where
     }
 
     /// Reset, detect panel ID on multi-controller targets (H), and run controller init.
-    pub fn init<S: SyncSpiBus, T: SyncDelay>(
+    pub fn init<S: SpiBus, M: Monotonic>(
         &mut self,
         spi: &mut S,
-        clock: &mut T,
-    ) -> Result<DisplayController, Error<S::Error, P>> {
+        clock: &M,
+    ) -> Result<DisplayController, Error> {
         for high in [false, true] {
-            self.rst.set_high(high).map_err(Error::Pin)?;
-            clock.delay_us(5_000);
+            let Ok(()) = self.rst.set_high(high);
+            clock.delay(RESET_DELAY);
         }
 
         if self.panel.detects_panel() {
@@ -477,121 +413,88 @@ where
             let Some((data, tail)) = body.split_at_checked(usize::from(len)) else {
                 break;
             };
-            self.send_command(spi, cmd, data)?;
+            self.send_command(spi, cmd, data);
             seq = tail;
-            clock.delay_us(2_000);
+            clock.delay(INIT_CMD_DELAY);
         }
         self.flipped = false;
         self.inverted = false;
         self.sleeping = false;
-        Ok(self.panel.controller())
+        if spi.take_fault() {
+            Err(Error::SpiFault)
+        } else {
+            Ok(self.panel.controller())
+        }
     }
 
     /// Send one display command and optional parameter bytes (`DisplayWrite`).
     #[inline(never)]
-    pub fn send_command<S: SyncSpiBus>(
-        &mut self,
-        spi: &mut S,
-        cmd: u8,
-        data: &[u8],
-    ) -> Result<(), Error<S::Error, P>> {
-        let mut tx = spi.select(SpiMode::DisplayWrite).map_err(Error::Spi)?;
-        send_cmd_with_tx(&mut tx, &mut self.dc, cmd, data)
+    pub fn send_command<S: SpiBus>(&mut self, spi: &mut S, cmd: u8, data: &[u8]) {
+        let mut tx = spi.select(SpiMode::DisplayWrite);
+        send_cmd_with_tx(&mut tx, cmd, data);
     }
 
     /// Send a command and read a 32-bit big-endian register value (`DisplayIdentify`).
-    pub fn send_register<S: SyncSpiBus>(
+    pub fn send_register<S: SpiBus>(
         &mut self,
         spi: &mut S,
         cmd: u8,
         data: &[u8],
-    ) -> Result<u32, Error<S::Error, P>> {
-        let mut tx = spi.select(SpiMode::DisplayIdentify).map_err(Error::Spi)?;
-        send_cmd_with_tx(&mut tx, &mut self.dc, cmd, data)?;
+    ) -> Result<u32, Error> {
+        let mut tx = spi.select(SpiMode::DisplayIdentify);
+        send_cmd_with_tx(&mut tx, cmd, data);
         let mut buf = [0u8; 4];
-        tx.read(&mut buf).map_err(Error::Spi)?;
-        Ok(u32::from_be_bytes(buf))
+        tx.read(&mut buf);
+        drop(tx);
+        if spi.take_fault() {
+            Err(Error::SpiFault)
+        } else {
+            Ok(u32::from_be_bytes(buf))
+        }
     }
 
     /// Set display MADCTL rotation.
-    pub fn set_rotation<S: SyncSpiBus>(
-        &mut self,
-        spi: &mut S,
-        rotation: Rotation,
-    ) -> Result<(), Error<S::Error, P>> {
+    pub fn set_rotation<S: SpiBus>(&mut self, spi: &mut S, rotation: Rotation) {
         let val = [self.panel.madctl(rotation as u8)];
-        self.send_command(spi, MADCTL, &val)
+        self.send_command(spi, MADCTL, &val);
     }
 
     /// Flip display 180 degrees (`Deg180`) or restore landscape (`Deg0`).
-    pub fn set_flip<S: SyncSpiBus>(
-        &mut self,
-        spi: &mut S,
-        flip: bool,
-    ) -> Result<(), Error<S::Error, P>> {
+    pub fn set_flip<S: SpiBus>(&mut self, spi: &mut S, flip: bool) {
         self.flipped = flip;
         let rot = if flip { Rotation::Deg180 } else { Rotation::Deg0 };
-        self.set_rotation(spi, rot)
+        self.set_rotation(spi, rot);
     }
 
     /// Enable or disable panel inversion (`INVON` / `INVOFF`).
-    pub fn set_inversion<S: SyncSpiBus>(
-        &mut self,
-        spi: &mut S,
-        inverted: bool,
-    ) -> Result<(), Error<S::Error, P>> {
+    pub fn set_inversion<S: SpiBus>(&mut self, spi: &mut S, inverted: bool) {
         self.inverted = inverted;
         let cmd = if inverted { INVON } else { INVOFF };
-        self.send_command(spi, cmd, &[])
+        self.send_command(spi, cmd, &[]);
     }
 
     /// Enter or exit controller sleep mode (`SLPIN` / `SLPOUT`).
-    pub fn set_sleep<S: SyncSpiBus>(
-        &mut self,
-        spi: &mut S,
-        sleep: bool,
-    ) -> Result<(), Error<S::Error, P>> {
+    pub fn set_sleep<S: SpiBus>(&mut self, spi: &mut S, sleep: bool) {
         self.sleeping = sleep;
         let cmd = if sleep { SLPIN } else { SLPOUT };
-        self.send_command(spi, cmd, &[])
+        self.send_command(spi, cmd, &[]);
     }
 
     /// Turn panel output on or off (`DISPON` / `DISPOFF`).
-    pub fn set_display_on<S: SyncSpiBus>(
-        &mut self,
-        spi: &mut S,
-        on: bool,
-    ) -> Result<(), Error<S::Error, P>> {
+    pub fn set_display_on<S: SpiBus>(&mut self, spi: &mut S, on: bool) {
         let cmd = if on { DISPON } else { DISPOFF };
-        self.send_command(spi, cmd, &[])
+        self.send_command(spi, cmd, &[]);
     }
 
     /// Fill a rectangle with a C-encoded `pixel_t` (`u16` byte-swapped RGB565).
     ///
     /// Minimum pixel buffer required: 0 bytes (streams directly over SPI).
-    pub fn fill<S: SyncSpiBus>(
-        &mut self,
-        spi: &mut S,
-        x: u16,
-        y: u16,
-        w: u16,
-        h: u16,
-        pixel_le: u16,
-    ) -> Result<(), Error<S::Error, P>> {
+    pub fn fill<S: SpiBus>(&mut self, spi: &mut S, x: u16, y: u16, w: u16, h: u16, pixel_le: u16) {
         if w == 0 || h == 0 {
-            return Ok(());
+            return;
         }
-        let mut tx = spi.select(SpiMode::DisplayWrite).map_err(Error::Spi)?;
-        fill_window_with_tx(
-            &mut tx,
-            &mut self.dc,
-            x,
-            y,
-            w,
-            h,
-            pixel_le.swap_bytes(),
-            usize::from(w) * usize::from(h),
-        )
+        let mut tx = spi.select(SpiMode::DisplayWrite);
+        fill_window_with_tx(&mut tx, x, y, w, h, pixel_le.swap_bytes(), usize::from(w) * usize::from(h));
     }
 
     /// Transfer a pre-rendered wire-order RGB565 rectangle (`lcd_bulk`).
@@ -600,7 +503,7 @@ where
     /// mounted-SD scratch half (`Workspace::HALF` on H), callers must keep
     /// `w * h <= 1024` pixels (e.g., at most one 32x32 cell).
     #[inline(never)]
-    pub fn bulk<S: SyncSpiBus>(
+    pub fn bulk<S: SpiBus>(
         &mut self,
         spi: &mut S,
         x: u16,
@@ -608,29 +511,25 @@ where
         w: u16,
         h: u16,
         bytes: &[u8],
-    ) -> Result<(), Error<S::Error, P>> {
+    ) -> Result<(), Error> {
         if w == 0 || h == 0 {
             return Ok(());
         }
         let needed = usize::from(w) * usize::from(h) * 2;
         let payload = bytes.get(..needed).ok_or(Error::BufferTooSmall)?;
-        let mut tx = spi.select(SpiMode::DisplayWrite).map_err(Error::Spi)?;
-        send_window_bytes(&mut tx, &mut self.dc, x, y, w, h, payload)
+        let mut tx = spi.select(SpiMode::DisplayWrite);
+        send_window_bytes(&mut tx, x, y, w, h, payload);
+        Ok(())
     }
 
     /// Stream horizontal pixel runs matching C `lcd_line` SPI windowing.
     ///
     /// Minimum pixel buffer required: 0 bytes (streams directly over SPI).
-    pub fn fill_hline_spans<S: SyncSpiBus, I>(
-        &mut self,
-        spi: &mut S,
-        pixel_le: u16,
-        spans: I,
-    ) -> Result<(), Error<S::Error, P>>
+    pub fn fill_hline_spans<S: SpiBus, I>(&mut self, spi: &mut S, pixel_le: u16, spans: I)
     where
         I: IntoIterator<Item = HLineSpan>,
     {
-        let mut tx = spi.select(SpiMode::DisplayWrite).map_err(Error::Spi)?;
+        let mut tx = spi.select(SpiMode::DisplayWrite);
         let word_be = pixel_le.swap_bytes();
         for span in spans {
             if span.window_w == 0 || span.count == 0 {
@@ -638,31 +537,28 @@ where
             }
             fill_window_with_tx(
                 &mut tx,
-                &mut self.dc,
                 span.x,
                 span.y,
                 span.window_w,
                 1,
                 word_be,
                 usize::from(span.count),
-            )?;
+            );
         }
-        Ok(())
     }
 
     /// Double-buffered cell pipeline keeping one `Workspace` half in flight while
-    /// `next_cell` renders into the other half.
+    /// `next_cell` renders into the other half via `SpiTransaction::start_write`.
     ///
     /// Each yielded cell requires `rect.w * rect.h * 2 <= HALF` (2,048 B on
-    /// H/H4, i.e., up to 32x32 pixels). Uses split DMA (`start_write` + render
-    /// spare cell + `finish`) and guarantees no DMA remains in flight before
-    /// returning or releasing `spi`.
-    pub fn stream_cells<S: SyncSpiBus, const HALF: usize, F>(
+    /// H/H4, i.e., up to 32x32 pixels). `start_write` joins DMA, RX, and wire
+    /// before returning (or before `Drop` releases CS), and checks `take_fault` once.
+    pub fn stream_cells<S: SpiBus, const HALF: usize, F>(
         &mut self,
         spi: &mut S,
         workspace: &mut Workspace<HALF>,
         mut next_cell: F,
-    ) -> Result<(), Error<S::Error, P>>
+    ) -> Result<(), Error>
     where
         F: FnMut(&mut [u8; HALF]) -> Option<CellRect>,
     {
@@ -670,28 +566,33 @@ where
         let Some(mut rect) = next_cell(active) else {
             return Ok(());
         };
-        let mut tx = spi.select(SpiMode::DisplayWrite).map_err(Error::Spi)?;
+        let mut tx = spi.select(SpiMode::DisplayWrite);
         loop {
             let byte_len = usize::from(rect.w) * usize::from(rect.h) * 2;
             let Some(payload) = active.get(..byte_len) else {
+                drop(tx);
                 return Err(Error::BufferTooSmall);
             };
-            let next = if byte_len == 0 {
-                next_cell(spare)
-            } else {
-                write_window_cmd(&mut tx, &mut self.dc, rect.x, rect.y, rect.w, rect.h, RAMWR)?;
-                tx.start_write(payload).map_err(Error::Spi)?;
-                let next = next_cell(spare);
-                tx.finish().map_err(Error::Spi)?;
-                next
-            };
+            if byte_len != 0 {
+                write_window_cmd(&mut tx, rect.x, rect.y, rect.w, rect.h, RAMWR);
+            }
+            let mut next = None;
+            tx.start_write(payload, &mut || {
+                next = next_cell(spare);
+            });
             match next {
                 Some(next_rect) => {
                     rect = next_rect;
                     core::mem::swap(&mut active, &mut spare);
                 }
-                None => return Ok(()),
+                None => break,
             }
+        }
+        drop(tx);
+        if spi.take_fault() {
+            Err(Error::SpiFault)
+        } else {
+            Ok(())
         }
     }
 
@@ -701,7 +602,7 @@ where
     /// 2 bytes on ST7796S (1 RGB565 pixel), plus `out.len() >= w * h`. Within
     /// the 2,048 B H scratch half (mounted SD), each SPI read chunk transfers
     /// up to 682 px (H) or 1,024 px (H4), covering an entire scanline (960 B).
-    pub fn read_memory<S: SyncSpiBus>(
+    pub fn read_memory<S: SpiBus>(
         &mut self,
         spi: &mut S,
         x: u16,
@@ -710,7 +611,7 @@ where
         h: u16,
         scratch: &mut [u8],
         out: &mut [u16],
-    ) -> Result<(), Error<S::Error, P>> {
+    ) -> Result<(), Error> {
         let total = usize::from(w) * usize::from(h);
         if total == 0 {
             return Ok(());
@@ -729,20 +630,19 @@ where
             return Err(Error::BufferTooSmall);
         }
 
-        let mut tx = spi
-            .select(SpiMode::DisplayRead(self.panel.controller()))
-            .map_err(Error::Spi)?;
-        write_window_cmd(&mut tx, &mut self.dc, x, y, w, h, RAMRD)?;
+        let mut tx = spi.select(SpiMode::DisplayRead(self.panel.controller()));
+        write_window_cmd(&mut tx, x, y, w, h, RAMRD);
         let mut dummy = [0u8; 1];
-        tx.read(&mut dummy).map_err(Error::Spi)?;
+        tx.read(&mut dummy);
 
         let mut offset = 0usize;
         while offset < total {
             let chunk_px = max_chunk.min(total - offset);
             let Some(buf) = scratch.get_mut(..chunk_px * rx_bpp) else {
+                drop(tx);
                 return Err(Error::BufferTooSmall);
             };
-            tx.read(buf).map_err(Error::Spi)?;
+            tx.read(buf);
             if let Some(dst_chunk) = out_slice.get_mut(offset..offset + chunk_px) {
                 if is_565 {
                     let (pairs, _) = buf.as_chunks::<2>();
@@ -758,6 +658,11 @@ where
             }
             offset += chunk_px;
         }
-        Ok(())
+        drop(tx);
+        if spi.take_fault() {
+            Err(Error::SpiFault)
+        } else {
+            Ok(())
+        }
     }
 }
