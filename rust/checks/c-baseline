@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Print the directory that holds the C firmware baseline of the Rust port.
+#
+#   dir=$(rust/checks/c-baseline)
+#   cc -I"$dir" -I"$dir/NANOVNA_STM32_F072" -I"$dir/tests/host/stubs" ...
+#
+# c-baseline.pin names the baseline commit and its tree. The first call
+# extracts `git archive` of that commit under the cache. Every call checks that
+# the directory holds exactly the files of that tree, so a changed copy is an
+# error and never an oracle. Test oracles, probes and size scripts take each
+# firmware C source from this directory, not from the working tree, which
+# moves with master.
+#
+# The directory is the root of the archive and has no write permission. A
+# build that writes beside the sources copies the directory first. ChibiOS is
+# a submodule link in the baseline, so it is an empty directory here; the
+# ChibiOS sources are in ChibiOS.7z.
+#
+# NANOVNA_C_BASELINE_CACHE names another parent directory for the copy.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+die() { echo "c-baseline: $*" >&2; exit 1; }
+
+commit=$(awk '$1 == "commit" { print $2 }' "$here/c-baseline.pin")
+tree=$(awk '$1 == "tree" { print $2 }' "$here/c-baseline.pin")
+[[ $commit =~ ^[0-9a-f]{40}$ && $tree =~ ^[0-9a-f]{40}$ ]] \
+    || die "c-baseline.pin must name one full commit id and one full tree id"
+# git archive and git ls-tree read only the part of a tree that matches the
+# current directory of a working tree. Naming the repository alone avoids that.
+repository=$(git -C "$here" rev-parse --absolute-git-dir)
+[ "$(git --git-dir="$repository" rev-parse --verify --quiet "$commit^{tree}")" = "$tree" ] \
+    || die "commit $commit is not in this repository, or its tree is not $tree"
+
+parent=${NANOVNA_C_BASELINE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/c-baseline}
+case "$parent" in /tmp | /tmp/*) die "the copy must not be under /tmp: $parent" ;; esac
+dir=$parent/$commit
+
+# The files of the tree, one "mode id path" line each. A submodule link has no
+# files. Any other kind of entry has no match in a directory and fails the check.
+wanted=$(git --git-dir="$repository" -c core.quotePath=false ls-tree -r "$commit" \
+    | awk -F'\t' '{ split($1, entry, " "); if (entry[2] != "commit") print entry[1], entry[3], $2 }' \
+    | LC_ALL=C sort)
+[ -n "$wanted" ] || die "tree $tree has no files"
+
+# The same lines for the files in a directory.
+found() {
+    local list
+    list=$(cd "$1" && find . ! -type d -printf '%y\t%m\t%P\n')
+    [ -n "$list" ] || return 0
+    paste <(cut -f1,2 <<<"$list") \
+          <(cut -f3 <<<"$list" | (cd "$1" && git hash-object --no-filters --stdin-paths)) \
+          <(cut -f3 <<<"$list") \
+        | awk -F'\t' '{
+            mode = $1 != "f" ? "not-a-file" : int($2 / 100) % 2 ? "100755" : "100644"
+            print mode, $3, $4
+          }' \
+        | LC_ALL=C sort
+}
+
+verify() {
+    local have
+    have=$(found "$1")
+    [ "$have" = "$wanted" ] && return 0
+    diff <(printf '%s\n' "$wanted") <(printf '%s\n' "$have") | head -n 20 >&2 || true
+    die "$1 does not hold tree $tree ('<' is wanted, '>' is found). Remove it (chmod -R u+w first) and run again."
+}
+
+if [ ! -d "$dir" ]; then
+    mkdir -p "$parent"
+    new=$(mktemp -d "$parent/$commit.new.XXXXXXXX")
+    # After the rename there is nothing left to remove.
+    trap 'chmod -R u+w "$new" 2>/dev/null || true; rm -rf "$new"' EXIT
+    git --git-dir="$repository" archive --format=tar "$commit" | tar -x -C "$new"
+    verify "$new"
+    chmod -R a-w "$new"
+    # A rename cannot replace a directory that has files. When two builds
+    # extract at once, one rename wins and the other build uses that directory.
+    mv -T "$new" "$dir" 2>/dev/null || [ -d "$dir" ] || die "cannot create $dir"
+fi
+verify "$dir"
+printf '%s\n' "$dir"

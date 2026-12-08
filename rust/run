@@ -2,11 +2,13 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-workspace=$(basename "$(git rev-parse --show-toplevel)")
+workspace=$(basename "$(git rev-parse --show-toplevel)")  # c-source-guard: allow (the name of the checkout)
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/$workspace}
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 h=thumbv6m-none-eabi
 h4=thumbv7em-none-eabihf
+# Tests and probes take the C firmware sources from this copy of the baseline.
+checks/c-baseline >/dev/null
 
 host_test() {
     cargo test --locked --workspace --exclude nanovna-h --exclude nanovna-h4
@@ -33,6 +35,6 @@ case "${1:-}" in
         build "$h4" nanovna-h4
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
-    check) host_test; sizes ;;
+    check) checks/c-source-guard; host_test; sizes ;;
     *) echo "usage: rust/run {test|build-h|build-h4|size|negative|boot|check}" >&2; exit 2 ;;
 esac
