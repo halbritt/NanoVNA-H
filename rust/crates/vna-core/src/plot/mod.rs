@@ -251,24 +251,26 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         }
         let columns = (i32::from(self.area_width) + CELL - 1) / CELL;
         let rows = (i32::from(self.area_height) + CELL - 1) / CELL;
-        for row in 0..rows {
-            let marks = self.map.rows.get(row as usize).copied().unwrap_or(0);
-            let mut pending = u32::from(marks);
-            let mut column = 0;
-            while pending != 0 && column < columns {
-                if pending & 1 != 0 {
-                    let origin = (column * CELL, row * CELL);
-                    let cell = screen.cell_buffer();
-                    if let Some(rect) = self.draw_cell(state, overlay, origin, cell) {
-                        screen.send_cell(rect);
-                    }
-                }
-                pending >>= 1;
+        // The walk over the map keeps its place between two calls.
+        let (mut row, mut column) = (0i32, 0i32);
+        let (plot, state) = (&mut *self, &*state);
+        screen.stream_cells(&mut move |cell| {
+            while row < rows {
+                let marks = plot.map.rows.get(row as usize).copied().unwrap_or(0);
+                let marked = u32::from(marks).wrapping_shr(column as u32) & 1 != 0;
+                let origin = (column * CELL, row * CELL);
                 column += 1;
+                if column >= columns {
+                    column = 0;
+                    row += 1;
+                }
+                if marked && let Some(rect) = plot.draw_cell(state, overlay, origin, cell) {
+                    return Some(rect);
+                }
             }
-        }
+            None
+        });
         self.map.set_all(0);
-        screen.finish_cells();
     }
 
     /// `redraw_marker`: redraws one marker and the marker text at once, for a
