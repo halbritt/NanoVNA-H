@@ -2,22 +2,49 @@
 """Fail when a file under rust/ can reach a C firmware source of the working tree.
 
 The C firmware sources are outside rust/ and they move with master. A test
-oracle, a probe or a size script takes them from the pinned copy that
-checks/c-baseline prints. This check reads each text file under rust/ (tracked,
-or new and not ignored; not Markdown, JSON, .txt or lock files) and reports:
+oracle, a probe, a size script or a build of retained C takes them from the
+pinned copy that checks/c-baseline prints. This check reads each text file
+under rust/ (tracked, or new and not ignored; not Markdown, JSON, .txt or lock
+files) and reports:
 
-  climb     A path with '..' components that ends outside rust/ and docs/. It
-            is resolved from the directory of the file and, in Rust code, also
-            from the directory of the package, where cargo runs tests and
-            build scripts.
-  toplevel  A question to git for the top of the working tree.
+  climb     A path that leaves rust/ and docs/. It is written with '..'
+            components, with parent() or ancestors().nth(n) in Rust, or with
+            dirname and parent in Python. A relative path starts at the
+            directory of the file and, in Rust code, also at the directory of
+            the package, where cargo runs tests and build scripts. A path
+            that starts with a variable starts where that variable was
+            assigned in the same file, when the check can follow it:
+            CARGO_MANIFEST_DIR, dirname "$0", __file__, and each variable
+            that is made from one of these.
+  toplevel  A question to git for the top of the working tree or for its
+            repository, or a command that reads the files of a commit
+            (git show, cat-file, archive).
   unpinned  A file that is not C names a firmware source of the baseline as a
-            path (a top-level C file, the host stubs, a board directory, or
-            another source directory before a file name or after -I), and
-            never calls checks/c-baseline.
+            path (a top-level C file, the host stubs, a board directory, a
+            font file, the top-level Makefile, or another source directory
+            before a file name, after -I or as a path argument), and the
+            statement does not name the pinned copy. A statement names it
+            with the path checks/c-baseline, with a variable that is assigned
+            from such a statement in the same file, or with a parameter of a
+            function whose name contains "baseline", which is how a function
+            receives the copy. Bare names may also be kept in a variable or
+            listed in a loop header: that is correct when each statement that
+            uses the variable names the pinned copy.
+  symlink   A symbolic link under rust/. It can lead anywhere.
+  marker    An allow marker without a reason.
 
-Comments are not read. The check cannot see a path that code computes in
-another way, for example with a chain of parent() calls.
+Comments are not read. A Rust statement is read as one line up to its
+semicolon or brace. The check is static and reads one file at a time. It
+does not see:
+
+  - a path that is computed in another way, for example from the current
+    directory after a cd, from an environment variable, from `make -C`, or
+    with parent() on a value that it cannot follow;
+  - a variable that gets its value in another file or in another function
+    under the same name;
+  - C text inside a string of another language, such as an #include line in
+    a Python or Rust string;
+  - what a file does when it runs. Nothing is watched at run time.
 
 A line that carries the words "c-source-guard: allow" and a reason is not
 checked. A file in c-source-guard.pending is reported, but does not fail the
@@ -39,19 +66,59 @@ import sys
 RUST = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SELF = "rust/checks/c-source-guard"
 PENDING = SELF + ".pending"
-MARKER = "c-source-guard: allow"
+# The helper is the one reader of the baseline commit.
+HELPER = "rust/checks/c-baseline"
+MARKER = re.compile(r"c-source-guard: allow\b(.*)")
 C_COMMENTS = (".rs", ".c", ".h", ".inc", ".x", ".ld")
 C_SOURCE = (".c", ".h")
 DATA = (".md", ".lock", ".json", ".txt")
+INSIDE = ("rust", "docs")
 PATH = re.compile(r"[\w.\-/${}]+")
 QUOTED_PARENT = re.compile(r"""(["'])\.\.\1""")
 FILE_RELATIVE = re.compile(r"include(?:_str|_bytes)?!\s*\(|#\s*\[\s*path\b|#\s*include\b")
-TOPLEVEL = re.compile(r"--show-(?:toplevel|cdup|superproject-working-tree)\b")
+TOPLEVEL = re.compile(
+    r"--show-(?:toplevel|cdup|superproject-working-tree)\b|--(?:absolute-)?git-dir\b|--git-common-dir\b"
+)
+# git, its options, then a command that reads the files of a commit.
+COMMIT_FILES = re.compile(r"""\bgit\b["',\s\w\-=$.{}/()]*?\b(?:show|cat-file|archive)\b""")
+# The helper as a path: checks/c-baseline, or "checks", "c-baseline" as arguments.
+HELPER_CALL = re.compile(r"""checks["',\s/]+c-baseline(?![\w.\-])""")
+LOOP = re.compile(r"\bfor\s+(\w+)\s+in\b")
+BASELINE_NAME = re.compile(r"\b\w*baseline\w*\b", re.IGNORECASE)
+RUST_LET = re.compile(
+    r"\blet\s+(?:Some|Ok)\(\s*(?:mut\s+)?(\w+)\s*\)|\b(?:let|const|static)\s+(?:mut\s+)?(\w+)\b"
+)
+ASSIGN = re.compile(r"^\s*(?:export\s+|local\s+|readonly\s+)?([A-Za-z_]\w*)\s*[:?+]?=(?!=)")
+FUNCTION = re.compile(r"\b(?:fn|def)\s+(\w+)|^\s*(?:function\s+)?(\w+)\s*\(\)\s*\{")
+# A reference to a variable at the start of a path: $name, ${name}, $(name) or {name}.
+REFERENCE = re.compile(r"\$[{(]?(\w+)[)}]?|\{(\w+)\}")
+ROOTED = re.compile(r"\$[{(]?(\w+)[)}]?((?:/[\w.\-]+)+)")
+MANIFEST = re.compile(r"""CARGO_MANIFEST_DIR["']\s*\)""")
+SCRIPT_DIRECTORY = re.compile(r"\bdirname\b.*(?:\$0|\$\{0\}|BASH_SOURCE)")
+ANCESTORS = re.compile(r"\.\s*ancestors\(\)\s*\.\s*nth\(\s*(\d+)\s*\)")
+# A call that follows a Rust path value: one that moves it, or one that keeps it.
+STEP = re.compile(
+    r"""\s*(?:\?|\)|\.\s*(?:
+        join\(\s*&?\s*"(?P<join>[^"{}]*)"\s*\)
+      | parent\(\)(?P<parent>)
+      | ancestors\(\)\s*\.\s*nth\(\s*(?P<nth>\d+)\s*\)
+      | (?:unwrap|to_path_buf|as_path|to_owned|clone|canonicalize|as_ref|into)\(\)
+      | expect\(\s*"[^"]*"\s*\)
+    ))""",
+    re.VERBOSE,
+)
 
 
 def git(*arguments):
     command = ("git", "-C", RUST) + arguments
     return subprocess.run(command, check=True, capture_output=True).stdout
+
+
+def own_repository():
+    """Forget the repository of a caller such as `git rebase --exec`."""
+    listed = subprocess.run(("git", "rev-parse", "--local-env-vars"), check=True, capture_output=True)
+    for name in listed.stdout.decode().split():
+        os.environ.pop(name, None)
 
 
 def firmware_names():
@@ -64,40 +131,56 @@ def firmware_names():
         commit = next((line.split()[1] for line in pin if line.startswith("commit ")), None)
     if commit is None:
         sys.exit("c-source-guard: c-baseline.pin names no commit")
-    files, directories, boards = set(), set(), set()
-    for entry in git("ls-tree", "--full-tree", commit).decode().splitlines():
+    files, directories, boards, fonts = set(), set(), set(), set()
+    for entry in git("ls-tree", "-r", "--full-tree", commit).decode().splitlines():
         (_, kind, _), name = entry.split("\t")[0].split(), entry.split("\t")[1]
-        if kind == "blob" and name.endswith(C_SOURCE):
+        top, _, rest = name.partition("/")
+        if not rest and kind == "blob" and name.endswith(C_SOURCE):
             files.add(name)
-        elif kind != "blob" and re.search(r"_[A-Z]\d+$", name):
+        elif top == "fonts":
+            fonts.add(rest)
+        elif re.search(r"_[A-Z]\d+$", top):
             # NANOVNA_STM32_F072: also NANOVNA_STM32_ before a board name that the code formats in.
-            boards.add(re.sub(r"[A-Z]\d+$", "", name))
-        # FatFs, ChibiOS and vna_modules, but not the common words doc, fonts and tests.
-        elif kind != "blob" and not (name.isalpha() and name.islower()):
-            directories.add(name)
+            boards.add(re.sub(r"[A-Z]\d+$", "", top))
+        # FatFs, ChibiOS and vna_modules, but not the common words doc and tests.
+        elif (rest or kind == "commit") and not (top.isalpha() and top.islower()):
+            directories.add(top)
 
     def choice(names):
         return "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
 
+    # A name that is also common elsewhere counts only where it is a path of its own.
+    arguments = choice((directories - {"ChibiOS"}) | {"fonts", "Makefile"})
+
     def pattern(before):
         return re.compile(
-            # A top-level C file, but not a locator such as main.c:1187.
-            before + "(" + choice(files) + r")(?![\w\-]|\.\w|:\d)"
+            # A top-level C file, but not a locator such as main.c:1187 or "main.c:".
+            before + "(" + choice(files) + r""")(?![\w\-]|\.\w|:\d|:["'])"""
             # The host stubs and the board directories.
             "|" + before + "(tests/host|(?:" + choice(boards) + r")[\w${}]*)(?![\w\-])"
             # Another source directory, as an include path or before a file name.
             # A bare name such as "FatFs" is also a label in size scripts.
             r"|(?:-I|(?<![\w.\-]))(" + choice(directories) + ")/"
             "|-I(" + choice(directories) + r")(?![\w\-])"
+            # A font file.
+            r"|(?<![\w.\-])(fonts/(?:" + choice(fonts) + r"))(?![\w\-])"
+            # A source directory, the fonts or the top-level Makefile as one
+            # argument of join(), after the / of pathlib, or directly under a variable.
+            r"""|\bjoin\([^()]*?["'](""" + arguments + r""")["']\s*[,)]"""
+            r"""|/\s*["'](""" + arguments + r""")["']"""
+            r"|(?:\$[{(]?\w+[)}]?|\{\w*\})/(" + arguments + r")(?![\w\-.])"
         )
 
     return pattern(r"""(?:["'/]|-I|-include\s+)"""), pattern(r"""(?:["'/]|-I|-include\s+|(?<=\s))""")
 
 
 def code_lines(text, c_comments):
-    """The lines of a file without their comments. A line with the marker is empty."""
-    lines, block = [], False
-    for raw in text.split("\n"):
+    """The lines of a file without their comments, and the lines with a bare marker.
+
+    A line with the marker and a reason is empty.
+    """
+    lines, bare, block = [], [], False
+    for number, raw in enumerate(text.split("\n"), 1):
         kept, quote, i = [], None, 0
         while i < len(raw):
             c, pair = raw[i], raw[i : i + 2]
@@ -120,13 +203,41 @@ def code_lines(text, c_comments):
                     quote = c
                 kept.append(c)
                 i += 1
-        lines.append("" if MARKER in raw else "".join(kept))
-    return lines
+        marker = MARKER.search(raw)
+        reason = marker and re.search(r"\w", marker.group(1).replace("*/", ""))
+        if marker and not reason:
+            bare.append(number)
+        lines.append("" if reason else "".join(kept))
+    return lines, bare
+
+
+def statements(lines, rust):
+    """(first line number, text). Rust: up to a semicolon or a brace. Else: a line and its continuations."""
+    units, number, parts = [], 0, []
+    for index, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not parts:
+            number = index
+        if stripped:
+            parts.append(stripped[:-1] if not rust and stripped.endswith("\\") else stripped)
+        if rust:
+            # An empty line, which may have been a comment, does not end a statement.
+            ends = bool(stripped) and (stripped[-1] in ";{}" or len(parts) >= 60)
+        else:
+            ends = not stripped.endswith("\\")
+        if ends and parts:
+            units.append((number, " ".join(parts)))
+            parts = []
+    if parts:
+        units.append((number, " ".join(parts)))
+    return units
 
 
 def resolve(base, parts):
     """The path in the working tree that parts lead to from base. None is above its top."""
-    stack = base.split("/")
+    if base is None:
+        return None
+    stack = [part for part in base.split("/") if part]
     for part in parts:
         if part == "..":
             if not stack:
@@ -137,67 +248,274 @@ def resolve(base, parts):
     return "/".join(stack)
 
 
+def outside(place):
+    return place is None or place.split("/")[0] not in INSIDE
+
+
+def follow(unit, start, place):
+    """The place after the Rust path calls at unit[start:], and whether one of them moved it."""
+    moved = False
+    while True:
+        step = STEP.match(unit, start)
+        if not step:
+            return place, moved
+        start = step.end()
+        if step.group("join") is not None:
+            parts = step.group("join").split("/")
+        elif step.group("parent") is not None:
+            parts = [".."]
+        elif step.group("nth") is not None:
+            parts = [".."] * int(step.group("nth"))
+        else:
+            continue
+        place, moved = resolve(place, parts), True
+
+
+def assigned(unit, rust):
+    """The variable that a statement assigns, or None."""
+    target = (RUST_LET if rust else ASSIGN).search(unit)
+    return target and (target.group(1) or target.group(target.lastindex))
+
+
+def uses(unit, names):
+    """Whether a statement uses one of these variables. The c of main.c is not a use."""
+    return any(re.search(r"(?<![\w.])%s\b" % re.escape(name), unit) for name in names)
+
+
+def parameters(unit, start):
+    """The text between the parentheses that open at or after unit[start]."""
+    opened = unit.find("(", start)
+    depth = 0
+    for index in range(opened, len(unit) if opened >= 0 else 0):
+        depth += {"(": 1, ")": -1}.get(unit[index], 0)
+        if depth == 0:
+            return unit[opened : index + 1]
+    return ""
+
+
+def pinned_names(units, rust):
+    """The variables and functions of a file that hold the pinned copy or a path in it."""
+    owners, function, names = [], None, set()
+    for _, unit in units:
+        named = FUNCTION.search(unit)
+        if named:
+            function = named.group(1) or named.group(2)
+            names.update(BASELINE_NAME.findall(parameters(unit, named.end())))
+        owners.append((function, assigned(unit, rust)))
+    grew = True
+    while grew:
+        grew = False
+        for (_, unit), (function, target) in zip(units, owners):
+            direct = HELPER_CALL.search(unit)
+            if direct or uses(unit, names):
+                for name in (function if direct else None, target):
+                    if name and name not in names:
+                        names.add(name)
+                        grew = True
+    return names
+
+
 def findings(path, text, packages, names):
-    """(line number, rule, detail) for each fault in one file."""
+    """(line number, rule, detail) for each fault in one file. No text is a symbolic link."""
+    if text is None:
+        return [(1, "symlink", "a symbolic link under rust/ can lead out of it")]
     c_comments = path.endswith(C_COMMENTS)
     c_source = path.endswith(C_SOURCE)
+    rust = path.endswith(".rs")
+    python = path.endswith(".py")
     shell = os.path.splitext(os.path.basename(path))[1] in ("", ".sh", ".mk")
-    lines = code_lines(text, c_comments)
+    lines, bare = code_lines(text, c_comments)
+    units = statements(lines, rust)
     directory = os.path.dirname(path)
     package = directory
     while package not in packages and package != "rust":
         package = os.path.dirname(package)
-    found, named = [], []
-    for number, line in enumerate(lines, 1):
-        tokens = [t for t in PATH.findall(line) if "/" in t and ".." in t.split("/")]
-        parents = len(QUOTED_PARENT.findall(line))
+    pinned = set() if c_source else pinned_names(units, rust)
+    found = [(number, "marker", "an allow marker needs a reason") for number in bare]
+    places = {}  # variable -> where it points in the working tree; "" is the top
+    # A variable that holds bare names of firmware sources: its findings are
+    # reported unless every use of it names the pinned copy.
+    holders, records, depth = {}, [], 0
+
+    def known(unit):
+        return [name for name in places if re.search(r"(?<![\w$])%s\b" % re.escape(name), unit)]
+
+    for number, unit in units:
+        left = []  # (what, place) for each path of this statement that the check can follow
+        place = None  # the place of the first one, for the variable that the statement assigns
+        seed = None
+        if rust and MANIFEST.search(unit):
+            seed = package
+            for manifest in MANIFEST.finditer(unit):
+                target, moved = follow(unit, manifest.end(), package)
+                if moved:
+                    left.append(("CARGO_MANIFEST_DIR and the calls after it", target))
+        elif not rust and not c_source and SCRIPT_DIRECTORY.search(unit):
+            seed = directory
+        elif python and "__file__" in unit:
+            levels = len(re.findall(r"\bdirname\(", unit)) + len(re.findall(r"\.parent\b(?!s)", unit))
+            levels += sum(int(n) + 1 for n in re.findall(r"\.parents\[(\d+)\]", unit))
+            seed = resolve(directory, [".."] * max(levels - 1, 0))
+            left.append(("the directory above __file__", seed))
+        if rust:
+            for name in known(unit):
+                for use in re.finditer(r"(?<![\w.])%s\b" % re.escape(name), unit):
+                    target, moved = follow(unit, use.end(), places[name])
+                    if moved or place is None:
+                        left.append(("%s and the calls after it" % name, target))
+        else:
+            for rooted in ROOTED.finditer(unit):
+                if rooted.group(1) in places:
+                    target = resolve(places[rooted.group(1)], rooted.group(2).split("/"))
+                    left.append((rooted.group(0), target))
+        if left:
+            place = left[0][1]
+
+        tokens = [t for t in PATH.findall(unit) if "/" in t and ".." in t.split("/")]
+        parents = len(QUOTED_PARENT.findall(unit))
         if parents:
             tokens.append("/".join([".."] * parents))
+        for count in ANCESTORS.findall(unit) if rust else ():
+            tokens.append("/".join([".."] * int(count)))
+        mentioned = [] if rust else [places[name] for name in known(unit)]
         for token in tokens:
             parts = token.split("/")
+            reference = REFERENCE.fullmatch(parts[0])
+            variable = parts[0].startswith("$") or "{" in parts[0]
+            name = reference and (reference.group(1) or reference.group(2))
             # A script and a C file name a path from their own directory. Rust code
             # also names one from the package directory, which is where cargo runs it
-            # and what CARGO_MANIFEST_DIR holds; a leading variable is taken as that.
-            variable = parts[0].startswith("$") or "{" in parts[0]
-            if not path.endswith(".rs") or FILE_RELATIVE.search(line):
+            # and what CARGO_MANIFEST_DIR holds; a leading variable is taken as that
+            # unless the file says where it points.
+            if name in places:
+                if not rust:
+                    continue  # read above, with the variable's place
+                bases = [places[name]]
+            elif seed is not None:
+                bases = [seed]
+            elif mentioned and not variable:
+                bases = mentioned
+            elif not rust or FILE_RELATIVE.search(unit):
                 bases = [directory]
             elif variable:
                 bases = [package]
             else:
                 bases = [directory, package]
-            for base in bases:
-                target = resolve(base, parts[1:] if variable else parts)
-                if target is None or target.split("/")[0] not in ("rust", "docs"):
-                    place = target or "the top of the working tree"
-                    detail = "%s leaves rust/ and reaches %s" % (token, place)
-                    found.append((number, "climb", detail))
-                    break
-        if TOPLEVEL.search(line):
-            found.append((number, "toplevel", "git is asked for the top of the working tree"))
+            targets = [resolve(base, parts[1:] if variable else parts) for base in bases]
+            left.append((token, next((t for t in targets if outside(t)), targets[0])))
+            if place is None or seed is not None and place == seed:
+                place = targets[0]
+        if place is None:
+            place = seed
+
+        for what, target in left:
+            if outside(target):
+                where = target or "the top of the working tree"
+                found.append((number, "climb", "%s leaves rust/ and reaches %s" % (what, where)))
+                break
+        if TOPLEVEL.search(unit):
+            found.append((number, "toplevel", "git is asked for the working tree or its repository"))
+        elif COMMIT_FILES.search(unit):
+            found.append((number, "toplevel", "git is asked for the files of a commit"))
         if not c_source:
-            named += [(number, m.group(m.lastindex)) for m in names[shell].finditer(line)]
-    if named and not any("c-baseline" in line for line in lines):
-        detail = "%s is named, but this file never calls checks/c-baseline"
-        found += [(number, "unpinned", detail % name) for number, name in named]
-    return sorted(found)
+            held = HELPER_CALL.search(unit) or uses(unit, pinned)
+            detail = "%s is named, but not under the directory that checks/c-baseline prints"
+            hits = [] if held else [m.group(m.lastindex) for m in names[shell].finditer(unit)]
+            hits = [(number, "unpinned", detail % name) for name in hits]
+            used = [record for name, record in holders.items() if uses(unit, [name])]
+            loop = LOOP.search(unit)
+            holder = loop.group(1) if loop else assigned(unit, rust)
+            # A name that is assigned again holds something else from here on.
+            holders.pop(holder, None)
+            if rust and FUNCTION.search(unit):
+                holders.clear()
+            # Only a statement that calls nothing can be a plain list of names.
+            if held or not holder or "(" in unit.replace("format!(", ""):
+                found += hits
+                for record in used:
+                    record["good" if held else "bad"] += 1
+            elif hits or used:
+                # In Rust the variable ends with its block; a loop variable with the loop.
+                record = {"hits": hits, "good": 0, "bad": 0, "into": [], "depth": depth + bool(loop)}
+                for other in used:
+                    other["into"].append(record)
+                holders[holder] = record
+                records.append(record)
+            if rust:
+                depth += unit.count("{") - unit.count("}")
+                holders = {name: record for name, record in holders.items() if record["depth"] <= depth}
+        target = assigned(unit, rust)
+        if target and place is not None and not outside(place):
+            places[target] = place
+        elif target:
+            places.pop(target, None)
+
+    def kept(record, seen=()):
+        """Whether the names of a holder only reach statements under the pinned copy."""
+        if record["bad"] or any(other is record for other in seen):
+            return False
+        into = [kept(other, seen + (record,)) for other in record["into"]]
+        return all(into) and (record["good"] > 0 or bool(into))
+
+    for record in records:
+        if not kept(record):
+            found += record["hits"]
+    return sorted(set(found))
 
 
-CONTROLS = [  # (the rules that must report the sample, or None; path; text)
-    ("climb", "rust/crates/vna-core/tests/t_oracle.rs", 'let repo = crate_dir.join("../../..");'),
+T = "rust/crates/vna-core/tests/t_oracle.rs"
+PROBE = "rust/crates/vna-core/tests/probe/measure"
+CONTROLS = [  # (the rules that must report the sample, or None; path; text; None for a symbolic link)
+    ("climb", T, 'let repo = crate_dir.join("../../..");'),
+    ("climb", T, 'let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");'),
+    ("climb", T, 'let repo = format!("{}/../../..", env!("CARGO_MANIFEST_DIR"));'),
+    ("climb", T, 'let repo = Path::new(here).join("..").join("..").join("..");'),
+    ("climb", T, 'let repo = crate_dir\n    .join("..")\n    .join("..")\n    .join("..");'),
     (
         "climb",
-        "rust/crates/vna-core/tests/t_oracle.rs",
-        'let repo = concat!(env!("CARGO_MANIFEST_DIR"), "/../../..");',
+        T,
+        'let here = Path::new(env!("CARGO_MANIFEST_DIR"));\nlet repo = here.ancestors().nth(3).unwrap();',
     ),
     (
         "climb",
-        "rust/crates/vna-core/tests/t_oracle.rs",
-        'let repo = format!("{}/../../..", env!("CARGO_MANIFEST_DIR"));',
+        "rust/crates/vna-core/build.rs",
+        'let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());\n'
+        "let repo = manifest.ancestors().nth(3).unwrap();",
+    ),
+    ("climb", T, 'let repo = Path::new(file!()).ancestors().nth(5).unwrap();'),
+    (
+        "climb",
+        T,
+        'let here = Path::new(env!("CARGO_MANIFEST_DIR"));\n'
+        "let repo = here.parent().unwrap().parent().unwrap().parent().unwrap();",
     ),
     (
         "climb",
-        "rust/crates/vna-core/tests/t_oracle.rs",
-        'let repo = Path::new(here).join("..").join("..").join("..");',
+        T,
+        'let rust = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");\nlet repo = rust.join("..");',
+    ),
+    (
+        "climb",
+        "rust/crates/vna-core/tests/t.rs",
+        'const M: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../README.md"));',
+    ),
+    (
+        "climb",
+        "rust/crates/vna-core/tests/probe/check.sh",
+        'here=$(cd "$(dirname "$0")" && pwd)\nrust=$(cd "$here/../../../.." && pwd)\n'
+        'repo=$(cd "$rust/.." && pwd)',
+    ),
+    ("climb", "rust/checks/probe-size", 'root=$(cd "$(dirname "$0")/../.." && pwd)'),
+    (
+        "climb",
+        "rust/checks/probe.py",
+        "ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))",
+    ),
+    ("climb", "rust/checks/probe.py", "ROOT = Path(__file__).resolve().parents[2]"),
+    (
+        "climb",
+        "rust/checks/probe.py",
+        'HERE = os.path.dirname(os.path.abspath(__file__))\nROOT = os.path.join(HERE, "..", "..")',
     ),
     ("climb", "rust/crates/vna-core/src/app/oracle.c", '#include "../../../../../main.c"'),
     (
@@ -206,18 +524,67 @@ CONTROLS = [  # (the rules that must report the sample, or None; path; text)
         'println!("cargo:rerun-if-changed=../../../dsp.c");',
     ),
     ("climb unpinned", "rust/checks/probe-size", 'cc -c "$here/../../si5351.c" -o "$out"'),
-    ("toplevel", "rust/crates/vna-core/tests/probe/measure", "cd \"$(git rev-parse --show-toplevel)\""),
+    ("toplevel", PROBE, 'cd "$(git rev-parse --show-toplevel)"'),
+    ("toplevel", PROBE, 'objects=$(git rev-parse --git-dir)'),
+    ("toplevel", PROBE, 'git show "$rev:nanovna.h" | grep -c define'),
+    ("toplevel", "rust/checks/probe.py", 'text = run(["git", "-C", top, "show", f"{rev}:{name}"])'),
+    ("toplevel", PROBE, 'git -C "$top" archive "$rev" | tar -x -C "$out"'),
     (
         "unpinned",
-        "rust/crates/vna-core/tests/t_oracle.rs",
+        T,
         'cc.current_dir(root).arg("-Itests/host/stubs").arg(format!("-INANOVNA_STM32_{target}"));',
     ),
     ("unpinned", "rust/crates/vna-core/build.rs", 'cc::Build::new().file(root.join("si5351.c"));'),
     ("unpinned", "rust/checks/probe.py", 'source = os.path.join(root, "main.c")'),
     ("unpinned", "rust/checks/probe-size", 'cc -c -I"$root" "$root/vna_modules/vna_browser.c"'),
     ("unpinned", "rust/crates/vna-fatfs/build.rs", 'build.include(root.join("FatFs")).flag("-IFatFs");'),
+    (
+        "unpinned",
+        "rust/crates/vna-fatfs/build.rs",
+        'let fatfs = root.join("FatFs");\nbuild.include(&fatfs);',
+    ),
+    ("unpinned", "rust/tools/gen-fonts.py", 'source = os.path.join(root, "fonts", "Font5x7.c")'),
+    ("unpinned", "rust/tools/gen-fonts.py", 'source = open(root + "/fonts/Font5x7.c")'),
+    ("unpinned", "rust/boards/build.rs", 'let makefile = root.join("Makefile");'),
+    ("unpinned", "rust/checks/build-image", 'make -f "$root/Makefile" BUILDDIR="$out"'),
     ("unpinned", "rust/backend/Makefile", "override CSRC = $(PORTSRC) hardware.c usbcfg.c"),
-    ("unpinned", "rust/crates/vna-core/tests/t_oracle.rs", 'cc.arg(root.join("NANOVNA_STM32_F072"));'),
+    ("unpinned", T, 'cc.arg(root.join("NANOVNA_STM32_F072"));'),
+    (
+        # The file calls the helper, but this statement reads another place.
+        "unpinned",
+        T,
+        "fn baseline() -> PathBuf {\n"
+        '    run(concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline"))\n}\n'
+        "fn oracle(root: &Path) {\n    let c = baseline();\n"
+        '    let stubs = c.join("tests/host/stubs");\n'
+        '    let text = fs::read_to_string(root.join("main.c"));\n}',
+    ),
+    (
+        # A name with "baseline" in it is not the copy unless it is a parameter.
+        "unpinned",
+        PROBE,
+        'baseline=cb6427c9c20002ebe26efd55808e50daee837bce\n'
+        'cc -c "$repo/main.c" -o "$out/baseline-oracle.o"  # $baseline',
+    ),
+    ("unpinned", T, 'fn read(root: &Path) -> String { let baseline_text = text(root.join("main.c")); }'),
+    (
+        # A private copy in the cache is not the verified one.
+        "unpinned",
+        T,
+        'let root = cache.join("build/nanovna-rust-port/c-baseline");\nlet sources = root.join(COMMIT);\n'
+        'cc.current_dir(sources).arg("-Itests/host/stubs");',
+    ),
+    (
+        # Names in a variable and in a loop header that reach another place.
+        "unpinned",
+        "rust/boards/build.rs",
+        'let dir = format!("NANOVNA_STM32_{board}");\nfor path in ["Makefile", "hardware.c", "FatFs", &dir] {\n'
+        '    println!("cargo::rerun-if-changed={}", root.join(path).display());\n}',
+    ),
+    ("unpinned", PROBE, 'sources="main.c dsp.c"\nfor f in $sources; do\n    cc -c "$root/$f"\ndone'),
+    ("climb marker", T, 'let repo = crate_dir.join("../../.."); // c-source-guard: allow'),
+    ("marker toplevel", PROBE, 'cd "$(git rev-parse --show-toplevel)"  # c-source-guard: allow'),
+    ("symlink", "rust/crates/vna-core/tests/firmware", None),
     (
         None,
         "rust/crates/vna-core/src/sweep/oracle.c",
@@ -225,31 +592,82 @@ CONTROLS = [  # (the rules that must report the sample, or None; path; text)
     ),
     (
         None,
-        "rust/crates/vna-core/tests/t_oracle.rs",
+        T,
         'let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");\n'
+        "let c = String::from_utf8(Command::new(helper).output().unwrap().stdout).unwrap();\n"
         'cc.arg(format!("-I{c}/tests/host/stubs")).arg(format!("-I{c}/NANOVNA_STM32_{target}"));\n'
         'let text = fs::read_to_string(format!("{c}/main.c"));',
+    ),
+    (
+        None,
+        T,
+        "fn compile(baseline: &Path, target: &str) {\n    let mut cc = Command::new(compiler());\n"
+        '    cc.current_dir(baseline)\n        // The ABI of the firmware compiler.\n\n'
+        '        .args(["-fshort-enums", "-Itests/host/stubs", "-I."])\n'
+        '        .arg(format!("-INANOVNA_STM32_{target}"));\n'
+        '    let fatfs = baseline.join("FatFs");\n    let font = baseline.join("fonts").join("Font5x7.c");\n}',
+    ),
+    (
+        None,
+        "rust/boards/build.rs",
+        'fn main() {\n    let helper = rust.join("checks/c-baseline");\n'
+        "    let baseline = PathBuf::from(run(Command::new(helper)));\n"
+        '    let dir = format!("NANOVNA_STM32_{board}");\n'
+        '    for path in ["Makefile", "hardware.c", "FatFs", &dir] {\n'
+        '        println!("cargo::rerun-if-changed={}", baseline.join(path).display());\n    }\n'
+        '    let path = env::join_paths(tools).unwrap();\n    make.env("PATH", path);\n'
+        "    let original = baseline.join(&dir);\n}\nfn tool(path: &Path) -> PathBuf {\n    path.join(name)\n}",
+    ),
+    (
+        None,
+        PROBE,
+        'dir=$("$here/../../checks/c-baseline")\nsources="main.c dsp.c"\n'
+        'for f in $sources; do\n    cc -c "$dir/$f"\ndone',
+    ),
+    (
+        None,
+        T,
+        'let rust = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();\n'
+        'let helper = rust.join("checks/c-baseline");\nlet docs = rust.join("../docs/rust-port");',
+    ),
+    (
+        None,
+        PROBE,
+        'here=$(cd "$(dirname "$0")" && pwd)\nrust=$(cd "$here/../../../.." && pwd)\n'
+        'dir=$("$rust/checks/c-baseline")\n'
+        'cc -I"$dir" -I"$dir/NANOVNA_STM32_F072" -I"$dir/FatFs" "$dir/main.c" \\\n'
+        '    "$dir/fonts/Font5x7.c" -o "$out/probe"\nmake -C "$rust/backend" -f Makefile CSRC_DIR="$dir"',
+    ),
+    (
+        None,
+        "rust/checks/size.py",
+        "RUST = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
+        'BASELINE = subprocess.run([os.path.join(RUST, "checks", "c-baseline")]).stdout\n'
+        'source = os.path.join(BASELINE, "main.c")\nfont = os.path.join(BASELINE, "fonts/Font5x7.c")',
     ),
     (
         None,
         "rust/crates/vna-core/tests/t_pure.rs",
         '// main.c:1187 reads "../../../main.c" in C.\n/* "tests/host/stubs" */\n'
         'assert!(ok, "the gate differs from main.c:1187");\nlet half = &data[..n/2];\n'
-        "let board = Board { points: 101, ..H };\nfor i in 0..n/2 {}\nlet fs: FatFs = mount();",
+        "let board = Board { points: 101, ..H };\nfor i in 0..n/2 {}\nlet fs: FatFs = mount();\n"
+        'let exe = test_binary.parent().unwrap().join("oracle");\nlet fonts = out.join("fonts.rs");',
     ),
     (None, "rust/crates/vna-core/tests/probe/Cargo.toml", 'vna-core = { path = "../.." }'),
     (
         None,
         "rust/checks/size.py",
         'return "FatFs"\nlabel = "ChibiOS kernel, CPU port and OSAL"\nwhere = "modal/console/SD/FatFs"\n'
-        'chibios = out.join("ChibiOS")\narchive = out.join("ChibiOS.7z")\nnote = "compiled like main.c"',
+        'chibios = out.join("ChibiOS")\narchive = out.join("ChibiOS.7z")\nnote = "compiled like main.c"\n'
+        'mine = where and "measure.c:" in where\n'
+        'rows = {"FatFs": 0, "fonts": 0}\ntarget = "Makefile"',
     ),
     (None, "rust/crates/vna-core/tests/t_doc.rs", 'include_str!("../../../../docs/rust-port/X.md")'),
     (
         None,
         "rust/checks/probe-size",
         '# cc "$here/../../main.c"\ncargo size --manifest-path "$here/../Cargo.toml"\n'
-        'cd "$(dirname "$0")/.."',
+        'cd "$(dirname "$0")/.."\ngit -C "$here" status --short\ngit log -1 --format=%H',
     ),
     (
         None,
@@ -273,22 +691,30 @@ def controls(names):
 
 
 def working_tree():
+    """The files under rust/: path -> bytes, or None for a symbolic link."""
     names = git("ls-files", "-co", "--exclude-standard", "-z", "--", ".").decode().split("\0")
     files = {}
     for name in names:
         full = os.path.join(RUST, name)
-        if name and os.path.isfile(full) and not os.path.islink(full):
+        if name and os.path.islink(full):
+            files["rust/" + name] = None
+        elif name and os.path.isfile(full):
             with open(full, "rb") as file:
                 files["rust/" + name] = file.read()
     return files
 
 
 def revision(rev):
-    listing = git("ls-tree", "-r", "-z", "--name-only", "--full-tree", rev, "rust")
-    return {name: git("show", "%s:%s" % (rev, name)) for name in listing.decode().split("\0") if name}
+    files = {}
+    for entry in git("ls-tree", "-r", "-z", "--full-tree", rev, "rust").decode().split("\0"):
+        if entry:
+            (mode, _, _), name = entry.split("\t")[0].split(), entry.split("\t")[1]
+            files[name] = None if mode == "120000" else git("show", "%s:%s" % (rev, name))
+    return files
 
 
 def main(arguments):
+    own_repository()
     names = firmware_names()
     controls(names)
     if not arguments:
@@ -298,14 +724,15 @@ def main(arguments):
     else:
         sys.exit("usage: c-source-guard [--rev REV]")
     packages = {os.path.dirname(path) for path in files if os.path.basename(path) == "Cargo.toml"}
-    listed = files.get(PENDING, b"").decode().splitlines()
+    listed = (files.get(PENDING) or b"").decode().splitlines()
     pending = {line.split("#")[0].strip() for line in listed} - {""}
     faults, read, reported = 0, 0, set()
     for path, data in sorted(files.items()):
-        if path in (SELF, PENDING) or path.endswith(DATA) or b"\0" in data[:8192]:
+        if data is not None and (path in (SELF, PENDING, HELPER) or path.endswith(DATA) or b"\0" in data[:8192]):
             continue
         read += 1
-        for number, rule, detail in findings(path, data.decode("utf-8", "replace"), packages, names):
+        text = None if data is None else data.decode("utf-8", "replace")
+        for number, rule, detail in findings(path, text, packages, names):
             label = "pending: " if path in pending else ""
             print("c-source-guard: %s%s:%d: %s: %s" % (label, path, number, rule, detail))
             reported.add(path)

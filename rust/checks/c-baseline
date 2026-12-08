@@ -6,21 +6,26 @@
 #
 # c-baseline.pin names the baseline commit and its tree. The first call
 # extracts `git archive` of that commit under the cache. Every call checks that
-# the directory holds exactly the files of that tree, so a changed copy is an
-# error and never an oracle. Test oracles, probes and size scripts take each
-# firmware C source from this directory, not from the working tree, which
-# moves with master.
+# the directory holds exactly the files and directories of that tree, with no
+# write permission, so a changed copy is an error and never an oracle. Test
+# oracles, probes and size scripts take each firmware C source from this
+# directory, not from the working tree, which moves with master.
 #
-# The directory is the root of the archive and has no write permission. A
-# build that writes beside the sources copies the directory first. ChibiOS is
-# a submodule link in the baseline, so it is an empty directory here; the
-# ChibiOS sources are in ChibiOS.7z.
+# The printed path is absolute and has no symbolic link in it. The directory
+# is the root of the archive. A build that writes beside the sources copies
+# the directory first. ChibiOS is a submodule link in the baseline, so it is an
+# empty directory here; the ChibiOS sources are in ChibiOS.7z.
 #
 # NANOVNA_C_BASELINE_CACHE names another parent directory for the copy.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "c-baseline: $*" >&2; exit 1; }
+
+# A caller such as `git rebase --exec` exports the place of its own repository
+# and index. The pin belongs to the repository that holds this file.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
 
 commit=$(awk '$1 == "commit" { print $2 }' "$here/c-baseline.pin")
 tree=$(awk '$1 == "tree" { print $2 }' "$here/c-baseline.pin")
@@ -33,29 +38,50 @@ repository=$(git -C "$here" rev-parse --absolute-git-dir)
     || die "commit $commit is not in this repository, or its tree is not $tree"
 
 parent=${NANOVNA_C_BASELINE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/c-baseline}
-case "$parent" in /tmp | /tmp/*) die "the copy must not be under /tmp: $parent" ;; esac
+# The system removes old files under /tmp and /var/tmp. The rule is about where
+# the files are, so a relative name and every link are resolved first.
+parent=$(realpath -m -- "$parent")
+for cleaned in /tmp /var/tmp; do
+    cleaned=$(realpath -m -- "$cleaned")
+    case "$parent/" in "$cleaned"/*) die "the copy must not be under $cleaned: $parent" ;; esac
+done
 dir=$parent/$commit
+[ ! -L "$dir" ] || die "$dir is a symbolic link. Remove it and run again."
 
-# The files of the tree, one "mode id path" line each. A submodule link has no
-# files. Any other kind of entry has no match in a directory and fails the check.
+# The entries of the tree, one line each: "mode id path" for a file, and
+# "dir path" for the top, for each directory that holds a file and for a
+# submodule link, which is an empty directory in an archive. Any other kind of
+# entry has no match in a directory and fails the check.
 wanted=$(git --git-dir="$repository" -c core.quotePath=false ls-tree -r "$commit" \
-    | awk -F'\t' '{ split($1, entry, " "); if (entry[2] != "commit") print entry[1], entry[3], $2 }' \
+    | awk -F'\t' '
+        { split($1, entry, " "); path = $2 }
+        entry[2] == "commit" { directories[path] }
+        entry[2] != "commit" { files++; print entry[1], entry[3], path }
+        { while (sub(/\/[^\/]*$/, "", path)) directories[path] }
+        END { if (files) { print "dir ."; for (path in directories) print "dir", path } }' \
     | LC_ALL=C sort)
 [ -n "$wanted" ] || die "tree $tree has no files"
 
-# The same lines for the files in a directory.
+# The same lines for a directory. Nothing in a verified copy can be written:
+# a file has read permission only, or read and execute; a directory has both.
+# The group and the others have the same or nothing, as a umask leaves it.
 found() {
-    local list
-    list=$(cd "$1" && find . ! -type d -printf '%y\t%m\t%P\n')
-    [ -n "$list" ] || return 0
-    paste <(cut -f1,2 <<<"$list") \
-          <(cut -f3 <<<"$list" | (cd "$1" && git hash-object --no-filters --stdin-paths)) \
-          <(cut -f3 <<<"$list") \
-        | awk -F'\t' '{
-            mode = $1 != "f" ? "not-a-file" : int($2 / 100) % 2 ? "100755" : "100644"
-            print mode, $3, $4
-          }' \
-        | LC_ALL=C sort
+    local list files
+    list=$(cd "$1" && find . -printf '%y\t%m\t%P\n')
+    files=$(awk -F'\t' '$1 == "f"' <<<"$list")
+    {
+        awk -F'\t' '$1 != "f" {
+            kind = $1 != "d" ? "not-a-file" : $2 ~ /^(555|550|500)$/ ? "dir" : "dir-with-mode-" $2
+            print kind, $3 == "" ? "." : $3
+        }' <<<"$list"
+        [ -z "$files" ] || paste <(cut -f2 <<<"$files") \
+              <(cut -f3 <<<"$files" | (cd "$1" && git hash-object --no-filters --stdin-paths)) \
+              <(cut -f3 <<<"$files") \
+            | awk -F'\t' '{
+                mode = $1 ~ /^(444|440|400)$/ ? "100644" : $1 ~ /^(555|550|500)$/ ? "100755" : "file-with-mode-" $1
+                print mode, $2, $3
+              }'
+    } | LC_ALL=C sort
 }
 
 verify() {
@@ -72,8 +98,9 @@ if [ ! -d "$dir" ]; then
     # After the rename there is nothing left to remove.
     trap 'chmod -R u+w "$new" 2>/dev/null || true; rm -rf "$new"' EXIT
     git --git-dir="$repository" archive --format=tar "$commit" | tar -x -C "$new"
+    # The same modes under every umask.
+    chmod -R a+rX,a-w "$new"
     verify "$new"
-    chmod -R a-w "$new"
     # A rename cannot replace a directory that has files. When two builds
     # extract at once, one rename wins and the other build uses that directory.
     mv -T "$new" "$dir" 2>/dev/null || [ -d "$dir" ] || die "cannot create $dir"
