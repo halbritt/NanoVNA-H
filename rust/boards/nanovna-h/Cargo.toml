@@ -18,3 +18,6 @@ vna-core.workspace = true
 vna-hal.workspace = true
 vna-drivers.workspace = true
 vna-fatfs.workspace = true
+cortex-m.workspace = true
+critical-section.workspace = true
+stm32-metapac = { workspace = true, features = ["stm32f072cb"] }

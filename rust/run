@@ -27,6 +27,12 @@ case "${1:-}" in
     build-h) build "$h" nanovna-h ;;
     build-h4) build "$h4" nanovna-h4 ;;
     size) sizes ;;
+    negative) checks/storage-boundary ;;
+    boot)
+        build "$h" nanovna-h
+        build "$h4" nanovna-h4
+        "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
+        ;;
     check) host_test; sizes ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|check}" >&2; exit 2 ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|negative|boot|check}" >&2; exit 2 ;;
 esac

@@ -82,6 +82,22 @@ impl Timebase {
             waiters.wake();
         }
     }
+    /// Next outstanding absolute deadline for a hardware compare register.
+    pub fn next_deadline_us(&self) -> u64 {
+        critical_section::with(|cs| self.inner.borrow_ref(cs).earliest)
+    }
+
+    pub fn poll_until(&self, deadline_us: u64, cx: &mut Context<'_>) -> Poll<()> {
+        critical_section::with(|cs| {
+            let mut inner = self.inner.borrow_ref_mut(cs);
+            if inner.us >= deadline_us {
+                return Poll::Ready(());
+            }
+            inner.earliest = inner.earliest.min(deadline_us);
+            inner.waiters.register(cx.waker());
+            Poll::Pending
+        })
+    }
 }
 
 impl Default for Timebase {
@@ -96,17 +112,22 @@ impl Monotonic for Timebase {
     }
 
     async fn wait_until(&self, deadline_us: u64) {
-        poll_fn(|cx| {
-            critical_section::with(|cs| {
-                let mut inner = self.inner.borrow_ref_mut(cs);
-                if inner.us >= deadline_us {
-                    return Poll::Ready(());
-                }
-                inner.earliest = inner.earliest.min(deadline_us);
-                inner.waiters.register(cx.waker());
-                Poll::Pending
-            })
-        })
-        .await
+        poll_fn(|cx| self.poll_until(deadline_us, cx)).await
+    }
+}
+
+/// Board bring-up uses these two futures until sweep/UI and console take their slots.
+pub async fn boot_pulses(clock: &impl Monotonic, pulse: &IrqSignal<u32>) {
+    let mut sequence = 0_u32;
+    loop {
+        clock.delay_us(1000).await;
+        sequence = sequence.wrapping_add(1);
+        pulse.signal(sequence);
+    }
+}
+
+pub async fn observe_pulses(pulse: &IrqSignal<u32>, mut observe: impl FnMut(u32)) {
+    loop {
+        observe(pulse.wait().await);
     }
 }

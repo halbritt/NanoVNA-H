@@ -51,3 +51,13 @@ Application flash limits follow the first saved slot in `hardware.h`, not the em
 ## Unsafe code
 
 Portable core, simulator, HAL and driver crates forbid unsafe Rust. Board crates can use it for startup, MMIO, wakers, interrupt vectors and DMA ownership with local invariants. The FatFs crate owns its C ABI, pointer lifetimes and filesystem globals. Third-party runtime/PAC code owns its internal unsafe operations. Device models and application code use safe interfaces.
+
+## Reset and timing
+
+Each chip's PAC supplies the device vector table. Cortex-M runtime installs the initial SP, enables the FPU for the H4 hard-float ABI, copies initialized data and clears BSS. Both boards switch to HSI before configuring the PLL. H runs at 48 MHz from (8 MHz HSI / 2) × 12 and enables HSI48 for USB. H4 runs at 72 MHz from 8 MHz HSE × 9, with APB1 / 2, undivided APB2 and USB PLL / 1.5. RCC and FLASH setup follows the respective `mcuconf.h` and the bundled ChibiOS `stm32_clock_init`. RTC oscillator selection belongs to the RTC driver.
+
+TIM2 runs freely at 1 MHz. A compare interrupt wakes the earliest absolute deadline, with a periodic sample by 2³⁰ µs to extend the counter through wrap. The compare setup rechecks CNT after writing CCR1, so a deadline that passed during setup still generates a wake. The idle thread uses SEV/WFE. The shared waker contains no pointer to task state. A wake immediately before sleep remains latched. The boot tasks exchange a 1 ms pulse and publish the sequence to the debugger symbol `BOOT_HEARTBEAT`.
+
+The downward-growing MSP occupies the bottom of SRAM. Its initial top is 0x20000800 on H and 0x20001000 on H4. Statics start above it, so a stack overrun crosses below SRAM before it can overwrite them. The linker bounds the statics independently. Startup paints the reserved stack with 0xcccccccc for bench high-water checks. Both cores lack an architectural MSPLIM register. Stack painting is diagnostic and cannot recover execution after overflow. Panic disables interrupts and halts. No application allocator is linked.
+
+`rust/run boot` starts from each real reset vector, scripts oscillator-ready and mux-status responses, and calls the linked TIM2 vector. It checks C-derived RCC/FLASH register values, the compare at 1,000 µs and the first updated heartbeat. Peripheral readiness, automatic exception entry, oscillator frequency, physical latency and stack high-water remain bench checks. `rust/run negative` exercises both storage boundaries with loadable sections.
