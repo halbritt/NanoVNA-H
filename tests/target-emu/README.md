@@ -10,8 +10,32 @@ judges them with the unchanged `tests/reference-c/py/verify.py`.
 ```sh
 tests/target-emu/run [--rust-rev R] [--storage-rev S] [--math-rev M] \
                      [--fixtures-rev F] [--subject S] [--target F072|F303] \
-                     [--controls | --no-controls] [--metrics] [--out DIR] [--clean]
+                     [--controls | --no-controls] [--check-repro] \
+                     [--metrics] [--out DIR] [--clean]
 ```
+
+## Subjects covered (all 9 fixture subjects, 16 target runs, 4,434 rows)
+
+- `storage.checksum` (`F072`, `F303`): `vna_core::storage::checksum_step`
+- `storage.layout` (`F072`, `F303`): `#[repr(C)]` `Config`, `HProperties` / `H4Properties`, `Trace`, `Marker`
+- `storage.constants` (`F072`, `F303`): storage, board, app, and calibration constants
+- `storage.device` (`F072`): `HStorage::recall_slot`, `recall_config`, and `checksum_step` on `device/F072/storage-area.bin`
+- `storage.device_fields` (`F072`): decoded `slot0` and `config` fields from `device/F072/storage-area.bin`
+- `dsp.table` (`F072`, `F303`): `SinCosTable::generate`
+- `dsp.accumulate` (`F072`, `F303`): `F072Accumulator` / `F303Accumulator` (`reset`, `process`, `sums`)
+- `dsp.gamma` (`F072`, `F303`): `Accumulate::gamma` (real `f32` args on F072, `FloatPair` by-value return on both)
+- `math.sincos` (`F072`, `F303`): `vna_core::math::sincosf` (real `f32` arg, `FloatPair` by-value return)
+
+## Negative controls
+
+Every run (unless `--no-controls`) executes runnable negative controls that must
+each produce a new `FAIL` in `verify.py` (any unexpected `PASS` fails the run):
+
+- Modified fixture refused by `verify.py --self-check`
+- One output bit flipped in candidate (`storage.checksum`, `dsp.gamma`, `math.sincos`)
+- Swapped output columns (`storage.layout`, `dsp.gamma`, `math.sincos`)
+- Wrong calling convention on `thumbv7em-none-eabihf` (`f303_float_arg_in_r0` and `f303_read_result_from_r0`)
+- `F303Accumulator` run on the `F072` accumulation fixture (`dsp/accumulate-F072.vec`)
 
 - All scratch checkouts, Cargo build outputs, candidates, and `result.json` live
   under `~/.cache/build/nanovna-rust-port/t12/` (paths under `/tmp` are refused).

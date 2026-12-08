@@ -31,11 +31,15 @@ Toolchains: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, release profile (`opt-level="
 | Shim symbol | Signature | `thumbv6m-none-eabi` (observed disassembly) | `thumbv7em-none-eabihf` (observed disassembly) |
 |---|---|---|---|
 | `emu_checksum_step` | `(u32, *const u32, usize) -> u32` | `r0=initial`, `r1=words`, `r2=word_count` -> `r0` (`rors r0, r1; ldmia r3!, {r1}; adds r0, r1, r0`, 0 VFP) | `r0=initial`, `r1=words`, `r2=word_count` -> `r0` (`ldmia r1!, {r3}; add.w r0, r3, r0, ror #31`, 0 VFP) |
+| `emu_layout_entry` | `(u32, u32, *mut [u32; 2]) -> u32` | `r0=board_id`, `r1=index`, `r2=out` -> `r0` (writes `[offset, size]` to `out`) | `r0=board_id`, `r1=index`, `r2=out` -> `r0` (writes `[offset, size]` to `out`) |
+| `emu_constant` | `(u32, u32, *mut AppState<101>, *mut u32) -> u32` | `r0=board_id`, `r1=index`, `r2=scratch_app`, `r3=out` -> `r0` | `r0=board_id`, `r1=index`, `r2=scratch_app`, `r3=out` -> `r0` |
+| `emu_device_check_slot` | `(*const u8, usize, u32, *mut HProperties, *mut u32) -> u32` | `r0=img`, `r1=len`, `r2=slot`, `r3=props`, `[sp+0]=out_ck` (8 B aligned SP) -> `r0` | F072-only fixture |
+| `emu_device_check_config` | `(*const u8, usize, *mut Config, *mut u32) -> u32` | `r0=img`, `r1=len`, `r2=cfg`, `r3=out_ck` -> `r0` | F072-only fixture |
 | `emu_sincosf` | `(f32) -> FloatPair` | `r0=sret`, `r1=angle` -> `mov r4, r0; mov r0, r1; bl sincosf; stmia r4!, {r0, r1}` (0 VFP) | `s0=angle` -> tail-call `b.w sincosf` returning `(s0, s1)` (VFP) |
 | `emu_gamma_f072` | `(f32, f32, f32, f32) -> FloatPair` | `r0=sret`, `r1=samp_s`, `r2=samp_c`, `r3=ref_s`, `[sp+0]=ref_c` -> `ldr r0, [r7, #8]; stmia r0!, {r1,r2,r3}; bl gamma; stmia r4!, {r0,r1}` (0 VFP) | `s0=samp_s`, `s1=samp_c`, `s2=ref_s`, `s3=ref_c` -> `vstmia r0, {s0-s3}; bl gamma; vldmia sp, {s0-s1}` (VFP) |
 | `emu_gamma_f303` | `(*const [i64; 4]) -> FloatPair` | `r0=sret`, `r1=sums` -> calls libgcc `__aeabi_l2f` + `gamma`, `stmia r2!, {r0, r1}` (0 VFP) | `r0=sums` -> `bl __aeabi_l2f` + `gamma`, `vldmia sp, {s0-s1}` (VFP) |
 | `emu_dsp_table` | `(i32, *mut [[i16; 2]; 48])` | `r0=offset_hz`, `r1=out` (writes 192 B to `out`) | `r0=offset_hz`, `r1=out` (writes 192 B to `out`) |
 | `emu_f072_acc_*` | `(acc, [table, block | out])` | `r0=acc`, `r1=table/out`, `r2=block` | `r0=acc`, `r1=table/out`, `r2=block` |
-| `emu_f303_acc_*` | `(acc, [table, block | out])` | `r0=acc`, `r1=table/out`, `r2=block` | `r0=acc`, `r1=table/out`, `r2=block` |
+| `emu_f303_acc_*` | `(acc, [table, block | out])` | `r0=acc`, `r1=table/out`, `r2=block` (incl. `emu_f303_acc_read_f32` control) | `r0=acc`, `r1=table/out`, `r2=block` |
 
 Every run programmatically re-checks the disassembly of each built ELF via `inspect_disassembly_abi` in `tests/target-emu/py/build.py` and records the result in `result.json`.

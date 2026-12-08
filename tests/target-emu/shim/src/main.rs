@@ -32,31 +32,19 @@ pub struct FloatPair {
 }
 
 #[cfg(feature = "storage")]
-mod storage_entries {
-    use core::slice;
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn emu_checksum_step(
-        initial: u32,
-        words: *const u32,
-        word_count: usize,
-    ) -> u32 {
-        let slice = if word_count == 0 {
-            &[]
-        } else {
-            // SAFETY: Caller maps `word_count` aligned u32 words in emulator RAM.
-            unsafe { slice::from_raw_parts(words, word_count) }
-        };
-        vna_core::storage::checksum_step(initial, slice)
-    }
-}
+mod storage;
 
 #[cfg(feature = "math-dsp")]
 mod math_dsp_entries {
     use super::FloatPair;
     use vna_core::dsp::{
-        Accumulate, AudioBlock, F072Accumulator, F303Accumulator, SinCosTable, Sums,
+        AUDIO_ADC_FREQ, Accumulate, AudioBlock, F072Accumulator, F303Accumulator, SinCosTable, Sums,
     };
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn emu_dsp_audio_adc_freq() -> u32 {
+        AUDIO_ADC_FREQ
+    }
 
     #[unsafe(no_mangle)]
     pub extern "C" fn emu_sincosf(angle: f32) -> FloatPair {
@@ -118,6 +106,13 @@ mod math_dsp_entries {
         // SAFETY: Caller maps valid accumulator and 4-i64 output buffer.
         let s = unsafe { (*acc).sums() };
         unsafe { out.write([s.samp_s, s.samp_c, s.ref_s, s.ref_c]) };
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn emu_f303_acc_read_f32(acc: *const F303Accumulator, out: *mut [f32; 4]) {
+        // SAFETY: Caller maps valid accumulator and 4-f32 output buffer (negative control).
+        let s = unsafe { (*acc).sums() };
+        unsafe { out.write([s.samp_s as f32, s.samp_c as f32, s.ref_s as f32, s.ref_c as f32]) };
     }
 
     #[unsafe(no_mangle)]

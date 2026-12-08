@@ -18,7 +18,12 @@ sys.path.insert(0, str(HERE))
 import build as bld  # noqa: E402
 import controls as ctrls  # noqa: E402
 from emu import TargetEmu  # noqa: E402
-from subjects import SUBJECTS, replace_outputs, write_candidate  # noqa: E402
+from subjects import (
+    SUBJECTS,
+    replace_outputs,
+    validate_candidate_strict,
+    write_candidate,
+)  # noqa: E402
 
 DEFAULT_FIXTURES_REV = "67baf7f"
 DEFAULT_STORAGE_REV = "5178cf9"
@@ -90,14 +95,15 @@ def parse_args(argv):
     ap.add_argument("--controls", action="store_true", help="Run negative controls")
     ap.add_argument("--no-controls", action="store_true", help="Skip negative controls")
     ap.add_argument("--metrics", action="store_true", help="Measure per-call stack depth and insn count")
+    ap.add_argument(
+        "--check-repro",
+        action="store_true",
+        help="Run twice from two separate clean build dirs and assert identical candidates & verdicts",
+    )
     return ap.parse_args(argv)
 
 
-def main(argv=None):
-    args = parse_args(argv or sys.argv[1:])
-    repo = Path(os.environ["TARGET_EMU_REPO"]).resolve()
-    arm_bin = Path(os.environ["TARGET_EMU_ARM_BIN"]).resolve()
-    out_dir = Path(args.out or os.environ["TARGET_EMU_DEFAULT_OUT"]).resolve()
+def _execute_once(args, repo, arm_bin, out_dir):
     if str(out_dir).startswith("/tmp/"):
         raise SystemExit(f"refusing build/output directory under /tmp: {out_dir}")
     if args.clean and out_dir.exists():
@@ -178,21 +184,29 @@ def main(argv=None):
                 continue
             rel = spec["fixtures"][target]
             fx_path = fx_bundle["fixtures_dir"] / rel
-            header, columns, raw_rows = fixture_mod.parse(str(fx_path))
+            _header, columns, raw_rows = fixture_mod.parse(str(fx_path))
             emu = emus[(group, target)]
-            computed = spec["driver"](emu, columns, raw_rows, fixture_mod.split_row)
+            computed = spec["driver"](
+                emu,
+                columns,
+                raw_rows,
+                fixture_mod.split_row,
+                target=target,
+                fixtures_dir=fx_bundle["fixtures_dir"],
+            )
             cand_lines = replace_outputs(
                 columns, raw_rows, fixture_mod.split_row, spec["outputs"], computed
             )
             cand_path = out_dir / "candidates" / target / rel
             write_candidate(fx_path, cand_path, cand_lines)
+            validate_candidate_strict(fx_path, cand_path, fixture_mod)
             cand_sha = hashlib.sha256(cand_path.read_bytes()).hexdigest()
-            candidate_paths[(subj, target)] = (fx_path, cand_path)
 
             rc, jout = _run_verify(
                 fx_bundle["verify_py"],
                 ["--fixture", str(fx_path), "--candidate", str(cand_path)],
             )
+            candidate_paths[(subj, target)] = (fx_path, cand_path, jout)
             status = "PASS" if rc == 0 else "FAIL"
             if rc != 0:
                 any_fail = True
@@ -223,7 +237,7 @@ def main(argv=None):
                 fx_bundle["verify_py"], fx_bundle["fixtures_dir"], ctrl_dir
             )
         )
-        for (subj, target), (fx_path, cand_path) in sorted(candidate_paths.items()):
+        for (subj, target), (fx_path, cand_path, base_out) in sorted(candidate_paths.items()):
             if subj in ("storage.checksum", "math.sincos", "dsp.gamma"):
                 control_results.append(
                     ctrls.control_flip_one_output_bit(
@@ -233,8 +247,46 @@ def main(argv=None):
                         cand_path,
                         ctrl_dir,
                         f"{subj}-{target}",
+                        baseline_output=base_out,
                     )
                 )
+            if subj in ("math.sincos", "dsp.gamma", "storage.layout"):
+                control_results.append(
+                    ctrls.control_swapped_output_columns(
+                        fx_bundle["verify_py"],
+                        fixture_mod,
+                        fx_path,
+                        cand_path,
+                        ctrl_dir,
+                        f"{subj}-{target}",
+                        baseline_output=base_out,
+                    )
+                )
+        if ("math.sincos", "F303") in candidate_paths:
+            fx_path, _, base_out = candidate_paths[("math.sincos", "F303")]
+            for ov in ("f303_float_arg_in_r0", "f303_read_result_from_r0"):
+                control_results.append(
+                    ctrls.control_wrong_abi_f303(
+                        fx_bundle["verify_py"],
+                        fixture_mod,
+                        fx_path,
+                        emus[("math-dsp", "F303")],
+                        ctrl_dir,
+                        ov,
+                        baseline_output=base_out,
+                    )
+                )
+        if ("dsp.accumulate", "F072") in candidate_paths:
+            fx_path, _, _ = candidate_paths[("dsp.accumulate", "F072")]
+            control_results.append(
+                ctrls.control_f303_accumulator_on_f072(
+                    fx_bundle["verify_py"],
+                    fixture_mod,
+                    fx_path,
+                    emus[("math-dsp", "F072")],
+                    ctrl_dir,
+                )
+            )
         for cr in control_results:
             tag = "OK-FAIL" if cr["ok"] else "UNEXPECTED-PASS"
             print(f"[control {tag}] {cr['name']}: {cr['judge_output']}")
@@ -277,7 +329,27 @@ def main(argv=None):
     record_path = out_dir / "result.json"
     record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(f"result record: {record_path}")
-    return 1 if any_fail else 0
+    return (1 if any_fail else 0), record
+
+
+def main(argv=None):
+    args = parse_args(argv or sys.argv[1:])
+    repo = Path(os.environ["TARGET_EMU_REPO"]).resolve()
+    arm_bin = Path(os.environ["TARGET_EMU_ARM_BIN"]).resolve()
+    out_dir = Path(args.out or os.environ["TARGET_EMU_DEFAULT_OUT"]).resolve()
+    if args.check_repro:
+        args.clean = True
+        rc1, rec1 = _execute_once(args, repo, arm_bin, out_dir / "repro-1")
+        rc2, rec2 = _execute_once(args, repo, arm_bin, out_dir / "repro-2")
+        c1 = [(v["subject"], v["target"], v["candidate_sha256"], v["status"], v["judge_output"]) for v in rec1["verdicts"]]
+        c2 = [(v["subject"], v["target"], v["candidate_sha256"], v["status"], v["judge_output"]) for v in rec2["verdicts"]]
+        if c1 != c2:
+            print("[repro FAIL] two clean runs produced different candidates or verdicts!", file=sys.stderr)
+            return 1
+        print(f"[repro PASS] two clean runs produced identical candidates and verdicts ({len(c1)} subject-target pairs)")
+        return 1 if (rc1 != 0 or rc2 != 0) else 0
+    rc, _rec = _execute_once(args, repo, arm_bin, out_dir)
+    return rc
 
 
 if __name__ == "__main__":
