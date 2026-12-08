@@ -6,6 +6,8 @@
 
 The measured code is `fd01ce8395c5d54bf7a54390252891a12da9b6fd`, with R11 signatures `7d2ec3550c17`, R11b signatures `851471c9b265` and the T09a changes through `4f15607`. The C source is commit `cb6427c9c20002ebe26efd55808e50daee837bce`, tree `a22dc043f817659232be8f45e5cfb0eef63835b8`. The board build used the shared baseline helper. For these measurements a staging checkout also resolved the FatFs source through that same read-only snapshot.
 
+Gemini reviewer agent-3621 approved the HAL signatures in R11c, bound to `851471c` and blob `aa7a043`. The full T01/A10 package goes to agent-3616. The core, HAL and simulator passed 14 host tests and doctests. The SD and FatFs library checks passed three. The complete host test build at the measured T09a pin stops at an SD test model missing `SpiTransaction::faulted`. Its FatFs build and C oracle paths also await the component owner's baseline-helper conversion. The shared source guard reports those paths and an exemption for a T06 test absent from this branch. These are outstanding integration checks.
+
 | Image | Flash load bytes | Static main SRAM | Free main SRAM after stack and DFU reservations |
 |---|---:|---:|---:|
 | F072 boot | 23,044 | 5,684 | 8,252 |
@@ -48,6 +50,17 @@ The modal service created and verified a 953-byte file through the scoped FatFs 
 | `stack.py` modal file path | `vna_cdc_connected`, `vna_stream_read` | Supplies a command byte, card responses, elapsed sleeps and IRQ state. Only the separate direct-C control replaces the five `disk_*` hooks. |
 
 Use `rust/run boot`, `transport`, `boundary`, `stack`, `negative`, `e1` and `e1-h4` with the pinned compiler and Unicorn 2.1.4. For F, build `e1` again with `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` in its own target directory. Pass its ELF and matching `firmware.map` to `rust/checks/size-report ELF ARM_GCC_BIN --map MAP --glue --probe-lines`. Compare the two flash binaries from GNU `objcopy -O binary` before subtracting probe bytes. A size gate pass still requires F at or below 24,000.
+
+The following independent rebuild from the repository root reproduced the F072 load binary byte for byte. The symbolic link supplies the verified source directory to the FatFs build at this historical pin.
+
+```sh
+baseline=$(rust/checks/c-baseline)
+review_dir=$(mktemp -d "$HOME/.cache/nanovna-r11.XXXXXXXX")
+git archive fd01ce8395c5d54bf7a54390252891a12da9b6fd rust | tar -x -C "$review_dir"
+ln -s "$baseline/FatFs" "$review_dir/FatFs"
+git_dir=$(git rev-parse --absolute-git-dir)
+(cd "$review_dir/rust" && GIT_DIR="$git_dir" CARGO_TARGET_DIR="$review_dir/build" ./run e1)
+```
 
 ## First synchronous A10 implementation
 
