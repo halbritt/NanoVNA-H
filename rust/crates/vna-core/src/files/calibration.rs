@@ -131,7 +131,8 @@ fn sanitize(image: &mut [u8], max_points: u16) -> Result<(), Error> {
     let (header, mut terms) = image
         .split_first_chunk_mut::<HEADER>()
         .ok_or(Error::Format)?;
-    for (field, upper) in header[28..31].iter_mut().zip([4, 8, 8]) {
+    let indices = header.get_mut(28..31).ok_or(Error::Format)?;
+    for (field, upper) in indices.iter_mut().zip([4, 8, 8]) {
         if !(-1..upper).contains(&(*field as i8)) {
             *field = u8::MAX;
         }
@@ -139,7 +140,8 @@ fn sanitize(image: &mut [u8], max_points: u16) -> Result<(), Error> {
     if header[33] >= 8 {
         header[33] = 0;
     }
-    for trace in header[40..88].as_chunks_mut::<12>().0 {
+    let traces = header.get_mut(40..88).ok_or(Error::Format)?;
+    for trace in traces.as_chunks_mut::<12>().0 {
         if trace[1] >= 30 {
             trace[0] = 0;
             trace[1] = 0;
@@ -152,7 +154,8 @@ fn sanitize(image: &mut [u8], max_points: u16) -> Result<(), Error> {
         }
     }
     let points = u16::from_le_bytes([header[26], header[27]]);
-    for marker in header[88..152].as_chunks_mut::<8>().0 {
+    let markers = header.get_mut(88..152).ok_or(Error::Format)?;
+    for marker in markers.as_chunks_mut::<8>().0 {
         if u16::from_le_bytes([marker[2], marker[3]]) >= points {
             let [lo, hi] = points.wrapping_sub(1).to_le_bytes();
             marker[2] = lo;

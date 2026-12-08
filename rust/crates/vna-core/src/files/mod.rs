@@ -221,7 +221,9 @@ pub fn file_name<'a>(
 ) -> &'a [u8] {
     let limit = output.len() - 1;
     let n = match base {
-        FileName::Manual(name) => output[..limit]
+        FileName::Manual(name) => output
+            .get_mut(..limit)
+            .unwrap_or_default()
             .iter_mut()
             .zip(name.iter().take_while(|&&byte| byte != 0))
             .fold(0, |count, (slot, &byte)| {
@@ -229,14 +231,16 @@ pub fn file_name<'a>(
                 count + 1
             }),
         FileName::FatTime(time) => {
-            hex(&mut output[..8], time);
+            hex(output.get_mut(..8).unwrap_or_default(), time);
             8
         }
         FileName::RtcBcd { date, time } => {
-            output[..4].copy_from_slice(b"VNA_");
-            hex(&mut output[4..10], date);
+            if let Some(prefix) = output.first_chunk_mut::<4>() {
+                *prefix = *b"VNA_";
+            }
+            hex(output.get_mut(4..10).unwrap_or_default(), date);
             output[10] = b'_';
-            hex(&mut output[11..17], time);
+            hex(output.get_mut(11..17).unwrap_or_default(), time);
             17
         }
     };

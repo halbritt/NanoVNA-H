@@ -29,7 +29,7 @@ pub fn read(
     let result = fs
         .with_file(name, Open::Read, &mut |file, size| {
             transmit(&(size as u32).to_le_bytes())?;
-            let buf = &mut scratch[..512];
+            let buf = scratch.first_chunk_mut::<512>().ok_or(Error::Scratch)?;
             loop {
                 let size = file.read(buf)?;
                 if size == 0 {

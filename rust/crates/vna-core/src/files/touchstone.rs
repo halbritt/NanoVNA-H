@@ -76,12 +76,13 @@ pub fn save(
                 Arg::Float(c),
                 Arg::Float(d),
             ];
-            let row = &mut scratch[..LINE];
-            let len = formatter.format_dot(format, &args[..count], row)?;
-            if len == 0 || len >= row.len() {
+            let row = scratch.first_chunk_mut::<LINE>().ok_or(Error::Scratch)?;
+            let args = args.get(..count).ok_or(Error::Format)?;
+            let len = formatter.format_dot(format, args, row)?;
+            if len == 0 || len >= LINE {
                 return Err(Error::Format);
             }
-            write_full(file, &row[..len])?;
+            write_full(file, row.get(..len).ok_or(Error::Format)?)?;
         }
         Ok(())
     });
@@ -369,7 +370,9 @@ pub fn load(
 ) -> Result<(), Error> {
     let (buf, tail) = scratch.split_at_mut(CHUNK);
     let (line, tail) = tail.split_at_mut(LINE);
-    let line = &mut line[..LINE - 1];
+    let line = line
+        .first_chunk_mut::<{ LINE - 1 }>()
+        .ok_or(Error::Scratch)?;
     let grid = tail
         .as_chunks_mut::<4>()
         .0
