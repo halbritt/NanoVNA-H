@@ -488,14 +488,17 @@ impl Env {
 impl Screen for Env {
     /// As the driver does it: two buffers in turn.
     fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>) {
+        // The cells of the larger screen, 480 by 320; a pass draws each once.
+        const CELLS: usize = 15 * 10;
         let mut buffers = [Aligned([0; CELL_BYTES]), Aligned([0; CELL_BYTES])];
-        for turn in (0..2).cycle() {
+        for turn in (0..2).cycle().take(CELLS + 1) {
             buffers[turn].0.fill(STALE);
             let Some(rect) = next(&mut buffers[turn].0) else {
                 return;
             };
             self.send_cell(rect, &buffers[turn].0);
         }
+        panic!("the plot drew more cells than the screen holds");
     }
     fn fill(&mut self, r: Rect, color: u16) {
         self.log.extend([OP_FILL, r.x, r.y, r.w, r.h, color]);
