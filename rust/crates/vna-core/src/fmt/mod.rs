@@ -4,7 +4,6 @@
 //! Apache-2.0, with contributions by Fabio Utzig and Brent Roman).
 
 /// A synchronous byte destination. A write accepts the entire slice or fails.
-/// The console formats into a bounded buffer before awaiting its transport.
 pub trait Sink {
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error>;
 }
@@ -20,12 +19,14 @@ pub enum Arg<'a> {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(target_os = "none"), derive(Debug))]
 pub enum Decimal {
     Dot,
     Comma,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
+#[cfg_attr(not(target_os = "none"), derive(Debug))]
 pub enum Error {
     MissingArgument,
     ArgumentType,
@@ -80,10 +81,7 @@ impl<'a, 'b> Format<'a, 'b> {
         loop {
             let digit = match byte {
                 b'0'..=b'9' => i32::from(byte - b'0'),
-                b'*' => match *self.arg()? {
-                    Arg::Signed(value) => value,
-                    _ => return Err(Error::ArgumentType),
-                },
+                b'*' => return Err(Error::InvalidFormat),
                 _ => return Ok((value, byte)),
             };
             const MAX_BEFORE_DIGIT: i32 = i32::MAX / 10;
@@ -125,6 +123,13 @@ impl Field {
 
     fn bytes(&self) -> &[u8] {
         self.bytes.get(..self.len).unwrap_or_default()
+    }
+
+    fn output(&self) -> Result<&[u8], Error> {
+        if self.overflow {
+            return Err(Error::NumberOutOfRange);
+        }
+        Ok(self.bytes())
     }
 
     fn trim_fraction(&mut self, sep: u8) {
@@ -205,6 +210,8 @@ impl Field {
         }
         let precision = precision.min(9);
         let scale = *POW10.get(precision).ok_or(Error::InvalidFormat)?;
+        // Match ftoa in the F072 baseline H.elf (0x08003390..0x08003414).
+        // H4.elf fuses the multiply-add at 0x080027da, changing rare last digits.
         let mut whole = truncate(value);
         let mut fraction = truncate(((value - whole as f32) * scale as f32) + 0.5);
         if fraction >= scale {
@@ -220,6 +227,7 @@ impl Field {
     }
 
     fn engineering(&mut self, mut value: f32, precision: i32, sep: u8) -> Result<(), Error> {
+        // F072 H.elf inlines ftoaS in chvprintf_sep at 0x08003780..0x08003850.
         let mut prefix = None;
         if value.to_bits() >= 1000.0f32.to_bits() {
             for &candidate in &LARGE_PREFIX[1..] {
@@ -304,6 +312,7 @@ fn pad(sink: &mut dyn Sink, byte: u8, count: usize) -> Result<(), Error> {
 
 /// Format raw firmware bytes. The return value counts bytes accepted by the sink.
 /// A sink failure can leave a partial output. Unused arguments are ignored as in C.
+/// Width and precision accept literal digits. An asterisk is invalid.
 pub fn format(
     sink: &mut dyn Sink,
     pattern: &[u8],
@@ -431,10 +440,7 @@ pub fn format(
                     0 => return Err(Error::InvalidFormat),
                     literal => field.push(literal),
                 }
-                if field.overflow {
-                    return Err(Error::NumberOutOfRange);
-                }
-                field.bytes()
+                field.output()?
             }
         };
         let width = width.max(0) as usize;
@@ -504,4 +510,20 @@ pub fn format_buf(
         *terminator = 0;
     }
     result.map(|_| used)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Error, Field};
+
+    #[test]
+    fn oversized_field_returns_an_error() {
+        let mut field = Field::new();
+        for _ in 0..23 {
+            field.push(b'1');
+        }
+        assert_eq!(field.output(), Ok(&[b'1'; 23][..]));
+        field.push(b'2');
+        assert_eq!(field.output(), Err(Error::NumberOutOfRange));
+    }
 }

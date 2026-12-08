@@ -4,20 +4,19 @@ use std::{
     io::{BufWriter, Write},
     path::Path,
     process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 use vna_core::fmt::{self, Arg, Decimal, Error, Sink};
 
 const FULL: u8 = 128;
-const TEXT: &[u8] = b"NanoVNA\x1d split";
+const TEXT: &[u8] = b"NanoVNA\x1d split\0hidden";
 
 #[derive(Clone, Copy)]
 struct Case {
     pattern: &'static [u8],
     kind: u8,
     bits: u32,
-    width: i32,
-    precision: i32,
     comma: bool,
     cap: u8,
 }
@@ -28,8 +27,6 @@ impl Case {
             pattern,
             kind,
             bits,
-            width: 11,
-            precision: 4,
             comma: false,
             cap: FULL,
         }
@@ -40,8 +37,6 @@ impl Case {
             .write_all(&[self.kind, self.comma as u8, self.cap])
             .unwrap();
         request.write_all(&self.bits.to_le_bytes()).unwrap();
-        request.write_all(&self.width.to_le_bytes()).unwrap();
-        request.write_all(&self.precision.to_le_bytes()).unwrap();
         request.write_all(&[self.pattern.len() as u8]).unwrap();
         request.write_all(self.pattern).unwrap();
     }
@@ -49,7 +44,6 @@ impl Case {
     fn arguments(self) -> ([Arg<'static>; 4], usize) {
         let float = Arg::Float(f32::from_bits(self.bits));
         let signed = Arg::Signed(self.bits as i32);
-        let width = Arg::Signed(self.width);
         let (args, len) = match self.kind {
             b'd' => ([signed; 4], 1),
             b'u' => ([Arg::Unsigned(self.bits); 4], 1),
@@ -57,8 +51,6 @@ impl Case {
             b'c' => ([Arg::Char(self.bits as u8); 4], 1),
             b's' => ([Arg::Str(TEXT); 4], 1),
             b'n' => ([Arg::NullStr; 4], 1),
-            b'*' => ([width, Arg::Signed(self.precision), float, float], 3),
-            b'w' => ([width, signed, signed, signed], 2),
             b'm' => (
                 [
                     Arg::Signed(-12),
@@ -99,12 +91,6 @@ fn corpus() -> Vec<Case> {
         ] {
             cases.push(Case::new(pattern, b'd', number as u32));
         }
-        for width in [-7, 0, 1, 19] {
-            cases.push(Case {
-                width,
-                ..Case::new(b"%0*d", b'w', number as u32)
-            });
-        }
     }
     for number in [0, 8, 15, 255, 65_535, u32::MAX] {
         for pattern in [
@@ -133,8 +119,19 @@ fn corpus() -> Vec<Case> {
         1_000_000_000,
         u32::MAX,
     ] {
-        for pattern in [b"%q".as_slice(), b"%15q", b"%.1q", b"%.3q"] {
+        for pattern in [
+            b"%q".as_slice(),
+            b"%15q",
+            b"%.1q",
+            b"%.3q",
+            b"%.0q",
+            b"%-15q",
+            b"%015q",
+        ] {
             cases.push(Case::new(pattern, b'u', number));
+        }
+        if number < 1_000_000 {
+            cases.push(Case::new(b"%.15q", b'u', number));
         }
         if number >= 1_000_000 {
             cases.push(Case::new(b"%.6q", b'u', number));
@@ -148,6 +145,15 @@ fn corpus() -> Vec<Case> {
         cases.push(Case::new(b"%-06c", b'c', u32::from(char_byte)));
     }
     cases.push(Case::new(b"begin %% [%4%]\r\n", b'%', 0));
+    cases.push(Case::new(b"before\0ignored %q", b'%', 0));
+    cases.push(Case::new(b"[%z]", b'%', 0));
+    cases.push(Case::new(b"%b.3f", b'b', 0x3a03_126e));
+    for pattern in [b"%0.0f".as_slice(), b"%0F"] {
+        cases.push(Case::new(pattern, b'f', 10.0f32.to_bits()));
+    }
+    for value in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, -f32::NAN] {
+        cases.push(Case::new(b"%+010f", b'f', value.to_bits()));
+    }
     cases.push(Case::new(
         b"[%+05d] %.3q %+jF %s",
         b'm',
@@ -222,7 +228,7 @@ fn corpus() -> Vec<Case> {
                 (b"%+07.2f", b'f'),
                 (b"%.0f", b'f'),
                 (b"%.10f", b'f'),
-                (b"%*.*f", b'*'),
+                (b"%11.4f", b'f'),
             ] {
                 cases.push(Case::new(pattern, kind, bits));
                 cases.push(Case {
@@ -252,10 +258,12 @@ fn corpus() -> Vec<Case> {
 }
 
 fn oracle(target: &str, cases: &[Case]) -> Vec<u8> {
+    static RUN: AtomicUsize = AtomicUsize::new(0);
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo = here.ancestors().nth(3).unwrap();
     let cache = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let dir = cache.join(format!("t07-fmt-{target}-{}", std::process::id()));
+    let run = RUN.fetch_add(1, Ordering::Relaxed);
+    let dir = cache.join(format!("t07-fmt-{target}-{}-{run}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let result = OracleDirectory(dir);
     let executable = result.0.join("oracle");
@@ -267,6 +275,7 @@ fn oracle(target: &str, cases: &[Case]) -> Vec<u8> {
         "-std=c11",
         "-Os",
         "-ffast-math",
+        "-funsigned-char",
         "-fsingle-precision-constant",
     ]);
     if target == "F303" {
@@ -338,10 +347,6 @@ impl Sink for Bytes {
     }
 }
 
-fn matches_bytes(actual: &[u8], expected: &[u8]) -> bool {
-    actual == expected
-}
-
 fn verify(target: &str) {
     let corpus = corpus();
     let result = oracle(target, &corpus);
@@ -356,12 +361,11 @@ fn verify(target: &str) {
             &args[..count],
             case.decimal(),
         )
-        .ok()
         .expect("valid corpus case");
         let len = usize::from(result[0]);
         let expected = &result[1..=len];
         assert!(
-            matches_bytes(&buffer[..used], expected),
+            &buffer[..used] == expected,
             "{target} {:?} {:08x} comma={} cap={cap}: Rust {:?} C {:?}",
             String::from_utf8_lossy(case.pattern),
             case.bits,
@@ -380,11 +384,6 @@ fn verify(target: &str) {
                 Some(len)
             );
             assert_eq!(sink.0, expected);
-            // Negative control for each nonempty wire representation.
-            if let Some(first) = sink.0.first_mut() {
-                *first ^= 1;
-                assert!(!matches_bytes(&sink.0, expected));
-            }
         }
         result = &result[len + 1..];
     }
@@ -430,4 +429,70 @@ fn formatter_propagates_failed_writes_and_bad_arguments() {
         fmt::format(&mut sink, b"%", &[], Decimal::Dot),
         Err(Error::InvalidFormat)
     ));
+}
+
+#[test]
+fn oracle_rejects_wrong_decimal_separator() {
+    let case = Case::new(b"%.2f", b'f', 1.25f32.to_bits());
+    let c_output = oracle("F072", &[case]);
+    assert_eq!(c_output, b"\x041.25");
+    let (args, count) = case.arguments();
+    let mut sink = Bytes(Vec::new());
+    fmt::format(&mut sink, case.pattern, &args[..count], Decimal::Comma).unwrap();
+    assert_eq!(sink.0, b"1,25");
+    assert_ne!(sink.0, &c_output[1..]);
+}
+
+#[test]
+fn rejects_asterisk_width_and_precision() {
+    let mut sink = Bytes(Vec::new());
+    let args = [Arg::Signed(-7), Arg::Float(1.25)];
+    for pattern in [b"%0*d".as_slice(), b"%.*f", b"%.*q", b"%*.*f"] {
+        assert_eq!(
+            fmt::format(&mut sink, pattern, &args, Decimal::Dot),
+            Err(Error::InvalidFormat)
+        );
+    }
+    assert!(sink.0.is_empty());
+}
+
+#[test]
+fn out_of_range_floats_do_not_emit_a_field() {
+    let fixed = 4_294_967_296.0f32;
+    let engineering = fixed * 1e24;
+    let mut sink = Bytes(Vec::new());
+    for (pattern, bound) in [(b"%f", fixed), (b"%F", engineering)] {
+        for value in [bound, f32::from_bits(bound.to_bits() + 16), f32::MAX] {
+            assert_eq!(
+                fmt::format(&mut sink, pattern, &[Arg::Float(value)], Decimal::Dot),
+                Err(Error::NumberOutOfRange),
+                "{:08x}",
+                value.to_bits()
+            );
+        }
+    }
+    assert!(sink.0.is_empty());
+}
+
+#[test]
+fn formats_minimum_i32_without_signed_overflow() {
+    // The C formatter negates this value as int32_t, which is undefined.
+    let mut sink = Bytes(Vec::new());
+    fmt::format(&mut sink, b"%d", &[Arg::Signed(i32::MIN)], Decimal::Dot).unwrap();
+    assert_eq!(sink.0, b"-2147483648");
+}
+
+#[test]
+fn frequency_precision_stops_at_the_last_digit() {
+    // With two or more separators, C skips input bytes without reducing its
+    // remaining count and can copy indeterminate bytes at high precision.
+    let mut sink = Bytes(Vec::new());
+    fmt::format(
+        &mut sink,
+        b"%.15q",
+        &[Arg::Unsigned(1_000_000)],
+        Decimal::Dot,
+    )
+    .unwrap();
+    assert_eq!(sink.0, b"1.000000M");
 }

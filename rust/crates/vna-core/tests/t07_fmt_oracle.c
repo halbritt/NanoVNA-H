@@ -54,14 +54,11 @@ int main(void) {
         int comma = fgetc(stdin);
         int capacity = fgetc(stdin);
         uint32_t bits;
-        int32_t width, precision;
         int format_len;
         char pattern[128];
 
         if (comma == EOF || capacity < 0 || capacity > 128 ||
             fread(&bits, sizeof(bits), 1, stdin) != 1 ||
-            fread(&width, sizeof(width), 1, stdin) != 1 ||
-            fread(&precision, sizeof(precision), 1, stdin) != 1 ||
             (format_len = fgetc(stdin)) < 0 || format_len >= (int)sizeof(pattern) ||
             fread(pattern, 1, (size_t)format_len, stdin) != (size_t)format_len) {
             return 4;
@@ -77,10 +74,8 @@ int main(void) {
         case 'f': result = emit(sep, capacity, pattern, (double)number); break;
         case 'b': result = emit(sep, capacity, pattern, bits); break;
         case 'c': result = emit(sep, capacity, pattern, (int)bits); break;
-        case 's': result = emit(sep, capacity, pattern, "NanoVNA\x1d split"); break;
+        case 's': result = emit(sep, capacity, pattern, "NanoVNA\x1d split\0hidden"); break;
         case 'n': result = emit(sep, capacity, pattern, (char *)NULL); break;
-        case '*': result = emit(sep, capacity, pattern, width, precision, (double)number); break;
-        case 'w': result = emit(sep, capacity, pattern, width, (int32_t)bits); break;
         case 'm': result = emit(sep, capacity, pattern, -12, 310000000u, (double)number, "Hz"); break;
         case '%': result = emit(sep, capacity, pattern); break;
         default: return 5;
