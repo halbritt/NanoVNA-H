@@ -5,7 +5,9 @@
 # Usage:
 #   tests/target-emu/run [--rust-rev R] [--storage-rev S] [--math-rev M]
 #                        [--fixtures-rev F] [--subject S] [--target F072|F303]
-#                        [--controls | --no-controls] [--metrics] [--out DIR] [--clean]
+#                        [--controls | --no-controls] [--check-repro]
+#                        [--metrics] [--linked-elf ELF] [--symbol-map JSON]
+#                        [--out DIR] [--clean]
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

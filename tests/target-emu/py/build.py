@@ -216,7 +216,9 @@ def verify_libgcc_symbols(elf_path, arm_bin, libgcc_sym_sizes, require_float_sym
     return linked
 
 
-def inspect_disassembly_abi(elf_path, target, arm_bin, expected_syms):
+def inspect_disassembly_abi(
+    elf_path, target, arm_bin, expected_syms, vfp_syms=("emu_sincosf", "emu_gamma_f072", "emu_gamma_f303")
+):
     """Disassemble exported shim symbols and verify target ABI invariants."""
     objdump = Path(arm_bin) / "arm-none-eabi-objdump"
     dis = run_cmd([str(objdump), "-d", "--no-show-raw-insn", str(elf_path)])
@@ -234,6 +236,7 @@ def inspect_disassembly_abi(elf_path, target, arm_bin, expected_syms):
         r"\b(vadd|vsub|vmul|vdiv|vmov|vldr|vstr|vldm\w*|vstm\w*|vcmp|vcvt|vpush|vpop|vabs|vneg|vfma)\b"
     )
     tail_re = re.compile(r"\bb\.[wn]\s+[0-9a-f]+\s+<([^>+]+)>")
+    vfp_set = set(vfp_syms)
     checks = {}
     for sym in expected_syms:
         if sym not in funcs:
@@ -248,7 +251,7 @@ def inspect_disassembly_abi(elf_path, target, arm_bin, expected_syms):
         has_vfp = bool(vfp_re.search(body))
         if target == "F072" and has_vfp:
             raise RuntimeError(f"ABI check: F072 {sym} unexpectedly contains VFP instructions")
-        if target == "F303" and sym in ("emu_sincosf", "emu_gamma_f072", "emu_gamma_f303"):
+        if target == "F303" and sym in vfp_set:
             if not has_vfp:
                 raise RuntimeError(f"ABI check: F303 {sym} lacks VFP instructions")
         checks[sym] = {

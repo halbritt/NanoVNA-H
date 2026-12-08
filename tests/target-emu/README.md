@@ -11,8 +11,22 @@ judges them with the unchanged `tests/reference-c/py/verify.py`.
 tests/target-emu/run [--rust-rev R] [--storage-rev S] [--math-rev M] \
                      [--fixtures-rev F] [--subject S] [--target F072|F303] \
                      [--controls | --no-controls] [--check-repro] \
-                     [--metrics] [--out DIR] [--clean]
+                     [--metrics] [--linked-elf ELF] [--symbol-map JSON] \
+                     [--out DIR] [--clean]
 ```
+
+## Metrics and linked-image mode (M2)
+
+- `--metrics` measures exact per-call stack high-water depth (bytes written
+  below entry `SP`, reported alongside the Cortex-M exception frame allowance:
+  +32 B on M0, +104 B on M4F with lazy FP stacking) and exact per-call executed
+  instruction counts (`min`, `mean`, `max`, `total`) via Unicorn hooks,
+  snapshotted before negative controls run.
+- `--linked-elf ELF --target F072|F303 [--symbol-map MAP.json]` skips building
+  the shim and executes functions directly inside a pre-linked target firmware
+  ELF (ready for T13/T14 integrated images). On `F072`, it still verifies
+  `libgcc` float symbols and ABI disassembly against the linked ELF and records
+  `"execution_mode": "linked-image"` with the image's SHA-256 in `result.json`.
 
 ## Subjects covered (all 9 fixture subjects, 16 target runs, 4,434 rows)
 

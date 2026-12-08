@@ -53,11 +53,14 @@ mod math_dsp_entries {
     }
 
     #[unsafe(no_mangle)]
-    pub extern "C" fn emu_dsp_table(offset_hz: i32, out: *mut [[i16; 2]; 48]) {
-        let mut table = SinCosTable::ZERO;
-        table.generate(offset_hz);
-        // SAFETY: Caller maps a 48x2 i16 output buffer in emulator RAM.
-        unsafe { out.write(*table.entries()) };
+    pub extern "C" fn emu_dsp_table(offset_hz: i32, out: *mut SinCosTable) {
+        // SAFETY: Caller maps a 48x2 i16 SinCosTable output buffer in emulator RAM.
+        // Operate in place so measured stack depth reflects SinCosTable::generate,
+        // not a shim-side 192 B stack copy.
+        unsafe {
+            out.write(SinCosTable::ZERO);
+            (*out).generate(offset_hz);
+        }
     }
 
     #[unsafe(no_mangle)]

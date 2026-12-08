@@ -26,8 +26,6 @@ STACK_BASE = 0x2FF00000
 STACK_SIZE = 0x00010000
 RETURN_ADDR = 0x2FFF0000
 INSN_LIMIT = 50_000_000
-STACK_PAINT_WORD = 0xCCCCCCCC
-STACK_PAINT_WINDOW = 0x2000  # 8 KiB painted below sp0 when measuring stack depth
 
 CORE_ARG_REGS = (
     A.UC_ARM_REG_R0,
@@ -130,12 +128,13 @@ class Elf32:
 class TargetEmu:
     """One loaded ARM ELF running under Unicorn with strict ABI and memory checks."""
 
-    def __init__(self, elf_path, target, measure_metrics=False):
+    def __init__(self, elf_path, target, measure_metrics=False, symbol_map=None):
         if target not in ("F072", "F303"):
             raise ValueError(f"unsupported target: {target}")
         self.target = target
         self.hard_float = target == "F303"
         self.measure_metrics = measure_metrics
+        self.symbol_map = dict(symbol_map or {})
         self.elf = Elf32(elf_path)
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         self.uc.ctl_set_cpu_model(
@@ -165,9 +164,15 @@ class TargetEmu:
         self._allowed_writes = []
         self._bad_writes = []
         self._metrics_log = {}
+        self._sp_entry = STACK_BASE + STACK_SIZE - 64
+        self._min_stack_write = self._sp_entry
+        self._insn_count = 0
+        self._counting = False
 
         # Persistent write-range guard active on every emulated store.
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write)
+        if self.measure_metrics:
+            self.uc.hook_add(UC_HOOK_CODE, self._on_code)
 
     @staticmethod
     def _merge(regions):
@@ -179,7 +184,13 @@ class TargetEmu:
                 out.append((lo, hi))
         return out
 
+    def _on_code(self, _uc, _addr, _size, _user):
+        if self._counting:
+            self._insn_count += 1
+
     def _on_write(self, _uc, _access, address, size, _value, _user):
+        if STACK_BASE <= address < self._sp_entry and address < self._min_stack_write:
+            self._min_stack_write = address
         end = address + size
         for lo, hi in self._allowed_writes:
             if lo <= address and end <= hi:
@@ -209,13 +220,20 @@ class TargetEmu:
         self.uc.mem_write(addr, bytes(data))
 
     def metrics_summary(self):
-        return dict(self._metrics_log)
+        out = {}
+        for name, m in sorted(self._metrics_log.items()):
+            rec = dict(m)
+            if rec["calls"] > 0 and rec["total_insns"] is not None:
+                rec["mean_insns"] = round(rec["total_insns"] / rec["calls"], 2)
+            out[name] = rec
+        return out
 
     def _record_metric(self, name, stack_bytes, insns):
         cur = self._metrics_log.get(name)
         if cur is None:
             self._metrics_log[name] = {
                 "calls": 1,
+                "min_stack_bytes": stack_bytes,
                 "max_stack_bytes": stack_bytes,
                 "min_insns": insns,
                 "max_insns": insns,
@@ -223,13 +241,16 @@ class TargetEmu:
             }
         else:
             cur["calls"] += 1
+            if stack_bytes < cur["min_stack_bytes"]:
+                cur["min_stack_bytes"] = stack_bytes
             if stack_bytes > cur["max_stack_bytes"]:
                 cur["max_stack_bytes"] = stack_bytes
-            if insns < cur["min_insns"]:
-                cur["min_insns"] = insns
-            if insns > cur["max_insns"]:
-                cur["max_insns"] = insns
-            cur["total_insns"] += insns
+            if insns is not None:
+                if insns < cur["min_insns"]:
+                    cur["min_insns"] = insns
+                if insns > cur["max_insns"]:
+                    cur["max_insns"] = insns
+                cur["total_insns"] += insns
 
     def call(
         self,
@@ -249,7 +270,8 @@ class TargetEmu:
         abi_override: None (strict target ABI) or a negative-control override:
                       'f303_float_arg_in_r0', 'f303_read_result_from_r0'.
         """
-        func = self.elf.func_addr(name)
+        actual_name = self.symbol_map.get(name, name)
+        func = self.elf.func_addr(actual_name)
         uc = self.uc
 
         # Poison caller-saved registers so stale values can never mask ABI bugs.
@@ -319,22 +341,10 @@ class TargetEmu:
             allowed.append((sret_addr, sret_addr + 8))
         self._allowed_writes = allowed
         self._bad_writes = []
-
-        code_hook = None
-        insn_count = 0
-        paint_lo = sp_entry - STACK_PAINT_WINDOW
-        if self.measure_metrics:
-            uc.mem_write(
-                paint_lo,
-                struct.pack("<I", STACK_PAINT_WORD) * (STACK_PAINT_WINDOW // 4),
-            )
-
-            def _on_code(_uc, _addr, _size, _ud):
-                nonlocal insn_count
-                insn_count += 1
-
-            code_hook = uc.hook_add(UC_HOOK_CODE, _on_code)
-            uc.ctl_flush_tb()
+        self._sp_entry = sp_entry
+        self._min_stack_write = sp_entry
+        self._insn_count = 0
+        self._counting = self.measure_metrics
 
         try:
             uc.emu_start(func | 1, RETURN_ADDR, count=INSN_LIMIT)
@@ -344,9 +354,7 @@ class TargetEmu:
                 f"{self.target} {name}: emulation fault {exc} at pc=0x{pc:08x}"
             ) from exc
         finally:
-            if code_hook is not None:
-                uc.hook_del(code_hook)
-                uc.ctl_flush_tb()
+            self._counting = False
 
         pc = uc.reg_read(A.UC_ARM_REG_PC)
         if pc != RETURN_ADDR:
@@ -371,15 +379,12 @@ class TargetEmu:
             bad = ", ".join(f"0x{a:08x}+{n}" for a, n in self._bad_writes[:4])
             raise RuntimeError(f"{self.target} {name}: writes outside allowed ranges: {bad}")
 
-        if self.measure_metrics:
-            raw = bytes(uc.mem_read(paint_lo, STACK_PAINT_WINDOW))
-            words = struct.unpack(f"<{STACK_PAINT_WINDOW // 4}I", raw)
-            first_touched = next(
-                (i for i, w in enumerate(words) if w != STACK_PAINT_WORD),
-                len(words),
-            )
-            stack_bytes = (len(words) - first_touched) * 4
-            self._record_metric(name, stack_bytes, insn_count)
+        stack_bytes = sp_entry - self._min_stack_write
+        self._record_metric(
+            name,
+            stack_bytes,
+            self._insn_count if self.measure_metrics else None,
+        )
 
         if result is None:
             return None

@@ -96,6 +96,16 @@ def parse_args(argv):
     ap.add_argument("--no-controls", action="store_true", help="Skip negative controls")
     ap.add_argument("--metrics", action="store_true", help="Measure per-call stack depth and insn count")
     ap.add_argument(
+        "--linked-elf",
+        default=None,
+        help="Run functions directly inside a pre-linked target ELF (M2 linked-image mode; requires single --target)",
+    )
+    ap.add_argument(
+        "--symbol-map",
+        default=None,
+        help="Optional JSON mapping shim entry names to linked-image ELF symbol names (for --linked-elf)",
+    )
+    ap.add_argument(
         "--check-repro",
         action="store_true",
         help="Run twice from two separate clean build dirs and assert identical candidates & verdicts",
@@ -137,40 +147,99 @@ def _execute_once(args, repo, arm_bin, out_dir):
     shim_src = HERE.parent / "shim"
     tools = _tool_versions(arm_bin)
 
-    # 2. Build needed (group, target) shims and inspect ABI disassembly.
+    # 2. Build needed (group, target) shims OR load pre-linked image (--linked-elf).
     needed_builds = sorted(
         {(SUBJECTS[s]["group"], t) for s in subjects for t in targets if t in SUBJECTS[s]["fixtures"]}
     )
     builds = {}
     emus = {}
-    for group, target in needed_builds:
-        rev = group_revs[group]
-        req_float = target == "F072" and group == "math-dsp"
-        info = bld.build_shim(
-            repo=repo,
-            rust_rev=rev,
-            target=target,
-            features=group,
-            shim_src_dir=shim_src,
-            build_dir=out_dir / "build",
-            arm_bin=arm_bin,
-            require_float_syms=req_float,
-        )
-        syms = sorted(
+    symbol_map = {}
+    if args.symbol_map:
+        symbol_map = json.loads(Path(args.symbol_map).read_text(encoding="utf-8"))
+
+    if args.linked_elf:
+        if len(targets) != 1:
+            raise SystemExit("--linked-elf requires exactly one --target (F072 or F303)")
+        target = targets[0]
+        elf_path = Path(args.linked_elf).resolve()
+        if not elf_path.is_file():
+            raise SystemExit(f"--linked-elf file not found: {elf_path}")
+        elf_sha = hashlib.sha256(elf_path.read_bytes()).hexdigest()
+        req_syms = sorted(
             {
-                sym
+                symbol_map.get(sym, sym)
                 for s in subjects
-                if SUBJECTS[s]["group"] == group and target in SUBJECTS[s]["fixtures"]
+                if target in SUBJECTS[s]["fixtures"]
                 for sym in SUBJECTS[s]["symbols"]
             }
         )
-        info["abi_disassembly"] = bld.inspect_disassembly_abi(
-            info["elf"], target, arm_bin, syms
+        float_info = {"runtime": "hardware FPv4-SP (AAPCS-VFP hard-float)"}
+        if target == "F072":
+            libgcc_path, _objs, libgcc_sym_sizes = bld.extract_libgcc_f072(
+                arm_bin, out_dir / "build" / "libgcc-f072"
+            )
+            linked_float = bld.verify_libgcc_symbols(
+                elf_path, arm_bin, libgcc_sym_sizes, require_float_syms=False
+            )
+            float_info = {
+                "archive": libgcc_path,
+                "linked_symbols": linked_float,
+            }
+        vfp_syms = [
+            symbol_map.get(s, s)
+            for s in ("emu_sincosf", "emu_gamma_f072", "emu_gamma_f303")
+        ]
+        try:
+            abi_dis = bld.inspect_disassembly_abi(
+                elf_path, target, arm_bin, req_syms, vfp_syms=vfp_syms
+            )
+        except RuntimeError as exc:
+            raise SystemExit(f"linked-elf check failed: {exc}") from None
+        shared_emu = TargetEmu(
+            elf_path, target, measure_metrics=args.metrics, symbol_map=symbol_map
         )
-        builds[(group, target)] = info
-        emus[(group, target)] = TargetEmu(
-            info["elf"], target, measure_metrics=args.metrics
-        )
+        for group, t in needed_builds:
+            builds[(group, t)] = {
+                "rust_rev": "linked-image",
+                "target": t,
+                "triple": bld.TARGETS[t],
+                "profile": "linked-image (external ELF)",
+                "rustc_vv": "external ELF",
+                "elf": elf_path,
+                "elf_sha256": elf_sha,
+                "float_runtime": float_info,
+                "abi_disassembly": abi_dis,
+            }
+            emus[(group, t)] = shared_emu
+    else:
+        for group, target in needed_builds:
+            rev = group_revs[group]
+            req_float = target == "F072" and group == "math-dsp"
+            info = bld.build_shim(
+                repo=repo,
+                rust_rev=rev,
+                target=target,
+                features=group,
+                shim_src_dir=shim_src,
+                build_dir=out_dir / "build",
+                arm_bin=arm_bin,
+                require_float_syms=req_float,
+            )
+            syms = sorted(
+                {
+                    sym
+                    for s in subjects
+                    if SUBJECTS[s]["group"] == group and target in SUBJECTS[s]["fixtures"]
+                    for sym in SUBJECTS[s]["symbols"]
+                }
+            )
+            info["abi_disassembly"] = bld.inspect_disassembly_abi(
+                info["elf"], target, arm_bin, syms
+            )
+            builds[(group, target)] = info
+            emus[(group, target)] = TargetEmu(
+                info["elf"], target, measure_metrics=args.metrics
+            )
 
     # 3. Run subjects, write candidates, and judge with unchanged verify.py.
     verdicts = []
@@ -226,6 +295,25 @@ def _execute_once(args, repo, arm_bin, out_dir):
                     "judge_output": jout,
                 }
             )
+
+    # Snapshot per-call stack/instruction metrics before running negative controls.
+    metrics_snapshot = {
+        (g, t): emus[(g, t)].metrics_summary() for (g, t) in builds
+    }
+    if args.metrics:
+        print("[metrics] per-call stack depth (bytes) and executed instructions:")
+        seen_emus = set()
+        for (g, t) in sorted(builds):
+            if id(emus[(g, t)]) in seen_emus:
+                continue
+            seen_emus.add(id(emus[(g, t)]))
+            exc_frame = 32 if t == "F072" else 104
+            for fn, m in sorted(metrics_snapshot[(g, t)].items()):
+                print(
+                    f"  {t} {fn:28s} calls={m['calls']:5d} "
+                    f"stack={m['min_stack_bytes']}..{m['max_stack_bytes']}B (+{exc_frame}B IRQ) "
+                    f"insns={m['min_insns']}..{m['max_insns']} (mean {m['mean_insns']})"
+                )
 
     # 4. Run negative controls (enabled by default unless --no-controls).
     control_results = []
@@ -294,13 +382,17 @@ def _execute_once(args, repo, arm_bin, out_dir):
                 any_fail = True
 
     # 5. Write structured result record.
+    exec_mode = "linked-image" if args.linked_elf else "source-shim"
+    mode_note = (
+        "Direct execution of functions inside a pre-linked target ELF image (--linked-elf). "
+        if args.linked_elf
+        else "Build of the same production Rust source with a pure marshalling shim, "
+        "not the linked firmware image's bytes. "
+    ) + "CPU emulation under Unicorn only: no claim about hardware timing, interrupts, or silicon behavior."
     record = {
         "schema": "nanovna-target-emu/1",
-        "note": (
-            "Build of the same production Rust source with a pure marshalling shim, "
-            "not the linked firmware image's bytes. CPU emulation under Unicorn only: "
-            "no claim about hardware timing, interrupts, or silicon behavior."
-        ),
+        "execution_mode": exec_mode,
+        "note": mode_note,
         "command": os.environ.get("TARGET_EMU_CMD", " ".join(sys.argv)),
         "fixtures": {
             "rev": fx_bundle["rev"],
@@ -319,7 +411,7 @@ def _execute_once(args, repo, arm_bin, out_dir):
                 "elf_sha256": info["elf_sha256"],
                 "float_runtime": info["float_runtime"],
                 "abi_disassembly": info["abi_disassembly"],
-                "metrics": emus[(g, t)].metrics_summary() if args.metrics else None,
+                "metrics": metrics_snapshot[(g, t)],
             }
             for (g, t), info in sorted(builds.items())
         },
