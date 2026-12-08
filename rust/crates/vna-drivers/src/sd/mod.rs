@@ -145,7 +145,8 @@ impl SdCard {
         self.status = 0;
         self.sectors = None;
         let _ = bus.take_fault();
-        bus.idle_clocks(10, SD_INIT_MAX_HZ);
+        // M3: lcd.c:1457-1463 clocks 10 idle bytes at LCD SPI speed before selecting SD init rate.
+        bus.idle_clocks(10, SD_WORK_MAX_HZ);
 
         let mut card_type = 0u8;
         let cmd_crc = self.config.command_crc;

@@ -14,6 +14,8 @@ struct TraceState {
     tick_per_rx_us: u64,
     time_us: u64,
     cs_low: bool,
+    cur_speed: u32,
+    bus_ops: Vec<(Option<SpiMode>, u32)>,
     log: Vec<String>,
 }
 
@@ -25,6 +27,8 @@ impl TraceState {
             tick_per_rx_us,
             time_us: 0,
             cs_low: false,
+            cur_speed: 2, // LCD_SPI_SPEED = SPI_BR_DIV2 at entry
+            bus_ops: Vec::new(),
             log: Vec::new(),
         }
     }
@@ -38,7 +42,8 @@ impl TraceState {
             0xFF
         };
         self.time_us += self.tick_per_rx_us;
-        self.log.push(format!("X {tx:02x} {rx:02x}"));
+        self.log
+            .push(format!("X {tx:02x} {rx:02x} @{}", self.cur_speed));
         rx
     }
 }
@@ -90,8 +95,15 @@ impl SpiBus for StubBus<'_> {
     where
         Self: 'a;
 
-    fn select(&mut self, _mode: SpiMode) -> Self::Selected<'_> {
+    fn select(&mut self, mode: SpiMode) -> Self::Selected<'_> {
         let mut s = self.0.borrow_mut();
+        let spd = match mode {
+            SpiMode::SdInit => 256,
+            SpiMode::SdRead | SpiMode::SdWrite => 2,
+            _ => panic!("unexpected SpiMode for SD: {mode:?}"),
+        };
+        s.cur_speed = spd;
+        s.bus_ops.push((Some(mode), spd));
         if !s.cs_low {
             s.cs_low = true;
             s.log.push("CS 0".to_string());
@@ -99,8 +111,11 @@ impl SpiBus for StubBus<'_> {
         StubTx(self.0)
     }
 
-    fn idle_clocks(&mut self, bytes: usize, _max_hz: u32) {
+    fn idle_clocks(&mut self, bytes: usize, max_hz: u32) {
         let mut s = self.0.borrow_mut();
+        let spd = if max_hz <= 400_000 { 256 } else { 2 };
+        s.cur_speed = spd;
+        s.bus_ops.push((None, max_hz));
         for _ in 0..bytes {
             let _ = s.xfer_byte(0xFF);
         }
@@ -544,10 +559,23 @@ fn card_types_csd_and_negative_controls() {
     let clock = StubClock(&state);
     let mut card = SdCard::new(SdConfig::c_compat());
     assert_eq!(card.initialize(&mut bus, &clock), Ok(0));
+    assert_eq!(
+        state.borrow().bus_ops,
+        vec![
+            (None, 24_000_000),
+            (Some(SpiMode::SdInit), 256),
+            (None, 400_000),
+        ]
+    );
+    state.borrow_mut().bus_ops.clear();
     assert_eq!(card.status_bits(), CT_POWER_ON | CT_SD2 | CT_BLOCK);
     assert_eq!(
         card.query_sector_count(&mut bus, &clock),
         Ok(Some((0xEE7F + 1) << 10))
+    );
+    assert_eq!(
+        state.borrow().bus_ops,
+        vec![(Some(SpiMode::SdRead), 2), (None, 24_000_000)]
     );
     assert_eq!(card.sector_count(), Some((0xEE7F + 1) << 10));
 
