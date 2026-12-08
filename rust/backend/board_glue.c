@@ -4,6 +4,7 @@
 #include "nanovna.h"
 #include "usbcfg.h"
 #include <stddef.h>
+#include <stdatomic.h>
 
 static void vna_require_unlocked(void);
 extern void vna_rust_main(void) __attribute__((noreturn));
@@ -46,6 +47,19 @@ void vna_touch_mask(void) {
 #endif
 }
 
+/* Only the retained USB IRQ callback writes this aligned word. The callback
+   table copy has static lifetime, including across USB stop/start. */
+static USBConfig observed_usb;
+static _Atomic uint32_t usb_generation;
+uint32_t vna_usb_generation(void) {
+  return atomic_load_explicit(&usb_generation, memory_order_relaxed);
+}
+static void vna_usb_event(USBDriver *driver, usbevent_t event) {
+  if (event == USB_EVENT_SUSPEND || event == USB_EVENT_RESET || event == USB_EVENT_CONFIGURED)
+    atomic_store_explicit(&usb_generation, vna_usb_generation() + 1U, memory_order_relaxed);
+  usbcfg.event_cb(driver, event);
+}
+
 int main(void) {
   halInit();
   chSysInit();
@@ -67,7 +81,9 @@ int main(void) {
   sdStart(&SD1, NULL);
   usbDisconnectBus(&USBD1);
   chThdSleepMilliseconds(100);
-  usbStart(&USBD1, &usbcfg);
+  observed_usb = usbcfg;
+  observed_usb.event_cb = vna_usb_event;
+  usbStart(&USBD1, &observed_usb);
   usbConnectBus(&USBD1);
   initI2S((void *)audio_dma, sizeof(audio_dma) / sizeof(int16_t));
   vna_rust_main();
@@ -75,21 +91,53 @@ int main(void) {
 
 bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
 
-/* Queue operations consume or copy caller memory before returning. */
-size_t vna_stream_read(bool uart, uint8_t *bytes, size_t len) {
-  vna_require_unlocked();
-  if (uart) return chnReadTimeout(&SD1, bytes, len, TIME_IMMEDIATE);
-  return chnReadTimeout(&SDU1, bytes, len, TIME_IMMEDIATE);
+/* ChibiOS restarts its timeout when obtaining the next byte or USB buffer.
+   Drain what is available immediately, then wait for one byte using only the
+   remaining budget. Queue reset or timeout can return an accepted prefix. */
+static size_t queue_once(bool uart, bool send, uint8_t *buf, size_t len, systime_t wait) {
+  if (uart) {
+    if (send) return oqWriteTimeout(&SD1.oqueue, buf, len, wait);
+    return iqReadTimeout(&SD1.iqueue, buf, len, wait);
+  }
+  if (send) return obqWriteTimeout(&SDU1.obqueue, buf, len, wait);
+  return ibqReadTimeout(&SDU1.ibqueue, buf, len, wait);
 }
-size_t vna_stream_write(bool uart, const uint8_t *bytes, size_t len, uint32_t ticks) {
-  vna_require_unlocked();
-  if (uart) return chnWriteTimeout(&SD1, bytes, len, ticks);
-  return chnWriteTimeout(&SDU1, bytes, len, ticks);
+static size_t queue_transfer(bool uart, bool send,
+                             uint8_t *buf, size_t len, systime_t timeout) {
+  size_t done = 0;
+  size_t request = len;
+  systime_t wait = TIME_IMMEDIATE;
+  systime_t start = vna_ticks();
+  uint32_t generation = vna_usb_generation();
+  while (done < len) {
+    size_t n = queue_once(uart, send, buf + done, request, wait);
+    done += n;
+    if (done == len || timeout == TIME_IMMEDIATE || (wait != TIME_IMMEDIATE && !n)) break;
+    if (!uart && vna_usb_generation() != generation) break;
+    systime_t elapsed = vna_ticks() - start;
+    if (elapsed >= timeout) break;
+    if (wait == TIME_IMMEDIATE) {
+      wait = timeout - elapsed;
+      if (wait == TIME_INFINITE) --wait;
+      request = 1;
+    } else {
+      wait = TIME_IMMEDIATE;
+      request = len - done;
+    }
+  }
+  return done;
 }
-/* Snapshot under PRIMASK. USB_EVENT_CONFIGURED resets both queues, making a
-   fresh output buffer available even if the previous endpoint was stalled. */
-bool vna_cdc_write_ready(void) {
-  return SDU1.obqueue.ptr || !bqIsFullI(&SDU1.obqueue);
+
+size_t vna_stream_read(bool uart, uint8_t *dst, size_t len, uint32_t ticks) {
+  vna_require_unlocked();
+  if (!uart && !vna_cdc_connected()) return 0;
+  return queue_transfer(uart, false, dst, len, ticks);
+}
+size_t vna_stream_write(bool uart, const uint8_t *src, size_t len, uint32_t ticks) {
+  vna_require_unlocked();
+  if (!uart && !vna_cdc_connected()) return 0;
+  /* The send path passes the buffer only to const-qualified queue writes. */
+  return queue_transfer(uart, true, (uint8_t *)src, len, ticks);
 }
 uint32_t vna_uart_clock(void) { return SD1.clock; }
 void vna_uart_baud(uint32_t baud) {
@@ -261,11 +309,15 @@ void vna_dfu(void) {
 _Static_assert(sizeof(FRESULT) == 1 && sizeof(DRESULT) == 1 && sizeof(LBA_t) == 4 && sizeof(UINT) == 4, "FatFs disk ABI");
 _Static_assert(FF_MAX_SS == 512 && FF_MIN_SS == 512 && !FF_USE_MKFS && !FF_USE_TRIM, "disk ioctl contract");
 
-void vna_thread_sleep(uint32_t ticks) { vna_require_unlocked(); chThdSleep(ticks); }
+void vna_thread_sleep(uint32_t ticks) {
+  vna_require_unlocked();
+  if (ticks == TIME_INFINITE) { chThdSleep(ticks - 1U); ticks = 1; }
+  if (ticks) chThdSleep(ticks);
+}
 /* Ordinary ChibiOS APIs may unconditionally re-enable interrupts on F072.
    Check before entering any such API from the Rust boundary. */
 static void vna_require_unlocked(void) {
-  if (__get_PRIMASK()
+  if (__get_IPSR() || __get_PRIMASK()
 #ifdef NANOVNA_F303
       || __get_BASEPRI()
 #endif

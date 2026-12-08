@@ -217,63 +217,96 @@ def run(path, h4):
     return uc, syms
 
 
+def usb_event_cycle(uc, syms):
+    """Invoke the configured event observer and intercept its retained callback."""
+    read_word = lambda a: int.from_bytes(uc.mem_read(a, 4), "little")
+    config = syms["observed_usb"]
+    original = syms["usbcfg"]
+    callback = read_word(config)
+    assert callback == syms["vna_usb_event"] | 1
+    assert uc.mem_read(config + 4, 12) == uc.mem_read(original + 4, 12)
+    baseline = read_word(original) & ~1
+    events = []
+
+    def retained(machine, pc, size, _):
+        assert machine.reg_read(UC_ARM_REG_R0) == syms["USBD1"]
+        events.append(machine.reg_read(UC_ARM_REG_R1))
+        machine.reg_write(UC_ARM_REG_PC, machine.reg_read(UC_ARM_REG_LR))
+
+    hook = uc.hook_add(UC_HOOK_CODE, retained, begin=baseline, end=baseline)
+    state = uc.context_save()
+    initial = read_word(syms["usb_generation"])
+    for event, delta in ((3, 1), (0, 2), (1, 2), (2, 3), (4, 3), (5, 3)):
+        uc.reg_write(UC_ARM_REG_R0, syms["USBD1"])
+        uc.reg_write(UC_ARM_REG_R1, event)
+        uc.reg_write(UC_ARM_REG_LR, FLASH | 1)
+        uc.emu_start(callback, FLASH, count=350)
+        assert uc.reg_read(UC_ARM_REG_PC) == FLASH
+        assert read_word(syms["usb_generation"]) == (initial + delta) & 0xFFFFFFFF
+    assert events == [3, 0, 1, 2, 4, 5]
+    uc.hook_del(hook)
+    uc.context_restore(state)
+
+
 def plain_console(path, h4=False):
     machine, syms = run(path, h4)
-    assert "VNA_FUTURE_SIZES" not in syms
-    incoming = bytearray(b"AB")
-    attempted = []
-    accepted = bytearray()
-    ready_samples = []
+    incoming = bytearray(b"ABC")
+    attempted, accepted = [], bytearray()
+    cycle_pending = cycled = False
     ports = {
         syms[n]: n
         for n in (
             "vna_cdc_connected",
             "vna_stream_read",
             "vna_stream_write",
-            "vna_cdc_write_ready",
             "chThdSleep",
         )
     }
 
     def stream(uc, pc, size, _):
+        nonlocal cycle_pending
         name = ports.get(pc)
         if name is None:
             return
+        assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
         ret = 1
         if name == "chThdSleep":
-            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
-            elapse_sleep(uc)
+            if cycle_pending and not cycled:
+                uc.emu_stop()
+            else:
+                elapse_sleep(uc)
             return
-        if name == "vna_cdc_write_ready":
-            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 1
-            ret = int(len(ready_samples) >= 2)
-            ready_samples.append(ret)
-        elif name == "vna_stream_read":
-            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
+        if name == "vna_stream_read":
             assert uc.reg_read(UC_ARM_REG_R0) == 0 and uc.reg_read(UC_ARM_REG_R2) == 1
-            assert incoming, "unexpected read before the two echoes completed"
+            assert uc.reg_read(UC_ARM_REG_R3) == 0 and incoming
             uc.mem_write(uc.reg_read(UC_ARM_REG_R1), bytes([incoming.pop(0)]))
         elif name == "vna_stream_write":
-            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
             assert uc.reg_read(UC_ARM_REG_R0) == 0 and uc.reg_read(UC_ARM_REG_R2) == 1
-            assert uc.reg_read(UC_ARM_REG_R3) == 20
-            value = bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R1), 1))
-            attempted.append(value)
-            if len(attempted) == 1:
-                ret = 0  # first write times out
+            byte = bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R1), 1))
+            attempted.append((byte, uc.reg_read(UC_ARM_REG_R3)))
+            if len(attempted) <= 2 or byte == b"B":
+                ret = 0
             else:
-                accepted.extend(value)
+                accepted.extend(byte)
+            if byte == b"B":
+                cycle_pending = True
         uc.reg_write(UC_ARM_REG_R0, ret)
         uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
-        if len(accepted) == 2:
+        if accepted == b"AC":
             uc.emu_stop()
 
+    token = machine.hook_add(UC_HOOK_CODE, stream)
+    machine.emu_start(machine.reg_read(UC_ARM_REG_PC) | 1, FLASH, count=35_000)
+    assert cycle_pending and machine.reg_read(UC_ARM_REG_PC) == syms["chThdSleep"]
+    machine.hook_del(token)
+    usb_event_cycle(machine, syms)
+    cycled = True
     machine.hook_add(UC_HOOK_CODE, stream)
-    machine.emu_start(machine.reg_read(UC_ARM_REG_PC) | 1, FLASH, count=25_000)
-    assert not incoming and attempted == [b"A", b"A", b"B"] and accepted == b"AB"
-    assert ready_samples == [0, 0, 1]
+    machine.emu_start(machine.reg_read(UC_ARM_REG_PC) | 1, FLASH, count=35_000)
+    assert attempted == [(b"A", 20), (b"A", 0), (b"A", 0), (b"B", 20), (b"C", 20)]
+    assert not incoming and accepted == b"AC"
     print(
-        "blocking loop: CDC timeout, two immediate stalled passes, recovery in byte order"
+        "CDC bounded write, immediate retries and stale-byte discard after USB reconfigure passed"
     )
 
 

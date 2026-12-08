@@ -16,8 +16,8 @@ unsafe extern "C" {
     fn vna_uart_reset();
     fn adc_vbat_read() -> i16;
     fn vna_cdc_connected() -> bool;
-    fn vna_cdc_write_ready() -> bool;
-    fn vna_stream_read(uart: bool, dst: *mut u8, len: usize) -> usize;
+    fn vna_usb_generation() -> u32;
+    fn vna_stream_read(uart: bool, dst: *mut u8, len: usize, timeout_ticks: u32) -> usize;
     fn vna_stream_write(uart: bool, src: *const u8, len: usize, timeout_ticks: u32) -> usize;
     fn vna_uart_baud(baud: u32);
     fn vna_uart_clock() -> u32;
@@ -36,19 +36,24 @@ unsafe extern "C" {
     fn vna_dfu() -> !;
 }
 
-pub struct I2cPort(pub(super) ());
-impl I2c for I2cPort {
-    fn write(&mut self, addr: Address7, bytes: &[u8]) -> Result<(), I2cError> {
-        self.write_read(addr, bytes, &mut [])
+pub struct I2cPort {
+    error: Option<I2cError>,
+}
+impl I2cPort {
+    pub(super) const fn new() -> Self {
+        Self { error: None }
     }
-    fn write_read(
-        &mut self,
-        addr: Address7,
-        write: &[u8],
-        read: &mut [u8],
-    ) -> Result<(), I2cError> {
-        // C finishes or resets the transfer before either slice borrow ends.
-        match unsafe {
+}
+impl I2c for I2cPort {
+    fn write(&mut self, addr: Address7, bytes: &[u8]) {
+        self.write_read(addr, bytes, &mut []);
+    }
+    fn write_read(&mut self, addr: Address7, write: &[u8], read: &mut [u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        // Both slices stay borrowed through STOP or peripheral recovery.
+        self.error = match unsafe {
             vna_i2c_transfer(
                 addr.get(),
                 write.as_ptr(),
@@ -57,11 +62,14 @@ impl I2c for I2cPort {
                 read.len(),
             )
         } {
-            0 => Ok(()),
-            1 => Err(I2cError::Nack),
-            2 => Err(I2cError::Timeout),
-            _ => Err(I2cError::Bus),
-        }
+            0 => None,
+            1 => Some(I2cError::Nack),
+            2 => Some(I2cError::Timeout),
+            _ => Some(I2cError::Bus),
+        };
+    }
+    fn take_error(&mut self) -> Option<I2cError> {
+        self.error.take()
     }
 }
 
@@ -151,70 +159,30 @@ impl Dac for DacPort {
     }
 }
 
-pub struct Usb {
-    stalled: bool,
-}
-impl Usb {
-    pub(super) const fn new() -> Self {
-        Self { stalled: false }
-    }
-}
+pub struct Usb(pub(super) ());
 pub struct Serial(pub(super) ());
-fn read(uart: bool, b: &mut [u8]) -> Result<usize, Error> {
-    if b.is_empty() {
-        return Ok(0);
-    }
-    if !uart && !unsafe { vna_cdc_connected() } {
-        return Err(Error::Disconnected);
-    }
-    Ok(unsafe { vna_stream_read(uart, b.as_mut_ptr(), b.len()) })
-}
-fn write(uart: bool, b: &[u8]) -> Result<usize, Error> {
-    if b.is_empty() {
-        return Ok(0);
-    }
-    if !uart && !unsafe { vna_cdc_connected() } {
-        return Err(Error::Disconnected);
-    }
-    // Limit one write to one USB packet, including on a permanently full queue.
-    let n = unsafe { vna_stream_write(uart, b.as_ptr(), b.len().min(64), 20) };
-    if n == 0 && !uart && !unsafe { vna_cdc_connected() } {
-        return Err(Error::Disconnected);
-    }
-    Ok(n)
-}
 impl Cdc for Usb {
     fn reset(&mut self, enabled: bool) {
-        self.stalled = false;
         unsafe { vna_usb_reset(enabled) };
     }
-    type Error = Error;
     fn connected(&self) -> bool {
         unsafe { vna_cdc_connected() }
     }
-    fn read(&mut self, b: &mut [u8]) -> Result<usize, Error> {
-        read(false, b)
+    fn generation(&self) -> u32 {
+        unsafe { vna_usb_generation() }
     }
-    fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
-        if self.stalled && !b.is_empty() {
-            if !self.connected() {
-                self.stalled = false;
-                return Err(Error::Disconnected);
-            }
-            if !critical_section::with(|_| unsafe { vna_cdc_write_ready() }) {
-                return Ok(0);
-            }
-        }
-        let n = write(false, b)?;
-        self.stalled = n < b.len().min(64);
-        Ok(n)
+    fn read(&mut self, dst: &mut [u8]) -> usize {
+        unsafe { vna_stream_read(false, dst.as_mut_ptr(), dst.len(), 0) }
+    }
+    fn write(&mut self, src: &[u8], timeout: Ticks) -> usize {
+        unsafe { vna_stream_write(false, src.as_ptr(), src.len(), timeout.0) }
     }
 }
 impl Uart for Serial {
+    type Error = Error;
     fn reset(&mut self) {
         unsafe { vna_uart_reset() };
     }
-    type Error = Error;
     fn set_baud(&mut self, baud: u32) -> Result<(), Error> {
         if baud == 0 || !(16..=65535).contains(&(unsafe { vna_uart_clock() } / baud)) {
             return Err(Error::Range);
@@ -222,11 +190,11 @@ impl Uart for Serial {
         unsafe { vna_uart_baud(baud) };
         Ok(())
     }
-    fn read(&mut self, b: &mut [u8]) -> Result<usize, Error> {
-        read(true, b)
+    fn read(&mut self, dst: &mut [u8], timeout: Ticks) -> usize {
+        unsafe { vna_stream_read(true, dst.as_mut_ptr(), dst.len(), timeout.0) }
     }
-    fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
-        write(true, b)
+    fn write(&mut self, src: &[u8], timeout: Ticks) -> usize {
+        unsafe { vna_stream_write(true, src.as_ptr(), src.len(), timeout.0) }
     }
 }
 
@@ -379,14 +347,14 @@ impl RtcControl for RtcPort {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Input {
     Lever1,
     Push,
     Lever2,
     Touch,
 }
-type Event = (Input, Edge, u64);
+type Event = (Input, Edge, Ticks);
 struct Queue {
     events: [Option<Event>; 4],
     head: usize,
@@ -400,7 +368,7 @@ static EDGES: Mutex<RefCell<Queue>> = Mutex::new(RefCell::new(Queue {
     lost: false,
 }));
 pub(super) fn post(input: Input) {
-    let event = (input, Edge::Rising, BoardClock.now_us());
+    let event = (input, Edge::Rising, BoardClock.now());
     critical_section::with(|cs| {
         let mut q = EDGES.borrow_ref_mut(cs);
         if q.len == q.events.len() {
@@ -416,6 +384,12 @@ pub struct Inputs(pub(super) ());
 impl InputEdges for Inputs {
     type Input = Input;
     type Error = Error;
+    fn pending(&self) -> bool {
+        critical_section::with(|cs| {
+            let q = EDGES.borrow_ref(cs);
+            q.lost || q.len != 0
+        })
+    }
     fn poll(&mut self) -> Result<Option<Event>, Error> {
         critical_section::with(|cs| {
             let mut q = EDGES.borrow_ref_mut(cs);

@@ -29,8 +29,8 @@ static void stop_dma(void) {
   DMA1->IFCR = 0xff0;
 }
 
-void vna_spi_cancel(void) {
-  if (active || (SPI1->SR & (SPI_SR_BSY | SPI_SR_OVR)) ||
+static void vna_spi_cancel(void) {
+  if (active || (SPI1->SR & (SPI_SR_BSY | SPI_SR_OVR | SPI_SR_RXNE)) ||
       (DMA1->ISR & ((1U << 7) | (1U << 11)))) {
     stop_dma();
     rccResetSPI1();
@@ -39,19 +39,22 @@ void vna_spi_cancel(void) {
   active = false;
 }
 
-void vna_spi_release(void) {
-  vna_spi_cancel();
+uint8_t vna_spi_wait(void);
+uint8_t vna_spi_release(void) {
+  uint8_t error = vna_spi_wait();
   palSetPad(GPIOB, GPIOB_LCD_CS);
   palSetPad(GPIOB, GPIOB_SD_CS);
+  return error;
 }
 
-void vna_spi_select(uint8_t chip, uint8_t divider) {
-  vna_spi_release();
+uint8_t vna_spi_select(uint8_t chip, uint8_t divider) {
+  uint8_t error = vna_spi_release();
   SPI1->CR1 &= ~SPI_CR1_SPE;
   SPI_BR_SET(SPI1, (uint32_t)divider << SPI_CR1_BR_Pos);
   SPI1->CR1 |= SPI_CR1_SPE;
   if (chip == 1) palClearPad(GPIOB, GPIOB_LCD_CS);
   if (chip == 2) palClearPad(GPIOB, GPIOB_SD_CS);
+  return error;
 }
 
 void vna_spi_dc(bool data) {
@@ -59,10 +62,9 @@ void vna_spi_dc(bool data) {
   else palClearPad(GPIOB, GPIOB_LCD_CD);
 }
 
-/* 0 success, 1 timeout, 2 controller error. A failed operation revokes every
-   DMA address before returning. A source-only join leaves RX pointing at the
-   driver's discard byte and allows the last bits to continue on the wire. */
-uint8_t vna_spi_wait(bool source_only) {
+/* Join the DMA addresses and the SPI shift register, even if TX DMA completed
+   early. Only a fault or a deadline resets the peripheral. */
+uint8_t vna_spi_wait(void) {
   uint32_t start = active ? started : vna_ticks();
   uint32_t limit = active ? allowance : 2000;
   uint8_t error;
@@ -71,18 +73,11 @@ uint8_t vna_spi_wait(bool source_only) {
       error = 2;
       break;
     }
-    if (!active || DMA1_Channel3->CNDTR == 0) {
-      if (source_only) {
-        DMA1_Channel3->CCR = 0;
-        if (DMA1_Channel3->CCR & DMA_CCR_EN) chSysHalt("SPI DMA source");
-        __DSB();
-        return 0;
-      }
-      if ((!active || DMA1_Channel2->CNDTR == 0) && !(SPI1->SR & SPI_SR_BSY)) {
-        if (active) stop_dma();
-        active = false;
-        return 0;
-      }
+    if ((!active || (!DMA1_Channel3->CNDTR && !DMA1_Channel2->CNDTR)) &&
+        !(SPI1->SR & SPI_SR_BSY)) {
+      if (active) { stop_dma(); active = false; }
+      if (!(SPI1->SR & SPI_SR_RXNE)) return 0;
+      (void)*(volatile uint8_t *)&SPI1->DR;
     }
     if (vna_ticks() - start >= limit) {
       error = 1;
@@ -108,7 +103,7 @@ static uint8_t cpu_transfer(const uint8_t *tx, uint8_t *rx, unsigned len, uint16
     uint8_t byte = *dr;
     if (rx) *rx++ = byte;
   }
-  return vna_spi_wait(false);
+  return vna_spi_wait();
 timeout:
   vna_spi_cancel();
   return 1;
@@ -119,7 +114,7 @@ timeout:
    byte. A null TX repeats fill, with a halfword packed low byte first to send
    the wire MSB first; reads and idle clocks repeat a single 0xff byte. */
 uint8_t vna_spi_begin(const uint8_t *tx, uint8_t *rx, unsigned n, uint16_t fill) {
-  uint8_t error = vna_spi_wait(false);
+  uint8_t error = vna_spi_wait();
   if (error || !n) return error;
   started = vna_ticks();
   allowance = 2000 + n * 5; /* 20 ms slack, plus even the slowest SD init clock. */
@@ -152,7 +147,7 @@ uint8_t vna_spi_transfer(const uint8_t *tx, uint8_t *rx, size_t len, uint16_t fi
     unsigned n = len > 65534 ? 65534 : (unsigned)len;
     uint8_t error = vna_spi_begin(tx, rx, n, fill);
     if (error) return error;
-    error = vna_spi_wait(false);
+    error = vna_spi_wait();
     if (error) return error;
     if (tx) tx += n;
     if (rx) rx += n;

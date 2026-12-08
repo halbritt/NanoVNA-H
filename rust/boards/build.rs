@@ -25,9 +25,31 @@ fn main() {
     let board = if h4 { "F303" } else { "F072" };
     let dir = format!("NANOVNA_STM32_{board}");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let archive = repo.join("ChibiOS.7z");
-    let chibios = out.join("ChibiOS");
-    for variable in ["ARM_GCC_BIN", "VNA_C_SIZE", "VNA_ARITHMETIC"] {
+    let rust = repo.join("rust");
+    let backend = rust.join("backend");
+    let helper = rust.join("checks/c-baseline");
+    for file in [&helper, &helper.with_extension("pin"), &backend] {
+        println!("cargo::rerun-if-changed={}", file.display());
+    }
+    let snapshot = Command::new(helper).output().expect("run c-baseline");
+    assert!(
+        snapshot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&snapshot.stderr)
+    );
+    let baseline = Path::new(std::str::from_utf8(&snapshot.stdout).unwrap().trim());
+    // The helper names the verified source directory with its immutable commit ID.
+    // A pin change must rebuild both ChibiOS and the objects made from its headers.
+    let pinned_out = out.join(baseline.file_name().unwrap());
+    fs::create_dir_all(&pinned_out).unwrap();
+    let archive = baseline.join("ChibiOS.7z");
+    let chibios = pinned_out.join("ChibiOS");
+    for variable in [
+        "ARM_GCC_BIN",
+        "VNA_C_SIZE",
+        "VNA_ARITHMETIC",
+        "NANOVNA_C_BASELINE_CACHE",
+    ] {
         println!("cargo::rerun-if-env-changed={variable}");
     }
     for path in [
@@ -42,10 +64,9 @@ fn main() {
         "halconf.h",
         "spi.h",
         "FatFs",
-        "rust/backend",
         &dir,
     ] {
-        println!("cargo::rerun-if-changed={}", repo.join(path).display());
+        println!("cargo::rerun-if-changed={}", baseline.join(path).display());
     }
     // Verify the shipped archive before expanding it. OUT_DIR is private to this
     // board and build profile, including for concurrent Cargo invocations.
@@ -60,7 +81,7 @@ fn main() {
         run(Command::new("uvx")
             .args(["py7zr@1.1.4", "x"])
             .arg(&archive)
-            .arg(&out));
+            .arg(&pinned_out));
     }
     let gcc = env::var_os("ARM_GCC_BIN")
         .map(PathBuf::from)
@@ -72,19 +93,19 @@ fn main() {
         std::iter::once(gcc.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let cbuild = out.join(if env::var("VNA_C_SIZE").as_deref() == Ok("1") {
+    let cbuild = pinned_out.join(if env::var("VNA_C_SIZE").as_deref() == Ok("1") {
         "retained-size"
     } else {
         "retained"
     });
     run(Command::new("make")
-        .current_dir(repo)
+        .current_dir(baseline)
         .env("PATH", path)
+        .args(["-s", "-f"])
+        .arg(backend.join("Makefile"))
         .args([
-            "-s",
-            "-f",
-            "rust/backend/Makefile",
             "retained-objects",
+            &format!("RUST_BACKEND={}", backend.display()),
             &format!(
                 "RETAINED_SIZE={}",
                 env::var("VNA_C_SIZE").unwrap_or_default()
@@ -93,7 +114,7 @@ fn main() {
             &format!("BUILDDIR={}", cbuild.display()),
             &format!("CHIBIOS={}", chibios.display()),
         ]));
-    let original = repo.join(&dir).join(if h4 {
+    let original = baseline.join(&dir).join(if h4 {
         "STM32F303xC.ld"
     } else {
         "STM32F072xB.ld"

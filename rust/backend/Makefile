@@ -1,6 +1,10 @@
 # The original Makefile selects the board, ChibiOS port, CPU ABI and compiler flags.
 # Only replace the application translation units. Make's dependency rules still apply.
-override CSRC = $(STARTUPSRC) $(KERNSRC) $(PORTSRC) $(OSALSRC) $(HALSRC) $(PLATFORMSRC) $(BOARDSRC) $(STREAMSSRC) hardware.c usbcfg.c rust/backend/board_glue.c rust/backend/spi_bus.c
+# The original Makefile takes board sources relative to the working directory.
+ifneq ($(CURDIR),$(shell "$(RUST_BACKEND)/../checks/c-baseline"))
+$(error Run this makefile inside the verified C baseline)
+endif
+override CSRC = $(STARTUPSRC) $(KERNSRC) $(PORTSRC) $(OSALSRC) $(HALSRC) $(PLATFORMSRC) $(BOARDSRC) $(STREAMSSRC) hardware.c usbcfg.c $(RUST_BACKEND)/board_glue.c $(RUST_BACKEND)/spi_bus.c
 override UINCDIR = .
 ifeq ($(RETAINED_SIZE),1)
 USE_OPT = -Os -fno-inline-small-functions -ggdb -fomit-frame-pointer -falign-functions=16 --specs=nano.specs -fstack-usage -std=c11

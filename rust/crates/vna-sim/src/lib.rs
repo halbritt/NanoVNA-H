@@ -1,30 +1,34 @@
-//! Host time for the synchronous instrument loop.
+//! Deterministic time for the blocking instrument loop and its SPI device models.
 #![forbid(unsafe_code)]
 
 use core::cell::Cell;
-use vna_hal::Monotonic;
+use vna_hal::{Monotonic, Ticks};
+mod spi;
+pub use spi::TimedSpi;
 
-/// A wait consumes virtual time in the calling thread. The retained hardware
-/// clock measures 10 µs ticks. Tests can also advance to a recorded event time.
+/// Sub-tick wire activity accumulates between calls. The instrument observes
+/// the same wrapping 100 kHz counter as the board. The host may schedule an
+/// external event by its absolute microsecond timestamp.
 #[derive(Default)]
 pub struct VirtualClock {
-    us: Cell<u64>,
+    nanoseconds: Cell<u64>,
 }
-
 impl VirtualClock {
     pub fn advance_to(&self, timestamp_us: u64) {
-        self.us.set(self.us.get().max(timestamp_us));
+        self.elapse_until(timestamp_us.saturating_mul(1_000));
+    }
+    fn elapse_until(&self, end_ns: u64) {
+        self.nanoseconds.set(self.nanoseconds.get().max(end_ns));
     }
 }
-
 impl Monotonic for VirtualClock {
-    fn now_us(&self) -> u64 {
-        self.us.get()
+    fn now(&self) -> Ticks {
+        Ticks((self.nanoseconds.get() / 10_000) as u32)
     }
-
-    fn delay_us(&self, us: u64) {
-        let elapsed = us.div_ceil(10).saturating_mul(10);
-        self.us.set(self.now_us().saturating_add(elapsed));
+    fn delay(&self, duration: Ticks) {
+        let now = self.nanoseconds.get();
+        self.nanoseconds
+            .set(now.saturating_add(u64::from(duration.0) * 10_000));
     }
 }
 
@@ -37,11 +41,24 @@ mod tests {
     fn paused_pass_wakes_without_external_events() {
         let clock = VirtualClock::default();
         vna_core::idle(&clock);
-        assert_eq!(clock.now_us(), 1_000);
+        assert_eq!(clock.now(), Ticks::from_ms(1));
         vna_core::idle(&clock);
-        assert_eq!(clock.now_us(), 2_000);
+        assert_eq!(clock.now(), Ticks::from_ms(2));
     }
-
+    #[test]
+    fn deadlines_and_edges_share_the_wrapping_hardware_tick() {
+        let clock = VirtualClock::default();
+        clock.advance_to(u64::from(u32::MAX) * 10);
+        let start = clock.now();
+        let deadline = start.wrapping_add(Ticks::from_us(11));
+        assert!(!start.reached(deadline));
+        clock.delay(Ticks(1));
+        assert_eq!(clock.now(), Ticks::ZERO);
+        assert!(!clock.now().reached(deadline));
+        clock.delay(Ticks(1));
+        assert!(clock.now().reached(deadline));
+        assert_eq!(clock.now().elapsed_since(start), Ticks(2));
+    }
     #[test]
     fn blocking_wait_advances_time_with_file_workspace_borrowed() {
         let mut workspace = HWorkspace::new();
@@ -49,15 +66,15 @@ mod tests {
         let mut file = workspace.storage();
         let (scratch, objects) = file.parts();
         objects[0] = 0xa5;
-        clock.delay_us(0);
-        assert_eq!(clock.now_us(), 0);
-        clock.delay_us(99);
-        assert_eq!(clock.now_us(), 100);
+        clock.delay(Ticks::ZERO);
+        assert_eq!(clock.now(), Ticks::ZERO);
+        clock.delay(Ticks::from_us(99));
+        assert_eq!(clock.now(), Ticks(10));
         clock.advance_to(80);
-        assert_eq!(clock.now_us(), 100);
+        assert_eq!(clock.now(), Ticks(10));
         scratch[0] = 7;
-        clock.delay_us(10);
-        assert_eq!(clock.now_us(), 110);
+        clock.delay(Ticks(1));
+        assert_eq!(clock.now(), Ticks(11));
         let display = file.release().display();
         assert_eq!((display[0], display[2048]), (7, 0xa5));
     }
