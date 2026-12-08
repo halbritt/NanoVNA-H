@@ -33,35 +33,7 @@ pub fn expand_bitmap_1bpp(
     bg: Pixel,
     out: &mut [u8],
 ) -> Option<usize> {
-    let pixel_count = usize::from(width) * usize::from(height);
-    let byte_count = pixel_count * 2;
-    let row_bytes = usize::from(width).div_ceil(8);
-    if out.len() < byte_count || bitmap.len() < row_bytes * usize::from(height) {
-        return None;
-    }
-    let fg_bytes = fg.to_wire_bytes();
-    let bg_bytes = bg.to_wire_bytes();
-    let mut bmp_idx = 0usize;
-    let mut out_idx = 0usize;
-
-    for _ in 0..height {
-        let mut bits = 0u8;
-        for col in 0..width {
-            if (col & 7) == 0 {
-                bits = bitmap[bmp_idx];
-                bmp_idx += 1;
-            }
-            let px = if (bits & 0x80) != 0 {
-                fg_bytes
-            } else {
-                bg_bytes
-            };
-            out[out_idx] = px[0];
-            out[out_idx + 1] = px[1];
-            out_idx += 2;
-            bits <<= 1;
-        }
-    }
+    let (_, _, byte_count) = expand_bitmap_scaled(width, height, 1, bitmap, fg, bg, out)?;
     Some(byte_count)
 }
 
@@ -94,43 +66,16 @@ pub fn expand_char_scaled(
     bg: Pixel,
     out: &mut [u8],
 ) -> Option<(u16, u16, usize)> {
-    if scale == 0 || font.bytes_per_row != 1 {
-        return None;
-    }
     let glyph = font.glyph(ch)?;
-    let w = u16::from(glyph.width);
-    let h = u16::from(font.height);
-    let s = u16::from(scale);
-    let out_w = w * s;
-    let out_h = h * s;
-    let byte_count = usize::from(out_w) * usize::from(out_h) * 2;
-    if out.len() < byte_count {
-        return None;
-    }
-
-    let fg_bytes = fg.to_wire_bytes();
-    let bg_bytes = bg.to_wire_bytes();
-    let mut out_idx = 0usize;
-
-    for &row_bits in glyph.rows {
-        for _ in 0..scale {
-            let mut bits = row_bits;
-            for _ in 0..glyph.width {
-                let px = if (bits & 0x80) != 0 {
-                    fg_bytes
-                } else {
-                    bg_bytes
-                };
-                for _ in 0..scale {
-                    out[out_idx] = px[0];
-                    out[out_idx + 1] = px[1];
-                    out_idx += 2;
-                }
-                bits <<= 1;
-            }
-        }
-    }
-    Some((out_w, out_h, byte_count))
+    expand_bitmap_scaled(
+        u16::from(glyph.width),
+        u16::from(font.height),
+        u16::from(scale),
+        glyph.rows,
+        fg,
+        bg,
+        out,
+    )
 }
 
 /// Expand a scaled 1bpp arbitrary-width bitmap into wire-order RGB565 bytes.
@@ -145,63 +90,55 @@ pub fn expand_bitmap_scaled(
     bg: Pixel,
     out: &mut [u8],
 ) -> Option<(u16, u16, usize)> {
-    if scale == 0 {
+    if scale == 0 || width == 0 || height == 0 {
         return None;
     }
     let out_w = width.checked_mul(scale)?;
     let out_h = height.checked_mul(scale)?;
     let row_bytes = usize::from(width).div_ceil(8);
     let byte_count = usize::from(out_w).checked_mul(usize::from(out_h))?.checked_mul(2)?;
-    if out.len() < byte_count || bitmap.len() < row_bytes * usize::from(height) {
-        return None;
-    }
+    let bmp_rows = bitmap.get(..row_bytes * usize::from(height))?;
+    let (dst_pixels, _) = out.get_mut(..byte_count)?.as_chunks_mut::<2>();
 
     let fg_bytes = fg.to_wire_bytes();
     let bg_bytes = bg.to_wire_bytes();
-    let mut out_idx = 0usize;
+    let mut dst_iter = dst_pixels.iter_mut();
     let mut row_start = 0usize;
 
     for _ in 0..height {
-        let mut next_row = row_start;
         for _ in 0..scale {
             let mut ptr = row_start;
             let mut bits = 0u8;
             for col in 0..width {
                 if (col & 7) == 0 {
-                    bits = bitmap[ptr];
+                    bits = bmp_rows.get(ptr).copied().unwrap_or(0);
                     ptr += 1;
                 }
-                let px = if (bits & 0x80) != 0 {
-                    fg_bytes
-                } else {
-                    bg_bytes
-                };
+                let px = if (bits & 0x80) != 0 { fg_bytes } else { bg_bytes };
                 for _ in 0..scale {
-                    out[out_idx] = px[0];
-                    out[out_idx + 1] = px[1];
-                    out_idx += 2;
+                    if let Some(dst) = dst_iter.next() {
+                        *dst = px;
+                    }
                 }
                 bits <<= 1;
             }
-            next_row = ptr;
         }
-        row_start = next_row;
+        row_start += row_bytes;
     }
     Some((out_w, out_h, byte_count))
 }
 
 /// Iterator producing the exact horizontal runs emitted by C `lcd_line`.
 pub struct BresenhamSpans {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    dx: i32,
-    dy: i32,
-    sy: i32,
-    err: i32,
+    x0: i16,
+    y0: i16,
+    x1: i16,
+    y1: i16,
+    dx: i16,
+    dy: i16,
+    sy: i16,
+    err: i16,
     lcd_width: u16,
-    done: bool,
 }
 
 impl BresenhamSpans {
@@ -211,26 +148,28 @@ impl BresenhamSpans {
             core::mem::swap(&mut x0, &mut x1);
             core::mem::swap(&mut y0, &mut y1);
         }
-        let dx = -(x1 - x0);
-        let mut dy = y1 - y0;
-        let sy = if dy < 0 {
-            dy = -dy;
-            -1
+        let abs_dx = (x1 - x0) as i16;
+        let raw_dy = (y1 - y0) as i16;
+        let (sy, abs_dy) = if raw_dy < 0 {
+            (-1, -raw_dy)
         } else {
-            1
+            (1, raw_dy)
         };
-        let err = -(if dx + dy < 0 { dx } else { dy }) / 2;
+        let err = if abs_dy < abs_dx {
+            abs_dx >> 1
+        } else {
+            -(abs_dy >> 1)
+        };
         Self {
-            x0,
-            y0,
-            x1,
-            y1,
-            dx,
-            dy,
+            x0: x0 as i16,
+            y0: y0 as i16,
+            x1: x1 as i16,
+            y1: y1 as i16,
+            dx: -abs_dx,
+            dy: abs_dy,
             sy,
             err,
             lcd_width,
-            done: false,
         }
     }
 }
@@ -239,18 +178,22 @@ impl Iterator for BresenhamSpans {
     type Item = HLineSpan;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done {
+        if self.x0 == i16::MAX {
             return None;
         }
         let start_x = self.x0 as u16;
         let start_y = self.y0 as u16;
-        let window_w = self.lcd_width.saturating_sub(start_x).max(1);
+        let window_w = if self.lcd_width > start_x {
+            self.lcd_width - start_x
+        } else {
+            1
+        };
         let mut count = 0u16;
 
         loop {
             count += 1;
             if self.x0 == self.x1 && self.y0 == self.y1 {
-                self.done = true;
+                self.x0 = i16::MAX;
                 break;
             }
             let e2 = self.err;

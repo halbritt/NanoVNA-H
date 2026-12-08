@@ -8,67 +8,60 @@ pub const CELL_WIDTH: usize = 32;
 pub const CELL_HEIGHT: usize = 32;
 pub const CELL_BYTES: usize = CELL_WIDTH * CELL_HEIGHT * 2;
 
-/// Mutable view over one 2 KiB RGB565 cell buffer (`Workspace::cells()`).
+/// Mutable view over one 2 KiB RGB565 cell buffer (`Workspace::cells()`, fixed 32x32 stride).
 pub struct CellSurface<'a> {
-    buf: &'a mut [u8],
-    width: usize,
-    height: usize,
+    buf: &'a mut [[u8; 2]; CELL_WIDTH * CELL_HEIGHT],
 }
 
 impl<'a> CellSurface<'a> {
-    /// Wrap a cell buffer with default 32x32 dimensions.
+    /// Wrap a 32x32 cell buffer (`CELL_BYTES == 2048` bytes).
     ///
     /// Returns `None` if `buf.len() < CELL_BYTES`.
     pub fn new(buf: &'a mut [u8]) -> Option<Self> {
-        Self::with_size(buf, CELL_WIDTH, CELL_HEIGHT)
+        let slice = buf.get_mut(..CELL_BYTES)?;
+        let (chunks, _) = slice.as_chunks_mut::<2>();
+        let arr: &'a mut [[u8; 2]; CELL_WIDTH * CELL_HEIGHT] = chunks.try_into().ok()?;
+        Some(Self { buf: arr })
     }
 
     pub fn with_size(buf: &'a mut [u8], width: usize, height: usize) -> Option<Self> {
-        if width == 0 || height == 0 || buf.len() < width * height * 2 {
+        if width != CELL_WIDTH || height != CELL_HEIGHT {
             return None;
         }
-        Some(Self { buf, width, height })
+        Self::new(buf)
     }
 
     #[inline]
-    pub fn width(&self) -> usize {
-        self.width
+    pub const fn width(&self) -> usize {
+        CELL_WIDTH
     }
 
     #[inline]
-    pub fn height(&self) -> usize {
-        self.height
+    pub const fn height(&self) -> usize {
+        CELL_HEIGHT
     }
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.width * self.height * 2]
+        self.buf.as_flattened()
     }
 
     #[inline]
     pub fn clear(&mut self, color: Pixel) {
-        let px = color.to_wire_bytes();
-        for chunk in self.buf[..self.width * self.height * 2].chunks_exact_mut(2) {
-            chunk[0] = px[0];
-            chunk[1] = px[1];
-        }
+        self.buf.fill(color.to_wire_bytes());
     }
 
     #[inline]
     pub fn put_pixel(&mut self, x: usize, y: usize, color: Pixel) {
-        if x < self.width && y < self.height {
-            let idx = (y * self.width + x) * 2;
-            let px = color.to_wire_bytes();
-            self.buf[idx] = px[0];
-            self.buf[idx + 1] = px[1];
+        if x < CELL_WIDTH && y < CELL_HEIGHT {
+            self.buf[(y << 5) | x] = color.to_wire_bytes();
         }
     }
 
     #[inline]
     pub fn get_pixel(&self, x: usize, y: usize) -> Option<Pixel> {
-        if x < self.width && y < self.height {
-            let idx = (y * self.width + x) * 2;
-            Some(Pixel::from_wire_bytes([self.buf[idx], self.buf[idx + 1]]))
+        if x < CELL_WIDTH && y < CELL_HEIGHT {
+            Some(Pixel::from_wire_bytes(self.buf[(y << 5) | x]))
         } else {
             None
         }
@@ -76,8 +69,8 @@ impl<'a> CellSurface<'a> {
 
     /// Draw a clipped Bresenham line into the cell matching `cell_drawline` (`plot.c:236-268`).
     pub fn draw_line(&mut self, mut x0: i32, mut y0: i32, mut x1: i32, mut y1: i32, color: Pixel) {
-        let cw = self.width as i32;
-        let ch = self.height as i32;
+        let cw = CELL_WIDTH as i32;
+        let ch = CELL_HEIGHT as i32;
         if (x0 < 0 && x1 < 0) || (y0 < 0 && y1 < 0) || (x0 >= cw && x1 >= cw) || (y0 >= ch && y1 >= ch) {
             return;
         }
@@ -113,10 +106,8 @@ impl<'a> CellSurface<'a> {
 
         let px = color.to_wire_bytes();
         loop {
-            if (x0 as u32) < (self.width as u32) && (y0 as u32) < (self.height as u32) {
-                let idx = ((y0 as usize) * self.width + (x0 as usize)) * 2;
-                self.buf[idx] = px[0];
-                self.buf[idx + 1] = px[1];
+            if (x0 as u32) < (CELL_WIDTH as u32) && (y0 as u32) < (CELL_HEIGHT as u32) {
+                self.buf[((y0 as usize) << 5) | (x0 as usize)] = px;
             }
             if x0 == x1 && y0 == y1 {
                 return;
@@ -143,10 +134,10 @@ impl<'a> CellSurface<'a> {
         }
         let x1 = x + w as i32;
         let mut y1 = y + h as i32;
-        if x1 <= 0 || y1 <= 0 || x >= self.width as i32 || y >= self.height as i32 {
+        if x1 <= 0 || y1 <= 0 || x >= CELL_WIDTH as i32 || y >= CELL_HEIGHT as i32 {
             return;
         }
-        let ch = self.height as i32;
+        let ch = CELL_HEIGHT as i32;
         if y1 > ch {
             y1 = ch;
         }
@@ -159,18 +150,15 @@ impl<'a> CellSurface<'a> {
         let fg_bytes = fg.to_wire_bytes();
         let mut bits = 0u8;
         while y < y1 {
+            let row_base = (y as usize) << 5;
             for r in 0..w {
                 if (r & 7) == 0 {
                     bits = bmp.get(bmp_offset).copied().unwrap_or(0);
                     bmp_offset += 1;
                 }
-                if (bits & 0x80) != 0 {
-                    let px_x = x + r as i32;
-                    if (px_x as u32) < (self.width as u32) {
-                        let idx = ((y as usize) * self.width + (px_x as usize)) * 2;
-                        self.buf[idx] = fg_bytes[0];
-                        self.buf[idx + 1] = fg_bytes[1];
-                    }
+                let px_x = x + r as i32;
+                if (bits & 0x80) != 0 && (px_x as u32) < (CELL_WIDTH as u32) {
+                    self.buf[row_base | (px_x as usize)] = fg_bytes;
                 }
                 bits <<= 1;
             }
@@ -194,7 +182,7 @@ impl<'a> CellSurface<'a> {
         }
         let x1 = x + w as i32 + 2;
         let y1 = y + h as i32 + 2;
-        if x1 < 0 || y1 < 0 || x >= self.width as i32 || y >= self.height as i32 {
+        if x1 < 0 || y1 < 0 || x >= CELL_WIDTH as i32 || y >= CELL_HEIGHT as i32 {
             return;
         }
         let bmp_w = (w as usize).div_ceil(8);
@@ -209,17 +197,19 @@ impl<'a> CellSurface<'a> {
         let mut row_ptr = 0usize;
         let fg_bytes = fg.to_wire_bytes();
         let sh_bytes = shadow.to_wire_bytes();
-        let ch = self.height as i32;
+        let ch = CELL_HEIGHT as i32;
 
         while y < y1 && y < ch {
             let mut sh0 = sh1;
             sh1 = sh2;
             sh2 = if y < y1 - 2 {
-                let b0 = bmp.get(row_ptr).copied().unwrap_or(0) as u32;
-                let b1 = bmp.get(row_ptr + 1).copied().unwrap_or(0) as u32;
-                let b2 = bmp.get(row_ptr + 2).copied().unwrap_or(0) as u32;
-                let b3 = bmp.get(row_ptr + 3).copied().unwrap_or(0) as u32;
-                ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3) & mask
+                let mut v = 0u32;
+                let mut k = 0usize;
+                while k < bmp_w {
+                    v = (v << 8) | u32::from(bmp.get(row_ptr + k).copied().unwrap_or(0));
+                    k += 1;
+                }
+                (v << ((4 - bmp_w) * 8)) & mask
             } else {
                 0
             };
@@ -235,20 +225,17 @@ impl<'a> CellSurface<'a> {
                 b <<= bmp_off;
                 sh0 <<= bmp_off;
             }
-            let mut idx = ((y as usize) * self.width + (x as usize)) * 2;
-            let mut j = self.width - x as usize;
-            while j > 0 && sh0 != 0 {
+            let row_base = (y as usize) << 5;
+            let mut px_x = x as usize;
+            while px_x < CELL_WIDTH && sh0 != 0 {
                 if (b & (1 << 31)) != 0 {
-                    self.buf[idx] = fg_bytes[0];
-                    self.buf[idx + 1] = fg_bytes[1];
+                    self.buf[row_base | px_x] = fg_bytes;
                 } else if (sh0 & (1 << 31)) != 0 {
-                    self.buf[idx] = sh_bytes[0];
-                    self.buf[idx + 1] = sh_bytes[1];
+                    self.buf[row_base | px_x] = sh_bytes;
                 }
-                j -= 1;
+                px_x += 1;
                 sh0 <<= 1;
                 b <<= 1;
-                idx += 2;
             }
             y += 1;
         }
@@ -301,8 +288,8 @@ impl<'a> CellSurface<'a> {
         shadow: Option<Pixel>,
     ) -> i32 {
         let fh = i32::from(font.height);
-        let cw = self.width as i32;
-        let ch = self.height as i32;
+        let cw = CELL_WIDTH as i32;
+        let ch = CELL_HEIGHT as i32;
         if ((y + fh) as u32) >= ((ch + fh) as u32) || x >= cw {
             return 0;
         }

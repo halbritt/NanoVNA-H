@@ -16,13 +16,12 @@ pub enum FontKind {
     Normal,
 }
 
-/// Metrics and flash slice for a proportional 1bpp bitmap font.
+/// Metrics and flash slice for a proportional 1bpp (<= 9 px wide) bitmap font.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FontSpec {
     pub nominal_width: u8,
     pub height: u8,
     pub str_height: u8,
-    pub bytes_per_row: u8,
     pub data: &'static [u8],
 }
 
@@ -30,7 +29,6 @@ pub const FONT_5X7: FontSpec = FontSpec {
     nominal_width: FONT_5X7_WIDTH,
     height: FONT_5X7_HEIGHT,
     str_height: FONT_5X7_STR_HEIGHT,
-    bytes_per_row: 1,
     data: &X5X7_BITS,
 };
 
@@ -38,7 +36,6 @@ pub const FONT_6X10: FontSpec = FontSpec {
     nominal_width: FONT_6X10_WIDTH,
     height: FONT_6X10_HEIGHT,
     str_height: FONT_6X10_STR_HEIGHT,
-    bytes_per_row: 1,
     data: &X6X10_BITS,
 };
 
@@ -46,7 +43,6 @@ pub const FONT_7X11B: FontSpec = FontSpec {
     nominal_width: FONT_7X11B_WIDTH,
     height: FONT_7X11B_HEIGHT,
     str_height: FONT_7X11B_STR_HEIGHT,
-    bytes_per_row: 1,
     data: &X7X11B_BITS,
 };
 
@@ -86,7 +82,7 @@ pub struct Glyph<'a> {
     pub width: u8,
     /// Blit width in pixels (`step` in `lcd.c`).
     pub step: u8,
-    /// Row-major MSB-first bitmap rows (`height * bytes_per_row` bytes).
+    /// Row-major MSB-first bitmap rows (`height` bytes).
     pub rows: &'a [u8],
 }
 
@@ -97,14 +93,11 @@ impl FontSpec {
         if ch < FONT_START_CHAR || ch >= FONT_END_CHAR {
             return None;
         }
-        let stride = usize::from(self.height) * usize::from(self.bytes_per_row);
+        let stride = usize::from(self.height);
         let offset = usize::from(ch - FONT_START_CHAR) * stride;
         let rows = self.data.get(offset..offset + stride)?;
-        let width = if self.bytes_per_row == 1 {
-            8 - (rows[0] & 0x07)
-        } else {
-            14 - (rows[1] & 0x07)
-        };
+        let first = *rows.first()?;
+        let width = 8 - (first & 0x07);
         let step = if self.nominal_width > 8 && width <= 8 {
             9
         } else {

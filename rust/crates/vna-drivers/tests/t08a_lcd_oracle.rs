@@ -11,7 +11,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_drivers::lcd::commands::{BGR_ROTATIONS, ST7789_ROTATIONS};
-use vna_drivers::lcd::{CellRect, Error, Lcd, Rotation, brightness_dac_code, set_brightness};
+use vna_drivers::lcd::{CellRect, Error, Lcd, PanelFamily, Rotation, brightness_dac_code, set_brightness};
 use vna_hal::board::{self, DisplayController};
 use vna_hal::workspace::{H4Workspace, HWorkspace};
 use vna_hal::{Dac, GpioPin, Monotonic, PinMode, SpiBus, SpiMode, SpiTransaction};
@@ -847,12 +847,13 @@ fn run_c_oracle(target: &str, rddid: u32) -> (Vec<TraceByte>, Vec<u16>, Vec<u16>
     (trace, gram, readback)
 }
 
-fn verify_controller(
+fn verify_controller_with<Panel: PanelFamily>(
     caps: &board::Capabilities,
     target: &str,
     rddid: u32,
     expected_ctrl: DisplayController,
     corrupt_trace_for_neg_control: bool,
+    make_lcd: impl for<'a> FnOnce(DcPin<'a>, RstPin<'a>) -> Lcd<DcPin<'a>, RstPin<'a>, Panel>,
 ) {
     let (c_trace, c_gram, c_readback) = run_c_oracle(target, rddid);
 
@@ -867,7 +868,7 @@ fn verify_controller(
         yield_first_write: true,
     };
     let clock = MockClock(RefCell::new(0));
-    let mut lcd = Lcd::for_board(caps, DcPin(&model), RstPin(&model));
+    let mut lcd = make_lcd(DcPin(&model), RstPin(&model));
 
     let detected = block_on(lcd.init(&mut spi, &clock)).unwrap();
     assert_eq!(detected, expected_ctrl);
@@ -950,23 +951,26 @@ fn verify_controller(
 
 #[test]
 fn ili9341_matches_c_oracle() {
-    verify_controller(&board::H, "F072", 0, DisplayController::Ili9341, false);
+    verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, false, |dc, rst| Lcd::for_board(&board::H, dc, rst));
+    verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, false, |dc, rst| Lcd::for_h(dc, rst));
 }
 
 #[test]
 fn st7789v_and_p3_match_c_oracle() {
-    verify_controller(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, false);
-    verify_controller(&board::H, "F072", 0x8181B3 << 7, DisplayController::St7789, false);
+    verify_controller_with(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, false, |dc, rst| Lcd::for_board(&board::H, dc, rst));
+    verify_controller_with(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, false, |dc, rst| Lcd::for_h(dc, rst));
+    verify_controller_with(&board::H, "F072", 0x8181B3 << 7, DisplayController::St7789, false, |dc, rst| Lcd::for_h(dc, rst));
 }
 
 #[test]
 fn st7796s_matches_c_oracle() {
-    verify_controller(&board::H4, "F303", 0, DisplayController::St7796s, false);
+    verify_controller_with(&board::H4, "F303", 0, DisplayController::St7796s, false, |dc, rst| Lcd::for_board(&board::H4, dc, rst));
+    verify_controller_with(&board::H4, "F303", 0, DisplayController::St7796s, false, |dc, rst| Lcd::for_h4(dc, rst));
 }
 
 #[test]
 fn negative_control_detects_corrupted_spi_byte() {
-    verify_controller(&board::H, "F072", 0, DisplayController::Ili9341, true);
+    verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, true, |dc, rst| Lcd::for_h(dc, rst));
 }
 
 #[test]
@@ -1021,4 +1025,55 @@ fn sleep_inversion_brightness_and_error_guards() {
     let mut scratch = [0u8; 16];
     let err = block_on(lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch, &mut small_out));
     assert_eq!(err, Err(Error::BufferTooSmall));
+}
+
+#[test]
+fn stream_cells_overlap_and_mounted_scratch_rules() {
+    // Verify BOTH Pending (DMA in flight) and immediate Ready (simulator) overlap paths.
+    for yield_first in [true, false] {
+        let model = RefCell::new(DisplayModel::new(DisplayController::Ili9341, 320, 240, 0));
+        let mut spi = MockSpi {
+            model: &model,
+            yield_first_write: yield_first,
+        };
+        let mut lcd = Lcd::for_board(&board::H, DcPin(&model), RstPin(&model));
+        let mut ws = HWorkspace::new();
+        let mut idx = 0usize;
+        let mut observed_in_flight = Vec::new();
+        let cells = [
+            CellRect { x: 0, y: 0, w: 32, h: 32 },
+            CellRect { x: 32, y: 0, w: 32, h: 32 },
+        ];
+        block_on(lcd.stream_cells(&mut spi, &mut ws, |buf| {
+            observed_in_flight.push(model.borrow().in_flight);
+            if idx >= cells.len() {
+                return None;
+            }
+            let r = cells[idx];
+            let color = (0x1234u16 + idx as u16).to_be_bytes();
+            let bytes = usize::from(r.w) * usize::from(r.h) * 2;
+            for px in buf[..bytes].chunks_exact_mut(2) {
+                px[0] = color[0];
+                px[1] = color[1];
+            }
+            idx += 1;
+            Some(r)
+        }))
+        .unwrap();
+        assert!(!model.borrow().in_flight, "DMA must not remain in flight after stream_cells");
+        if yield_first {
+            assert_eq!(observed_in_flight, vec![false, true, false]);
+        } else {
+            assert_eq!(observed_in_flight, vec![false, false, false]);
+        }
+
+        // Verify a 2,048 B mounted-SD scratch half suffices for a full 320px scanline readback.
+        let mut storage = ws.storage();
+        let (scratch_half, _objects_half) = storage.parts();
+        assert_eq!(scratch_half.len(), 2048);
+        let mut line_out = [0u16; 320];
+        block_on(lcd.read_memory(&mut spi, 0, 0, 320, 1, scratch_half, &mut line_out)).unwrap();
+        assert_eq!(line_out[0], 0x3412);
+        assert_eq!(line_out[32], 0x3512);
+    }
 }

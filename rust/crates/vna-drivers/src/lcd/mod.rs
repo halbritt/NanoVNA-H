@@ -9,8 +9,9 @@ use vna_hal::workspace::Workspace;
 use vna_hal::{Dac, GpioPin, Monotonic, SpiBus, SpiMode, SpiTransaction};
 
 use commands::{
-    CASET, DISPOFF, DISPON, INVOFF, INVON, MADCTL, RAMRD, RAMWR, RASET, RDDID, SLPIN, SLPOUT,
-    ST7789P3_ID, ST7789V_ID, init_sequence, madctl_for_rotation,
+    BGR_ROTATIONS, CASET, DISPOFF, DISPON, ILI9341_INIT_SEQ, INVOFF, INVON, MADCTL, RAMRD, RAMWR,
+    RASET, RDDID, SLPIN, SLPOUT, ST7789_ROTATIONS, ST7789P3_ID, ST7789V_ID, ST7789V_INIT_SEQ,
+    ST7796S_INIT_SEQ, init_sequence, madctl_for_rotation,
 };
 
 /// Display rotation matching `DISPLAY_ROTATION_*` in `lcd.c`.
@@ -101,13 +102,65 @@ async fn write_window_cmd<T: SpiTransaction, DC: GpioPin>(
 ) -> Result<(), Error<T::Error, DC::Error>> {
     let x_end = x.checked_add(w - 1).ok_or(Error::InvalidGeometry)?;
     let y_end = y.checked_add(h - 1).ok_or(Error::InvalidGeometry)?;
-    let xx = [(x >> 8) as u8, x as u8, (x_end >> 8) as u8, x_end as u8];
-    let yy = [(y >> 8) as u8, y as u8, (y_end >> 8) as u8, y_end as u8];
-    let seq: [(u8, &[u8]); 3] = [(CASET, &xx), (RASET, &yy), (cmd, &[])];
-    for (c, data) in seq {
+    let buf = [
+        (x >> 8) as u8,
+        x as u8,
+        (x_end >> 8) as u8,
+        x_end as u8,
+        (y >> 8) as u8,
+        y as u8,
+        (y_end >> 8) as u8,
+        y_end as u8,
+    ];
+    let mut i = 0u8;
+    while i < 3 {
+        let (c, data): (u8, &[u8]) = match i {
+            0 => (CASET, &buf[..4]),
+            1 => (RASET, &buf[4..]),
+            _ => (cmd, &[]),
+        };
         send_cmd_with_tx(tx, dc, c, data).await?;
+        i += 1;
     }
     Ok(())
+}
+
+async fn fill_window_with_tx<T: SpiTransaction, DC: GpioPin>(
+    tx: &mut T,
+    dc: &mut DC,
+    x: u16,
+    y: u16,
+    window_w: u16,
+    window_h: u16,
+    word_be: u16,
+    count: usize,
+) -> Result<(), Error<T::Error, DC::Error>> {
+    write_window_cmd(tx, dc, x, y, window_w, window_h, RAMWR).await?;
+    tx.fill(word_be, count).await.map_err(Error::Spi)
+}
+
+/// Poll `tx.write(bytes)` once to start DMA before calling `render`, keeping an
+/// immediate `Poll::Ready` result without polling a completed future twice.
+///
+/// Local equivalent of the planned `vna_hal` overlap helper (ledger
+/// `display-sd-bus-rule`); expects `SpiTransaction::write` to begin its
+/// hardware transfer on the first poll.
+async fn overlap_write_and_render<T: SpiTransaction, R, F>(
+    tx: &mut T,
+    bytes: &[u8],
+    render: F,
+) -> Result<R, T::Error>
+where
+    F: FnOnce() -> R,
+{
+    let mut write_fut = pin!(tx.write(bytes));
+    let first = poll_fn(|cx| core::task::Poll::Ready(write_fut.as_mut().poll(cx))).await;
+    let out = render();
+    match first {
+        core::task::Poll::Ready(res) => res?,
+        core::task::Poll::Pending => write_fut.await?,
+    }
+    Ok(out)
 }
 
 async fn send_window_bytes<T: SpiTransaction, DC: GpioPin>(
@@ -123,12 +176,166 @@ async fn send_window_bytes<T: SpiTransaction, DC: GpioPin>(
     tx.write(bytes).await.map_err(Error::Spi)
 }
 
-/// Stateful LCD controller handle that borrows the shared `SpiBus` only per operation.
-pub struct Lcd<DC, RST> {
+/// Compile-time controller family specialization so each board links only its panel support.
+pub trait PanelFamily {
+    const DETECT_PANEL: bool;
+    /// `Some(true)` = 2 B/px RGB565 only, `Some(false)` = 3 B/px RGB888 only, `None` = runtime.
+    const IS_RGB565_READBACK: Option<bool>;
+
+    fn detects_panel(&self) -> bool {
+        Self::DETECT_PANEL
+    }
+    fn width(&self) -> u16;
+    fn height(&self) -> u16;
+    fn controller(&self) -> DisplayController;
+    fn apply_detected(&mut self, id: u32);
+    fn init_sequence(&self) -> &'static [u8];
+    fn madctl(&self, rotation: u8) -> u8;
+}
+
+/// NanoVNA-H panel family: ILI9341 or ST7789V/P3 only (320x240, 3-bpp RGB888 readback).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HPanel {
+    is_st7789: bool,
+}
+
+impl HPanel {
+    pub const fn new() -> Self {
+        Self { is_st7789: false }
+    }
+}
+
+impl Default for HPanel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PanelFamily for HPanel {
+    const DETECT_PANEL: bool = true;
+    const IS_RGB565_READBACK: Option<bool> = Some(false);
+
+    #[inline]
+    fn width(&self) -> u16 {
+        board::H.lcd_size.0
+    }
+    #[inline]
+    fn height(&self) -> u16 {
+        board::H.lcd_size.1
+    }
+    #[inline]
+    fn controller(&self) -> DisplayController {
+        if self.is_st7789 {
+            DisplayController::St7789
+        } else {
+            DisplayController::Ili9341
+        }
+    }
+    #[inline]
+    fn apply_detected(&mut self, id: u32) {
+        self.is_st7789 = id == ST7789V_ID || id == ST7789P3_ID;
+    }
+    #[inline]
+    fn init_sequence(&self) -> &'static [u8] {
+        if self.is_st7789 {
+            &ST7789V_INIT_SEQ
+        } else {
+            &ILI9341_INIT_SEQ
+        }
+    }
+    #[inline]
+    fn madctl(&self, rotation: u8) -> u8 {
+        let idx = (rotation & 3) as usize;
+        if self.is_st7789 {
+            ST7789_ROTATIONS[idx]
+        } else {
+            BGR_ROTATIONS[idx]
+        }
+    }
+}
+
+/// NanoVNA-H4 panel family: ST7796S only (480x320, 2-bpp RGB565 readback, zero-sized).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct H4Panel;
+
+impl PanelFamily for H4Panel {
+    const DETECT_PANEL: bool = false;
+    const IS_RGB565_READBACK: Option<bool> = Some(true);
+
+    #[inline]
+    fn width(&self) -> u16 {
+        board::H4.lcd_size.0
+    }
+    #[inline]
+    fn height(&self) -> u16 {
+        board::H4.lcd_size.1
+    }
+    #[inline]
+    fn controller(&self) -> DisplayController {
+        DisplayController::St7796s
+    }
+    #[inline]
+    fn apply_detected(&mut self, _id: u32) {}
+    #[inline]
+    fn init_sequence(&self) -> &'static [u8] {
+        &ST7796S_INIT_SEQ
+    }
+    #[inline]
+    fn madctl(&self, rotation: u8) -> u8 {
+        BGR_ROTATIONS[(rotation & 3) as usize]
+    }
+}
+
+/// Runtime controller descriptor supporting arbitrary board capabilities.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DynamicPanel {
     controller: DisplayController,
     width: u16,
     height: u16,
     detect_panel: bool,
+}
+
+impl PanelFamily for DynamicPanel {
+    const DETECT_PANEL: bool = false;
+    const IS_RGB565_READBACK: Option<bool> = None;
+
+    #[inline]
+    fn detects_panel(&self) -> bool {
+        self.detect_panel
+    }
+    #[inline]
+    fn width(&self) -> u16 {
+        self.width
+    }
+    #[inline]
+    fn height(&self) -> u16 {
+        self.height
+    }
+    #[inline]
+    fn controller(&self) -> DisplayController {
+        self.controller
+    }
+    #[inline]
+    fn apply_detected(&mut self, id: u32) {
+        self.controller = if id == ST7789V_ID || id == ST7789P3_ID {
+            DisplayController::St7789
+        } else {
+            DisplayController::Ili9341
+        };
+    }
+    #[inline]
+    fn init_sequence(&self) -> &'static [u8] {
+        init_sequence(self.controller)
+    }
+    #[inline]
+    fn madctl(&self, rotation: u8) -> u8 {
+        madctl_for_rotation(self.controller, rotation)
+    }
+}
+
+/// Stateful LCD controller handle that borrows the shared `SpiBus` only per operation.
+pub struct Lcd<DC, RST, Panel = DynamicPanel> {
+    panel: Panel,
     dc: DC,
     rst: RST,
     flipped: bool,
@@ -136,7 +343,7 @@ pub struct Lcd<DC, RST> {
     sleeping: bool,
 }
 
-impl<DC, RST, P> Lcd<DC, RST>
+impl<DC, RST, P> Lcd<DC, RST, DynamicPanel>
 where
     DC: GpioPin<Error = P>,
     RST: GpioPin<Error = P>,
@@ -149,17 +356,16 @@ where
         dc: DC,
         rst: RST,
     ) -> Self {
-        Self {
-            controller,
-            width,
-            height,
-            detect_panel,
+        Self::with_panel(
+            DynamicPanel {
+                controller,
+                width,
+                height,
+                detect_panel,
+            },
             dc,
             rst,
-            flipped: false,
-            inverted: false,
-            sleeping: false,
-        }
+        )
     }
 
     pub const fn for_board(caps: &board::Capabilities, dc: DC, rst: RST) -> Self {
@@ -172,20 +378,60 @@ where
             rst,
         )
     }
+}
 
-    #[inline]
-    pub const fn controller(&self) -> DisplayController {
-        self.controller
+impl<DC, RST, P> Lcd<DC, RST, HPanel>
+where
+    DC: GpioPin<Error = P>,
+    RST: GpioPin<Error = P>,
+{
+    /// Specialized NanoVNA-H driver (ILI9341 + ST7789 only; dead-strips ST7796S).
+    pub const fn for_h(dc: DC, rst: RST) -> Self {
+        Self::with_panel(HPanel::new(), dc, rst)
+    }
+}
+
+impl<DC, RST, P> Lcd<DC, RST, H4Panel>
+where
+    DC: GpioPin<Error = P>,
+    RST: GpioPin<Error = P>,
+{
+    /// Specialized NanoVNA-H4 driver (ST7796S only; dead-strips ILI9341/ST7789).
+    pub const fn for_h4(dc: DC, rst: RST) -> Self {
+        Self::with_panel(H4Panel, dc, rst)
+    }
+}
+
+impl<DC, RST, P, Panel> Lcd<DC, RST, Panel>
+where
+    DC: GpioPin<Error = P>,
+    RST: GpioPin<Error = P>,
+    Panel: PanelFamily,
+{
+    pub const fn with_panel(panel: Panel, dc: DC, rst: RST) -> Self {
+        Self {
+            panel,
+            dc,
+            rst,
+            flipped: false,
+            inverted: false,
+            sleeping: false,
+        }
     }
 
     #[inline]
-    pub const fn width(&self) -> u16 {
-        self.width
+    pub fn controller(&self) -> DisplayController {
+        self.panel.controller()
     }
 
     #[inline]
-    pub const fn height(&self) -> u16 {
-        self.height
+    pub fn width(&self) -> u16 {
+        self.panel.width()
+    }
+
+    #[inline]
+    pub fn height(&self) -> u16 {
+        self.panel.height()
     }
 
     #[inline]
@@ -209,37 +455,39 @@ where
         spi: &mut S,
         clock: &T,
     ) -> Result<DisplayController, Error<S::Error, P>> {
-        self.rst.set_high(false).map_err(Error::Pin)?;
-        clock.delay_us(5_000).await;
-        self.rst.set_high(true).map_err(Error::Pin)?;
-        clock.delay_us(5_000).await;
-
-        if self.detect_panel {
-            let id = self.send_register(spi, RDDID, &[]).await? >> 7;
-            self.controller = if id == ST7789V_ID || id == ST7789P3_ID {
-                DisplayController::St7789
-            } else {
-                DisplayController::Ili9341
-            };
+        for high in [false, true] {
+            self.rst.set_high(high).map_err(Error::Pin)?;
+            clock.delay_us(5_000).await;
         }
 
-        let seq = init_sequence(self.controller);
-        let mut idx = 0usize;
-        while idx < seq.len() && seq[idx] != 0 {
-            let cmd = seq[idx];
-            let len = seq[idx + 1] as usize;
-            let data = &seq[idx + 2..idx + 2 + len];
+        if self.panel.detects_panel() {
+            let id = self.send_register(spi, RDDID, &[]).await? >> 7;
+            self.panel.apply_detected(id);
+        }
+
+        let mut seq = self.panel.init_sequence();
+        while let Some((&cmd, rest)) = seq.split_first() {
+            if cmd == 0 {
+                break;
+            }
+            let Some((&len, body)) = rest.split_first() else {
+                break;
+            };
+            let Some((data, tail)) = body.split_at_checked(usize::from(len)) else {
+                break;
+            };
             self.send_command(spi, cmd, data).await?;
-            idx += 2 + len;
+            seq = tail;
             clock.delay_us(2_000).await;
         }
         self.flipped = false;
         self.inverted = false;
         self.sleeping = false;
-        Ok(self.controller)
+        Ok(self.panel.controller())
     }
 
     /// Send one display command and optional parameter bytes (`DisplayWrite`).
+    #[inline(never)]
     pub async fn send_command<S: SpiBus>(
         &mut self,
         spi: &mut S,
@@ -270,58 +518,68 @@ where
         spi: &mut S,
         rotation: Rotation,
     ) -> Result<(), Error<S::Error, P>> {
-        let val = madctl_for_rotation(self.controller, rotation as u8);
-        self.send_command(spi, MADCTL, &[val]).await
+        let val = [self.panel.madctl(rotation as u8)];
+        self.send_command(spi, MADCTL, &val).await
     }
 
     /// Flip display 180 degrees (`Deg180`) or restore landscape (`Deg0`).
-    pub async fn set_flip<S: SpiBus>(
-        &mut self,
-        spi: &mut S,
+    pub fn set_flip<'a, S: SpiBus>(
+        &'a mut self,
+        spi: &'a mut S,
         flip: bool,
-    ) -> Result<(), Error<S::Error, P>> {
+    ) -> impl Future<Output = Result<(), Error<S::Error, P>>> + 'a
+    where
+        P: 'a,
+    {
         self.flipped = flip;
-        let rot = if flip {
-            Rotation::Deg180
-        } else {
-            Rotation::Deg0
-        };
-        self.set_rotation(spi, rot).await
+        let rot = if flip { Rotation::Deg180 } else { Rotation::Deg0 };
+        self.set_rotation(spi, rot)
     }
 
     /// Enable or disable panel inversion (`INVON` / `INVOFF`).
-    pub async fn set_inversion<S: SpiBus>(
-        &mut self,
-        spi: &mut S,
+    pub fn set_inversion<'a, S: SpiBus>(
+        &'a mut self,
+        spi: &'a mut S,
         inverted: bool,
-    ) -> Result<(), Error<S::Error, P>> {
+    ) -> impl Future<Output = Result<(), Error<S::Error, P>>> + 'a
+    where
+        P: 'a,
+    {
         self.inverted = inverted;
         let cmd = if inverted { INVON } else { INVOFF };
-        self.send_command(spi, cmd, &[]).await
+        self.send_command(spi, cmd, &[])
     }
 
     /// Enter or exit controller sleep mode (`SLPIN` / `SLPOUT`).
-    pub async fn set_sleep<S: SpiBus>(
-        &mut self,
-        spi: &mut S,
+    pub fn set_sleep<'a, S: SpiBus>(
+        &'a mut self,
+        spi: &'a mut S,
         sleep: bool,
-    ) -> Result<(), Error<S::Error, P>> {
+    ) -> impl Future<Output = Result<(), Error<S::Error, P>>> + 'a
+    where
+        P: 'a,
+    {
         self.sleeping = sleep;
         let cmd = if sleep { SLPIN } else { SLPOUT };
-        self.send_command(spi, cmd, &[]).await
+        self.send_command(spi, cmd, &[])
     }
 
     /// Turn panel output on or off (`DISPON` / `DISPOFF`).
-    pub async fn set_display_on<S: SpiBus>(
-        &mut self,
-        spi: &mut S,
+    pub fn set_display_on<'a, S: SpiBus>(
+        &'a mut self,
+        spi: &'a mut S,
         on: bool,
-    ) -> Result<(), Error<S::Error, P>> {
+    ) -> impl Future<Output = Result<(), Error<S::Error, P>>> + 'a
+    where
+        P: 'a,
+    {
         let cmd = if on { DISPON } else { DISPOFF };
-        self.send_command(spi, cmd, &[]).await
+        self.send_command(spi, cmd, &[])
     }
 
     /// Fill a rectangle with a C-encoded `pixel_t` (`u16` byte-swapped RGB565).
+    ///
+    /// Minimum pixel buffer required: 0 bytes (streams directly over SPI).
     pub async fn fill<S: SpiBus>(
         &mut self,
         spi: &mut S,
@@ -335,13 +593,25 @@ where
             return Ok(());
         }
         let mut tx = spi.select(SpiMode::DisplayWrite).map_err(Error::Spi)?;
-        write_window_cmd(&mut tx, &mut self.dc, x, y, w, h, RAMWR).await?;
-        tx.fill(pixel_le.swap_bytes(), usize::from(w) * usize::from(h))
-            .await
-            .map_err(Error::Spi)
+        fill_window_with_tx(
+            &mut tx,
+            &mut self.dc,
+            x,
+            y,
+            w,
+            h,
+            pixel_le.swap_bytes(),
+            usize::from(w) * usize::from(h),
+        )
+        .await
     }
 
     /// Transfer a pre-rendered wire-order RGB565 rectangle (`lcd_bulk`).
+    ///
+    /// Minimum `bytes.len()`: `w * h * 2` bytes. When using the 2,048 B
+    /// mounted-SD scratch half (`Workspace::HALF` on H), callers must keep
+    /// `w * h <= 1024` pixels (e.g., at most one 32x32 cell).
+    #[inline(never)]
     pub async fn bulk<S: SpiBus>(
         &mut self,
         spi: &mut S,
@@ -355,14 +625,14 @@ where
             return Ok(());
         }
         let needed = usize::from(w) * usize::from(h) * 2;
-        if bytes.len() < needed {
-            return Err(Error::BufferTooSmall);
-        }
+        let payload = bytes.get(..needed).ok_or(Error::BufferTooSmall)?;
         let mut tx = spi.select(SpiMode::DisplayWrite).map_err(Error::Spi)?;
-        send_window_bytes(&mut tx, &mut self.dc, x, y, w, h, &bytes[..needed]).await
+        send_window_bytes(&mut tx, &mut self.dc, x, y, w, h, payload).await
     }
 
     /// Stream horizontal pixel runs matching C `lcd_line` SPI windowing.
+    ///
+    /// Minimum pixel buffer required: 0 bytes (streams directly over SPI).
     pub async fn fill_hline_spans<S: SpiBus, I>(
         &mut self,
         spi: &mut S,
@@ -378,17 +648,28 @@ where
             if span.window_w == 0 || span.count == 0 {
                 continue;
             }
-            write_window_cmd(&mut tx, &mut self.dc, span.x, span.y, span.window_w, 1, RAMWR)
-                .await?;
-            tx.fill(word_be, usize::from(span.count))
-                .await
-                .map_err(Error::Spi)?;
+            fill_window_with_tx(
+                &mut tx,
+                &mut self.dc,
+                span.x,
+                span.y,
+                span.window_w,
+                1,
+                word_be,
+                usize::from(span.count),
+            )
+            .await?;
         }
         Ok(())
     }
 
     /// Double-buffered cell pipeline keeping one `Workspace` half in flight while
     /// `next_cell` renders into the other half.
+    ///
+    /// Each yielded cell requires `rect.w * rect.h * 2 <= HALF` (2,048 B on
+    /// H/H4, i.e., up to 32x32 pixels). Uses [`overlap_write_and_render`] to
+    /// start the pixel write on its first poll before rendering `spare`, and
+    /// guarantees no DMA remains in flight before returning or releasing `spi`.
     pub async fn stream_cells<S: SpiBus, const HALF: usize, F>(
         &mut self,
         spi: &mut S,
@@ -405,31 +686,17 @@ where
         let mut tx = spi.select(SpiMode::DisplayWrite).map_err(Error::Spi)?;
         loop {
             let byte_len = usize::from(rect.w) * usize::from(rect.h) * 2;
-            if byte_len > HALF {
+            let Some(payload) = active.get(..byte_len) else {
                 return Err(Error::BufferTooSmall);
-            }
+            };
             let next = if byte_len == 0 {
                 next_cell(spare)
             } else {
-                let mut tx_fut = pin!(send_window_bytes(
-                    &mut tx,
-                    &mut self.dc,
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    &active[..byte_len],
-                ));
-                let mut next_opt: Option<Option<CellRect>> = None;
-                poll_fn(|cx| {
-                    let poll = tx_fut.as_mut().poll(cx);
-                    if next_opt.is_none() {
-                        next_opt = Some(next_cell(spare));
-                    }
-                    poll
-                })
-                .await?;
-                next_opt.unwrap()
+                write_window_cmd(&mut tx, &mut self.dc, rect.x, rect.y, rect.w, rect.h, RAMWR)
+                    .await?;
+                overlap_write_and_render(&mut tx, payload, || next_cell(spare))
+                    .await
+                    .map_err(Error::Spi)?
             };
             match next {
                 Some(next_rect) => {
@@ -443,8 +710,10 @@ where
 
     /// Read framebuffer pixels back in `pixel_t` format (`lcd_read_memory`).
     ///
-    /// Uses `scratch` for raw SPI reception (3 bytes/pixel RGB888 on ILI9341/ST7789,
-    /// 2 bytes/pixel RGB565 on ST7796S) without stack allocation.
+    /// Minimum `scratch.len()`: 3 bytes on ILI9341/ST7789 (1 RGB888 pixel) or
+    /// 2 bytes on ST7796S (1 RGB565 pixel), plus `out.len() >= w * h`. Within
+    /// the 2,048 B H scratch half (mounted SD), each SPI read chunk transfers
+    /// up to 682 px (H) or 1,024 px (H4), covering an entire scanline (960 B).
     pub async fn read_memory<S: SpiBus>(
         &mut self,
         spi: &mut S,
@@ -459,19 +728,22 @@ where
         if total == 0 {
             return Ok(());
         }
-        if out.len() < total {
-            return Err(Error::BufferTooSmall);
-        }
-        let (rx_bpp, max_chunk) = match self.controller {
-            DisplayController::St7796s => (2usize, scratch.len() >> 1),
-            DisplayController::Ili9341 | DisplayController::St7789 => (3usize, scratch.len() / 3),
+        let out_slice = out.get_mut(..total).ok_or(Error::BufferTooSmall)?;
+        let is_565 = match Panel::IS_RGB565_READBACK {
+            Some(fixed) => fixed,
+            None => matches!(self.panel.controller(), DisplayController::St7796s),
+        };
+        let (rx_bpp, max_chunk) = if is_565 {
+            (2usize, scratch.len() >> 1)
+        } else {
+            (3usize, scratch.len() / 3)
         };
         if max_chunk == 0 {
             return Err(Error::BufferTooSmall);
         }
 
         let mut tx = spi
-            .select(SpiMode::DisplayRead(self.controller))
+            .select(SpiMode::DisplayRead(self.panel.controller()))
             .map_err(Error::Spi)?;
         write_window_cmd(&mut tx, &mut self.dc, x, y, w, h, RAMRD).await?;
         let mut dummy = [0u8; 1];
@@ -480,15 +752,21 @@ where
         let mut offset = 0usize;
         while offset < total {
             let chunk_px = max_chunk.min(total - offset);
-            let buf = &mut scratch[..chunk_px * rx_bpp];
+            let Some(buf) = scratch.get_mut(..chunk_px * rx_bpp) else {
+                return Err(Error::BufferTooSmall);
+            };
             tx.read(buf).await.map_err(Error::Spi)?;
-            if rx_bpp == 2 {
-                for (i, pair) in buf.chunks_exact(2).enumerate() {
-                    out[offset + i] = u16::from_le_bytes([pair[0], pair[1]]);
-                }
-            } else {
-                for (i, rgb) in buf.chunks_exact(3).enumerate() {
-                    out[offset + i] = rgb565(rgb[0], rgb[1], rgb[2]);
+            if let Some(dst_chunk) = out_slice.get_mut(offset..offset + chunk_px) {
+                if is_565 {
+                    let (pairs, _) = buf.as_chunks::<2>();
+                    for (dst, &pair) in dst_chunk.iter_mut().zip(pairs) {
+                        *dst = u16::from_le_bytes(pair);
+                    }
+                } else {
+                    let (triples, _) = buf.as_chunks::<3>();
+                    for (dst, &rgb) in dst_chunk.iter_mut().zip(triples) {
+                        *dst = rgb565(rgb[0], rgb[1], rgb[2]);
+                    }
                 }
             }
             offset += chunk_px;

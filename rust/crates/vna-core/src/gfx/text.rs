@@ -1,11 +1,13 @@
 //! Text streaming, bounded printf sink, and display-target drawing primitives.
 
+use core::future::Future;
+
 use super::color::{CTRL_BG_COLOR, CTRL_FG_COLOR, ColorId, ColorState, Pixel};
 use super::font::{FontKind, FontSet, num_font_glyph};
 use super::generated::{NUM_FONT_HEIGHT, NUM_FONT_WIDTH};
 use super::primitives::{
     BresenhamSpans, HLineSpan, VectorSegment, expand_bitmap_1bpp, expand_bitmap_scaled,
-    expand_char_1bpp, expand_char_scaled,
+    expand_char_scaled,
 };
 
 /// Minimal synchronous byte sink for `vna_core::fmt` (T07) integration.
@@ -52,7 +54,7 @@ impl<const N: usize> BoundedText<N> {
 
     #[inline]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
+        self.buf.get(..self.len).unwrap_or(&self.buf)
     }
 
     /// Total bytes written (including any truncated suffix, matching `snprintf`/`chvprintf`).
@@ -161,23 +163,30 @@ impl Gfx {
         self.colors.set_colors(fg_idx, bg_idx);
     }
 
-    pub async fn clear_screen<D: DisplayTarget>(&self, target: &mut D) -> Result<(), D::Error> {
-        target
-            .fill(0, 0, target.width(), target.height(), self.colors.background)
-            .await
+    pub fn clear_screen<'a, D: DisplayTarget>(
+        &self,
+        target: &'a mut D,
+    ) -> impl Future<Output = Result<(), D::Error>> + 'a {
+        target.fill(0, 0, target.width(), target.height(), self.colors.background)
     }
 
-    pub async fn fill<D: DisplayTarget>(
+    pub fn fill<'a, D: DisplayTarget>(
         &self,
-        target: &mut D,
+        target: &'a mut D,
         x: u16,
         y: u16,
         w: u16,
         h: u16,
-    ) -> Result<(), D::Error> {
-        target.fill(x, y, w, h, self.colors.background).await
+    ) -> impl Future<Output = Result<(), D::Error>> + 'a {
+        target.fill(x, y, w, h, self.colors.background)
     }
 
+    /// Blit a 1bpp bitmap (`lcd_blitBitmap`).
+    ///
+    /// Minimum `scratch.len()`: `width * height * 2` bytes. Standard UI bitmaps
+    /// fit well inside the 2,048 B H scratch half (`BUTTON_ICONS` 11x11 = 242 B;
+    /// `TOUCH_BITMAP` 9x9 = 162 B; `NUMFONT16X22` 16x22 = 704 B).
+    #[inline(never)]
     pub async fn blit_bitmap<D: DisplayTarget>(
         &self,
         target: &mut D,
@@ -197,12 +206,16 @@ impl Gfx {
             scratch,
         )
         .ok_or(GfxError::ScratchTooSmall)?;
-        target
-            .bulk(x, y, width, height, &scratch[..byte_count])
-            .await?;
+        if let Some(buf) = scratch.get(..byte_count) {
+            target.bulk(x, y, width, height, buf).await?;
+        }
         Ok(())
     }
 
+    /// Blit a scaled 1bpp bitmap (`lcd_blitBitmapScale`).
+    ///
+    /// Minimum `scratch.len()`: `(width * scale) * (height * scale) * 2` bytes.
+    /// Fits the 2,048 B H scratch half whenever `(width * height * scale^2) <= 1024`.
     pub async fn blit_bitmap_scale<D: DisplayTarget>(
         &self,
         target: &mut D,
@@ -224,13 +237,17 @@ impl Gfx {
             scratch,
         )
         .ok_or(GfxError::ScratchTooSmall)?;
-        target
-            .bulk(x, y, out_w, out_h, &scratch[..byte_count])
-            .await?;
+        if let Some(buf) = scratch.get(..byte_count) {
+            target.bulk(x, y, out_w, out_h, buf).await?;
+        }
         Ok(())
     }
 
     /// Draw one character using the given font variant (`lcd_drawchar` / `lcd_draw_smallchar`).
+    ///
+    /// Minimum `scratch.len()`: `glyph.step * font.height * 2` bytes (max 112 B for
+    /// 5x7, 160 B for 6x10, 198 B for 7x11b; well within the 2,048 B H scratch half).
+    #[inline(never)]
     pub async fn draw_char_with<D: DisplayTarget>(
         &self,
         target: &mut D,
@@ -241,38 +258,43 @@ impl Gfx {
         y: u16,
     ) -> Result<u16, GfxError<D::Error>> {
         let font = self.fonts.get(kind);
-        let (width, step, byte_count) = expand_char_1bpp(
-            font,
-            ch,
-            self.colors.foreground,
-            self.colors.background,
+        let glyph = font.glyph(ch).ok_or(GfxError::InvalidGlyph)?;
+        let step = u16::from(glyph.step);
+        self.blit_bitmap(
+            target,
             scratch,
+            x,
+            y,
+            step,
+            u16::from(font.height),
+            glyph.rows,
         )
-        .ok_or_else(|| {
-            if font.glyph(ch).is_none() {
-                GfxError::InvalidGlyph
-            } else {
-                GfxError::ScratchTooSmall
-            }
-        })?;
-        target
-            .bulk(x, y, step, u16::from(font.height), &scratch[..byte_count])
-            .await?;
-        Ok(width)
+        .await?;
+        Ok(u16::from(glyph.width))
     }
 
-    pub async fn draw_char<D: DisplayTarget>(
-        &self,
-        target: &mut D,
-        scratch: &mut [u8],
+    /// Draw one character using `self.active_font`.
+    ///
+    /// Minimum `scratch.len()`: `glyph.step * font.height * 2` bytes (at most 198 B;
+    /// fits within the 2,048 B H scratch half).
+    pub fn draw_char<'a, D: DisplayTarget>(
+        &'a self,
+        target: &'a mut D,
+        scratch: &'a mut [u8],
         ch: u8,
         x: u16,
         y: u16,
-    ) -> Result<u16, GfxError<D::Error>> {
+    ) -> impl Future<Output = Result<u16, GfxError<D::Error>>> + 'a {
         self.draw_char_with(target, scratch, self.active_font, ch, x, y)
-            .await
     }
 
+    /// Draw a scaled normal-font glyph (`lcd_drawchar_size`).
+    ///
+    /// Minimum `scratch.len()`: `(glyph.width * scale) * (font.height * scale) * 2`
+    /// bytes. With a 2,048 B H scratch half (mounted SD), `scale <= 3` fits every
+    /// H/H4 glyph (max `8*3 * 11*3 * 2 = 1,584 B`), whereas `scale >= 4` on wide
+    /// glyphs can exceed 2,048 B and requires the full workspace or smaller scale.
+    /// Draw a single normal-font scaled character directly or via `draw_string_size`.
     pub async fn draw_char_size<D: DisplayTarget>(
         &self,
         target: &mut D,
@@ -291,12 +313,15 @@ impl Gfx {
             scratch,
         )
         .ok_or(GfxError::ScratchTooSmall)?;
-        target
-            .bulk(x, y, out_w, out_h, &scratch[..byte_count])
-            .await?;
+        if let Some(buf) = scratch.get(..byte_count) {
+            target.bulk(x, y, out_w, out_h, buf).await?;
+        }
         Ok(out_w)
     }
 
+    /// Draw a string using `draw_char_size`.
+    ///
+    /// Minimum `scratch.len()`: same per-glyph requirement as [`Self::draw_char_size`].
     pub async fn draw_string_size<D: DisplayTarget>(
         &self,
         target: &mut D,
@@ -307,14 +332,27 @@ impl Gfx {
         scale: u8,
     ) -> Result<(), GfxError<D::Error>> {
         for &ch in bytes {
-            x = x.saturating_add(
-                self.draw_char_size(target, scratch, ch, x, y, scale)
-                    .await?,
-            );
+            let (out_w, out_h, byte_count) = expand_char_scaled(
+                &self.fonts.normal,
+                ch,
+                scale,
+                self.colors.foreground,
+                self.colors.background,
+                scratch,
+            )
+            .ok_or(GfxError::ScratchTooSmall)?;
+            if let Some(buf) = scratch.get(..byte_count) {
+                target.bulk(x, y, out_w, out_h, buf).await?;
+            }
+            x = x.saturating_add(out_w);
         }
         Ok(())
     }
 
+    /// Draw a keypad glyph from `NUMFONT16X22` (`lcd_drawfont`).
+    ///
+    /// Minimum `scratch.len()`: `16 * 22 * 2 = 704` bytes (fits in the 2,048 B H
+    /// scratch half).
     pub async fn draw_num_font<D: DisplayTarget>(
         &self,
         target: &mut D,
@@ -337,6 +375,10 @@ impl Gfx {
     }
 
     /// Stream pre-formatted bytes with `lcd_put` semantics (`R_BGCOLOR`, `R_FGCOLOR`, `\n`).
+    ///
+    /// Minimum `scratch.len()`: one glyph (`glyph.step * font.height * 2`, at most
+    /// 198 B across 5x7/6x10/7x11b; fits within the 2,048 B H scratch half).
+    #[inline(never)]
     pub async fn draw_text_bytes<D: DisplayTarget>(
         &mut self,
         target: &mut D,
@@ -364,31 +406,40 @@ impl Gfx {
                 x = start_x;
                 y = y.saturating_add(str_height);
             } else {
-                let font = self.fonts.get(self.active_font);
-                let (adv, step, byte_count) = expand_char_1bpp(
-                    font,
-                    ch,
-                    self.colors.foreground,
-                    self.colors.background,
-                    scratch,
-                )
-                .ok_or_else(|| {
-                    if font.glyph(ch).is_none() {
-                        GfxError::InvalidGlyph
-                    } else {
-                        GfxError::ScratchTooSmall
-                    }
-                })?;
-                target
-                    .bulk(x, y, step, u16::from(font.height), &scratch[..byte_count])
-                    .await?;
+                let adv = self.draw_char(target, scratch, ch, x, y).await?;
                 x = x.saturating_add(adv);
             }
         }
         Ok(bytes.len())
     }
 
+    #[inline(never)]
+    async fn draw_printf_inner<D: DisplayTarget>(
+        &mut self,
+        target: &mut D,
+        scratch: &mut [u8],
+        x: u16,
+        y: u16,
+        bytes: &[u8],
+        total: usize,
+        vertical: bool,
+    ) -> Result<usize, GfxError<D::Error>> {
+        if vertical {
+            self.colors.set_color_ids(ColorId::Fg, ColorId::Bg);
+            target.set_rotation(3).await?;
+        }
+        let res = self.draw_text_bytes(target, scratch, x, y, bytes).await;
+        if vertical {
+            target.set_rotation(0).await?;
+        }
+        res?;
+        Ok(total)
+    }
+
     /// Bounded printf-style text call using a fixed-capacity `BoundedText` sink.
+    ///
+    /// Minimum `scratch.len()`: same single-glyph requirement as [`Self::draw_text_bytes`]
+    /// (at most 198 B across 5x7/6x10/7x11b; fits within the 2,048 B H scratch half).
     pub async fn draw_printf<const N: usize, D: DisplayTarget, F>(
         &mut self,
         target: &mut D,
@@ -402,12 +453,22 @@ impl Gfx {
     {
         let mut sink = BoundedText::<N>::new();
         format_fn(&mut sink);
-        self.draw_text_bytes(target, scratch, x, y, sink.as_bytes())
-            .await?;
-        Ok(sink.total_written())
+        self.draw_printf_inner(
+            target,
+            scratch,
+            x,
+            y,
+            sink.as_bytes(),
+            sink.total_written(),
+            false,
+        )
+        .await
     }
 
     /// Vertical bounded printf-style text call matching `lcd_printfV` (`lcd.c:871-888`).
+    ///
+    /// Minimum `scratch.len()`: same single-glyph requirement as [`Self::draw_text_bytes`]
+    /// (at most 198 B across 5x7/6x10/7x11b; fits within the 2,048 B H scratch half).
     pub async fn draw_printf_vertical<const N: usize, D: DisplayTarget, F>(
         &mut self,
         target: &mut D,
@@ -419,30 +480,30 @@ impl Gfx {
     where
         F: FnOnce(&mut BoundedText<N>),
     {
-        self.colors.set_color_ids(ColorId::Fg, ColorId::Bg);
-        target.set_rotation(3).await?;
         let mut sink = BoundedText::<N>::new();
         format_fn(&mut sink);
-        let res = self
-            .draw_text_bytes(target, scratch, x, y, sink.as_bytes())
-            .await;
-        target.set_rotation(0).await?;
-        res?;
-        Ok(sink.total_written())
+        self.draw_printf_inner(
+            target,
+            scratch,
+            x,
+            y,
+            sink.as_bytes(),
+            sink.total_written(),
+            true,
+        )
+        .await
     }
 
-    pub async fn draw_line<D: DisplayTarget>(
+    pub fn draw_line<'a, D: DisplayTarget>(
         &self,
-        target: &mut D,
+        target: &'a mut D,
         x0: i32,
         y0: i32,
         x1: i32,
         y1: i32,
-    ) -> Result<(), D::Error> {
+    ) -> impl Future<Output = Result<(), D::Error>> + 'a {
         let spans = BresenhamSpans::new(x0, y0, x1, y1, target.width());
-        target
-            .fill_hline_spans(self.colors.foreground, spans)
-            .await
+        target.fill_hline_spans(self.colors.foreground, spans)
     }
 
     pub async fn vector_draw<D: DisplayTarget>(
