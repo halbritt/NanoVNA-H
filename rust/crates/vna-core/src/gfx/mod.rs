@@ -7,7 +7,7 @@ pub mod generated;
 pub mod primitives;
 pub mod text;
 
-pub use cell::{CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CellSurface};
+pub use cell::{CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CellPos, CellSurface};
 pub use color::{
     CTRL_BG_COLOR, CTRL_FG_COLOR, ColorId, ColorState, DEFINED_PALETTE_COLORS, MAX_PALETTE, Pixel,
 };
@@ -21,7 +21,7 @@ pub use generated::{
     TOUCH_MARK_H, TOUCH_MARK_W, TOUCH_MARK_X, TOUCH_MARK_Y,
 };
 pub use primitives::{
-    BresenhamSpans, HLineSpan, VectorSegment, expand_bitmap_1bpp, expand_bitmap_scaled,
-    expand_bitmap_scaled_bytes, expand_char_scaled,
+    VectorSegment, expand_bitmap_1bpp, expand_bitmap_scaled, expand_bitmap_scaled_bytes,
+    expand_char_scaled,
 };
-pub use text::{BoundedText, DisplayTarget, Gfx, GfxError, TextSink, TextStream};
+pub use text::{BoundedText, DisplayTarget, DrawCtx, Gfx, TextSink, TextStream};

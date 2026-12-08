@@ -7,9 +7,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::gfx::{
-    BUTTON_ICONS, BoundedText, BresenhamSpans, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR,
-    CTRL_FG_COLOR, CellSurface, ColorId, ColorState, DEFAULT_PALETTE, DisplayTarget, FONT_5X7,
-    FONT_6X10, FONT_7X11B, FontKind, FontSet, Gfx, GfxError, MarkerSet, Pixel, REFERENCE_BITMAP,
+    BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR, CTRL_FG_COLOR,
+    CellPos, CellSurface, ColorId, ColorState, DEFAULT_PALETTE, DisplayTarget, DrawCtx, FONT_5X7,
+    FONT_6X10, FONT_7X11B, FontKind, FontSet, Gfx, MarkerSet, Pixel, REFERENCE_BITMAP,
     REFERENCE_HEIGHT, REFERENCE_WIDTH, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink,
     VectorSegment, button_icon,
 };
@@ -117,43 +117,39 @@ impl DisplayTarget for FramebufferTarget {
         self.height
     }
 
-    fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, color: Pixel) -> Result<(), ()> {
+    fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, color: Pixel) {
         if w == 0 || h == 0 {
-            return Ok(());
+            return;
         }
         self.set_window(x, y, w, h);
         for _ in 0..(usize::from(w) * usize::from(h)) {
             self.write_pixel(color.0);
         }
-        Ok(())
     }
 
-    fn bulk(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) -> Result<(), ()> {
+    fn bulk(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) {
         if w == 0 || h == 0 {
-            return Ok(());
+            return;
         }
         self.set_window(x, y, w, h);
         let n = usize::from(w) * usize::from(h);
         for pair in pixels[..n * 2].chunks_exact(2) {
             self.write_pixel(u16::from_le_bytes([pair[0], pair[1]]));
         }
-        Ok(())
     }
 
-    fn fill_hline_spans(&mut self, color: Pixel, spans: &mut BresenhamSpans) -> Result<(), ()> {
-        for span in spans {
-            if span.window_w == 0 || span.count == 0 {
-                continue;
-            }
-            self.set_window(span.x, span.y, span.window_w, 1);
-            for _ in 0..span.count {
-                self.write_pixel(color.0);
-            }
+    fn fill_hline(&mut self, x: u16, y: u16, count: u16, color: Pixel) {
+        if count == 0 {
+            return;
         }
-        Ok(())
+        let window_w = self.width.saturating_sub(x).max(1);
+        self.set_window(x, y, window_w, 1);
+        for _ in 0..count {
+            self.write_pixel(color.0);
+        }
     }
 
-    fn set_rotation(&mut self, rotation: u8) -> Result<(), ()> {
+    fn set_rotation(&mut self, rotation: u8) {
         let madctl = if self.is_st7789 {
             [0x60, 0x00, 0xA0, 0xC0][(rotation & 3) as usize]
         } else {
@@ -161,7 +157,6 @@ impl DisplayTarget for FramebufferTarget {
         };
         self.madctl = madctl;
         self.emit_cmd(0x36, &[madctl]);
-        Ok(())
     }
 }
 
@@ -613,98 +608,87 @@ fn run_rust_primitives(
     let mut ws = H4Workspace::new();
     let scratch = ws.display();
 
-    for flip in [false, true] {
-        target.set_rotation(if flip { 2 } else { 0 }).unwrap();
-        gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
-        gfx.clear_screen(&mut target).unwrap();
-
-        gfx.set_colors(ColorId::Trace2 as u8, ColorId::Bg as u8);
-        gfx.draw_string_size(&mut target, scratch, board_name, 5, 5, 3).unwrap();
-
-        gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
-        let start_y = u16::from(fonts.small.height) * 4 + 10;
-        gfx.draw_text_bytes(&mut target, scratch, 5, start_y, b"Starting...").unwrap();
-
-        gfx.set_colors(ColorId::MenuText as u8, ColorId::Menu as u8);
-        gfx.blit_bitmap(&mut target, scratch, 20, 40, TOUCH_MARK_W, TOUCH_MARK_H, &TOUCH_BITMAP).unwrap();
-        gfx.blit_bitmap(&mut target, scratch, 40, 40, 11, 11, button_icon(3).unwrap()).unwrap();
-        gfx.blit_bitmap(
-            &mut target,
+    {
+        let mut ctx = DrawCtx {
+            target: &mut target,
             scratch,
-            60,
-            40,
-            REFERENCE_WIDTH,
-            REFERENCE_HEIGHT,
-            &REFERENCE_BITMAP,
-        )
-        .unwrap();
-        gfx.blit_bitmap(
-            &mut target,
-            scratch,
-            80,
-            40,
-            marker_set.width,
-            marker_set.height,
-            marker_set.bitmap(1).unwrap(),
-        )
-        .unwrap();
-        gfx.blit_bitmap_scale(
-            &mut target,
-            scratch,
-            100,
-            40,
-            TOUCH_MARK_W,
-            TOUCH_MARK_H,
-            2,
-            &TOUCH_BITMAP,
-        )
-        .unwrap();
+        };
+        for flip in [false, true] {
+            ctx.target.set_rotation(if flip { 2 } else { 0 });
+            gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
+            gfx.clear_screen(&mut ctx);
 
-        for k in 0..23u8 {
-            let x = u16::from(k % 8) * 20;
-            let y = 80 + u16::from(k / 8) * 24;
-            gfx.draw_num_font(&mut target, scratch, k, x, y).unwrap();
-        }
+            gfx.set_colors(ColorId::Trace2 as u8, ColorId::Bg as u8);
+            gfx.draw_string_size(&mut ctx, board_name, 5, 5, 3);
 
-        gfx.set_font(FontKind::Normal);
-        gfx.draw_printf(&mut target, scratch, 8, 160, |sink| {
-            sink.push_bytes(b"Hello VNA -42\n");
-            sink.push_byte(CTRL_FG_COLOR);
-            sink.push_byte(6);
-            sink.push_byte(CTRL_BG_COLOR);
-            sink.push_byte(2);
-            sink.push_bytes(b"Trace1 \x16\x1c\x1e");
-        })
-        .unwrap();
+            gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
+            let start_y = u16::from(fonts.small.height) * 4 + 10;
+            gfx.draw_text_bytes(&mut ctx, 5, start_y, b"Starting...");
 
-        if fonts.normal != fonts.small {
-            gfx.set_font(FontKind::Small);
-            gfx.draw_printf(&mut target, scratch, 8, 190, |sink| {
-                sink.push_bytes(b"Small 0123456789~");
-            })
-            .unwrap();
+            gfx.set_colors(ColorId::MenuText as u8, ColorId::Menu as u8);
+            gfx.blit_bitmap(&mut ctx, 20, 40, TOUCH_MARK_W, TOUCH_MARK_H, &TOUCH_BITMAP);
+            gfx.blit_bitmap(&mut ctx, 40, 40, 11, 11, button_icon(3).unwrap());
+            gfx.blit_bitmap(
+                &mut ctx,
+                60,
+                40,
+                REFERENCE_WIDTH,
+                REFERENCE_HEIGHT,
+                &REFERENCE_BITMAP,
+            );
+            gfx.blit_bitmap(
+                &mut ctx,
+                80,
+                40,
+                marker_set.width,
+                marker_set.height,
+                marker_set.bitmap(1).unwrap(),
+            );
+            gfx.blit_bitmap_scale(&mut ctx, 100, 40, TOUCH_MARK_W, TOUCH_MARK_H, 2, &TOUCH_BITMAP);
+
+            for k in 0..23u8 {
+                let x = u16::from(k % 8) * 20;
+                let y = 80 + u16::from(k / 8) * 24;
+                gfx.draw_num_font(&mut ctx, k, x, y);
+            }
+
             gfx.set_font(FontKind::Normal);
+            gfx.draw_printf(&mut ctx, 8, 160, &mut |sink| {
+                sink.push_bytes(b"Hello VNA -42\n");
+                sink.push_byte(CTRL_FG_COLOR);
+                sink.push_byte(6);
+                sink.push_byte(CTRL_BG_COLOR);
+                sink.push_byte(2);
+                sink.push_bytes(b"Trace1 \x16\x1c\x1e");
+            });
+
+            if fonts.normal != fonts.small {
+                gfx.set_font(FontKind::Small);
+                gfx.draw_printf(&mut ctx, 8, 190, &mut |sink| {
+                    sink.push_bytes(b"Small 0123456789~");
+                });
+                gfx.set_font(FontKind::Normal);
+            }
+
+            gfx.draw_printf_vertical(&mut ctx, 1, 1, &mut |sink| {
+                sink.push_bytes(b"T:00012345");
+            });
+
+            gfx.colors.set_foreground_id(ColorId::Trace1);
+            gfx.draw_line(&mut ctx, 10, 10, 80, 10);
+            gfx.draw_line(&mut ctx, 10, 10, 10, 60);
+            gfx.draw_line(&mut ctx, 10, 10, 65, 35);
+            gfx.draw_line(&mut ctx, 65, 35, 10, 10);
+            gfx.draw_line(&mut ctx, 15, 70, 35, 15);
+            gfx.draw_line(&mut ctx, 50, 50, 50, 50);
+            let vec = [
+                VectorSegment { transparent: true, shift_x: 12, shift_y: 14 },
+                VectorSegment { transparent: false, shift_x: 10, shift_y: -5 },
+                VectorSegment { transparent: false, shift_x: -6, shift_y: 12 },
+                VectorSegment { transparent: false, shift_x: 0, shift_y: 0 },
+            ];
+            gfx.vector_draw(&mut ctx, 120, 100, &vec);
         }
-
-        gfx.draw_printf_vertical(&mut target, scratch, 1, 1, |sink| {
-            sink.push_bytes(b"T:00012345");
-        })
-        .unwrap();
-
-        gfx.colors.set_foreground_id(ColorId::Trace1);
-        gfx.draw_line(&mut target, 10, 10, 80, 10).unwrap();
-        gfx.draw_line(&mut target, 10, 10, 10, 60).unwrap();
-        gfx.draw_line(&mut target, 10, 10, 65, 35).unwrap();
-        gfx.draw_line(&mut target, 65, 35, 10, 10).unwrap();
-        gfx.draw_line(&mut target, 15, 70, 35, 15).unwrap();
-        gfx.draw_line(&mut target, 50, 50, 50, 50).unwrap();
-        let vec = [
-            VectorSegment { transparent: true, shift_x: 12, shift_y: 14 },
-            VectorSegment { transparent: false, shift_x: 10, shift_y: -5 },
-            VectorSegment { transparent: false, shift_x: -6, shift_y: 12 },
-            VectorSegment { transparent: false, shift_x: 0, shift_y: 0 },
-        ];
-        gfx.vector_draw(&mut target, 120, 100, &vec).unwrap();
     }
 
     let mut cell_buf = [0u8; CELL_BYTES];
@@ -713,13 +697,16 @@ fn run_rust_primitives(
     assert_eq!(cell.height(), CELL_HEIGHT);
     let fg = gfx.colors.palette_color(ColorId::Trace3 as u8);
     let shadow = gfx.colors.palette_color(ColorId::TxtShadow as u8);
-    cell.draw_line(-4, -2, 20, 14, fg);
-    cell.draw_line(35, 2, 12, 34, fg);
-    cell.blit_bitmap(2, 2, u32::from(REFERENCE_WIDTH), u32::from(REFERENCE_HEIGHT), &REFERENCE_BITMAP, fg);
-    cell.blit_bitmap_shadow(6, 10, 11, 11, button_icon(1).unwrap(), fg, shadow);
-    cell.draw_text(&fonts.normal, 1, 20, b"C:7", fg, Some(shadow));
+    cell.set_colors(fg, shadow);
+    cell.draw_line(CellPos::new(-4, -2), CellPos::new(20, 14), fg);
+    cell.draw_line(CellPos::new(35, 2), CellPos::new(12, 34), fg);
+    cell.blit_bitmap(2, 2, u32::from(REFERENCE_WIDTH), u32::from(REFERENCE_HEIGHT), &REFERENCE_BITMAP);
+    cell.blit_bitmap_shadow(6, 10, 11, 11, button_icon(1).unwrap());
+    cell.set_font(&fonts.normal);
+    cell.draw_text_shadow(CellPos::new(1, 20), b"C:7");
     if fonts.normal != fonts.small {
-        cell.draw_text(&fonts.small, 18, 2, b"S!", fg, Some(shadow));
+        cell.set_font(&fonts.small);
+        cell.draw_text_shadow(CellPos::new(18, 2), b"S!");
     }
 
     if corrupt_pixel {
@@ -758,18 +745,17 @@ fn negative_control_detects_framebuffer_and_glyph_mutations() {
         run_rust_primitives(&board::H, &FontSet::H, b"NanoVNA-H", MarkerSet::H, true);
     assert_ne!(r_gram, c.gram, "negative control must fail on pixel corruption");
 
-    // Verify out-of-range glyphs fail cleanly without panicking and BoundedText truncates cleanly.
+    // Verify out-of-range glyphs return 0 cleanly without emitting SPI bytes and BoundedText truncates cleanly.
     let mut target = FramebufferTarget::new(320, 240, false);
     let gfx = Gfx::new(ColorState::default(), &FontSet::H);
     let mut scratch = [0u8; 256];
-    assert_eq!(
-        gfx.draw_char(&mut target, &mut scratch, 0x05, 0, 0),
-        Err(GfxError::InvalidGlyph)
-    );
-    assert_eq!(
-        gfx.draw_char(&mut target, &mut scratch, 0x7f, 0, 0),
-        Err(GfxError::InvalidGlyph)
-    );
+    let mut ctx = DrawCtx {
+        target: &mut target,
+        scratch: &mut scratch,
+    };
+    assert_eq!(gfx.draw_char(&mut ctx, 0x05, 0, 0), 0);
+    assert_eq!(gfx.draw_char(&mut ctx, 0x7f, 0, 0), 0);
+    assert!(target.trace.is_empty());
     let mut sink = BoundedText::<4>::new();
     sink.push_bytes(b"ABCDEF");
     assert_eq!(sink.as_bytes(), b"ABCD");

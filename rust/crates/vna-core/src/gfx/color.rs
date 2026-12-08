@@ -120,22 +120,22 @@ impl ColorId {
     }
 }
 
-/// Active foreground/background colors and 32-entry RGB565 palette.
+/// Active foreground/background colors and borrowed 32-entry RGB565 palette.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ColorState {
+pub struct ColorState<'a> {
     pub foreground: Pixel,
     pub background: Pixel,
-    pub palette: [u16; MAX_PALETTE],
+    pub palette: &'a [u16; MAX_PALETTE],
 }
 
-impl Default for ColorState {
+impl Default for ColorState<'static> {
     fn default() -> Self {
-        Self::new(DEFAULT_PALETTE)
+        Self::new(&DEFAULT_PALETTE)
     }
 }
 
-impl ColorState {
-    pub const fn new(palette: [u16; MAX_PALETTE]) -> Self {
+impl<'a> ColorState<'a> {
+    pub const fn new(palette: &'a [u16; MAX_PALETTE]) -> Self {
         Self {
             foreground: Pixel::BLACK,
             background: Pixel::BLACK,
@@ -150,14 +150,6 @@ impl ColorState {
             Pixel(self.palette[i])
         } else {
             Pixel::BLACK
-        }
-    }
-
-    #[inline]
-    pub fn set_palette_color(&mut self, idx: u8, color: Pixel) {
-        let i = idx as usize;
-        if i < MAX_PALETTE {
-            self.palette[i] = color.0;
         }
     }
 

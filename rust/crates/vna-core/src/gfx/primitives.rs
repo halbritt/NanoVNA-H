@@ -1,16 +1,7 @@
-//! Bus-independent bitmap expansion and Bresenham line geometry.
+//! Bus-independent bitmap expansion and vector segment types.
 
 use super::color::Pixel;
 use super::font::FontSpec;
-
-/// Horizontal pixel run emitted by `BresenhamSpans`, matching `lcd_line` in `lcd.c`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HLineSpan {
-    pub x: u16,
-    pub y: u16,
-    pub window_w: u16,
-    pub count: u16,
-}
 
 /// Segment descriptor matching C `vector_data` (`nanovna.h:1297-1301`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -162,94 +153,5 @@ pub fn expand_bitmap_scaled(
         None
     } else {
         Some((width * scale, height * scale, byte_count))
-    }
-}
-
-/// Iterator producing the exact horizontal runs emitted by C `lcd_line`.
-pub struct BresenhamSpans {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    dx: i32,
-    dy: i32,
-    sy: i32,
-    err: i32,
-    lcd_width: u16,
-}
-
-impl BresenhamSpans {
-    /// Construct the modified Bresenham line stepper matching `lcd.c:732-750`.
-    pub fn new(mut x0: i32, mut y0: i32, mut x1: i32, mut y1: i32, lcd_width: u16) -> Self {
-        if x1 < x0 {
-            core::mem::swap(&mut x0, &mut x1);
-            core::mem::swap(&mut y0, &mut y1);
-        }
-        let abs_dx = x1 - x0;
-        let raw_dy = y1 - y0;
-        let (sy, abs_dy) = if raw_dy < 0 {
-            (-1, -raw_dy)
-        } else {
-            (1, raw_dy)
-        };
-        let err = if abs_dy < abs_dx {
-            abs_dx >> 1
-        } else {
-            -(abs_dy >> 1)
-        };
-        Self {
-            x0,
-            y0,
-            x1,
-            y1,
-            dx: -abs_dx,
-            dy: abs_dy,
-            sy,
-            err,
-            lcd_width,
-        }
-    }
-}
-
-impl Iterator for BresenhamSpans {
-    type Item = HLineSpan;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.x0 == i32::MAX {
-            return None;
-        }
-        let start_x = self.x0 as u16;
-        let start_y = self.y0 as u16;
-        let window_w = if self.lcd_width > start_x {
-            self.lcd_width - start_x
-        } else {
-            1
-        };
-        let mut count = 0u16;
-
-        loop {
-            count += 1;
-            if self.x0 == self.x1 && self.y0 == self.y1 {
-                self.x0 = i32::MAX;
-                break;
-            }
-            let e2 = self.err;
-            if e2 > self.dx {
-                self.err -= self.dy;
-                self.x0 += 1;
-            }
-            if e2 < self.dy {
-                self.err -= self.dx;
-                self.y0 += self.sy;
-                break;
-            }
-        }
-
-        Some(HLineSpan {
-            x: start_x,
-            y: start_y,
-            window_w,
-            count,
-        })
     }
 }

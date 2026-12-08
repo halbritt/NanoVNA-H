@@ -1,16 +1,41 @@
 //! Cell-buffer software rendering primitives (32x32 RGB565 cells for plot/UI).
 
 use super::color::Pixel;
-use super::font::FontSpec;
+use super::font::{FONT_5X7, FontSpec};
 
 /// Default cell dimensions (`CELLWIDTH = 32`, `CELLHEIGHT = 32` in `nanovna.h`).
 pub const CELL_WIDTH: usize = 32;
 pub const CELL_HEIGHT: usize = 32;
 pub const CELL_BYTES: usize = CELL_WIDTH * CELL_HEIGHT * 2;
 
+/// Packed `(x, y)` coordinate passed in one register (`r1`) to avoid stack arguments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct CellPos(pub u32);
+
+impl CellPos {
+    #[inline]
+    pub const fn new(x: i16, y: i16) -> Self {
+        Self(((x as u16) as u32) | (((y as u16) as u32) << 16))
+    }
+
+    #[inline]
+    pub const fn x(self) -> i32 {
+        (self.0 as i16) as i32
+    }
+
+    #[inline]
+    pub const fn y(self) -> i32 {
+        (self.0 as i32) >> 16
+    }
+}
+
 /// Mutable view over one 2 KiB RGB565 cell buffer (`Workspace::cells()`, fixed 32x32 stride).
 pub struct CellSurface<'a> {
     buf: &'a mut [[u8; 2]; CELL_WIDTH * CELL_HEIGHT],
+    pub fg: Pixel,
+    pub shadow: Pixel,
+    pub font: &'static FontSpec,
 }
 
 impl<'a> CellSurface<'a> {
@@ -21,7 +46,23 @@ impl<'a> CellSurface<'a> {
         let slice = buf.get_mut(..CELL_BYTES)?;
         let (chunks, _) = slice.as_chunks_mut::<2>();
         let arr: &'a mut [[u8; 2]; CELL_WIDTH * CELL_HEIGHT] = chunks.try_into().ok()?;
-        Some(Self { buf: arr })
+        Some(Self {
+            buf: arr,
+            fg: Pixel::WHITE,
+            shadow: Pixel::BLACK,
+            font: &FONT_5X7,
+        })
+    }
+
+    #[inline]
+    pub fn set_colors(&mut self, fg: Pixel, shadow: Pixel) {
+        self.fg = fg;
+        self.shadow = shadow;
+    }
+
+    #[inline]
+    pub fn set_font(&mut self, font: &'static FontSpec) {
+        self.font = font;
     }
 
     pub fn with_size(buf: &'a mut [u8], width: usize, height: usize) -> Option<Self> {
@@ -74,7 +115,8 @@ impl<'a> CellSurface<'a> {
     }
 
     /// Draw a clipped Bresenham line into the cell matching `cell_drawline` (`plot.c:236-268`).
-    pub fn draw_line(&mut self, mut x0: i32, mut y0: i32, mut x1: i32, mut y1: i32, color: Pixel) {
+    pub fn draw_line(&mut self, p0: CellPos, p1: CellPos, color: Pixel) {
+        let (mut x0, mut y0, mut x1, mut y1) = (p0.x(), p0.y(), p1.x(), p1.y());
         let cw = CELL_WIDTH as i32;
         let ch = CELL_HEIGHT as i32;
         if (x0 < 0 && x1 < 0) || (y0 < 0 && y1 < 0) || (x0 >= cw && x1 >= cw) || (y0 >= ch && y1 >= ch) {
@@ -117,7 +159,7 @@ impl<'a> CellSurface<'a> {
     }
 
     /// Blit a 1bpp bitmap into the cell matching `cell_blit_bitmap` (`plot.c:271-284`).
-    pub fn blit_bitmap(&mut self, x: i32, mut y: i32, w: u32, h: u32, bmp: &[u8], fg: Pixel) {
+    pub fn blit_bitmap(&mut self, x: i32, mut y: i32, w: u32, h: u32, bmp: &[u8]) {
         if w == 0 || h == 0 {
             return;
         }
@@ -136,7 +178,7 @@ impl<'a> CellSurface<'a> {
             bmp_offset = (-y as usize) * row_bytes;
             y = 0;
         }
-        let fg_bytes = fg.to_wire_bytes();
+        let fg_bytes = self.fg.to_wire_bytes();
         let mut bits = 0u8;
         while y < y1 {
             let row_base = (y as usize & 31) << 5;
@@ -156,16 +198,7 @@ impl<'a> CellSurface<'a> {
     }
 
     /// Blit a 1bpp bitmap with 1px shadow border matching `cell_blit_bitmap_shadow` (`plot.c:288-309`).
-    pub fn blit_bitmap_shadow(
-        &mut self,
-        mut x: i32,
-        mut y: i32,
-        w: u32,
-        h: u32,
-        bmp: &[u8],
-        fg: Pixel,
-        shadow: Pixel,
-    ) {
+    pub fn blit_bitmap_shadow(&mut self, mut x: i32, mut y: i32, w: u32, h: u32, bmp: &[u8]) {
         if w.wrapping_sub(1) >= 30 || h == 0 {
             return;
         }
@@ -184,8 +217,8 @@ impl<'a> CellSurface<'a> {
             x = 0;
         }
         let mut row_ptr = 0usize;
-        let fg_bytes = fg.to_wire_bytes();
-        let sh_bytes = shadow.to_wire_bytes();
+        let fg_bytes = self.fg.to_wire_bytes();
+        let sh_bytes = self.shadow.to_wire_bytes();
         let ch = CELL_HEIGHT as i32;
 
         while y < y1 && y < ch {
@@ -231,45 +264,12 @@ impl<'a> CellSurface<'a> {
         }
     }
 
-    /// Draw a single character into the cell, optionally with shadow (`_USE_SHADOW_TEXT_`).
-    #[inline]
-    pub fn draw_char(
-        &mut self,
-        font: &FontSpec,
-        ch: u8,
-        x: i32,
-        y: i32,
-        fg: Pixel,
-        shadow: Option<Pixel>,
-    ) -> i32 {
-        let Some(rows) = font.glyph_rows(ch) else {
-            return 0;
-        };
-        let Some((width, step)) = font.glyph_metrics(rows) else {
-            return 0;
-        };
-        let step32 = u32::from(step);
-        let fh = u32::from(font.height);
-        if let Some(sh) = shadow {
-            self.blit_bitmap_shadow(x - 1, y - 1, step32, fh, rows, fg, sh);
-        } else {
-            self.blit_bitmap(x, y, step32, fh, rows, fg);
-        }
-        i32::from(width)
-    }
-
-    /// Draw a byte string into the cell matching `cell_printf` clipping (`plot.c:351-375`).
+    /// Draw a byte string without shadow (`cell_printf` clipping, `plot.c:351-375`).
     #[inline(never)]
-    pub fn draw_text(
-        &mut self,
-        font: &FontSpec,
-        mut x: i32,
-        y: i32,
-        bytes: &[u8],
-        fg: Pixel,
-        shadow: Option<Pixel>,
-    ) -> i32 {
-        let fh = i32::from(font.height);
+    pub fn draw_text(&mut self, pos: CellPos, bytes: &[u8]) -> i32 {
+        let mut x = pos.x();
+        let y = pos.y();
+        let fh = i32::from(self.font.height);
         let cw = CELL_WIDTH as i32;
         let ch = CELL_HEIGHT as i32;
         if ((y + fh) as u32) >= ((ch + fh) as u32) || x >= cw {
@@ -279,7 +279,37 @@ impl<'a> CellSurface<'a> {
             if x >= cw {
                 break;
             }
-            x += self.draw_char(font, b, x, y, fg, shadow);
+            if let Some(rows) = self.font.glyph_rows(b)
+                && let Some((width, step)) = self.font.glyph_metrics(rows)
+            {
+                self.blit_bitmap(x, y, u32::from(step), fh as u32, rows);
+                x += i32::from(width);
+            }
+        }
+        x
+    }
+
+    /// Draw a byte string with 1px shadow border (`_USE_SHADOW_TEXT_`).
+    #[inline(never)]
+    pub fn draw_text_shadow(&mut self, pos: CellPos, bytes: &[u8]) -> i32 {
+        let mut x = pos.x();
+        let y = pos.y();
+        let fh = i32::from(self.font.height);
+        let cw = CELL_WIDTH as i32;
+        let ch = CELL_HEIGHT as i32;
+        if ((y + fh) as u32) >= ((ch + fh) as u32) || x >= cw {
+            return 0;
+        }
+        for &b in bytes {
+            if x >= cw {
+                break;
+            }
+            if let Some(rows) = self.font.glyph_rows(b)
+                && let Some((width, step)) = self.font.glyph_metrics(rows)
+            {
+                self.blit_bitmap_shadow(x - 1, y - 1, u32::from(step), fh as u32, rows);
+                x += i32::from(width);
+            }
         }
         x
     }
