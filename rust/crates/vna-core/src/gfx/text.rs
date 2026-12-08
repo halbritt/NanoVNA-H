@@ -1,5 +1,6 @@
 //! Text streaming, bounded printf sink, and display-target drawing primitives.
 
+use super::cell::CELL_BYTES;
 use super::color::{CTRL_BG_COLOR, CTRL_FG_COLOR, ColorId, ColorState, Pixel};
 use super::font::{FontKind, FontSet, num_font_glyph};
 use super::generated::{NUM_FONT_HEIGHT, NUM_FONT_WIDTH};
@@ -73,6 +74,23 @@ impl<const N: usize> TextSink for BoundedText<N> {
         }
         self.total += 1;
     }
+}
+
+/// Screen rectangle in pixels shared by [`Screen`] display operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+/// Plot-facing synchronous display seam (`T08b` / `T08d` / UI).
+pub trait Screen {
+    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>);
+    fn fill(&mut self, rect: Rect, color: Pixel);
+    fn small_text(&mut self, x: u16, y: u16, text: &[u8], color: Pixel, background: Pixel);
+    fn bitmap(&mut self, rect: Rect, bits: &[u8], color: Pixel, background: Pixel);
 }
 
 /// Abstract display backend implemented by LCD drivers and host test mocks.

@@ -761,6 +761,23 @@ fn negative_control_detects_framebuffer_and_glyph_mutations() {
     assert_eq!(sink.as_bytes(), b"ABCD");
     assert_eq!(sink.total_written(), 6);
     assert!(sink.is_truncated());
+
+    // Verify CellSurface::draw_char and draw_char_shadow match draw_text / draw_text_shadow.
+    let mut b1 = [0u8; CELL_BYTES];
+    let mut b2 = [0u8; CELL_BYTES];
+    let mut c1 = CellSurface::new(&mut b1).unwrap();
+    let mut c2 = CellSurface::new(&mut b2).unwrap();
+    c1.draw_text_shadow(CellPos::new(2, 4), b"A!");
+    let adv = c2.draw_char_shadow(CellPos::new(2, 4), b'A');
+    c2.draw_char_shadow(CellPos::new(2 + adv as i16, 4), b'!');
+    assert_eq!(c1.as_bytes(), c2.as_bytes());
+    c1.clear(Pixel::BLACK);
+    c2.clear(Pixel::BLACK);
+    c1.draw_text(CellPos::new(2, 4), b"A!");
+    let adv2 = c2.draw_char(CellPos::new(2, 4), b'A');
+    assert_eq!(adv, adv2);
+    c2.draw_char(CellPos::new(2 + adv2 as i16, 4), b'!');
+    assert_eq!(c1.as_bytes(), c2.as_bytes());
 }
 
 #[test]
