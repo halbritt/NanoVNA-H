@@ -1,4 +1,7 @@
 //! Bus and peripheral contracts shared by board support and host device models.
+//! Blocking operations run on the instrument thread with interrupts enabled.
+//! Calling one from an interrupt or a masked section violates the board contract.
+//! `Monotonic::now` is safe inside an interrupt.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -27,17 +30,15 @@ pub enum I2cError {
     Bus,
 }
 
-/// The instrument thread waits through STOP or a bounded error. Interrupts stay enabled.
+/// Each transfer waits through STOP or a bounded hardware error. The first error
+/// latches on the port. Later transfers skip the bus until `take_error` clears it.
 pub trait I2c {
     /// One START, address, payload and STOP.
-    fn write(&mut self, address: Address7, bytes: &[u8]) -> Result<(), I2cError>;
-    /// One transaction with a repeated START between register selection and read.
-    fn write_read(
-        &mut self,
-        address: Address7,
-        write: &[u8],
-        read: &mut [u8],
-    ) -> Result<(), I2cError>;
+    fn write(&mut self, address: Address7, bytes: &[u8]);
+    /// A repeated START separates register selection and read. On a fault the
+    /// destination may contain a received prefix. Check the latch before use.
+    fn write_read(&mut self, address: Address7, write: &[u8], read: &mut [u8]);
+    fn take_error(&mut self) -> Option<I2cError>;
 }
 
 /// Selects both chip and register clock. Display read rates depend on the detected panel.
@@ -51,43 +52,39 @@ pub enum SpiMode {
     SdWrite,
 }
 
-/// Owns chip select and clock through the transaction. Each wire wait is
-/// bounded. Drop cancels outstanding DMA and deasserts chip select. Interrupts
-/// continue during a wait. Only the calling instrument thread uses the bus.
+/// Owns chip select and clock for one transaction. Each operation joins TX,
+/// drains RX and releases DMA before returning. Drop waits for wire idle before
+/// deasserting chip select. A bounded hardware fault cancels the transfer,
+/// releases all caller memory and sets the bus fault latch.
 pub trait SpiTransaction {
-    type Error;
-    /// Drain the wire before changing LCD D/C. A card selection returns an error.
-    fn set_display_data(&mut self, data: bool) -> Result<(), Self::Error>;
-    fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
-    /// Read while clocking out ones.
-    fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error>;
-    /// Send count copies of word on the wire, most significant byte first.
-    fn fill(&mut self, word: u16, count: usize) -> Result<(), Self::Error>;
-    fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error>;
-    /// Start the cell transfer and invoke render once while the source borrow is
-    /// live. Render uses the other cell. On return, including an error, the DMA
-    /// may no longer read data. The final bytes may still be on the SPI wire.
-    /// For an empty cell call render once without starting DMA. An error before
-    /// submission skips render. The driver must stop DMA even if render unwinds.
-    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) -> Result<(), Self::Error>;
-    /// Join the wire transfer, drain RX and release the DMA channels. Safe to call
-    /// again on an idle selection. A timeout cancels the outstanding operation.
-    fn finish(&mut self) -> Result<(), Self::Error>;
+    /// Change LCD D/C with the wire idle. A card selection latches a misuse fault.
+    fn set_display_data(&mut self, data: bool);
+    fn write(&mut self, data: &[u8]);
+    /// Read while clocking out ones. Check the bus latch before using the data.
+    fn read(&mut self, dst: &mut [u8]);
+    /// Send count copies of word, most significant byte first.
+    fn fill(&mut self, word: u16, count: usize);
+    fn transfer_in_place(&mut self, data: &mut [u8]);
+    /// Start display DMA and call render once with the source slice still
+    /// borrowed. Render may modify the other cell. The call returns after the
+    /// last bit shifts out, RX drains and DMA releases the source. An empty
+    /// write calls render once. A fault before submission skips render. If
+    /// render unwinds, the implementation releases the source before unwinding.
+    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut());
 }
 
 pub trait SpiBus {
-    type Error;
-    type Selected<'a>: SpiTransaction<Error = Self::Error>
+    type Selected<'a>: SpiTransaction
     where
         Self: 'a;
-
-    /// Select the device at the specified clock. Wait for trailing DMA and the
-    /// last wire bit with a timeout. Reject a logically open selection immediately
-    /// (possible with a forgotten guard). FatFs exclusively borrows this same
-    /// concrete bus across the whole filesystem call, including its callbacks.
-    fn select(&mut self, mode: SpiMode) -> Result<Self::Selected<'_>, Self::Error>;
+    /// Select the device at its register clock. Reclaim any forgotten selection
+    /// with both selects high before asserting the new one. FatFs borrows this
+    /// same bus across a synchronous filesystem operation and its callbacks.
+    fn select(&mut self, mode: SpiMode) -> Self::Selected<'_>;
     /// Clock bytes of ones with both chip selects high, at or below max_hz.
-    fn idle_clocks(&mut self, bytes: usize, max_hz: u32) -> Result<(), Self::Error>;
+    fn idle_clocks(&mut self, bytes: usize, max_hz: u32);
+    /// Return and clear the accumulated fault at a command boundary.
+    fn take_fault(&mut self) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,11 +108,13 @@ pub const AUDIO_FRAMES: usize = 48;
 /// Interleaved signed 16-bit [reference, measurement] at 192 kHz on both boards.
 pub type AudioBlock = [[i16; 2]; AUDIO_FRAMES];
 
-/// Allocation-free, lock-free callback at the retained board's audio priority.
-/// On F072, TIM2 and USART1 (priority 2) can preempt audio (3). ADC shares
-/// priority 3 and can delay entry while its own handler is active.
-/// Called synchronously from the DMA interrupt with a completed half-buffer.
-/// The next sequence wraps at u32::MAX. The driver flags an overrun explicitly.
+/// DMA invokes the sink with a completed half-buffer. TIM2 and USART1 at
+/// priority 2 can preempt audio at priority 3 on both boards. ADC shares 3 on
+/// F072 and ADC12 preempts audio at priority 2 on F303. DSP runs unmasked.
+/// The sink may copy a completed accumulator of at most 32 bytes under a short
+/// mask. The target critical section must save and restore the interrupt mask
+/// in ISR and thread context. Ordinary ChibiOS calls are outside that section.
+/// Sequence numbers wrap. A discontinuity marks an overrun or dropped half.
 pub trait AudioBlockSink {
     fn samples(&mut self, sequence: u32, discontinuity: bool, block: &AudioBlock);
 }
@@ -129,27 +128,22 @@ pub trait Flash {
     /// outside storage. A word-aligned address yields a word-aligned slice, including
     /// in the simulator. A live view excludes erase/program through their mutable borrow.
     fn view(&self, address: u32, len: usize) -> Result<&[u8], Self::Error>;
-    fn read(&self, address: u32, dst: &mut [u8]) -> Result<(), Self::Error> {
-        let src = self.view(address, dst.len())?;
-        assert!(src.len() == dst.len());
-        dst.copy_from_slice(src);
-        Ok(())
-    }
     fn erase_page(&mut self, page_address: u32) -> Result<(), Self::Error>;
     fn program(&mut self, address: u32, halfwords: &[u16]) -> Result<(), Self::Error>;
 }
 
-/// Console input reads the available prefix immediately; zero means no input.
-/// Output may block for a bounded time. Return the accepted prefix, including
-/// zero when full at timeout. The caller retains the unsent suffix. Report a
-/// disconnected nonempty request as an error. Empty requests return zero.
+/// CDC returns the number of bytes actually transferred. Empty requests and
+/// disconnected queues return zero. Read is immediate. Write returns an
+/// accepted prefix within the timeout, with zero ticks probing available room.
+/// The console owns the unsent suffix and its retry policy.
 pub trait Cdc {
-    type Error;
-    /// Reconfigure or disconnect the CDC queues on a console-mode change.
     fn reset(&mut self, enabled: bool);
     fn connected(&self) -> bool;
-    fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
-    fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
+    /// Wrapping counter incremented on USB suspend, reset and configure. Compare
+    /// by inequality to detect a completed reconfiguration between service passes.
+    fn generation(&self) -> u32;
+    fn read(&mut self, dst: &mut [u8]) -> usize;
+    fn write(&mut self, src: &[u8], timeout: Ticks) -> usize;
 }
 
 pub trait Adc {
@@ -169,9 +163,10 @@ pub enum Edge {
 pub trait InputEdges {
     type Input: Copy;
     type Error;
-    /// Poll once. An event retains its original monotonic timestamp in
-    /// microseconds. An empty queue returns None; a lost edge is reported.
-    fn poll(&mut self) -> Result<Option<(Self::Input, Edge, u64)>, Self::Error>;
+    /// Report a queued edge or overflow without consuming either.
+    fn pending(&self) -> bool;
+    /// Return the next edge and its original hardware tick. Report overflow.
+    fn poll(&mut self) -> Result<Option<(Self::Input, Edge, Ticks)>, Self::Error>;
 }
 
 pub trait Dac {
@@ -185,6 +180,9 @@ pub trait SystemControl {
     fn unique_id(&self) -> [u32; 3];
     fn reset(&mut self) -> !;
     fn enter_dfu(&mut self) -> !;
+    /// Yield the paused instrument thread for a bounded interval. An event
+    /// between the last check and sleep is served by the next pass even when
+    /// I²S is inactive. The simulator advances virtual time before returning.
     fn idle(&mut self);
 }
 
@@ -205,23 +203,49 @@ pub trait Rtc {
     fn set(&mut self, time: Calendar) -> Result<(), Self::Error>;
 }
 
-/// Live monotonic microseconds since boot, with at least 10 us resolution.
-/// now_us is safe in an interrupt. delay_us blocks the calling thread and
-/// advances virtual time in a host implementation. Zero returns immediately.
-pub trait Monotonic {
-    fn now_us(&self) -> u64;
-    fn delay_us(&self, microseconds: u64);
+/// A wrapping STM32 system timestamp or duration. One tick is exactly 10 µs.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+#[repr(transparent)]
+pub struct Ticks(pub u32);
+
+impl Ticks {
+    pub const ZERO: Self = Self(0);
+    /// Round a nonzero sub-tick interval up, matching C's US2ST.
+    pub const fn from_us(us: u32) -> Self {
+        Self(us.div_ceil(10))
+    }
+    /// Saturate durations beyond the counter's range.
+    pub const fn from_ms(ms: u32) -> Self {
+        Self(ms.saturating_mul(100))
+    }
+    pub const fn wrapping_add(self, span: Self) -> Self {
+        Self(self.0.wrapping_add(span.0))
+    }
+    pub const fn elapsed_since(self, start: Self) -> Self {
+        Self(self.0.wrapping_sub(start.0))
+    }
+    /// Signed deadline comparison, valid when the instants are less than half
+    /// the counter range apart. Equality means the deadline has arrived.
+    pub const fn reached(self, deadline: Self) -> bool {
+        self.0.wrapping_sub(deadline.0) as i32 >= 0
+    }
 }
 
-/// USART input is non-blocking. Output follows the same bounded partial-write
-/// contract as CDC. Reset flushes the receive and transmit queues.
+pub trait Monotonic {
+    /// Read the live wrapping hardware tick. Callable from an interrupt.
+    fn now(&self) -> Ticks;
+    /// Block the instrument thread or elapse host virtual time. Zero is immediate.
+    fn delay(&self, duration: Ticks);
+}
+
+/// USART reads and writes return the transferred prefix within the timeout.
+/// Zero ticks means immediate. A reset flushes both queues.
 pub trait Uart {
     type Error;
-    /// Flush both queues on a console-mode change.
     fn reset(&mut self);
     fn set_baud(&mut self, baud: u32) -> Result<(), Self::Error>;
-    fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
-    fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
+    fn read(&mut self, dst: &mut [u8], timeout: Ticks) -> usize;
+    fn write(&mut self, src: &[u8], timeout: Ticks) -> usize;
 }
 
 /// Calibration output and retained words live in the RTC backup domain.
