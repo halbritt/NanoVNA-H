@@ -122,16 +122,15 @@ impl Field {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
-        self.bytes.get(..self.len).unwrap_or_default()
-    }
-
     fn output(&self) -> Result<&[u8], Error> {
         self.bytes.get(..self.len).ok_or(Error::NumberOutOfRange)
     }
 
     fn trim_fraction(&mut self, sep: u8) {
-        while let Some(&last) = self.bytes().last() {
+        let Some(bytes) = self.bytes.get(..self.len) else {
+            return;
+        };
+        for &last in bytes.iter().rev() {
             if last != b'0' {
                 self.len -= usize::from(last == sep);
                 break;
@@ -186,27 +185,26 @@ impl Field {
             };
             self.len = read + if grouped { groups } else { 1 };
             let mut write = self.len;
-            if let Some(bytes) = self.bytes.get_mut(..self.len) {
-                let mut left = 3;
-                while read > point {
-                    read -= 1;
+            let bytes = &mut self.bytes;
+            let mut left = 3;
+            while read > point {
+                read -= 1;
+                write -= 1;
+                match (bytes.get(read).copied(), bytes.get_mut(write)) {
+                    (Some(digit), Some(out)) => *out = digit,
+                    _ => break,
+                }
+                left -= 1;
+                if grouped && left == 0 {
                     write -= 1;
-                    match (bytes.get(read).copied(), bytes.get_mut(write)) {
-                        (Some(digit), Some(out)) => *out = digit,
-                        _ => break,
+                    if let Some(out) = bytes.get_mut(write) {
+                        *out = b' ';
                     }
-                    left -= 1;
-                    if grouped && left == 0 {
-                        write -= 1;
-                        if let Some(out) = bytes.get_mut(write) {
-                            *out = b' ';
-                        }
-                        left = 3;
-                    }
+                    left = 3;
                 }
-                if let Some(out) = bytes.get_mut(point) {
-                    *out = b'.';
-                }
+            }
+            if let Some(out) = bytes.get_mut(point) {
+                *out = b'.';
             }
             if grouped {
                 self.push(b' ');
@@ -241,29 +239,33 @@ impl Field {
     #[inline(never)]
     fn engineering(&mut self, mut value: f32, precision: i32, sep: u8) -> Result<(), Error> {
         // F072 H.elf inlines ftoaS in chvprintf_sep at 0x08003780..0x08003850.
-        let mut prefix = None;
-        if value.to_bits() >= 1000.0f32.to_bits() {
-            for &candidate in &LARGE_PREFIX[1..] {
-                if value.to_bits() < 1000.0f32.to_bits() {
-                    break;
-                }
-                // GCC -ffast-math uses a multiply by the f32 reciprocal here.
-                value *= 0.001;
-                prefix = Some(candidate);
+        let up = value.to_bits() < 1.0f32.to_bits();
+        // For magnitudes of 1,000 or more, subtracting the lower bound
+        // wraps out of the scaling range when the value falls below it.
+        // Keep GCC's reciprocal multiplier for the F072 baseline.
+        let (prefixes, factor, first, span) = if up {
+            (&SMALL_PREFIX[..], 1000.0, 0, 1.0f32.to_bits())
+        } else {
+            let first = 1000.0f32.to_bits();
+            (
+                &LARGE_PREFIX[1..],
+                0.001,
+                first,
+                f32::INFINITY.to_bits() - first,
+            )
+        };
+        let mut prefix = 0;
+        for &candidate in prefixes {
+            if value.to_bits().wrapping_sub(first) >= span {
+                break;
             }
-        } else if value.to_bits() < 1.0f32.to_bits() {
-            for &candidate in SMALL_PREFIX {
-                if value.to_bits() >= 1.0f32.to_bits() {
-                    break;
-                }
-                value *= 1000.0;
-                prefix = Some(candidate);
-            }
-            if value.to_bits() <= 0.001f32.to_bits() {
-                prefix = None;
-            }
+            value *= factor;
+            prefix = candidate;
         }
-        let precision = i32::from(precision as i16) - i32::from(prefix.is_some());
+        if up && value.to_bits() <= 0.001f32.to_bits() {
+            prefix = 0;
+        }
+        let precision = i32::from(precision as i16) - i32::from(prefix != 0);
         let places = if value.to_bits() >= 100.0f32.to_bits() {
             2
         } else {
@@ -274,7 +276,7 @@ impl Field {
         if precision != 0 {
             self.trim_fraction(sep);
         }
-        if let Some(prefix) = prefix {
+        if prefix != 0 {
             self.push(prefix);
         }
         Ok(())
@@ -496,22 +498,24 @@ pub fn format(
 }
 
 struct Buffer<'a> {
-    storage: &'a mut [u8],
-    used: usize,
+    remaining: &'a mut [u8],
 }
 
 impl Sink for Buffer<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let rest = self.storage.get_mut(self.used..).ok_or(Error::Sink)?;
-        let mut source = bytes;
-        for slot in rest.iter_mut() {
-            let Some((&byte, remaining)) = source.split_first() else {
+        let mut remaining = core::mem::take(&mut self.remaining);
+        for &byte in bytes {
+            // Keep one byte for the NUL terminator.
+            if remaining.len() < 2 {
+                break;
+            }
+            let Some((slot, rest)) = core::mem::take(&mut remaining).split_first_mut() else {
                 break;
             };
             *slot = byte;
-            source = remaining;
+            remaining = rest;
         }
-        self.used += bytes.len() - source.len();
+        self.remaining = remaining;
         Ok(())
     }
 }
@@ -527,17 +531,13 @@ pub fn format_buf(
     if storage.is_empty() {
         return Ok(0);
     }
-    let capacity = storage.len().saturating_sub(1);
-    let mut sink = Buffer {
-        storage: &mut storage[..capacity],
-        used: 0,
-    };
+    let capacity = storage.len();
+    let mut sink = Buffer { remaining: storage };
     let result = format(&mut sink, pattern, args, decimal);
-    let used = sink.used;
-    if let Some(terminator) = storage.get_mut(used) {
+    if let Some(terminator) = sink.remaining.first_mut() {
         *terminator = 0;
     }
-    result.map(|_| used)
+    result.map(|_| capacity - sink.remaining.len())
 }
 
 #[cfg(test)]
