@@ -4,7 +4,8 @@ Cairn campaign: `nanovna-rust-port`. Lead: `role/nanovna-rust-port/root`.
 Assignments, blockers and decisions are tracked in the Cairn campaign ledger (`cairn ledger get --campaign nanovna-rust-port`).
 This file is the compact repository view. The lead updates it at milestones.
 
-- Architecture: [DECISION.md](DECISION.md)
+- Architecture: [DECISION.md](DECISION.md). Revision 1 on `master` was rejected by review R01. Revision 2 (Rust application on the retained C board support) is at `8251a1e` on branch `wt/rp-lead`, in review R02. Workers already follow revision 2.
+- Process since 2026-12-08: a change is reviewed by a different model at a pinned commit before it lands. Commits that landed earlier are reviewed on `master` and fixed forward.
 - Baseline C source: `master@cb6427c9c20002ebe26efd55808e50daee837bce`
 - Integration revision: see `git log -1 master -- rust/`
 
@@ -34,6 +35,8 @@ Identities are as reported by each session and by its terminal footer. They are 
 | agent-3609 | T02 verification owner | Claude Opus 5.5, max | Claude Code, `claude` | `rp-t02` |
 | agent-3610 | T03 inventory and baseline | GPT-6.2 Sol, xhigh | Codex, `codex` | `rp-t03` |
 | agent-3613 | Reviewer, read-only | Gemini 4 Neon, xhigh | Antigravity CLI, `gemini` | primary checkout, read-only |
+| agent-3614 | T04 math and DSP | Claude Sonnet 5.5, max | Claude Code, `claude-harm` | `rp-t04` |
+| agent-3615 | T05 storage and calibration | GPT-6.2 Sol, xhigh | Codex, `codex-harm` | `rp-t05` |
 | agent-3602 | Hardware bench (existing session, outside the campaign chain) | GPT-6.2 Astra | Codex | primary checkout |
 
 Substitution: T01 was first launched on account `codex-3`, which asked for an interactive sign-in. Nothing had been dispatched. It was relaunched on `codex`. `codex-3` stays unused until the owner signs in.
@@ -42,22 +45,22 @@ Substitution: T01 was first launched on account `codex-3`, which asked for an in
 
 | Key | Outcome | Depends on | State |
 |---|---|---|---|
-| T01 | Workspace skeleton, hardware boundary, board crates that link, E1 size experiment | none | dispatched to agent-3611; M0 landed at 0fbfea0; boundary v1 agreed with amendments (ledger decision `T01-hal-v1`) |
-| T02 | Verification foundation: C reference oracle on host, fixtures, numerical acceptance policy, gamma probe audit | none | dispatched to agent-3609 |
-| T03 | Feature-by-target inventory, compatibility classification, C baseline resource measurements | none | dispatched to agent-3610; BASELINE.md landed at 3465bee |
-| T04 | Math and DSP core (`vna_math`, `dsp`), E2 | T01 workspace | dispatched to agent-3614 (Claude Sonnet 5.5 max, `claude-harm`, worktree `rp-t04`) |
-| T05 | Storage formats, checksum, calibration math | T01 workspace | dispatched to agent-3615 (GPT-6.2 Sol xhigh, `codex-harm`, worktree `rp-t05`) |
+| T01 | Workspace, hardware boundary, both images linked on the retained C board support, E1 (fixed cost), E5 (RAM and stack) | none | agent-3611. Landed before the redirect: skeleton 0fbfea0, boundary 229d2b6, pure-Rust boot c7080eb. Redirected to the retained C board support after R01 |
+| T02 | Verification foundation: C reference oracle, fixtures, numerical acceptance policy, gamma probe audit, negative controls | none | agent-3609, in progress; numerics rules corrected after R01 |
+| T03 | Feature-by-target inventory, compatibility classification, C baseline measurements, matrix | none | agent-3610. Landed: BASELINE 3465bee, INVENTORY bac4c4b, COMPAT and MATRIX seed 5377c97 |
+| T04 | Math and DSP core (`vna_math`, `dsp`), E2 | T01 workspace | agent-3614, in progress |
+| T05 | Storage formats, checksum, calibration math | T01 workspace | agent-3615. First port landed at c981549 |
 | T06 | Sweep engine and acquisition descriptor | T01 boundary, T04, T05 | planned |
 | T07 | Console protocol (text and binary) | T01 boundary, T03 | planned |
 | T08 | Plot, LCD drivers, UI and menus | T01 boundary, T03 | planned |
-| T09 | SD, FatFs wrapper, Touchstone and CAL import/export, recovery | T01 boundary, T05 | planned |
+| T09 | SD protocol, FatFs wrapper, Touchstone and CAL import/export, recovery | T01 boundary, T05 | planned |
 | T10 | Device drivers: Si5351, TLV320AIC3204, touch, RTC, battery | T01 boundary | planned |
 | T11 | Host instrument simulator and scenario runner | T01 boundary, T02 | planned |
 | T12 | Target-function execution under Unicorn, both ABIs | T02, T04 | planned |
-| T13 | Board bring-up F072: startup, clocks, USB, I2S/DMA, flash, DFU | T01, E1 | planned |
-| T14 | Board bring-up F303: same, plus E3 | T01, E3 | planned |
-| T15 | Whole-MCU emulation evaluation (E4) | T13 or T14 image | planned |
-| T16 | Hardware qualification and handoff | T13, T14 | planned |
+| T13 | F072 image integration on the retained C board support; E6 code density | T01, E1, E5 | planned |
+| T14 | F303 image integration on the retained C board support | T01 | planned |
+| T15 | Whole-MCU emulation evaluation (E4) | T13 or T14 image | planned, only if a scenario needs it |
+| T16 | Hardware qualification and handoff | T13, T14 | planned; BLOCKED items listed below |
 
 ## Review ledger
 
@@ -65,11 +68,15 @@ One row per review scope. Approval is bound to the commit shown.
 
 | Scope (paths) | Author models | Reviewer model | Approved at | State |
 |---|---|---|---|---|
-| `docs/rust-port/DECISION.md` | Claude Fable 5.2 | Gemini 4 Neon (R01, agent-3613) | | in review at 76efd81 |
+| `docs/rust-port/DECISION.md` revision 1 | Claude Fable 5.2 | Gemini 4 Neon (R01, agent-3613) | | REJECTED at 76efd81; findings accepted |
+| `docs/rust-port/DECISION.md` revision 2 | Claude Fable 5.2 | Gemini 4 Neon (R02, agent-3613) | | in review at 8251a1e (`wt/rp-lead`) |
+| `rust/` workspace, `vna-hal`, scheduler, board crates, checks, `ARCHITECTURE.md` (0fbfea0, 229d2b6, c7080eb) | GPT-6.2 Astra | not assigned | | landed unreviewed |
+| `docs/rust-port/BASELINE.md`, `INVENTORY.md`, `COMPAT.md`, `MATRIX.md` (3465bee, bac4c4b, 5377c97) | GPT-6.2 Sol | not assigned | | landed unreviewed |
+| `rust/crates/vna-core` storage and calibration (c981549) | GPT-6.2 Sol | not assigned | | landed unreviewed |
 
 ## Verification matrix
 
-Kept in [MATRIX.md](MATRIX.md) once T03 delivers the feature-by-target inventory.
+Kept in [MATRIX.md](MATRIX.md). States: PASS, FAIL, UNIMPLEMENTED, BLOCKED, NOT APPLICABLE.
 
 ## Blockers
 
