@@ -14,7 +14,7 @@ use crate::fmt::Arg;
 
 use self::{
     backend::{Backend, Connection},
-    dispatch::{Admission, CommandSpec, SCRIPT, lookup},
+    dispatch::{Activity, Admission, CommandSpec, SCRIPT, lookup},
     handlers::Context,
     input::{Echo, LINE_BYTES, Line, Tokens},
     wire::{BUSY, ERASE, Error, GREETING, NEWLINE, PROMPT, Wire},
@@ -28,6 +28,7 @@ pub struct Console {
     line: Line,
     pending: Option<&'static CommandSpec>,
     connected: Option<Connection>,
+    generation: u32,
 }
 
 impl Console {
@@ -37,25 +38,27 @@ impl Console {
         wire: &mut Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
+        if backend.activity().console_command_active {
+            return Ok(());
+        }
         let connection = backend.connection();
         wire.select(connection);
-        if self.connected.is_some() && self.connected != Some(connection) {
-            wire.reset_queues();
-            self.clear_connection();
-        }
         if !wire.connected() {
             self.clear_connection();
             return Ok(());
         }
-        if self.connected.is_none() {
+        let generation = wire.session_generation();
+        if self.connected != Some(connection) || self.generation != generation {
+            self.clear_connection();
+            self.connected = Some(connection);
+            self.generation = generation;
+            wire.begin_reply();
             wire.write(GREETING)?;
             wire.write(PROMPT)?;
-            self.connected = Some(connection);
         }
-        if let Some(command) = self.pending {
-            if command.admission(backend.activity()) == Admission::Busy {
-                let result = wire.write(BUSY);
-                return self.finish(backend, wire, result);
+        if self.pending.is_some() {
+            if blocked(backend.activity()) {
+                return self.cancel_pending(backend, wire);
             }
             return Ok(());
         }
@@ -63,14 +66,24 @@ impl Console {
             let Some(byte) = wire.try_read()? else {
                 break;
             };
-            match self.line.push(byte) {
+            let echo = self.line.push(byte);
+            wire.begin_reply();
+            match echo {
                 Echo::None => (),
                 Echo::Byte(byte) => wire.write(&[byte])?,
                 Echo::Erase => wire.write(ERASE)?,
                 Echo::Complete => {
                     wire.write(NEWLINE)?;
+                    if !self.same_session(backend, wire) {
+                        self.clear_connection();
+                        return Ok(());
+                    }
                     return self.admit(backend, wire, board);
                 }
+            }
+            if wire.session_generation() != generation {
+                self.clear_connection();
+                break;
             }
         }
         Ok(())
@@ -83,37 +96,49 @@ impl Console {
         wire: &mut Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
-        let Some(command) = self.pending else {
-            return Ok(());
-        };
-        if self.connected != Some(backend.connection()) {
+        if backend.activity().console_command_active {
             return Ok(());
         }
-        wire.select(backend.connection());
-        if !wire.connected() {
+        while let Some(command) = self.pending {
+            if !self.same_session(backend, wire) {
+                self.clear_connection();
+                break;
+            }
+            let activity = backend.activity();
+            if blocked(activity) {
+                return self.cancel_pending(backend, wire);
+            }
+            if activity.ui {
+                break;
+            }
+            let mut words = Tokens::default();
+            wire.begin_reply();
+            let result = if words.parse(self.line.bytes()) == Ok(true) {
+                run(backend, wire, board, command, words.args())
+            } else {
+                Ok(())
+            };
+            self.finish(backend, wire, result)?;
+            self.poll(backend, wire, board)?;
+        }
+        Ok(())
+    }
+
+    /// Call when a UI workspace or remote modal claim takes effect.
+    pub fn cancel_pending(
+        &mut self,
+        backend: &dyn Backend,
+        wire: &mut Wire<'_>,
+    ) -> Result<(), Error> {
+        if self.pending.is_none() || backend.activity().console_command_active {
+            return Ok(());
+        }
+        if !self.same_session(backend, wire) {
             self.clear_connection();
             return Ok(());
         }
-        let activity = backend.activity();
-        let result = if command.admission(activity) == Admission::Busy {
-            wire.write(BUSY)
-        } else if activity.ui {
-            return Ok(());
-        } else {
-            let mut words = Tokens::default();
-            if words.parse(self.line.bytes()) == Ok(true) {
-                command.run(
-                    &mut Context {
-                        backend,
-                        wire,
-                        board,
-                    },
-                    words.args(),
-                )
-            } else {
-                Ok(())
-            }
-        };
+        wire.begin_reply();
+        let result = wire.write(BUSY);
         self.finish(backend, wire, result)
     }
 
@@ -123,6 +148,7 @@ impl Console {
         wire: &mut Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
+        wire.begin_reply();
         let mut words = Tokens::default();
         let result = match parse(self.line.bytes(), &mut words, wire) {
             Ok(Some(command)) => match command.admission(backend.activity()) {
@@ -138,14 +164,7 @@ impl Console {
                     if break_sweep {
                         backend.break_sweep();
                     }
-                    command.run(
-                        &mut Context {
-                            backend,
-                            wire,
-                            board,
-                        },
-                        words.args(),
-                    )
+                    run(backend, wire, board, command, words.args())
                 }
             },
             Ok(None) => Ok(()),
@@ -163,10 +182,16 @@ impl Console {
         self.pending = None;
         self.line.reset();
         result?;
-        if self.connected == Some(backend.connection()) {
+        if self.same_session(backend, wire) {
             wire.write(PROMPT)?;
         }
         Ok(())
+    }
+
+    fn same_session(&self, backend: &dyn Backend, wire: &Wire<'_>) -> bool {
+        self.connected == Some(backend.connection())
+            && self.generation == wire.session_generation()
+            && wire.connected()
     }
 
     fn clear_connection(&mut self) {
@@ -174,6 +199,30 @@ impl Console {
         self.line.reset();
         self.connected = None;
     }
+}
+
+fn blocked(activity: Activity) -> bool {
+    activity.workspace_busy || activity.remote_modal || activity.measurement_io
+}
+
+fn run(
+    backend: &mut dyn Backend,
+    wire: &mut Wire<'_>,
+    board: &Capabilities,
+    command: &CommandSpec,
+    args: &[&[u8]],
+) -> Result<(), Error> {
+    backend.set_console_command_active(true);
+    let result = command.run(
+        &mut Context {
+            backend,
+            wire,
+            board,
+        },
+        args,
+    );
+    backend.set_console_command_active(false);
+    result
 }
 
 fn parse<'a>(
@@ -205,6 +254,10 @@ pub fn execute(
     board: &Capabilities,
     input: &[u8],
 ) -> Result<(), Error> {
+    if backend.activity().console_command_active {
+        return Ok(());
+    }
+    wire.begin_reply();
     let mut words = Tokens::default();
     let Some(command) = parse(input, &mut words, wire)? else {
         return Ok(());
@@ -216,14 +269,7 @@ pub fn execute(
     if break_sweep {
         backend.break_sweep();
     }
-    command.run(
-        &mut Context {
-            backend,
-            wire,
-            board,
-        },
-        words.args(),
-    )
+    run(backend, wire, board, command, words.args())
 }
 
 /// Parse an SD script line with the same command table as interactive input.
