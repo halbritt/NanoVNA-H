@@ -952,3 +952,174 @@ fn abandoning_1mib_written_file_closes_cleanly_on_fat12() {
     assert!(res.is_err());
     assert_fsck_clean(&img_path, &disk.sectors, false);
 }
+
+#[test]
+fn arm_fatfs_objects_match_firmware_flags() {
+    fn find_arm_tool(name: &str) -> PathBuf {
+        if let Some(dir) = std::env::var_os("ARM_GCC_BIN") {
+            let p = PathBuf::from(dir).join(name);
+            if p.exists() {
+                return p;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home)
+                .join(".cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin")
+                .join(name);
+            if p.exists() {
+                return p;
+            }
+        }
+        PathBuf::from(name)
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_dir = manifest_dir.join("../../");
+    let fatfs_dir = manifest_dir.join("../../../FatFs");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_dir.join("target"));
+    let gcc = find_arm_tool("arm-none-eabi-gcc");
+    let ar = find_arm_tool("arm-none-eabi-ar");
+    let objdump = find_arm_tool("arm-none-eabi-objdump");
+
+    let ver_out = Command::new(&gcc).arg("-dumpfullversion").output().unwrap();
+    assert!(ver_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "8.2.1");
+
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "thumbv6m-none-eabi",
+            &["-mcpu=cortex-m0", "-mthumb"],
+            &["ff.o"],
+        ),
+        (
+            "thumbv7em-none-eabihf",
+            &[
+                "-mcpu=cortex-m4",
+                "-mthumb",
+                "-mfloat-abi=hard",
+                "-mfpu=fpv4-sp-d16",
+                "-DNANOVNA_F303",
+            ],
+            &["ff.o", "ffunicode.o"],
+        ),
+    ];
+
+    let tmp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fatfs_obj_identity");
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&tmp_root).unwrap();
+
+    for (rust_target, mcu_flags, expected_objs) in cases {
+        let build_out = Command::new("cargo")
+            .current_dir(&workspace_dir)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--target",
+                rust_target,
+                "-p",
+                "vna-fatfs",
+                "--message-format=json",
+            ])
+            .output()
+            .unwrap();
+        assert!(build_out.status.success());
+        let stdout = String::from_utf8(build_out.stdout).unwrap();
+        let out_dir = stdout
+            .lines()
+            .filter_map(|line| {
+                if !line.contains("\"reason\":\"build-script-executed\"")
+                    || !line.contains("vna-fatfs")
+                {
+                    return None;
+                }
+                let marker = "\"out_dir\":\"";
+                let start = line.find(marker)? + marker.len();
+                let rest = &line[start..];
+                let end = rest.find('"')?;
+                Some(PathBuf::from(&rest[..end]))
+            })
+            .next_back()
+            .expect("vna-fatfs build-script out_dir");
+
+        let archive = out_dir.join("libfatfs.a");
+        let work = tmp_root.join(rust_target);
+        fs::create_dir_all(&work).unwrap();
+
+        for obj in *expected_objs {
+            assert!(
+                Command::new(&ar)
+                    .current_dir(&work)
+                    .args(["x"])
+                    .arg(&archive)
+                    .arg(obj)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let built_obj = work.join(obj);
+            let ref_obj = work.join(format!("ref_{obj}"));
+            let src_c = if *obj == "ff.o" {
+                "ff.c"
+            } else {
+                "ffunicode.c"
+            };
+
+            // Compile with Makefile's exact flags (-O2 ... + COLD_OBJS -Os).
+            assert!(
+                Command::new(&gcc)
+                    .args(*mcu_flags)
+                    .args([
+                        "-O2",
+                        "-fno-inline-small-functions",
+                        "-fomit-frame-pointer",
+                        "-falign-functions=16",
+                        "-fno-reorder-blocks",
+                        "-Os",
+                        "-std=c11",
+                        "-ffunction-sections",
+                        "-fdata-sections",
+                        "-fstack-usage",
+                        "-I",
+                    ])
+                    .arg(&fatfs_dir)
+                    .arg("-c")
+                    .arg(fatfs_dir.join(src_c))
+                    .arg("-o")
+                    .arg(&ref_obj)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let d_built = Command::new(&objdump)
+                .arg("-d")
+                .arg(&built_obj)
+                .output()
+                .unwrap();
+            let d_ref = Command::new(&objdump)
+                .arg("-d")
+                .arg(&ref_obj)
+                .output()
+                .unwrap();
+            assert!(d_built.status.success() && d_ref.status.success());
+            let body_built: Vec<&str> = std::str::from_utf8(&d_built.stdout)
+                .unwrap()
+                .lines()
+                .skip(2)
+                .collect();
+            let body_ref: Vec<&str> = std::str::from_utf8(&d_ref.stdout)
+                .unwrap()
+                .lines()
+                .skip(2)
+                .collect();
+            assert_eq!(
+                body_built, body_ref,
+                "disassembly mismatch for {rust_target} {obj}"
+            );
+        }
+    }
+}
