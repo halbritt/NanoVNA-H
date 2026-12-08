@@ -1,0 +1,493 @@
+"""Positive and negative controls for the fixtures and their acceptance checks.
+
+    controls.py --build BUILD_DIR --fixtures rust/fixtures
+
+A positive control is a correct implementation written independently of the
+C binaries (py/models.py, from the C source semantics); the judge in
+verify.py must accept it.  A negative control is a deliberate mutation of
+such an implementation (or of a fixture's expected values) that the judge
+must reject.  The run fails if any control behaves otherwise.  The judge is
+the same code a Rust candidate file is checked with.
+"""
+
+import argparse
+import copy
+import functools
+import os
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+import fixture as fx   # noqa: E402
+import models          # noqa: E402
+import refmath         # noqa: E402
+import verify          # noqa: E402
+
+M32 = 0xFFFFFFFF
+
+
+class Controls:
+    def __init__(self, fixtures, build):
+        self.root = fixtures
+        self.build = build
+        self.results = []
+        self.sin_table = models.read_sin_table(os.path.join(build, "src", "vna_math.c"))
+
+    def load(self, rel):
+        header, columns, rows = fx.parse(os.path.join(self.root, rel))
+        return header, columns, rows
+
+    def run(self, name, rel, expect_pass, make_rows, min_failures=1):
+        header, columns, rows = self.load(rel)
+        cand = make_rows(header, columns, copy.deepcopy(rows))
+        fails = verify.judge(header, columns, rows, cand)
+        passed = not fails
+        ok = passed if expect_pass else len(fails) >= min_failures
+        self.results.append((ok, name, "pass" if expect_pass else "fail",
+                             "pass" if passed else f"fail ({len(fails)} rows)"))
+
+    # -- helpers --------------------------------------------------------------
+    @staticmethod
+    def replace(columns, row, name, tokens):
+        """Return row with column `name` replaced by tokens (list or str)."""
+        out, i = [], 0
+        vals = fx.split_row(columns, row)
+        for col, _typ in columns:
+            v = vals[col]
+            n = len(v) if isinstance(v, list) else 1
+            if col == name:
+                out += tokens if isinstance(tokens, list) else [tokens]
+            else:
+                out += row[i:i + n]
+            i += n
+        return out
+
+    def map_rows(self, columns, rows, column, fn, where=lambda vals: True):
+        out = []
+        for row in rows:
+            vals = fx.split_row(columns, row)
+            out.append(self.replace(columns, row, column, fn(vals)) if where(vals) else row)
+        return out
+
+
+def checksum_controls(c):
+    rel = "storage/checksum.vec"
+
+    def model(step):
+        def make(_h, cols, rows):
+            def fn(v):
+                data = b"" if v["data"] == "-" else bytes.fromhex(v["data"])
+                return fx.tok_x32(step(int(v["init"], 16), data, int(v["len"])))
+            return c.map_rows(cols, rows, "checksum", fn)
+        return make
+
+    def big_endian(value, data, n):
+        for i in range((n + 3) // 4):
+            word = int.from_bytes(data[4 * i:4 * i + 4], "big")
+            value = ((((value << 1) | (value >> 31)) & M32) + word) & M32
+        return value
+
+    def rotate_right(value, data, n):
+        for i in range((n + 3) // 4):
+            word = int.from_bytes(data[4 * i:4 * i + 4], "little")
+            value = ((((value >> 1) | (value << 31)) & M32) + word) & M32
+        return value
+
+    def zero_tail(value, data, n):
+        return models.checksum_step(value, data[:n] + b"\0" * (len(data) - n), n)
+
+    c.run("checksum: independent model", rel, True, model(models.checksum_step))
+    c.run("checksum: big-endian words", rel, False, model(big_endian))
+    c.run("checksum: rotate right instead of left", rel, False, model(rotate_right))
+    c.run("checksum: bytes after len read as zero", rel, False, model(zero_tail))
+
+
+def accumulate_controls(c):
+    for t in ("F072", "F303"):
+        rel = f"dsp/accumulate-{t}.vec"
+        # The F303 table of an offset outside FUSED_OFFSETS equals the
+        # unfused one; the table model gives the right table for both.
+        @functools.lru_cache(maxsize=None)
+        def table_of(off, t=t):
+            return tuple(models.dsp_table(off, c.sin_table, fused=(t == "F303")))
+
+        def blocks_of(v):
+            s = [int(x) for x in v["samples"]]
+            return [s[96 * k:96 * (k + 1)] for k in range(int(v["nblocks"]))]
+
+        def make(acc_fn, mutate_blocks=None, mutate_table=None, t=t):
+            def mk(_h, cols, rows):
+                def fn(v):
+                    tbl = list(table_of(int(v["offset"])))
+                    blocks = blocks_of(v)
+                    if mutate_blocks:
+                        blocks = [mutate_blocks(b) for b in blocks]
+                    if mutate_table:
+                        tbl = mutate_table(tbl)
+                    acc = acc_fn(tbl, blocks, int(v["repeat"]))
+                    return [fx.tok_f32(models.bits(a)) for a in acc] if t == "F072" else [str(a) for a in acc]
+                return c.map_rows(cols, rows, "acc", fn)
+            return mk
+
+        model = models.accumulate_f072 if t == "F072" else models.accumulate_f303
+        swap_ch = lambda b: [b[i ^ 1] for i in range(len(b))]                   # noqa: E731
+        swap_sc = lambda tb: [tb[i ^ 1] for i in range(len(tb))]                 # noqa: E731
+        c.run(f"accumulate {t}: independent model", rel, True, make(model))
+        c.run(f"accumulate {t}: ref/smp channels swapped", rel, False, make(model, mutate_blocks=swap_ch))
+        c.run(f"accumulate {t}: sin/cos table columns swapped", rel, False, make(model, mutate_table=swap_sc))
+        if t == "F072":
+            def saturating(tbl, blocks, repeat):
+                acc = [0.0] * 4
+                for _ in range(repeat):
+                    for blk in blocks:
+                        sums = [0, 0, 0, 0]
+                        for i in range(0, 96, 2):
+                            ref, smp, s, co = blk[i], blk[i + 1], tbl[i], tbl[i + 1]
+                            for k, p in enumerate((smp * s, smp * co, ref * s, ref * co)):
+                                sums[k] = max(-2**31, min(2**31 - 1, sums[k] + models.tdiv(p, 16)))
+                        acc = [models.f32(a + models.f32(float(x))) for a, x in zip(acc, sums)]
+                return acc
+
+            def floor_div(tbl, blocks, repeat):
+                acc = [0.0] * 4
+                for _ in range(repeat):
+                    for blk in blocks:
+                        sums = [0, 0, 0, 0]
+                        for i in range(0, 96, 2):
+                            ref, smp, s, co = blk[i], blk[i + 1], tbl[i], tbl[i + 1]
+                            for k, p in enumerate((smp * s, smp * co, ref * s, ref * co)):
+                                sums[k] = models.wrap32(sums[k] + (p >> 4))
+                        acc = [models.f32(a + models.f32(float(x))) for a, x in zip(acc, sums)]
+                return acc
+
+            def one_ulp(tbl, blocks, repeat, state={"n": 0}):
+                acc = models.accumulate_f072(tbl, blocks, repeat)
+                state["n"] += 1
+                if state["n"] == 7:                    # one accumulator of one row
+                    acc[2] = models.value(models.bits(acc[2]) + 1)
+                return acc
+
+            c.run("accumulate F072: saturating int32 sums instead of wrapping", rel, False, make(saturating))
+            c.run("accumulate F072: >>4 (floor) instead of /16 (truncation)", rel, False, make(floor_div))
+            c.run("accumulate F072: one ulp in one accumulator", rel, False, make(one_ulp))
+        else:
+            def scaled(tbl, blocks, repeat):
+                acc = [0, 0, 0, 0]
+                for _ in range(repeat):
+                    for blk in blocks:
+                        for i in range(0, 96, 2):
+                            ref, smp, s, co = blk[i], blk[i + 1], tbl[i], tbl[i + 1]
+                            for k, p in enumerate((smp * s, smp * co, ref * s, ref * co)):
+                                acc[k] += models.tdiv(p, 16)
+                return acc
+            c.run("accumulate F303: F072 scaling (/16) applied", rel, False, make(scaled))
+
+
+def table_controls(c):
+    for t in ("F072", "F303"):
+        rel = f"dsp/table-{t}.vec"
+
+        def make(fused_flag, divide=False):
+            def mk(_h, cols, rows):
+                def fn(v):
+                    off = int(v["offset"])
+                    if divide:
+                        # step = offset / 192000.0f, correctly rounded division
+                        step = models.f32(models.int_to_f32(off) / 192000.0)
+                        w = models.f32(step * 0.5)
+                        out = []
+                        for _ in range(48):
+                            s, co = models.sincosf(w, c.sin_table, fused_flag)
+                            out += [int(models.f32(s * 32700.0)), int(models.f32(co * 32700.0))]
+                            w = models.f32(w + step)
+                        return [str(x) for x in out]
+                    return [str(x) for x in models.dsp_table(off, c.sin_table, fused_flag)]
+                return c.map_rows(cols, rows, "table", fn)
+            return mk
+        c.run(f"table {t}: model of the F072 compiled order (folded reciprocal, unfused)", rel, True, make(False))
+        c.run(f"table {t}: fused interpolation (as the F303 image)", rel, False, make(True))
+        c.run(f"table {t}: written order (true division)", rel, False, make(False, divide=True))
+
+
+def offset_by(c, units, bound_units):
+    """Candidate: exact + units*u*|Gamma| on gamma[0], exact on gamma[1],
+    both rounded to binary32, for every rule-bound row."""
+    def mk(_h, cols, rows):
+        out = []
+        for row in rows:
+            v = fx.split_row(cols, row)
+            tol = verify._f64_value(v["tol"])
+            if v["rule"] != "bound" or tol == 0.0:
+                out.append(row)
+                continue
+            if v["class"] == "extreme":
+                mag = (tol - refmath.GAMMA_EXTENDED_ABS) / refmath.GAMMA_BOUND_UNITS_EXTENDED / refmath.U
+            else:
+                mag = tol / bound_units / refmath.U
+            e0, e1 = (verify._f64_value(x) for x in v["exact"])
+            g = [models.f32(e0 + units * refmath.U * mag), models.f32(e1)]
+            out.append(c.replace(cols, row, "gamma", [fx.tok_f32(models.bits(x)) for x in g]))
+        return out
+    return mk
+
+
+def bound_rows(c, rel):
+    _h, columns, rows = c.load(rel)
+    n = 0
+    for r in rows:
+        v = fx.split_row(columns, r)
+        n += v["rule"] == "bound" and verify._f64_value(v["tol"]) > 0.0
+    return n
+
+
+def gamma_f072_controls(c):
+    rel = "dsp/gamma-F072.vec"
+    def make(fn_gamma, where=lambda v: True):
+        def mk(_h, cols, rows):
+            def fn(v):
+                acc = [models.value(int(x, 16)) for x in v["acc"]]
+                return [fx.tok_f32(models.bits(g)) for g in fn_gamma(*acc)]
+            return c.map_rows(cols, rows, "gamma", fn, where)
+        return mk
+
+    def divide(ss, sc, rs, rc):
+        f32 = models.f32
+        rr = f32(f32(rs * rs) + f32(rc * rc))
+        if rr <= 0.0 or models._isnan_bits(rr) or models._isinf_bits(rr):
+            return 0.0, 0.0
+        return (f32(f32(f32(sc * rc) + f32(ss * rs)) / rr), f32(f32(f32(ss * rc) - f32(sc * rs)) / rr))
+
+    def swap(*acc):
+        g0, g1 = models.gamma_f072(*acc)
+        return g1, g0
+
+    def neg_zero(ss, sc, rs, rc):
+        if rs == 0 and rc == 0:
+            return -0.0, 0.0
+        return models.gamma_f072(ss, sc, rs, rc)
+
+    def one_ulp_one_row(_h, cols, rows):
+        out = list(rows)
+        for i, row in enumerate(rows):
+            v = fx.split_row(cols, row)
+            if v["class"] == "stratified":
+                g = list(v["gamma"])
+                g[1] = fx.tok_f32(int(g[1], 16) + 1)
+                out[i] = c.replace(cols, row, "gamma", g)
+                break
+        return out
+
+    def nan_payload(_h, cols, rows):
+        out = list(rows)
+        for i, row in enumerate(rows):
+            v = fx.split_row(cols, row)
+            g = [int(x, 16) for x in v["gamma"]]
+            if v["rule"] == "nan_any" and verify._is_nan32(g[0]):
+                g[0] ^= 0x80000001 if g[0] & 0x7FFFFE else 0x80000002
+                out[i] = c.replace(cols, row, "gamma", [fx.tok_f32(x) for x in g])
+        return out
+
+    def nan_to_number(_h, cols, rows):
+        out = list(rows)
+        for i, row in enumerate(rows):
+            v = fx.split_row(cols, row)
+            g = [int(x, 16) for x in v["gamma"]]
+            if v["rule"] == "nan_any" and verify._is_nan32(g[0]):
+                out[i] = c.replace(cols, row, "gamma", [fx.tok_f32(0), v["gamma"][1]])
+                break
+        return out
+
+    c.run("gamma F072: model of the F072 compiled order (equals the image)", rel, True, make(models.gamma_f072))
+    c.run("gamma F072: one ulp added to one result", rel, False, one_ulp_one_row)
+    c.run("gamma F072: division by rr instead of the reciprocal", rel, False, make(divide))
+    c.run("gamma F072: components swapped", rel, False, make(swap))
+    c.run("gamma F072: -0.0 for a zero reference", rel, False, make(neg_zero))
+    c.run("gamma F072: other NaN payload and sign out of domain (allowed)", rel, True, nan_payload)
+    c.run("gamma F072: a number where the image gives NaN", rel, False, nan_to_number)
+
+
+def gamma_f303_controls(c):
+    rel = "dsp/gamma-F303.vec"
+    B = refmath.GAMMA_BOUND_UNITS
+
+    def make(fn_gamma):
+        def mk(_h, cols, rows):
+            def fn(v):
+                acc = [int(x) for x in v["acc"]]
+                return [fx.tok_f32(models.bits(g)) for g in fn_gamma(*acc)]
+            return c.map_rows(cols, rows, "gamma", fn)
+        return mk
+
+    def swap(ss, sc, rs, rc):
+        g0, g1 = models.gamma_f303_unfused(ss, sc, rs, rc)
+        return g1, g0
+
+    def conj(ss, sc, rs, rc):
+        g0, g1 = models.gamma_f303_unfused(ss, sc, rs, rc)
+        return g0, -g1
+
+    def truncate19(ss, sc, rs, rc):
+        g = models.gamma_f303_unfused(ss, sc, rs, rc)
+        return tuple(models.value(models.bits(x) & ~0xF) for x in g)
+
+    def neg_zero(ss, sc, rs, rc):
+        if rs == 0 and rc == 0:
+            return -0.0, 0.0
+        return models.gamma_f303_unfused(ss, sc, rs, rc)
+
+    def int32_acc(ss, sc, rs, rc):
+        return models.gamma_f303_unfused(*(models.wrap32(x) for x in (ss, sc, rs, rc)))
+
+    n = bound_rows(c, rel)
+    c.run("gamma F303: production image results (recorded)", rel, True, lambda _h, _c, rows: rows)
+    c.run("gamma F303: model without contraction", rel, True, make(models.gamma_f303_unfused))
+    c.run("gamma F303: model with fused multiply-add", rel, True, make(models.gamma_f303_fused))
+    c.run("gamma F303: exact + 9u|G| on gamma[0] (inside B=10.001)", rel, True, offset_by(c, 9.0, B))
+    c.run("gamma F303: exact + 12.5u|G| on gamma[0] (outside, every row)", rel, False, offset_by(c, 12.5, B),
+          min_failures=n)
+    c.run("gamma F303: components swapped", rel, False, make(swap))
+    c.run("gamma F303: conjugated", rel, False, make(conj))
+    c.run("gamma F303: last 4 mantissa bits cleared", rel, False, make(truncate19))
+    c.run("gamma F303: -0.0 for a zero reference", rel, False, make(neg_zero))
+    c.run("gamma F303: accumulators truncated to int32", rel, False, make(int32_acc))
+
+
+def sincos_controls(c):
+    import math
+    for t in ("F072", "F303"):
+        rel = f"math/sincos-{t}.vec"
+
+        def make(fn, swap=False):
+            def mk(_h, cols, rows):
+                out = []
+                for row in rows:
+                    v = fx.split_row(cols, row)
+                    if v["rule"] == "nan_any":
+                        out.append(row)
+                        continue
+                    s_, co = fn(models.value(int(v["angle"], 16)))
+                    if swap:
+                        s_, co = co, s_
+                    row = c.replace(cols, row, "sin", fx.tok_f32(models.bits(s_)))
+                    out.append(c.replace(cols, row, "cos", fx.tok_f32(models.bits(co))))
+                return out
+            return mk
+
+        def libm(a):
+            return models.f32(math.sin(2 * math.pi * a)), models.f32(math.cos(2 * math.pi * a))
+
+        def ood_changed(_h, cols, rows):
+            out = list(rows)
+            for i, row in enumerate(rows):
+                v = fx.split_row(cols, row)
+                if v["rule"] == "nan_any" and not verify._is_nan32(int(v["sin"], 16)):
+                    out[i] = c.replace(cols, row, "sin", fx.tok_f32(int(v["sin"], 16) ^ 1))
+                    break
+            return out
+
+        c.run(f"sincos {t}: model of the F072 compiled order (unfused)", rel, True,
+              make(lambda a: models.sincosf(a, c.sin_table, False)))
+        c.run(f"sincos {t}: fused interpolation (as the F303 image)", rel, t == "F303",
+              make(lambda a: models.sincosf(a, c.sin_table, True)))
+        c.run(f"sincos {t}: accurate sin/cos instead of the table interpolation", rel, False, make(libm))
+        c.run(f"sincos {t}: sin and cos swapped", rel, False,
+              make(lambda a: models.sincosf(a, c.sin_table, False), swap=True))
+        c.run(f"sincos {t}: out-of-domain result changed by one bit", rel, False, ood_changed)
+
+
+def layout_controls(c):
+    for t in ("F072", "F303"):
+        rel = f"storage/layout-{t}.vec"
+
+        def shift(_h, cols, rows):
+            out = list(rows)
+            for i, row in enumerate(rows):
+                if row[0] == "properties_t._cal_data":
+                    out[i] = [row[0], str(int(row[1]) + 4), row[2]]
+            return out
+        c.run(f"layout {t}: properties_t._cal_data moved by 4 bytes", rel, False, shift)
+
+
+def device_controls(c):
+    rel = "storage/device-F072.vec"
+    with open(os.path.join(c.root, "device", "F072", "storage-area.bin"), "rb") as fh:
+        area = bytearray(fh.read())
+    _h, ccols, crows = c.load("storage/constants-F072.vec")
+    const = {r[0]: int(r[1], 16) for r in crows}
+    magic_of = {"properties_t": const["PROPERTIES_MAGIC"], "config_t": const["CONFIG_MAGIC"]}
+    base = const["SAVE_PROP_CONFIG_ADDR"]
+
+    def recompute(image):
+        def mk(_h, cols, rows):
+            out = []
+            for row in rows:
+                v = fx.split_row(cols, row)
+                start = int(v["address"], 16) - base
+                size = int(v["size"])
+                blob = bytes(image[start:start + size])
+                ck = models.checksum_step(0, blob, size - 4)
+                span = const["SAVE_PROP_CONFIG_SIZE"] if v["struct"] == "properties_t" else const["SAVE_CONFIG_SIZE"]
+                full = image[start:start + span]
+                magic = struct.unpack_from("<I", blob, 0)[0]
+                stored = struct.unpack_from("<I", blob, size - 4)[0]
+                state = "erased" if full == b"\xff" * len(full) else (
+                    "valid" if magic == magic_of[v["struct"]] and stored == ck else "invalid")
+                row = c.replace(cols, row, "computed_checksum", fx.tok_x32(ck))
+                out.append(c.replace(cols, row, "state", state))
+            return out
+        return mk
+
+    c.run("device F072: independent parse of the storage area", rel, True, recompute(area))
+    flipped = bytearray(area)
+    flipped[0x100] ^= 0x01                      # one bit inside slot 0's cal data
+    c.run("device F072: one bit flipped in slot 0", rel, False, recompute(flipped))
+
+    # Field decode: read each field at the offset and size the row states.
+    frel = "storage/device-F072-fields.vec"
+
+    def decode(shift_field=None, shift=0):
+        def mk(_h, cols, rows):
+            out = []
+            for row in rows:
+                v = fx.split_row(cols, row)
+                start = 0 if v["region"] == "slot0" else const["SAVE_CONFIG_ADDR"] - base
+                off = int(v["offset"]) + (shift if v["field"] == shift_field else 0)
+                raw = bytes(area[start + off:start + off + int(v["size"])])
+                is_f32 = v["stored"].startswith("0x")
+                tok = fx.tok_f32(struct.unpack("<I", raw)[0]) if is_f32 else str(int.from_bytes(raw, "little"))
+                out.append(c.replace(cols, row, "stored", tok))
+            return out
+        return mk
+
+    c.run("device F072 fields: independent decode at the stated offsets", frel, True, decode())
+    c.run("device F072 fields: _sweep_points read 2 bytes early (_mode)", frel, False,
+          decode("_sweep_points", -2))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--build", required=True)
+    ap.add_argument("--fixtures", required=True)
+    args = ap.parse_args()
+    c = Controls(args.fixtures, args.build)
+    checksum_controls(c)
+    table_controls(c)
+    accumulate_controls(c)
+    gamma_f072_controls(c)
+    gamma_f303_controls(c)
+    sincos_controls(c)
+    layout_controls(c)
+    device_controls(c)
+    bad = 0
+    for ok, name, expect, got in c.results:
+        print(f"{'ok ' if ok else 'BAD'}  expect {expect:<4}  got {got:<22} {name}")
+        bad += not ok
+    print(f"controls.py: {len(c.results) - bad}/{len(c.results)} controls behaved as designed")
+    if bad:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

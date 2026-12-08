@@ -1,0 +1,17 @@
+# nanovna-fixture 1
+# subject: storage.device
+# target: F072
+# oracle: device
+# seed: none
+# columns: region:str address:x32 struct:str size:u32 magic:x32 stored_checksum:x32 computed_checksum:x32 state:str
+# rows: 6
+# note: regions of device/F072/storage-area.bin (flash 0x08018000..0x08020000)
+# note: computed_checksum: properties_checksum_step(0, region, sizeof - 4) by the host oracle
+# note: state: valid (magic and checksum match), erased (all 0xFF) or invalid
+# note: provenance: MANIFEST.json evidence and tests/reference-c/evidence/F072/provenance.json
+slot0 0x08018000 properties_t 4252 0x434f4e54 0x4caa3ca2 0x4caa3ca2 valid
+slot1 0x08019800 properties_t 4252 0x434f4e54 0x4caa3ca2 0x4caa3ca2 valid
+slot2 0x0801b000 properties_t 4252 0xffffffff 0xffffffff 0xffffffe0 erased
+slot3 0x0801c800 properties_t 4252 0xffffffff 0xffffffff 0xffffffe0 erased
+slot4 0x0801e000 properties_t 4252 0xffffffff 0xffffffff 0xffffffe0 erased
+config 0x0801f800 config_t 116 0x434f4e56 0x429d56fb 0x429d56fb valid

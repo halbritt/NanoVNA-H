@@ -1,0 +1,13 @@
+! Non-linear frequency grid (should fail with Format err without mutating sweep)
+# MHz S RI R 50
+100 0.5 0.0
+110 0.5 0.0
+120 0.5 0.0
+130 0.5 0.0
+140 0.5 0.0
+150 0.5 0.0
+160 0.5 0.0
+170 0.5 0.0
+180 0.5 0.0
+190 0.5 0.0
+250 0.5 0.0
