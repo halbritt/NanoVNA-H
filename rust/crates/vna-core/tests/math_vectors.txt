@@ -3,6 +3,13 @@
 # executed under Unicorn. Do not edit; never derive these values from Rust.
 # Fields are hexadecimal. "f303" gamma, 512-point FFT and 512 window records come
 # from the F303 build with -ffp-contract=off; shipped F303 C fuses multiply-add.
+# C objects, SHA-256 after objcopy --strip-debug:
+# F072/vna_math.o 2f6196c4c20b6481767e540bf08d738bd8cf0a36c9de17a1781a2d52dc18722f
+# F072/dsp.o 13cff45fa62c023f9dd9c2cfdee5652ba798edc544b0821e664f82f4cb983957
+# F303/vna_math.o 4f5d031590ae50d973497d9ec6566387e13d7f698dd27771ec24b500774669cb
+# F303/dsp.o 32a5c307d88d9c29ba168cd3bb4d170d2ec661a7382839a1d46a264f0e85b19f
+# F303-unfused/vna_math.o fc7fad1fbe41c0008ff46c6d4963a9a904b69a1c75928cab0b90c3a5d453150d
+# F303-unfused/dsp.o 4dd9e42e20c59fdf54238050570081c8f22d9b2f14b156fae7f56ff58ef6ff52
 sqrtf_f072 0 0
 sqrtf_f303 0 0
 f2iz 0 0

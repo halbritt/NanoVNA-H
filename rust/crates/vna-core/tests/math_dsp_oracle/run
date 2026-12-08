@@ -2,7 +2,8 @@
 # Author tests of vna-core's math and DSP against the ARM C object code.
 #
 #   run check [--cases N]   differential: C firmware vs the Rust probe, emulated
-#   run vectors             rewrite the golden vectors used by `cargo test`
+#   run vectors [--check]   rewrite the golden vectors used by `cargo test`, or
+#                           fail unless they equal a regeneration from C
 #   run e2                  instruction and cycle counts of the audio path
 #   run size                flash bytes of the F072 set against the C functions
 #   run fft-defect          what the F072 firmware's FFT does to one reflection
@@ -20,11 +21,14 @@ chibios=${CHIBIOS:-$HOME/.cache/toolchains/chibios-nanovna-h/ChibiOS}
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 export PATH="$arm_bin:$PATH"
 baseline=cb6427c9c20002ebe26efd55808e50daee837bce
+# The compiler and ChibiOS archive of docs/rust-port/BASELINE.md.
+gcc_release='8.2.1 20181213 (release) [gcc-8-branch revision 267074]'
+chibios_sha256=11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21cb
 
 command=${1:-}
 case "$command" in
     check | vectors | e2 | size | fft-defect | build) shift ;;
-    *) sed -n '2,15p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,16p' "$0" >&2; exit 2 ;;
 esac
 
 build() {
@@ -35,6 +39,11 @@ build() {
     git -C "$repo" diff --quiet "$baseline" -- '*.c' '*.h' Makefile NANOVNA_STM32_F072 NANOVNA_STM32_F303 \
         ':(exclude)rust' ||
         { echo "C sources differ from the baseline $baseline" >&2; exit 2; }
+    found=$(arm-none-eabi-gcc --version | head -n 1)
+    [[ $found == *"$gcc_release" ]] ||
+        { echo "need GCC $gcc_release, found: $found" >&2; exit 2; }
+    echo "$chibios_sha256  $repo/ChibiOS.7z" | sha256sum --check --status ||
+        { echo "$repo/ChibiOS.7z is not the baseline archive" >&2; exit 2; }
     mkdir -p "$out"
     # F303-unfused is the F303 firmware with -ffp-contract=off. It is not a
     # shipped image: it separates the effect of C's fused multiply-add from any
@@ -70,10 +79,18 @@ EOF
     python3 -I "$here/compare.py" "$out/F303-extra.elf" "$out/F303/H4.elf"
     python3 -I "$here/compare.py" "$out/F303-unfused-extra.elf" "$out/F303-unfused/H4.elf"
 
-    # The probe is outside the workspace: give it the workspace's locked versions.
-    cp "$repo/rust/Cargo.lock" "$here/probe/Cargo.lock"
+    # The probe is outside the workspace and gets the workspace's locked versions.
+    # Its manifest is copied under the output directory so that no Cargo.lock is
+    # written into the checkout; cargo still runs from the checkout, which pins
+    # the toolchain.
+    probe=$out/probe-crate
+    rm -rf "$probe" && mkdir -p "$probe"
+    sed "s|path = \"../../..\"|path = \"$repo/rust/crates/vna-core\"|" "$here/probe/Cargo.toml" >"$probe/Cargo.toml"
+    cp "$repo/rust/Cargo.lock" "$probe/Cargo.lock"
+    ln -s "$here/probe/src" "$here/probe/build.rs" "$here/probe/probe.ld" "$probe/"
     for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
-        (cd "$here/probe" && CARGO_TARGET_DIR="$out/probe" cargo build --quiet --release --target $target)
+        (cd "$here/probe" && CARGO_TARGET_DIR="$out/probe" \
+            cargo build --quiet --release --manifest-path "$probe/Cargo.toml" --target $target)
     done
 
     # The same thumbv6m probe on libgcc's float routines instead of Rust's
@@ -83,7 +100,8 @@ EOF
     (cd "$out/libgcc" && arm-none-eabi-ar x "$libgcc" addsf3.o subsf3.o mulsf3.o divsf3.o fixsfsi.o \
         floatsisf.o floatunsisf.o _fixunssfsi.o _arm_cmpsf2.o eqsf2.o gesf2.o lesf2.o _clzsi2.o)
     (cd "$here/probe" && PROBE_EXTRA_OBJECTS="$(echo "$out"/libgcc/*.o)" CARGO_TARGET_DIR="$out/probe-libgcc" \
-        SIZE_MAP="$out/size.map" cargo build --quiet --release --target thumbv6m-none-eabi)
+        SIZE_MAP="$out/size.map" cargo build --quiet --release --manifest-path "$probe/Cargo.toml" \
+            --target thumbv6m-none-eabi)
     # Strong definitions must have replaced compiler-builtins' weak ones. The
     # binding stays local (hidden visibility), so compare the sizes.
     for symbol in addsf3:__aeabi_fadd mulsf3:__aeabi_fmul floatsisf:__aeabi_i2f divsf3:__aeabi_fdiv; do
@@ -111,4 +129,4 @@ case "$command" in
     fft-defect) script=fft_defect.py ;;
 esac
 ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" OBJDUMP="$arm_bin/arm-none-eabi-objdump" \
-    REPO="$repo" "$python" -B "$here/$script" "$@"
+    OBJCOPY="$arm_bin/arm-none-eabi-objcopy" REPO="$repo" "$python" -B "$here/$script" "$@"

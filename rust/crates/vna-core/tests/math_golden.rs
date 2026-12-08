@@ -1,9 +1,12 @@
 //! `vna_core::math` against records computed by the C firmware
 //! (`math_dsp_oracle/vectors.py`). Author tests, not acceptance.
 
+#[path = "math_dsp_oracle/fft_f072.rs"]
+mod f072_fft;
 #[path = "math_dsp_oracle/support.rs"]
 mod support;
 
+use f072_fft::fft_f072;
 use std::collections::BTreeMap;
 use support::{Stream, fnv, records, same};
 use vna_core::math::*;
@@ -102,7 +105,61 @@ fn matches_the_c_firmware() {
         }
     }
     // Guards against a truncated or partly generated file.
-    assert_eq!(seen.len(), 18, "{seen:?}");
+    assert_eq!(seen, BTreeMap::from(RECORDS));
+}
+
+/// The records `vectors.py` writes, by kind.
+const RECORDS: [(&str, usize); 18] = [
+    ("atan2f", 346),
+    ("atan2f_deg", 346),
+    ("bessel_i0_ext", 61),
+    ("cbrtf", 150),
+    ("expf", 150),
+    ("f2iz", 150),
+    ("f2uiz", 150),
+    ("fft_256", 8),
+    ("fft_512", 8),
+    ("fft_f072", 8),
+    ("kaiser", 90),
+    ("log10f_x_10", 150),
+    ("logf", 150),
+    ("modff", 150),
+    ("sincosf", 280),
+    ("sqrtf_f072", 150),
+    ("sqrtf_f303", 150),
+    ("window", 54),
+];
+
+/// The allowed distance from the exact transform of a unit impulse, whose values
+/// have magnitude 1. Nine stages in single precision stay well inside it.
+const DFT_BOUND: f64 = 1e-6;
+
+/// How many of the N unit impulses `transform` does not turn into their DFT,
+/// computed here in `f64`, in one direction or the other.
+fn wrong_impulses<const N: usize>(transform: fn(&mut [[f32; 2]; N], Direction)) -> usize {
+    let wrong = |at: usize, direction: Direction, sign: f64| {
+        let mut data = [[0.0f32; 2]; N];
+        data[at] = [1.0, 0.0];
+        transform(&mut data, direction);
+        data.iter().enumerate().any(|(k, &[re, im])| {
+            let angle = sign * core::f64::consts::TAU * ((k * at) % N) as f64 / N as f64;
+            let (sin, cos) = angle.sin_cos();
+            let error = (f64::from(re) - cos).hypot(f64::from(im) - sin);
+            error.is_nan() || error > DFT_BOUND
+        })
+    };
+    (0..N)
+        .filter(|&at| wrong(at, Direction::Forward, -1.0) || wrong(at, Direction::Inverse, 1.0))
+        .count()
+}
+
+#[test]
+fn fft_matches_the_dft() {
+    assert_eq!(wrong_impulses::<256>(fft), 0);
+    assert_eq!(wrong_impulses::<512>(fft), 0);
+    // Negative control: the check rejects the F072 firmware's reordering, which
+    // puts 87 of the 256 inputs in the wrong place.
+    assert_eq!(wrong_impulses::<256>(fft_f072), 87);
 }
 
 #[test]

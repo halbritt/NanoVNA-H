@@ -51,7 +51,8 @@ const _: () = {
 pub fn bessel_i0_ext(z: f32) -> f32 {
     let mut term = z;
     let mut ret = 1.0 + z;
-    for k in BESSEL_I0_K {
+    // By reference: iterating by value copies the table with `memcpy`.
+    for &k in &BESSEL_I0_K {
         term *= z;
         ret += term * k;
     }

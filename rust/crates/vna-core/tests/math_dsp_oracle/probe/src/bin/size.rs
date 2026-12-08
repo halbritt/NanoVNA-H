@@ -57,7 +57,7 @@ pub unsafe extern "C" fn sz_fft(data: *mut [[f32; 2]; 256], inverse: bool) {
     } else {
         Direction::Forward
     };
-    math::fft_f072(unsafe { &mut *data }, direction);
+    math::fft(unsafe { &mut *data }, direction);
 }
 
 /// # Safety

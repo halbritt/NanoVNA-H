@@ -3,6 +3,9 @@
 #![no_std]
 #![no_main]
 
+#[path = "../../fft_f072.rs"]
+mod f072_fft;
+
 use core::panic::PanicInfo;
 use vna_core::dsp::{Accumulate, AudioBlock, F072Accumulator, F303Accumulator, SinCosTable, Sums};
 use vna_core::math::{self, Direction, Response, Window};
@@ -95,7 +98,7 @@ pub unsafe extern "C" fn p_fft256(data: *mut [[f32; 2]; 256], inverse: u32) {
 /// `data` must be valid for reads and writes of 256 complex values.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn p_fft256_f072(data: *mut [[f32; 2]; 256], inverse: u32) {
-    math::fft_f072(unsafe { &mut *data }, direction(inverse));
+    f072_fft::fft_f072(unsafe { &mut *data }, direction(inverse));
 }
 
 /// # Safety

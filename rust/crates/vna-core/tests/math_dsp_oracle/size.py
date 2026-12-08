@@ -99,8 +99,10 @@ def main():
         c = [("data" if name in C_TABLES else "code", symbols[name][1])
              for name in C_SYMBOLS.get(group, [])]
         totals[group] = split([(kind, size) for size, kind, _ in sections]), split(c)
+    # Any panic code belongs to the total: C has none.
     totals["vna_math + dsp"] = tuple(
-        tuple(map(sum, zip(*parts))) for parts in zip(totals["vna_math"], totals["dsp"]))
+        tuple(map(sum, zip(*parts)))
+        for parts in zip(totals["vna_math"], totals["dsp"], totals["panic"]))
 
     print(f"{'bytes':16s} {'Rust code':>9s} {'data':>5s} {'total':>6s}   {'C code':>6s} {'data':>5s} "
           f"{'total':>6s}   code ratio  total ratio")

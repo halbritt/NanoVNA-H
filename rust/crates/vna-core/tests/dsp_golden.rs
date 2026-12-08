@@ -66,6 +66,19 @@ fn assert_pair(name: &str, v: &[u64], got: [f32; 2]) {
     }
 }
 
+/// The records `vectors.py` writes, by kind.
+const RECORDS: [(&str, usize); 9] = [
+    ("amplitude_f072", 120),
+    ("amplitude_f303", 120),
+    ("amplitude_ref_f072", 120),
+    ("amplitude_ref_f303", 120),
+    ("gamma_f072", 120),
+    ("gamma_f303", 120),
+    ("process_f072", 60),
+    ("process_f303", 60),
+    ("table", 58),
+];
+
 #[test]
 fn matches_the_c_firmware() {
     let mut seen = BTreeMap::new();
@@ -107,7 +120,7 @@ fn matches_the_c_firmware() {
         }
     }
     // Guards against a truncated or partly generated file.
-    assert_eq!(seen.len(), 9, "{seen:?}");
+    assert_eq!(seen, BTreeMap::from(RECORDS));
 }
 
 /// WI-6 guards, stated independently of the C records.

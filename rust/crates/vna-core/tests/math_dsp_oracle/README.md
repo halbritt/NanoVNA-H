@@ -10,13 +10,17 @@ evidence: bounds, references and fixtures belong to the verification owner.
 |---|---|---|
 | `rust/run test` | Rust only | `tests/math_golden.rs`, `tests/dsp_golden.rs` replay `../math_vectors.txt` and `../dsp_vectors.txt` |
 | `./run vectors` | ARM GCC, ChibiOS, `uv` | Rewrites those two files from the C images. No value comes from Rust. |
+| `./run vectors --check` | the same | Fails unless the two files equal a regeneration byte for byte |
 | `./run check [--cases N] [--seed S]` | the same | C images against the Rust probe on random and edge inputs |
 | `./run e2` | the same | Instructions and modelled cycles of one audio half buffer, C against Rust |
 | `./run size` | the same | Flash bytes of the F072 set against the C functions |
 | `./run fft-defect` | the same | The shipped F072 FFT on one reflection, beside an exact DFT |
 
-`./run` builds the firmware with the repository Makefile for F072 and F303 and
-stops if the C sources differ from the campaign baseline. Output goes to
+`./run` builds the firmware with the repository Makefile for F072 and F303. It
+stops if the C sources differ from the campaign baseline, or if the compiler or
+`ChibiOS.7z` is not the one in `docs/rust-port/BASELINE.md`. The archive check
+covers the file in the repository, not the extracted tree `CHIBIOS` names. The
+vector files record the SHA-256 of each build's `vna_math.o` and `dsp.o`. Output goes to
 `~/.cache/build/nanovna-rust-port/oracle-<worktree>`.
 
 ## Which C each Rust result is compared with
@@ -42,5 +46,7 @@ the same rounding.
   (the scale by running `transform_domain` with no channel selected).
   `Window::weight` is the same product C writes, but it is not compared by
   execution: the loop that applies it is not ported (T06).
-- `fft_f072` reproduces a defect of the F072 build (`vna_math.c`, `rev_nibble`).
-  `fft` is the correct transform and matches the F303 build.
+- `fft` is the correct transform and matches the F303 build; the host tests also
+  hold it against a DFT in `f64`. `fft_f072.rs` here reproduces a defect of the
+  F072 build (`vna_math.c`, `rev_nibble`). It is test support, not part of
+  vna-core, and serves as the negative control of the DFT check.
