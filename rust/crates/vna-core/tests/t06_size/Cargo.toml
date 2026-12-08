@@ -15,6 +15,7 @@ bench = false
 
 [dependencies]
 vna-core = { path = "../.." }
+vna-hal = { path = "../../../vna-hal" }
 
 [workspace]
 

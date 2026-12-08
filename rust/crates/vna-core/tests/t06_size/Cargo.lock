@@ -91,6 +91,7 @@ name = "t06-size"
 version = "0.0.0"
 dependencies = [
  "vna-core",
+ "vna-hal",
 ]
 
 [[package]]

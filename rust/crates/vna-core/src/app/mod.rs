@@ -33,7 +33,8 @@ pub trait PlotHooks {
     /// `request_to_draw_marker`, plot.c:958: invalidate the marker cells at a
     /// point index on every enabled trace. Called before the marker moves.
     fn request_to_draw_marker(&mut self, traces: &[Trace; 4], index: u16);
-    /// `trace_info_list[kind].refpos` and `.scale_unit`, plot.c:770.
+    /// `trace_info_list[kind].refpos` and `.scale_unit`, plot.c:770, for a
+    /// kind below [`TRACE_TYPE_COUNT`].
     fn trace_defaults(&self, kind: u8) -> (f32, f32);
 }
 
@@ -154,8 +155,9 @@ impl<const POINTS: usize> AppState<POINTS> {
     }
 
     /// `VNA_MODE(idx)`, nanovna.h:1421, with a bit number from [`vna_mode`].
+    /// The word has 16 bits; a higher number reads as not set.
     pub fn vna_mode(&self, bit: u16) -> bool {
-        self.config.mode & (1 << bit) != 0
+        bit < 16 && self.config.mode & (1 << bit) != 0
     }
 
     // Redraw requests.
@@ -200,9 +202,19 @@ impl<const POINTS: usize> AppState<POINTS> {
         self.capture
     }
 
-    /// `p_sweep`, main.c:147.
+    /// Only the sweep and the loop write the flags directly (main.c:1287, 1381 and 291).
+    pub(crate) fn set_capture_flags(&mut self, flags: u8) {
+        self.capture = flags;
+    }
+
+    /// `p_sweep`, main.c:147: the point that the sweep measures next. It stays
+    /// when a sweep is interrupted, so the next call continues there.
     pub fn sweep_point(&self) -> u16 {
         self.sweep_point
+    }
+
+    pub(crate) fn set_sweep_point(&mut self, point: u16) {
+        self.sweep_point = point;
     }
 
     /// `mark_imported_sweep`, main.c:394: an installed Touchstone file defines
@@ -303,11 +315,15 @@ impl<const POINTS: usize> AppState<POINTS> {
 
     // Traces. A trace number outside 0..4 is out of bounds in C; it is ignored here.
 
-    /// `set_trace_type`, main.c:2347.
+    /// `set_trace_type`, main.c:2347. C indexes `trace_info_list` with the type
+    /// and has no check; a type of [`TRACE_TYPE_COUNT`] or more is ignored here.
     pub fn set_trace_type(&mut self, plot: &impl PlotHooks, trace: usize, kind: u8, channel: u8) {
         let Some(slot) = self.props.traces.get(trace) else {
             return;
         };
+        if kind >= TRACE_TYPE_COUNT {
+            return;
+        }
         if slot.kind != kind {
             self.props.traces[trace].kind = kind;
             let (refpos, scale) = plot.trace_defaults(kind);

@@ -135,6 +135,8 @@ pub const POINTS_COUNT_DEFAULT: u16 = 101;
 /// nanovna.h:168.
 pub const SWEEP_POINTS_MIN: u16 = crate::storage::MIN_SWEEP_POINTS;
 /// nanovna.h:933–934.
+/// `MAX_TRACE_TYPE`, nanovna.h:869.
+pub const TRACE_TYPE_COUNT: u8 = 30;
 pub const MARKER_INVALID: i8 = -1;
 pub const TRACE_INVALID: i8 = -1;
 /// si5351.h:45–46.

@@ -246,7 +246,7 @@ impl<const POINTS: usize> Instrument<POINTS> {
             "freq" => {
                 let kind = Stimulus::from_index(a as u16).unwrap();
                 let fault = plot.fault == Fault::Center && kind == Stimulus::Center;
-                app.set_sweep_frequency(plot, kind, b + u32::from(fault));
+                app.set_sweep_frequency(plot, kind, b.wrapping_add(u32::from(fault)));
             }
             "reset" => app.reset_sweep_frequency(plot),
             "points" => app.set_sweep_points(plot, a as u16),
@@ -430,6 +430,11 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
         .args([
             "-std=c11",
             "-O2",
+            // The float options of the firmware build (Makefile:22), without
+            // contraction: the marker index then has the operation order of the
+            // F072 image (H.elf update_frequencies, 0x0800760c).
+            "-ffast-math",
+            "-fsingle-precision-constant",
             "-ffp-contract=off",
             // The ABI of the firmware compiler: 1-byte enums and unsigned plain char.
             "-fshort-enums",
@@ -477,56 +482,68 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
     lines
 }
 
-/// Compare every operation. C marks a marker with `?` when its position on a new
-/// grid is within 0.001 of a rounding boundary, where the host C operation order
-/// and the target order can give different indices. Such an operation is not
-/// compared: the C marker values are adopted and the run continues.
+/// Compare every field of every operation. C marks a marker with `?` when its
+/// position on a new grid is within 0.001 of a rounding boundary. There the
+/// result depends on the order of the float operations, which a host compiler
+/// is free to choose under `-ffast-math`. If such a marker differs, its C
+/// values are adopted, the difference is counted and the run continues. Every
+/// other field of that operation is still compared.
 fn compare<const POINTS: usize>(
     config: &Config,
     fault: Fault,
     ops: &[Op],
     expected: &[String],
-) -> Result<usize, String> {
+) -> Result<(usize, usize), String> {
     let mut instrument = Instrument::<POINTS>::new(config, fault);
-    let mut skipped = 0;
+    let (mut boundary, mut differing) = (0, 0);
     for (step, (op, expected)) in ops.iter().zip(expected).enumerate() {
         let result = instrument.apply(*op);
+        let mut actual = instrument.digest(result);
         if expected.contains('?') {
-            skipped += 1;
-            let markers = expected
+            boundary += 1;
+            let fields = expected
                 .split(' ')
                 .filter_map(|field| field.strip_prefix('M'));
-            for (marker, field) in instrument.app.props.markers.iter_mut().zip(markers) {
-                let mut values = field.trim_end_matches('?').split(',').skip(1);
-                marker.index = values.next().unwrap().parse().unwrap();
-                marker.frequency = values.next().unwrap().parse().unwrap();
+            let mut adopted = false;
+            for (marker, field) in instrument.app.props.markers.iter_mut().zip(fields) {
+                let Some(field) = field.strip_suffix('?') else {
+                    continue;
+                };
+                let mut values = field.split(',').skip(1);
+                let index = values.next().unwrap().parse().unwrap();
+                let frequency = values.next().unwrap().parse().unwrap();
+                adopted |= (marker.index, marker.frequency) != (index, frequency);
+                marker.index = index;
+                marker.frequency = frequency;
             }
-            continue;
+            if adopted {
+                differing += 1;
+                actual = instrument.digest(result);
+            }
         }
-        let actual = instrument.digest(result);
-        if actual != *expected {
+        if actual != expected.replace('?', "") {
             return Err(format!(
                 "step {step} {op:?}\n  C:    {expected}\n  Rust: {actual}"
             ));
         }
     }
-    Ok(skipped)
+    Ok((boundary, differing))
 }
 
 fn check_board<const POINTS: usize>(target: &str, config: &Config, seed: u64) {
     let ops = script(POINTS as u32, seed, 6_000);
     let expected = run_oracle(target, &ops);
-    let skipped = match compare::<POINTS>(config, Fault::None, &ops, &expected) {
-        Ok(skipped) => skipped,
+    let (boundary, differing) = match compare::<POINTS>(config, Fault::None, &ops, &expected) {
+        Ok(counts) => counts,
         Err(difference) => panic!("{target}: {difference}"),
     };
     println!(
-        "{target}: {} operations compared, {skipped} skipped at a rounding boundary",
-        ops.len() - skipped
+        "{target}: {} operations compared; {boundary} have a marker at a rounding boundary, {differing} of them with another index than the host C",
+        ops.len()
     );
     assert!(
-        skipped * 100 < ops.len(),
-        "{target}: {skipped} operations skipped"
+        differing * 1000 < ops.len(),
+        "{target}: {differing} marker differences at rounding boundaries"
     );
 
     // Negative controls: each seeded fault must be reported as a difference.
@@ -592,9 +609,10 @@ fn default_configuration_matches_the_c_initializer() {
     }
 }
 
+/// That `zeroed()` has no nonzero byte is checked on the target objects:
+/// `tests/t06_size/measure` requires a zeroed static state to be in `.bss`.
 #[test]
-fn a_zeroed_state_has_no_nonzero_byte_and_a_bounded_size() {
-    // A zero-initialized static goes to .bss; the size is the static RAM of the state.
+fn the_state_is_not_larger_than_the_c_objects() {
     let h = core::mem::size_of::<AppState<H_POINTS>>();
     let h4 = core::mem::size_of::<AppState<H4_POINTS>>();
     println!("AppState bytes: H {h}, H4 {h4}");

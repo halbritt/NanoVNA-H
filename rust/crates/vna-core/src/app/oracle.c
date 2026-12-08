@@ -19,6 +19,14 @@ static uint8_t oracle_flash_area[SAVEAREA_MAX * SAVE_PROP_CONFIG_SIZE];
 #define SAVE_CONFIG_ADDR ((uintptr_t)&oracle_flash_config)
 #define SAVE_PROP_CONFIG_ADDR ((uintptr_t)oracle_flash_area)
 #include "data_storage.c"
+#ifdef ORACLE_SWEEP
+/* The sweep oracle records the LED writes of main.c:1296 and 1378. */
+#undef palClearPad
+#undef palSetPad
+static void oracle_pad(int level);
+#define palClearPad(port, bit) oracle_pad(0)
+#define palSetPad(port, bit) oracle_pad(1)
+#endif
 #include "main.c"
 #undef main
 
@@ -122,24 +130,32 @@ void palSetPadMode(GPIO_TypeDef *p, int b, uint32_t m) { (void)p; (void)b; (void
 void palSetPadGroupMode(GPIO_TypeDef *p, uint32_t mask, uint32_t m) { (void)p; (void)mask; (void)m; }
 void lcd_init(void) {}
 void lcd_set_flip(bool f) { (void)f; }
+#ifndef ORACLE_SWEEP
 void lcd_set_background(uint16_t c) { (void)c; }
 void lcd_fill(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+#endif
 void lcd_setBrightness(uint16_t b) { (void)b; }
 void ui_init(void) {}
+#ifndef ORACLE_SWEEP
 void ui_process(void) {}
+#endif
 void ui_enter_dfu(void) {}
 void ui_touch_draw_test(void) {}
 void touch_start_watchdog(void) {}
 void touch_wait_release(void) {}
 void plot_init(void) {}
+#ifndef ORACLE_SWEEP
 void draw_all(void) {}
 void request_battery_redraw(void) {}
+#endif
 void plot_set_measure_mode(uint8_t m) { (void)m; }
 void si5351_init(void) {}
 void si5351_disable_output(void) {}
 void si5351_enable_output(void) {}
 void si5351_set_frequency_offset(int32_t o) { (void)o; }
+#ifndef ORACLE_SWEEP
 int si5351_set_frequency(uint32_t f, uint8_t d) { (void)f; (void)d; return 0; }
+#endif
 void si5351_set_band_mode(uint16_t t) { (void)t; }
 void si5351_bulk_write(const uint8_t *b, int l) { (void)b; (void)l; }
 bool si5351_bulk_read(uint8_t r, uint8_t *b, int l) { (void)r; (void)b; (void)l; return false; }
@@ -147,14 +163,18 @@ void si5351_set_timing(int i, int v) { (void)i; (void)v; }
 void si5351_update_band_config(int idx, uint32_t p, uint32_t v) { (void)idx; (void)p; (void)v; }
 void si5351_set_tcxo(uint32_t x) { (void)x; }
 uint32_t si5351_get_frequency(void) { return 0; }
-uint32_t si5351_get_harmonic_lvl(uint32_t f) { (void)f; return 0; }
 void tlv320aic3204_init(void) {}
+#ifndef ORACLE_SWEEP
+uint32_t si5351_get_harmonic_lvl(uint32_t f) { (void)f; return 0; }
 void tlv320aic3204_select(uint8_t ch) { (void)ch; }
+#endif
 void tlv320aic3204_set_gain(uint8_t lg, uint8_t rg) { (void)lg; (void)rg; }
 void tlv320aic3204_write_reg(uint8_t p, uint8_t r, uint8_t v) { (void)p; (void)r; (void)v; }
+#ifndef ORACLE_SWEEP
 void dsp_process(audio_sample_t *s, size_t l) { (void)s; (void)l; }
 void reset_dsp_accumerator(void) {}
 void calculate_gamma(float *gamma) { gamma[0] = gamma[1] = 0.0f; }
+#endif
 void fetch_amplitude(float *gamma) { calculate_gamma(gamma); }
 void fetch_amplitude_ref(float *gamma) { calculate_gamma(gamma); }
 void set_bandwidth_config(uint16_t bw) { (void)bw; }
@@ -170,7 +190,9 @@ float vna_cbrtf(float x) { return cbrtf(x); }
 void fft(float array[][2], const uint8_t dir) { (void)array; (void)dir; }
 uint16_t plot_get_measure_channels(void) { return 0; }
 void shell_restore_console(void) {}
+#ifndef ORACLE_SWEEP
 void host_wfi_hook(void) { if (wait_count) wait_count = 0; }
+#endif
 extern inline freq_t get_sweep_frequency(uint16_t type);
 extern inline uint32_t get_backup_data32(uint16_t id);
 extern inline void set_backup_data32(uint16_t id, uint32_t data);
@@ -227,15 +249,10 @@ static void digest(long result) {
          power_calls, power_value, current_props.magic, result);
 }
 
-int main(void) {
-  char name[16];
-  unsigned long a, b, c;
-  while (scanf("%15s %lu %lu %lu", name, &a, &b, &c) == 4) {
+/* One setter of the application state. Returns false for an unknown name. */
+static bool state_op(const char *name, unsigned long a, unsigned long b, unsigned long c,
+                     long *value) {
     long result = 0;
-    redraw_request = 0;
-    erased_count = 0;
-    memset(fragile, 0, sizeof fragile);
-    sync_shadow();
     if (!strcmp(name, "boot")) { load_default_properties(); update_frequencies(); }
     else if (!strcmp(name, "defaults")) load_default_properties();
     else if (!strcmp(name, "update")) update_frequencies();
@@ -275,8 +292,24 @@ int main(void) {
     else if (!strcmp(name, "direct")) direct_command_active = a != 0;
     else if (!strcmp(name, "vfreq")) result = getFrequency((uint16_t)a);
     else if (!strcmp(name, "mfget")) result = get_marker_frequency((int)(int32_t)(uint32_t)a);
-    else return 2;
+    else return false;
+    *value = result;
+    return true;
+}
+
+#ifndef ORACLE_SWEEP
+int main(void) {
+  char name[16];
+  unsigned long a, b, c;
+  while (scanf("%15s %lu %lu %lu", name, &a, &b, &c) == 4) {
+    long result = 0;
+    redraw_request = 0;
+    erased_count = 0;
+    memset(fragile, 0, sizeof fragile);
+    sync_shadow();
+    if (!state_op(name, a, b, c, &result)) return 2;
     digest(result);
   }
   return 0;
 }
+#endif
