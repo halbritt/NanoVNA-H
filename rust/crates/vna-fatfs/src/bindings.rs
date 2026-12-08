@@ -62,11 +62,12 @@ pub(crate) mod v072 {
     }
 
     /// # Safety
-    /// Non-null `buff` must satisfy FatFs `disk_ioctl` size requirements for `cmd`.
+    /// Matches FatFs C `disk_ioctl`; only `CTRL_SYNC` (`cmd == 0`) is compiled into this
+    /// configuration (`_buff` is unused).
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_ioctl"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_ioctl"))]
     pub unsafe extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
-        // SAFETY: Caller satisfies `disk_ioctl` buffer preconditions.
+        // SAFETY: Caller satisfies `disk_ioctl` preconditions (`_buff` unused).
         unsafe { HOOK_072.on_disk_ioctl(pdrv, cmd, buff) }
     }
 
@@ -347,11 +348,12 @@ pub(crate) mod v303 {
     }
 
     /// # Safety
-    /// Non-null `buff` must satisfy FatFs `disk_ioctl` size requirements for `cmd`.
+    /// Matches FatFs C `disk_ioctl`; only `CTRL_SYNC` (`cmd == 0`) is compiled into this
+    /// configuration (`_buff` is unused).
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_ioctl"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f303_disk_ioctl"))]
     pub unsafe extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
-        // SAFETY: Caller satisfies `disk_ioctl` buffer preconditions.
+        // SAFETY: Caller satisfies `disk_ioctl` preconditions (`_buff` unused).
         unsafe { HOOK_303.on_disk_ioctl(pdrv, cmd, buff) }
     }
 
