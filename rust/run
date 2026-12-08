@@ -19,7 +19,8 @@ build() {
 sizes() {
     build "$h" nanovna-h
     build "$h4" nanovna-h4
-    "$arm_bin/arm-none-eabi-size" "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
+    checks/size-report "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$arm_bin"
+    checks/size-report "$CARGO_TARGET_DIR/$h4/release/nanovna-h4" "$arm_bin"
 }
 
 case "${1:-}" in
@@ -27,6 +28,10 @@ case "${1:-}" in
     build-h) build "$h" nanovna-h ;;
     build-h4) build "$h4" nanovna-h4 ;;
     size) sizes ;;
+    e1)
+        cargo build --locked --release --target "$h" --package nanovna-h --features size-probe --target-dir "$CARGO_TARGET_DIR/e1-retained"
+        checks/size-report "$CARGO_TARGET_DIR/e1-retained/$h/release/nanovna-h" "$arm_bin"
+        ;;
     negative) checks/storage-boundary ;;
     boot)
         build "$h" nanovna-h
@@ -34,5 +39,5 @@ case "${1:-}" in
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
     check) host_test; sizes ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|negative|boot|check}" >&2; exit 2 ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|negative|boot|check}" >&2; exit 2 ;;
 esac

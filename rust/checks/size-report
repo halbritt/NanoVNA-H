@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Measure a linked Thumb ELF. Attribute load bytes to LLD inputs or GNU baseline objects."""
+
+import argparse
+from collections import Counter
+from pathlib import Path
+import re
+import struct
+import subprocess
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("elf", type=Path)
+parser.add_argument("tools", type=Path, help="GNU Arm Embedded bin directory")
+parser.add_argument("--map", type=Path, help="LLD map from the same link")
+parser.add_argument(
+    "--module",
+    action="append",
+    default=[],
+    help="Rust module path to subtotal (repeatable)",
+)
+parser.add_argument("--baseline-map", type=Path, help="GNU map for the C comparator")
+parser.add_argument(
+    "--c-object", action="append", default=[], help="baseline object, e.g. dsp.o"
+)
+args = parser.parse_args()
+nm = subprocess.check_output(
+    [args.tools / "arm-none-eabi-nm", "-P", args.elf], text=True
+)
+symbols = {
+    p[0]: int(p[2], 16)
+    for line in nm.splitlines()
+    if len(p := line.split()) >= 3 and p[1] != "U"
+}
+data = args.elf.read_bytes()
+if data[:6] != b"\x7fELF\x01\x01":
+    parser.error("expected a linked little-endian ELF32 image")
+(offset,) = struct.unpack_from("<I", data, 28)
+stride, count = struct.unpack_from("<HH", data, 42)
+loads = []
+for i in range(count):
+    kind, _, _, paddr, filesz, _, _, _ = struct.unpack_from(
+        "<8I", data, offset + i * stride
+    )
+    if kind == 1 and filesz:
+        loads.append((paddr, paddr + filesz))
+if not loads:
+    parser.error("ELF has no file-backed load segment")
+base = min(lo for lo, hi in loads)
+flash = max(hi for lo, hi in loads) - base
+if "__ram0_free__" in symbols:
+    if base != 0x08000000 or max(hi for _, hi in loads) > 0x08040000:
+        parser.error("board image has loadable data outside flash")
+    psp = symbols["__process_stack_end__"] - symbols["__process_stack_base__"]
+    msp = symbols["__main_stack_end__"] - symbols["__main_stack_base__"]
+    static = symbols["__ram0_free__"] - 0x20000000 - psp - msp
+    print(
+        f"{args.elf.name}: flash {flash} B; static SRAM with alignment {static} B; PSP {psp} B; MSP {msp} B; free below DFU {symbols['__ram0_end__'] - symbols['__ram0_free__']} B"
+    )
+else:
+    print(f"{args.elf.name}: load extent {flash} B, base {base:#x}")
+
+
+def group(owner, section, label):
+    if "libcompiler_builtins-" in owner:
+        return "compiler-builtins"
+    if "libgcc.a(" in owner:
+        return "libgcc"
+    if re.search(r"lib[gc](_nano)?\.a\(", owner):
+        return "newlib"
+    if "libretained.a(" in owner:
+        obj = owner.rsplit("(", 1)[1][:-1]
+        if obj in {"board.o", "crt0_v6m.o", "crt0_v7m.o", "crt1.o", "vectors.o"}:
+            return "Startup and board"
+        if obj in {"hal_serial_usb.o", "hal_usb.o", "hal_usb_lld.o", "usbcfg.o"}:
+            return "USB"
+        if obj.startswith("hal") or obj in {"nvic.o", "stm32_dma.o"}:
+            return "HAL and USART"
+        if obj in {"ff.o", "ffunicode.o"}:
+            return "FatFs"
+        if obj in {"hardware.o", "board_glue.o", "spi_bus.o"}:
+            return obj
+        return "Kernel, CPU port and OSAL"
+    if "::probe::" in label or "vna_e1_boundary" in label or "5probe" in section:
+        return "Synthetic consumer"
+    if "embassy_sync" in label:
+        return "embassy-sync"
+    if "critical_section" in label or "critical_section" in section:
+        return "critical-section"
+    if "panic" in label or "panic" in section:
+        return "Panic"
+    if "::peripherals::" in label or "11peripherals" in section:
+        return "Rust HAL"
+    if (
+        "::spi::" in label
+        or "::disk::" in label
+        or label.startswith(("disk_", "get_fattime"))
+    ):
+        return "Rust SPI and disk seam"
+    if "::runtime::" in label or any(
+        x in label
+        for x in ("BoardClock", "boot_pulses", "observe_pulses", "vna_rust_main")
+    ):
+        return "Rust scheduler and time"
+    return "Other Rust, callbacks and shared constants"
+
+
+if args.module and not args.map:
+    parser.error("--module needs the LLD map for archive ownership")
+if args.map:
+    rows = []
+    current = None
+    for line in args.map.read_text().splitlines():
+        fields = line.split(maxsplit=4)
+        if len(fields) != 5:
+            continue
+        vma, lma, size, alignment, tail = fields
+        try:
+            address = int(lma, 16)
+            n = int(size, 16)
+        except ValueError:
+            continue
+        match = re.fullmatch(r"(.+):\((.+)\)", tail)
+        if match:
+            current = None
+            if n and any(lo <= address and address + n <= hi for lo, hi in loads):
+                current = [address, n, match[1], match[2], []]
+                rows.append(current)
+        elif (
+            current is not None
+            and tail
+            and not tail.startswith(("$", ".", "__anon"))
+            and "=" not in tail
+        ):
+            if int(vma, 16) & ~1 == current[0] & ~1:
+                current[-1].append(tail)
+    totals = Counter()
+    mods = Counter()
+    for address, n, owner, section, names in rows:
+        label = " ".join(names)
+        category = group(owner, section, label)
+        totals[category] += n
+        if category not in {"libgcc", "newlib", "compiler-builtins"}:
+            for module in args.module:
+                if module in label:
+                    mods[module] += n
+    totals["Linker alignment and synthesized sections"] = flash - sum(totals.values())
+    if min(totals.values()) < 0:
+        parser.error("input sections overlap; confirm map matches ELF")
+    for k, v in sorted(totals.items()):
+        print(f"{v:7d}  {k}")
+    for module in args.module:
+        print(f"{mods[module]:7d}  module {module} (named input sections only)")
+if args.c_object and not args.baseline_map:
+    parser.error("--c-object requires --baseline-map")
+if args.baseline_map:
+    section = ""
+    totals = Counter()
+    active = False
+    for line in args.baseline_map.read_text().splitlines():
+        if line.startswith("Linker script and memory map"):
+            active = True
+        if not active:
+            continue
+        if line and not line[0].isspace():
+            section = line.split()[0]
+        if section not in {
+            "vectors",
+            "xtors",
+            ".text",
+            ".rodata",
+            ".ARM.exidx",
+            ".data",
+        }:
+            continue
+        m = re.match(
+            r"^\s+(?:\S+\s+)?0x[\da-fA-F]+\s+0x([\da-fA-F]+)\s+(\S+\.o\)?)\s*$", line
+        )
+        if m:
+            obj = Path(m[2]).name
+            totals[obj] += int(m[1], 16)
+    for obj in args.c_object or sorted(totals):
+        if obj not in totals:
+            parser.error(f"baseline object {obj} not found")
+        print(f"{totals[obj]:7d}  C baseline {obj}")
