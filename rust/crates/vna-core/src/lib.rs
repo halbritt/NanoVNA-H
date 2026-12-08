@@ -19,6 +19,8 @@ pub mod math;
 pub mod spi_clock;
 pub mod measure;
 
+pub mod plot;
+
 pub mod storage;
 
 pub mod sweep;
