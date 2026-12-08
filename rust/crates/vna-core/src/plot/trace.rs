@@ -107,7 +107,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
 
     /// `trace_into_index`.
     fn place_trace(&mut self, t: usize, state: &AppState<N>) {
-        let points = usize::from(state.props.sweep.points).min(N);
+        let points = usize::from(state.props.sweep_points).min(N);
         let Some(trace) = state.props.traces.get(t) else {
             return;
         };
