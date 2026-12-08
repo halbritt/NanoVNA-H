@@ -156,7 +156,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             .ok()
             .filter(|&t| t < TRACES);
         if let Some(&points) = current.and_then(|t| self.index.get(t)) {
-            self.stored_points = state.props.sweep.points;
+            self.stored_points = state.props.sweep_points;
             self.index[TRACES] = points;
             self.stored = true;
         }

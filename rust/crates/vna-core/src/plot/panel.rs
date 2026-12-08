@@ -68,7 +68,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             h: (Bd::LCD_HEIGHT - Bd::HEIGHT - 1) as u16,
         };
         screen.fill(below, palette[color::BACKGROUND]);
-        let sweep = &state.props.sweep;
+        let sweep = &state.props.sweep();
         let (left, right) = (Bd::OFFSET_X, Bd::FREQUENCIES_X2);
         if state.props.mode & props_mode::DOMAIN_MODE == props_mode::DOMAIN_FREQ {
             if sweep.start == sweep.stop {
@@ -111,7 +111,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             h: (10 * Bd::SMALL_LINE) as u16,
         };
         env.fill(panel, background);
-        let status = state.props.calibration.status;
+        let status = state.props.calibration_status;
         let applied = status & cal::APPLY != 0;
         let mut y = CAL_Y;
         if applied {
