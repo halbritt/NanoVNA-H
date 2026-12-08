@@ -214,8 +214,7 @@ bool vna_gpio_get(uint8_t id) {
   GPIO_TypeDef *port = id >= 16 ? GPIOB : GPIOA;
   return (port->IDR & (1U << (id & 15))) != 0;
 }
-int32_t vna_adc_sample(uint8_t channel) {
-  if (channel == 2) return adc_vbat_read();
+uint16_t vna_adc_sample(uint8_t channel) {
   return adc_single_read(channel ? ADC_TOUCH_Y : ADC_TOUCH_X);
 }
 void vna_watchdog(bool arm) {

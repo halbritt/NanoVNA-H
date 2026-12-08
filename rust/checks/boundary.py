@@ -109,7 +109,7 @@ def execute(path, h4):
         begin=syms["E5_RESULT"],
         end=syms["E5_RESULT"],
     )
-    for case in range(2, 9):
+    for case in range(2, 11 if h4 else 10):
         uc.context_restore(state)
         uc.mem_write(ram, saved_ram)
         write_word(TIMER + 0x24, 0xFFFF_F000)
@@ -117,10 +117,13 @@ def execute(path, h4):
         # Use fresh hardware state and remove each case's register observers.
         hooks = []
         phases = []
-        if case <= 4:
+        is_spi = case <= 4 or case == 10
+        if is_spi:
             wire = []
             tail = 0
             rx_pending = False
+            latched_at = None
+            cpu_sent = bytearray()
 
             def exchange(chip, data, read):
                 nonlocal tail, rx_pending
@@ -136,7 +139,8 @@ def execute(path, h4):
             def status(uc, access, addr, size, value, arg):
                 nonlocal tail
                 write_word(
-                    addr, (128 if tail else 0) | (1 if rx_pending and not tail else 0)
+                    addr,
+                    2 | (128 if tail else 0) | (1 if rx_pending and not tail else 0),
                 )
                 if tail:
                     tail -= 1
@@ -145,9 +149,24 @@ def execute(path, h4):
                 nonlocal rx_pending
                 rx_pending = False
 
+            def cpu_byte(uc, access, addr, size, value, arg):
+                nonlocal rx_pending
+                cpu_sent.append(value)
+                rx_pending = True
+
             def phase(uc, access, addr, size, value, arg):
+                nonlocal latched_at
                 phases.append(value)
-                if value == 1:
+                if case in (3, 4) and value == 2:
+                    latched_at = word(TIMER + 0x24)
+                if value == 4:
+                    assert word(TIMER + 0x24) == latched_at
+                    dma.hold = False
+                if value == 1 and case == 10:
+                    assert cpu_sent == b"CC" and dma.pending
+                    n, source = dma.submissions[-1][:2]
+                    assert n == 1 and 0x20000000 <= source < 0x2000A000
+                elif value == 1 and case != 4:
                     assert dma.selected == {"display"} and dma.pending
                     assert dma.submissions[-1][:2] == (2048, syms["spi_buffer"])
                     assert uc.mem_read(syms["spi_buffer"] + 2048 + 7, 1) == b"\x5a"
@@ -164,6 +183,9 @@ def execute(path, h4):
                     uc.hook_add(UC_HOOK_MEM_READ, status, begin=SPI + 8, end=SPI + 8),
                     uc.hook_add(UC_HOOK_MEM_READ, drain, begin=SPI + 12, end=SPI + 12),
                     uc.hook_add(
+                        UC_HOOK_MEM_WRITE, cpu_byte, begin=SPI + 12, end=SPI + 12
+                    ),
+                    uc.hook_add(
                         UC_HOOK_MEM_WRITE,
                         phase,
                         begin=syms["PROBE_PHASE"],
@@ -177,10 +199,10 @@ def execute(path, h4):
         assert word(syms["E5_RESULT"]) == 1, (
             case,
             phases,
-            i2c.phases if 5 <= case <= 7 else dma.submissions if case <= 4 else [],
+            hex(word(TIMER + 0x24)),
             hex(uc.reg_read(reg.UC_ARM_REG_PC)),
         )
-        if case <= 4:
+        if is_spi:
             assert not dma.selected and not (word(RX) | word(TX)) & 1
             if case == 2:
                 assert phases == [1, 2, 3] and wire == [
@@ -189,9 +211,19 @@ def execute(path, h4):
                     b"ABC",
                 ]
             if case == 3:
-                assert phases == [1, 2] and len(dma.submissions) == 1 and not wire
+                assert (
+                    phases == [1, 2, 4]
+                    and len(dma.submissions) == 2
+                    and wire == [b"OK"]
+                )
             if case == 4:
-                assert phases == [2] and not dma.submissions
+                assert (
+                    phases == [1, 2, 4]
+                    and len(dma.submissions) == 1
+                    and wire == [b"OK"]
+                )
+            if case == 10:
+                assert phases == [1, 2] and cpu_sent == b"CC" and wire == [b"M"]
             dma.close()
         elif case == 5:
             assert i2c.phases == [
@@ -203,6 +235,8 @@ def execute(path, h4):
             assert i2c.sent == bytes(range(256)) and i2c.received == 257
         elif case <= 7:
             assert len(i2c.phases) == 2 and i2c.sent == b"U"
+        elif case == 9:
+            assert word(0x40007408) == 0xABC and word(0x40007414) == 0x123
         if 5 <= case <= 7:
             i2c.close()
         for hook in hooks:

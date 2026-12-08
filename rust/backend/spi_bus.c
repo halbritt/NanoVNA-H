@@ -40,21 +40,22 @@ static void vna_spi_cancel(void) {
 }
 
 uint8_t vna_spi_wait(void);
-uint8_t vna_spi_release(void) {
-  uint8_t error = vna_spi_wait();
+uint8_t vna_spi_release(bool faulted) {
+  uint8_t error = faulted ? 0 : vna_spi_wait();
   palSetPad(GPIOB, GPIOB_LCD_CS);
   palSetPad(GPIOB, GPIOB_SD_CS);
   return error;
 }
 
 uint8_t vna_spi_select(uint8_t chip, uint8_t divider) {
-  uint8_t error = vna_spi_release();
+  uint8_t error = vna_spi_release(false);
+  if (error) return error;
   SPI1->CR1 &= ~SPI_CR1_SPE;
   SPI_BR_SET(SPI1, (uint32_t)divider << SPI_CR1_BR_Pos);
   SPI1->CR1 |= SPI_CR1_SPE;
   if (chip == 1) palClearPad(GPIOB, GPIOB_LCD_CS);
   if (chip == 2) palClearPad(GPIOB, GPIOB_SD_CS);
-  return error;
+  return 0;
 }
 
 void vna_spi_dc(bool data) {
@@ -119,7 +120,17 @@ uint8_t vna_spi_begin(const uint8_t *tx, uint8_t *rx, unsigned n, uint16_t fill)
   started = vna_ticks();
   allowance = 2000 + n * 5; /* 20 ms slack, plus even the slowest SD init clock. */
 #ifdef NANOVNA_F303
-  if (in_ccm(tx) || in_ccm(rx)) return cpu_transfer(tx, rx, n, fill);
+  if (in_ccm(rx) || (rx && in_ccm(tx))) return cpu_transfer(tx, rx, n, fill);
+  if (in_ccm(tx)) {
+    /* A caller may lend CPU-only memory to a scoped display write. Send the
+       prefix on the CPU, then submit the last byte from DMA-visible SRAM. */
+    static uint8_t ccm_tail;
+    if (n > 1 && (error = cpu_transfer(tx, NULL, n - 1, fill)) != 0) return error;
+    ccm_tail = tx[n - 1];
+    tx = &ccm_tail;
+    n = 1;
+    started = vna_ticks();
+  }
 #endif
   uint32_t prio = STM32_DMA_CR_PL(STM32_SPI_SPI1_DMA_PRIORITY);
   uint32_t tmode = tx ? STM32_DMA_CR_MINC : 0;

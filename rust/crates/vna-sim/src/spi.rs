@@ -27,17 +27,13 @@ struct WireTime<'a> {
     remainder: &'a mut u32,
 }
 impl WireTime<'_> {
-    fn deadline(&mut self, bytes: u128) -> u64 {
+    fn elapse_from(&mut self, start_ns: u64, bytes: u128) {
         let cycles = (bytes * 8) << (self.divider + 1);
         let numerator = cycles * 1_000_000_000 + u128::from(*self.remainder);
         let hz = u128::from(self.core_hz);
         *self.remainder = (numerator % hz) as u32;
         let ns = u64::try_from(numerator / hz).unwrap_or(u64::MAX);
-        self.clock.nanoseconds.get().saturating_add(ns)
-    }
-    fn elapse(&mut self, bytes: u128) {
-        let end = self.deadline(bytes);
-        self.clock.elapse_until(end);
+        self.clock.elapse_until(start_ns.saturating_add(ns));
     }
 }
 
@@ -71,42 +67,43 @@ impl<B: SpiBus> SpiBus for TimedSpi<'_, B> {
                 divider,
                 remainder: &mut self.remainder,
             }
-            .elapse(bytes as u128);
+            .elapse_from(self.clock.nanoseconds.get(), bytes as u128);
         }
     }
     fn take_fault(&mut self) -> bool {
         self.bus.take_fault()
     }
 }
+impl<S: SpiTransaction> TimedSelection<'_, S> {
+    fn timed(&mut self, bytes: u128, operation: impl FnOnce(&mut S)) {
+        let start = self.wire.clock.nanoseconds.get();
+        operation(&mut self.selected);
+        if !self.selected.faulted() {
+            self.wire.elapse_from(start, bytes);
+        }
+    }
+}
 impl<S: SpiTransaction> SpiTransaction for TimedSelection<'_, S> {
+    fn faulted(&self) -> bool {
+        self.selected.faulted()
+    }
     fn set_display_data(&mut self, data: bool) {
         self.selected.set_display_data(data);
     }
     fn write(&mut self, src: &[u8]) {
-        self.selected.write(src);
-        self.wire.elapse(src.len() as u128);
+        self.timed(src.len() as u128, |s| s.write(src));
     }
     fn read(&mut self, dst: &mut [u8]) {
-        self.selected.read(dst);
-        self.wire.elapse(dst.len() as u128);
+        self.timed(dst.len() as u128, |s| s.read(dst));
     }
     fn fill(&mut self, word: u16, count: usize) {
-        self.selected.fill(word, count);
-        self.wire.elapse(count as u128 * 2);
+        self.timed(count as u128 * 2, |s| s.fill(word, count));
     }
     fn transfer_in_place(&mut self, buf: &mut [u8]) {
-        self.selected.transfer_in_place(buf);
-        self.wire.elapse(buf.len() as u128);
+        self.timed(buf.len() as u128, |s| s.transfer_in_place(buf));
     }
     fn start_write(&mut self, src: &[u8], render: &mut dyn FnMut()) {
-        let mut end = None;
-        self.selected.start_write(src, &mut || {
-            end = Some(self.wire.deadline(src.len() as u128));
-            render();
-        });
-        if let Some(end) = end {
-            self.wire.clock.elapse_until(end);
-        }
+        self.timed(src.len() as u128, |s| s.start_write(src, render));
     }
 }
 
@@ -139,6 +136,9 @@ mod tests {
         }
     }
     impl SpiTransaction for Guard<'_, '_> {
+        fn faulted(&self) -> bool {
+            self.0.fault
+        }
         fn set_display_data(&mut self, _: bool) {}
         fn write(&mut self, _: &[u8]) {}
         fn read(&mut self, dst: &mut [u8]) {
@@ -149,11 +149,8 @@ mod tests {
             buf.fill(0xff);
         }
         fn start_write(&mut self, src: &[u8], f: &mut dyn FnMut()) {
-            if !self.0.selected {
-                self.0.fault = true;
-                return;
-            }
-            self.0.rendering.set(!src.is_empty());
+            self.0.fault |= !self.0.selected;
+            self.0.rendering.set(!src.is_empty() && !self.0.fault);
             f();
             self.0.rendering.set(false);
         }
@@ -217,9 +214,25 @@ mod tests {
             });
             assert_eq!(clock.now().elapsed_since(before), Ticks(20));
         }
-        spi.select(SpiMode::SdWrite)
-            .start_write(&[0], &mut || panic!("render before submission"));
-        assert_eq!(calls, 3);
+        let before = clock.now();
+        {
+            let mut sd = spi.select(SpiMode::SdWrite);
+            sd.start_write(&[0; 2048], &mut || {
+                assert!(!rendering.get());
+                calls += 1;
+            });
+            assert!(sd.faulted());
+            let mut buf = [0; 64];
+            sd.read(&mut buf);
+            assert_eq!(buf, [0xff; 64]);
+            buf.fill(0);
+            sd.transfer_in_place(&mut buf);
+            assert_eq!(buf, [0xff; 64]);
+            sd.start_write(&[], &mut || calls += 1);
+            assert!(sd.faulted());
+        }
+        assert_eq!(before, clock.now());
+        assert_eq!(calls, 5);
         assert!(spi.take_fault());
         assert!(!spi.take_fault());
     }

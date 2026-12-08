@@ -53,6 +53,7 @@ fn vna_e1_boundary(
         9 => b.i2c.write_read(i2c_addr, &[op], buf),
         10..=15 => {
             let mut g = b.spi.select(mode);
+            black_box(g.faulted());
             match op {
                 10 => g.write(buf),
                 11 => g.read(buf),
@@ -104,18 +105,18 @@ fn vna_e1_boundary(
             let _ = black_box(b.rtc.backup_word(address as u8));
         }
         29 => {
-            let channel = match address {
-                0 => AdcChannel::TouchX,
-                1 => AdcChannel::TouchY,
-                _ => AdcChannel::BatteryMillivolts,
+            let channel = if address == 0 {
+                AdcChannel::TouchX
+            } else {
+                AdcChannel::TouchY
             };
-            let _ = black_box(b.adc.sample(channel));
+            black_box(b.adc.sample(channel));
         }
         30 => {
             black_box(b.adc.vbat());
         }
         31 => {
-            let _ = black_box(b.adc.set_touch_watchdog(address != 0));
+            b.adc.set_touch_watchdog(address != 0);
         }
         32 => {
             let ch = if address == 0 {
@@ -123,13 +124,13 @@ fn vna_e1_boundary(
             } else {
                 DacChannel::Two
             };
-            let _ = black_box(b.dac.write(ch, address as u16));
+            b.dac.write(ch, address as u16);
         }
         33 => {
             let pin = black_box(&mut b.pins.touch_xp);
-            let _ = black_box(pin.configure(pin_mode));
-            let _ = black_box(pin.set_high(address != 0));
-            let _ = black_box(pin.is_high());
+            pin.configure(pin_mode);
+            pin.set_high(address != 0);
+            black_box(pin.is_high());
         }
         34 => {
             let _ = black_box(b.inputs.poll());

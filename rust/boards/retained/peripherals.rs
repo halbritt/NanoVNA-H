@@ -9,7 +9,7 @@ unsafe extern "C" {
     fn vna_gpio_mode(id: u8, mode: u8);
     fn vna_gpio_set(id: u8, high: bool);
     fn vna_gpio_get(id: u8) -> bool;
-    fn vna_adc_sample(channel: u8) -> i32;
+    fn vna_adc_sample(channel: u8) -> u16;
     fn vna_watchdog(enabled: bool);
     fn vna_dac(channel: u8, value: u16);
     fn vna_usb_reset(enabled: bool);
@@ -95,8 +95,7 @@ impl Pins {
     }
 }
 impl GpioPin for Pin {
-    type Error = Error;
-    fn configure(&mut self, mode: PinMode) -> Result<(), Error> {
+    fn configure(&mut self, mode: PinMode) {
         let bits = match mode {
             PinMode::Analog => 0,
             PinMode::Input => 1,
@@ -106,14 +105,12 @@ impl GpioPin for Pin {
             PinMode::OutputHigh => 5,
         };
         unsafe { vna_gpio_mode(self.0, bits) };
-        Ok(())
     }
-    fn set_high(&mut self, high: bool) -> Result<(), Error> {
+    fn set_high(&mut self, high: bool) {
         unsafe { vna_gpio_set(self.0, high) };
-        Ok(())
     }
-    fn is_high(&self) -> Result<bool, Error> {
-        Ok(unsafe { vna_gpio_get(self.0) })
+    fn is_high(&self) -> bool {
+        unsafe { vna_gpio_get(self.0) }
     }
 }
 
@@ -122,7 +119,6 @@ pub struct Analog(pub(super) ());
 pub enum AdcChannel {
     TouchX,
     TouchY,
-    BatteryMillivolts,
 }
 impl Adc for Analog {
     fn vbat(&mut self) -> Option<i16> {
@@ -130,15 +126,13 @@ impl Adc for Analog {
         (mv != -1).then_some(mv)
     }
     type Channel = AdcChannel;
-    type Error = Error;
-    fn sample(&mut self, channel: AdcChannel) -> Result<u16, Error> {
-        u16::try_from(unsafe { vna_adc_sample(channel as u8) }).map_err(|_| Error::Peripheral)
+    fn sample(&mut self, channel: AdcChannel) -> u16 {
+        unsafe { vna_adc_sample(channel as u8) }
     }
 }
 impl AdcWatchdog for Analog {
-    fn set_touch_watchdog(&mut self, enabled: bool) -> Result<(), Error> {
+    fn set_touch_watchdog(&mut self, enabled: bool) {
         unsafe { vna_watchdog(enabled) };
-        Ok(())
     }
 }
 pub struct DacPort(pub(super) ());
@@ -149,13 +143,8 @@ pub enum DacChannel {
 }
 impl Dac for DacPort {
     type Channel = DacChannel;
-    type Error = Error;
-    fn write(&mut self, ch: DacChannel, code: u16) -> Result<(), Error> {
-        if code > 4095 {
-            return Err(Error::Range);
-        }
-        unsafe { vna_dac(ch as u8, code) };
-        Ok(())
+    fn write(&mut self, ch: DacChannel, code: u16) {
+        unsafe { vna_dac(ch as u8, code & 0xfff) };
     }
 }
 
@@ -383,27 +372,26 @@ pub(super) fn post(input: Input) {
 pub struct Inputs(pub(super) ());
 impl InputEdges for Inputs {
     type Input = Input;
-    type Error = Error;
     fn pending(&self) -> bool {
         critical_section::with(|cs| {
             let q = EDGES.borrow_ref(cs);
             q.lost || q.len != 0
         })
     }
-    fn poll(&mut self) -> Result<Option<Event>, Error> {
+    fn poll(&mut self) -> Option<EdgeEvent<Input>> {
         critical_section::with(|cs| {
             let mut q = EDGES.borrow_ref_mut(cs);
             if core::mem::take(&mut q.lost) {
-                return Err(Error::Overrun);
+                return Some(EdgeEvent::Overflow);
             }
             if q.len == 0 {
-                return Ok(None);
+                return None;
             }
             let head = q.head;
             let event = q.events[head].take();
             q.head = (head + 1) % q.events.len();
             q.len -= 1;
-            Ok(event)
+            event.map(|(input, edge, at)| EdgeEvent::Edge { input, edge, at })
         })
     }
 }

@@ -20,7 +20,6 @@ pub enum Error {
     Busy,
     Peripheral,
     NotErased,
-    Overrun,
 }
 pub fn capabilities() -> &'static vna_hal::board::Capabilities {
     if cfg!(board_h4) {
