@@ -454,10 +454,13 @@ const OP_BACKUP: u16 = 5;
 #[repr(C, align(4))]
 struct Aligned([u8; CELL_BYTES]);
 
+/// What a cell buffer holds before the port draws into it, so that a pixel it
+/// leaves alone differs from C.
+const STALE: u8 = 0xa5;
+
 /// The display and board services of the port, recording what oracle.c
 /// records for C.
 struct Env {
-    cell: Aligned,
     log: Vec<u16>,
     battery: i16,
     slot: u16,
@@ -466,15 +469,12 @@ struct Env {
     cells: usize,
 }
 
-impl Screen for Env {
-    fn cell_buffer(&mut self) -> &mut [u8; CELL_BYTES] {
-        &mut self.cell.0
-    }
-    fn send_cell(&mut self, r: Rect) {
+impl Env {
+    fn send_cell(&mut self, r: Rect, cell: &[u8; CELL_BYTES]) {
         self.log.extend([OP_CELL, r.x, r.y, r.w, r.h]);
         let start = self.log.len();
         let pixels = usize::from(r.w) * usize::from(r.h);
-        let (cell, _) = self.cell.0.as_chunks::<2>();
+        let (cell, _) = cell.as_chunks::<2>();
         self.log
             .extend(cell[..pixels].iter().map(|&p| u16::from_le_bytes(p)));
         if self.corrupt == Some(self.cells) {
@@ -482,7 +482,20 @@ impl Screen for Env {
         }
         self.cells += 1;
     }
-    fn finish_cells(&mut self) {}
+}
+
+impl Screen for Env {
+    /// As the driver does it: two buffers in turn.
+    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>) {
+        let mut buffers = [Aligned([0; CELL_BYTES]), Aligned([0; CELL_BYTES])];
+        for turn in (0..2).cycle() {
+            buffers[turn].0.fill(STALE);
+            let Some(rect) = next(&mut buffers[turn].0) else {
+                return;
+            };
+            self.send_cell(rect, &buffers[turn].0);
+        }
+    }
     fn fill(&mut self, r: Rect, color: u16) {
         self.log.extend([OP_FILL, r.x, r.y, r.w, r.h, color]);
     }
@@ -946,7 +959,6 @@ impl<Bd: Board, const B: usize, const N: usize> Rig<Bd, B, N> {
         let mut plot = Box::new(Plot::<Bd, Host<B>, N>::zeroed());
         plot.init();
         let env = Env {
-            cell: Aligned([0; CELL_BYTES]),
             log: Vec::new(),
             battery: case.battery,
             slot: case.slot,
