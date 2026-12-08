@@ -158,6 +158,11 @@ pub struct Volume<'m, V: FatFsVariant> {
 
 /// Mounted FatFs volume leasing [`StorageWorkspace`].
 ///
+/// Matches C firmware's per-operation mount lifecycle (`main.c:3059`, `ui.c:2159`): callers
+/// mount for each file operation and unmount on drop so `SdCard::disk_status()` keeps its
+/// initialized flag during a single operation and re-initializes on the next mount if a
+/// card is removed or replaced.
+///
 /// The first workspace half remains directly accessible as [`Self::scratch`] while mounted.
 /// Dropping this handle always unmounts the volume (`f_mount(NULL, "", 0)`).
 pub struct MountedVolume<'m, const HALF: usize, V: FatFsVariant> {
@@ -166,7 +171,8 @@ pub struct MountedVolume<'m, const HALF: usize, V: FatFsVariant> {
 }
 
 impl<'m, const HALF: usize, V: FatFsVariant> MountedVolume<'m, HALF, V> {
-    /// Place `FATFS` and `FIL` into the second half of `storage` and mount drive `""`.
+    /// Place `FATFS` and `FIL` into the second half of `storage` and mount drive `""`
+    /// (`f_mount(..., 1)`), re-running `disk_initialize` for this operation.
     pub fn mount(
         storage: &'m mut StorageWorkspace<'_, HALF>,
         disk: &mut dyn DiskBackend,

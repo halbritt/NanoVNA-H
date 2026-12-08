@@ -661,6 +661,7 @@ fn failure_modes_full_disk_power_cut_card_removed_and_negatives() {
 
 struct ImageSpiCard<'a> {
     sectors: &'a mut [u8],
+    present: bool,
     rx_queue: Vec<u8>,
     rx_pos: usize,
     cmd_buf: [u8; 6],
@@ -677,6 +678,7 @@ impl<'a> ImageSpiCard<'a> {
     fn new(sectors: &'a mut [u8]) -> Self {
         Self {
             sectors,
+            present: true,
             rx_queue: Vec::new(),
             rx_pos: 0,
             cmd_buf: [0; 6],
@@ -686,6 +688,13 @@ impl<'a> ImageSpiCard<'a> {
     }
 
     fn xfer(&mut self, tx: u8) -> u8 {
+        if !self.present {
+            self.rx_queue.clear();
+            self.rx_pos = 0;
+            self.cmd_idx = 0;
+            self.pending_write = None;
+            return 0xFF;
+        }
         if self.rx_pos < self.rx_queue.len() {
             let b = self.rx_queue[self.rx_pos];
             self.rx_pos += 1;
@@ -833,6 +842,31 @@ fn end_to_end_fatfs_hooks_through_sd_spi_driver() {
         )
         .unwrap()
         .unwrap();
+
+        // L4: card removal fails active sector I/O and fresh mounts; per-op re-mount recovers after reinsertion.
+        card_model.borrow_mut().present = false;
+        assert!(vol.free_clusters(&mut disk).is_err());
+        drop(vol);
+        {
+            let mut ws2 = HWorkspace::new();
+            let mut st2 = ws2.storage();
+            assert!(f072::MountedVolume::mount(&mut st2, &mut disk).is_err());
+        }
+
+        // Reinsert card and verify per-operation re-mount reads back the file cleanly.
+        card_model.borrow_mut().present = true;
+        {
+            let mut ws3 = HWorkspace::new();
+            let mut st3 = ws3.storage();
+            let mut vol3 = f072::MountedVolume::mount(&mut st3, &mut disk).unwrap();
+            vol3.with_file(&mut disk, b"SPI.TXT", OpenMode::READ, &mut |f3| {
+                let mut buf = [0u8; 10];
+                assert_eq!(f3.read(&mut buf).unwrap(), 10);
+                assert_eq!(&buf, b"VIA_SD_SPI");
+            })
+            .unwrap()
+            .unwrap();
+        }
     }
     assert_fsck_clean(&img_path, &sectors, false);
 }
