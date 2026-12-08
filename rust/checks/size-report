@@ -19,6 +19,11 @@ parser.add_argument(
     help="Rust module path to subtotal (repeatable)",
 )
 parser.add_argument("--baseline-map", type=Path, help="GNU map for the C comparator")
+parser.add_argument("--baseline-elf", type=Path, help="linked C ELF for --c-symbol")
+parser.add_argument("--c-symbol", action="append", default=[], help="exact C function or data symbol")
+parser.add_argument("--functions", action="store_true", help="list linked input symbols, filtered by --module if supplied")
+parser.add_argument("--glue", action="store_true", help="subtotal named board glue sections by hardware operation")
+parser.add_argument("--probe-lines", action="store_true", help="attribute the synthetic consumer by DWARF source lines (build with release debug info)")
 parser.add_argument(
     "--c-object", action="append", default=[], help="baseline object, e.g. dsp.o"
 )
@@ -30,6 +35,11 @@ symbols = {
     p[0]: int(p[2], 16)
     for line in nm.splitlines()
     if len(p := line.split()) >= 3 and p[1] != "U"
+}
+map_anchors = {
+    p[0]: int(p[2], 16) & ~1
+    for line in nm.splitlines()
+    if len(p := line.split()) >= 3 and p[1] in {"T", "R", "D", "B"}
 }
 data = args.elf.read_bytes()
 if data[:6] != b"\x7fELF\x01\x01":
@@ -104,9 +114,48 @@ def group(owner, section, label):
     return "Other Rust, callbacks and shared constants"
 
 
-if args.module and not args.map:
-    parser.error("--module needs the LLD map for archive ownership")
+def boundary_owner(name, section, owner):
+    if "libretained.a(spi_bus.o)" in owner or "::spi::" in name:
+        return "SPI, DMA and display D/C"
+    # Classify the board adapter, excluding the original implementation in hardware.o, HAL and FatFs.
+    if ".a(" in owner and "libretained.a(board_glue.o)" not in owner:
+        return None
+    tokens = name + " " + section
+    for op, matches in (
+        ("I2C", ("vna_i2c_", "I2cPort", "I2cTransfer")),
+        ("CDC and UART", ("vna_cdc_", "vna_stream_", "vna_uart_", "vna_usb_", "vna_console_", "::peripherals::read", "::peripherals::write")),
+        ("ADC and touch watchdog", ("vna_adc_", "vna_watchdog", "vna_touch_mask")),
+        ("DAC", ("vna_dac",)),
+        ("GPIO", ("vna_gpio_",)),
+        ("RTC", ("vna_rtc_", "::peripherals::valid")),
+        ("Flash", ("vna_flash_", "FlashPort")),
+        ("System", ("vna_reset", "vna_dfu")),
+        ("Audio", ("vna_audio_", "i2s_lld_serve_rx_interrupt")),
+        ("Input edges", ("handle_button_interrupt", "handle_touch_interrupt", "::peripherals::post", "::peripherals::Queue")),
+        ("FatFs disk hooks", ("::disk::", "disk_initialize", "disk_status", "disk_read", "disk_write", "disk_ioctl", "get_fattime", "vna_in_thread")),
+        ("Clock and readiness", ("vna_timer_", "vna_ticks", "vna_arm_alarm", "vna_io_ready", "vna_thread_sleep", "alarm_callback", "BoardClock")),
+        ("Stack and lock checks", ("vna_require_unlocked", "vna_stack_guards")),
+    ):
+        if any(match in tokens for match in matches):
+            return op
+    return None
+
+
+if (args.module or args.functions or args.glue or args.probe_lines) and not args.map:
+    parser.error("the selected breakdown requires the LLD map from the same link")
 if args.map:
+    # Failed oversized controls can emit a map with the same early symbols.
+    # Check the linked output sections, including those after the injected load.
+    section_offset, = struct.unpack_from("<I", data, 32)
+    section_stride, section_count, string_index = struct.unpack_from("<3H", data, 46)
+    headers = [struct.unpack_from("<10I", data, section_offset + i * section_stride) for i in range(section_count)]
+    string_table = headers[string_index][4]
+    output_sections = {}
+    for name_offset, kind, flags, vaddr, _, length, *_ in headers:
+        if flags & 2 and length:
+            start = string_table + name_offset
+            name = data[start:data.index(b"\0", start)].decode()
+            output_sections[name] = (vaddr, length)
     rows = []
     current = None
     for line in args.map.read_text().splitlines():
@@ -119,6 +168,8 @@ if args.map:
             n = int(size, 16)
         except ValueError:
             continue
+        if tail in output_sections and (int(vma, 16), n) != output_sections[tail]:
+            parser.error(f"{tail} has a different address or size in the map and ELF")
         match = re.fullmatch(r"(.+):\((.+)\)", tail)
         if match:
             current = None
@@ -131,15 +182,25 @@ if args.map:
             and not tail.startswith(("$", ".", "__anon"))
             and "=" not in tail
         ):
+            if tail in map_anchors and map_anchors[tail] != (int(vma, 16) & ~1):
+                parser.error(f"{tail} has a different address in the map and ELF")
             if int(vma, 16) & ~1 == current[0] & ~1:
                 current[-1].append(tail)
     totals = Counter()
     mods = Counter()
+    glue = Counter()
+    consumers = []
     for address, n, owner, section, names in rows:
         label = " ".join(names)
         category = group(owner, section, label)
         totals[category] += n
+        if category == "Synthetic consumer":
+            consumers.append((address, n))
         if category not in {"libgcc", "newlib", "compiler-builtins"}:
+            if args.glue and (op := boundary_owner(label, section, owner)):
+                glue[op] += n
+            if args.functions and (not args.module or any(m in label for m in args.module)):
+                print(f"{n:7d}  {address:#010x}  {label or section}")
             for module in args.module:
                 if module in label:
                     mods[module] += n
@@ -150,6 +211,36 @@ if args.map:
         print(f"{v:7d}  {k}")
     for module in args.module:
         print(f"{mods[module]:7d}  module {module} (named input sections only)")
+    for op, size in sorted(glue.items()):
+        print(f"{size:7d}  glue {op} (named input sections only)")
+    if args.probe_lines:
+        if not consumers:
+            parser.error("no E1 consumer sections in this link")
+        # Thumb instructions are multiples of two bytes. Preserve literal pools,
+        # unknown locations and LLVM's attribution rather than inventing a split.
+        locations = {a: min(2, start + n - a) for start, n in consumers for a in range(start, start + n, 2)}
+        lines = subprocess.check_output(
+            [args.tools / "arm-none-eabi-addr2line", "-ai", "-e", args.elf],
+            input="".join(f"{a:x}\n" for a in locations), text=True,
+        ).splitlines()
+        attributed = Counter()
+        frames = {}
+        for line in lines:
+            if line.startswith("0x"):
+                stack = []
+                frames[int(line, 16)] = stack
+            else:
+                stack.append(line.split(":", 1)[0])
+        if frames.keys() != locations.keys():
+            parser.error("incomplete address-to-line results")
+        for address, width in locations.items():
+            # Charge an inlined core helper to its innermost board or HAL caller.
+            source = next((p for p in frames[address] if "/rust/boards/" in p or "/rust/crates/" in p), None)
+            attributed[Path(source).name if source else "unassigned"] += width
+        if set(attributed) == {"unassigned"}:
+            parser.error("no DWARF line information for the E1 consumer")
+        for source, size in sorted(attributed.items()):
+            print(f"{size:7d}  consumer line attribution {source}")
 if args.c_object and not args.baseline_map:
     parser.error("--c-object requires --baseline-map")
 if args.baseline_map:
@@ -182,3 +273,15 @@ if args.baseline_map:
         if obj not in totals:
             parser.error(f"baseline object {obj} not found")
         print(f"{totals[obj]:7d}  C baseline {obj}")
+if args.c_symbol:
+    if not args.baseline_elf:
+        parser.error("--c-symbol needs --baseline-elf")
+    records = subprocess.check_output(
+        [args.tools / "arm-none-eabi-nm", "-P", "-S", args.baseline_elf], text=True
+    ).splitlines()
+    c_sizes = {p[0]: (int(p[2], 16), int(p[3], 16)) for line in records if len(p := line.split()) == 4}
+    for name in args.c_symbol:
+        if name not in c_sizes:
+            parser.error(f"{name} absent or has no size in the C ELF")
+        address, size = c_sizes[name]
+        print(f"{size:7d}  {address:#010x}  C baseline {name}")
