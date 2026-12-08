@@ -1,185 +1,156 @@
-//! Link-only consumers for E1. The reset vector never calls this function.
+//! Link roots for E1. No reset or interrupt vector enters this synthetic caller.
 use super::{
     Board,
     disk::{Card, with_disk},
     peripherals::{AdcChannel, DacChannel},
 };
-use core::future::Future;
-use core::pin::pin;
-use core::task::{Context, Waker};
+use core::hint::black_box;
 use vna_hal::{
-    Adc, AdcWatchdog, Address7, BlockingSpiBus, BlockingSpiTransaction, Calendar, Cdc, Dac, Flash,
-    GpioPin, I2c, InputEdges, Monotonic, PinMode, ProgramFlash, Rtc, RtcControl, SpiBus, SpiMode,
-    SpiTransaction, SystemControl, Uart,
+    Adc, AdcWatchdog, Address7, Calendar, Cdc, Dac, Flash, GpioPin, I2c, InputEdges, Monotonic,
+    PinMode, ProgramFlash, Rtc, RtcControl, SpiBus, SpiMode, SpiTransaction, SystemControl, Uart,
 };
 
-fn drive<T>(future: impl Future<Output = T>) -> T {
-    let mut future = pin!(future);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        if let core::task::Poll::Ready(v) = future.as_mut().poll(&mut cx) {
-            return v;
-        }
-    }
-}
 #[unsafe(no_mangle)]
 fn vna_e1_boundary(
     b: &mut Board,
     card: &mut dyn Card,
+    render: &mut dyn FnMut(),
+    mode: SpiMode,
+    pin_mode: PinMode,
+    date: Calendar,
     op: u8,
     address: u32,
     buf: &mut [u8],
     words: &[u16],
 ) {
-    use core::hint::black_box;
-    let mode = match op & 3 {
-        0 => SpiMode::DisplayIdentify,
-        1 => SpiMode::DisplayWrite,
-        2 => SpiMode::SdRead,
-        _ => SpiMode::SdInit,
-    };
+    let i2c_addr = Address7::new(op & 127).unwrap();
     match op {
         0 => {
-            let _ = black_box(drive(b.cdc.read(buf)));
+            let _ = black_box(b.cdc.read(buf));
         }
         1 => {
-            let _ = black_box(drive(b.cdc.write(buf)));
+            let _ = black_box(b.cdc.write(buf));
         }
         2 => {
-            let _ = black_box(drive(b.uart.read(buf)));
+            b.cdc.reset(address != 0);
         }
         3 => {
-            let _ = black_box(drive(b.uart.write(buf)));
+            black_box(b.cdc.connected());
         }
         4 => {
-            let _ = black_box(b.uart.set_baud(address));
+            let _ = black_box(b.uart.read(buf));
         }
         5 => {
-            let _ = black_box(drive(b.i2c.write_read(
-                Address7::new(0x18).unwrap(),
-                &[op],
-                buf,
-            )));
+            let _ = black_box(b.uart.write(buf));
         }
-        6..=9 => {
-            if let Ok(mut guard) = b.spi.select(mode) {
+        6 => {
+            let _ = black_box(b.uart.set_baud(address));
+        }
+        7 => {
+            b.uart.reset();
+        }
+        8 => {
+            let _ = black_box(b.i2c.write(i2c_addr, buf));
+        }
+        9 => {
+            let _ = black_box(b.i2c.write_read(i2c_addr, &[op], buf));
+        }
+        10..=16 => {
+            if let Ok(mut g) = b.spi.select(mode) {
                 let result = match op {
-                    6 => drive(SpiTransaction::write(&mut guard, buf)),
-                    7 => drive(SpiTransaction::read(&mut guard, buf)),
-                    8 => drive(SpiTransaction::fill(&mut guard, address as u16, buf.len())),
-                    _ => drive(SpiTransaction::transfer_in_place(&mut guard, buf)),
+                    10 => g.write(buf),
+                    11 => g.read(buf),
+                    12 => g.fill(address as u16, buf.len()),
+                    13 => g.transfer_in_place(buf),
+                    14 => g.start_write(buf, render),
+                    15 => g.finish(),
+                    _ => g.set_display_data(address != 0),
                 };
                 let _ = black_box(result);
             }
         }
-        10..=12 => {
-            if let Ok(mut g) = b.spi.select_blocking(mode) {
-                let r = match op {
-                    10 => BlockingSpiTransaction::write(&mut g, buf),
-                    11 => BlockingSpiTransaction::read(&mut g, buf),
-                    _ => BlockingSpiTransaction::transfer_in_place(&mut g, buf),
-                };
-                let _ = black_box(r);
-            }
+        17 => {
+            let _ = black_box(b.spi.idle_clocks(buf.len(), address));
         }
-        13 => {
-            let _ = black_box(drive(b.spi.idle_clocks(buf.len(), address)));
-        }
-        14 => {
-            let _ = black_box(b.spi.idle_clocks_blocking(buf.len(), address));
-        }
-        15 => {
+        18 => {
             let _ = black_box(with_disk(&mut b.spi, card, || unsafe {
                 f_mount(core::ptr::null_mut(), c"".as_ptr().cast(), 0)
             }));
         }
-        16 => {
+        19 => {
             let _ = black_box(b.flash.view(address, buf.len()));
         }
-        17 => {
-            let _ = black_box(b.flash.program_view(address, buf.len()));
-        }
-        18 => {
-            let _ = black_box(b.flash.erase_page(address));
-        }
-        19 => {
-            let _ = black_box(b.flash.program(address, words));
-        }
         20 => {
-            let _ = black_box(b.rtc.read());
+            let _ = black_box(b.flash.read(address, buf));
         }
         21 => {
-            let _ = black_box(b.rtc.set(Calendar {
-                year: 2000 + (address % 100) as u16,
-                month: 1,
-                day: 1,
-                hour: 0,
-                minute: 0,
-                second: 0,
-            }));
+            let _ = black_box(b.flash.program_view(address, buf.len()));
         }
         22 => {
+            let _ = black_box(b.flash.erase_page(address));
+        }
+        23 => {
+            let _ = black_box(b.flash.program(address, words));
+        }
+        24 => {
+            let _ = black_box(b.rtc.read());
+        }
+        25 => {
+            let _ = black_box(b.rtc.set(date));
+        }
+        26 => {
             let _ = black_box(b.rtc.set_trim_ppm(f32::from_bits(address)));
             black_box(b.rtc.trim_ppm());
         }
-        23 => {
+        27 => {
             b.rtc.set_output_512hz(address != 0);
             black_box(b.rtc.output_512hz());
         }
-        24 => {
-            let _ = black_box(b.rtc.set_backup_word(op % 5, address));
-            let _ = black_box(b.rtc.backup_word(op % 5));
-        }
-        25 => {
-            let _ = black_box(b.adc.sample(if address == 0 {
-                AdcChannel::BatteryMillivolts
-            } else {
-                AdcChannel::TouchX
-            }));
-        }
-        26 => {
-            let _ = black_box(b.adc.set_touch_watchdog(address != 0));
-        }
-        27 => {
-            let _ = black_box(b.dac.write(DacChannel::Two, address as u16));
-        }
         28 => {
-            let _ = black_box(b.pins.lcd_dc.configure(PinMode::OutputHigh));
-            let _ = black_box(b.pins.lcd_dc.set_high(address != 0));
-            let _ = black_box(b.pins.lcd_dc.is_high());
+            let _ = black_box(b.rtc.set_backup_word(address as u8, address));
+            let _ = black_box(b.rtc.backup_word(address as u8));
         }
         29 => {
-            let _ = black_box(drive(b.inputs.next()));
+            let channel = match address {
+                0 => AdcChannel::TouchX,
+                1 => AdcChannel::TouchY,
+                _ => AdcChannel::BatteryMillivolts,
+            };
+            let _ = black_box(b.adc.sample(channel));
         }
         30 => {
+            black_box(b.adc.vbat());
+        }
+        31 => {
+            let _ = black_box(b.adc.set_touch_watchdog(address != 0));
+        }
+        32 => {
+            let ch = if address == 0 {
+                DacChannel::One
+            } else {
+                DacChannel::Two
+            };
+            let _ = black_box(b.dac.write(ch, address as u16));
+        }
+        33 => {
+            let pin = black_box(&mut b.pins.touch_xp);
+            let _ = black_box(pin.configure(pin_mode));
+            let _ = black_box(pin.set_high(address != 0));
+            let _ = black_box(pin.is_high());
+        }
+        34 => {
+            let _ = black_box(b.inputs.poll());
+        }
+        35 => {
             black_box(b.system.unique_id());
         }
-        31 => b.system.reset(),
-        32 => b.system.enter_dfu(),
-        33 => {
-            drive(b.clock.delay_us(address as u64));
+        36 => b.system.reset(),
+        37 => b.system.enter_dfu(),
+        38 => b.system.idle(),
+        39 => {
+            black_box(b.clock.now_us());
         }
-        34 => b.cdc.reset(address != 0),
-        35 => b.uart.reset(),
-        36 => {
-            let _ = black_box(b.adc.vbat());
-        }
-        37 => {
-            if let Ok(mut g) = b.spi.select(SpiMode::DisplayWrite) {
-                let _ = black_box(SpiTransaction::set_display_data(&mut g, address != 0));
-            }
-        }
-        38 => {
-            if let Ok(mut g) = b.spi.select_blocking(SpiMode::DisplayWrite) {
-                let _ = black_box(BlockingSpiTransaction::set_display_data(
-                    &mut g,
-                    address != 0,
-                ));
-            }
-        }
-        _ => {
-            let _ = black_box(drive(b.i2c.write(Address7::new(0x60).unwrap(), buf)));
-        }
+        _ => b.clock.delay_us(u64::from(address)),
     }
 }
 unsafe extern "C" {

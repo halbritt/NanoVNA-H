@@ -1,18 +1,11 @@
-use super::{BoardClock, Error, WAIT_IO, capabilities, want};
+use super::{BoardClock, Error, capabilities};
 use core::cell::RefCell;
-use core::future::poll_fn;
 use core::ops::Range;
-use core::task::Poll;
 use critical_section::Mutex;
 use vna_hal::*;
 
 unsafe extern "C" {
-    fn vna_i2c_status() -> u32;
-    fn vna_i2c_command(cmd: u32);
-    fn vna_i2c_tx(b: u8);
-    fn vna_i2c_rx() -> u8;
-    fn vna_i2c_clear();
-    fn vna_i2c_abort();
+    fn vna_i2c_transfer(addr: u8, tx: *const u8, wn: usize, rx: *mut u8, rn: usize) -> u8;
     fn vna_gpio_mode(id: u8, mode: u8);
     fn vna_gpio_set(id: u8, high: bool);
     fn vna_gpio_get(id: u8) -> bool;
@@ -24,7 +17,7 @@ unsafe extern "C" {
     fn adc_vbat_read() -> i16;
     fn vna_cdc_connected() -> bool;
     fn vna_stream_read(uart: bool, dst: *mut u8, len: usize) -> usize;
-    fn vna_stream_write(uart: bool, src: *const u8, len: usize) -> usize;
+    fn vna_stream_write(uart: bool, src: *const u8, len: usize, timeout_ticks: u32) -> usize;
     fn vna_uart_baud(baud: u32);
     fn vna_uart_clock() -> u32;
     fn flash_erase_pages(address: u32, count: u32) -> i32;
@@ -42,105 +35,32 @@ unsafe extern "C" {
     fn vna_dfu() -> !;
 }
 
-pub struct I2cPort {
-    active: bool,
-}
-struct I2cTransfer<'a>(&'a mut I2cPort);
-impl Drop for I2cTransfer<'_> {
-    fn drop(&mut self) {
-        if self.0.active {
-            unsafe { vna_i2c_abort() };
-            self.0.active = false;
-        }
-    }
-}
-impl I2cPort {
-    pub(super) const fn new() -> Self {
-        Self { active: false }
-    }
-    async fn wait(mask: u32, set: bool) -> Result<(), I2cError> {
-        let deadline = BoardClock.now_us() + 20_000;
-        poll_fn(|_| {
-            let status = unsafe { vna_i2c_status() };
-            if status & (1 << 4) != 0 {
-                return Poll::Ready(Err(I2cError::Nack));
-            }
-            if status & (7 << 8) != 0 {
-                return Poll::Ready(Err(I2cError::Bus));
-            }
-            if (status & mask != 0) == set {
-                return Poll::Ready(Ok(()));
-            }
-            if BoardClock.now_us() >= deadline {
-                return Poll::Ready(Err(I2cError::Timeout));
-            }
-            want(WAIT_IO);
-            Poll::Pending
-        })
-        .await
-    }
-    async fn run(&mut self, addr: Address7, write: &[u8], read: &mut [u8]) -> Result<(), I2cError> {
-        // A forgotten future cannot keep a pointer or permanent ownership of I2C.
-        if self.active {
-            unsafe { vna_i2c_abort() };
-        }
-        self.active = true;
-        let transfer = I2cTransfer(self);
-        unsafe { vna_i2c_clear() };
-        Self::wait(1 << 15, false).await?;
-        let address = u32::from(addr.get()) << 1;
-        for (reading, len) in [(false, write.len()), (true, read.len())] {
-            if len == 0 && (reading || !read.is_empty()) {
-                continue;
-            }
-            let mut offset = 0;
-            loop {
-                let n = (len - offset).min(255);
-                let last = offset + n == len;
-                let mut cmd = address | (u32::from(reading) << 10) | ((n as u32) << 16);
-                if offset == 0 {
-                    cmd |= 1 << 13;
-                }
-                if !last {
-                    cmd |= 1 << 24;
-                } else if reading || read.is_empty() {
-                    cmd |= 1 << 25;
-                }
-                unsafe { vna_i2c_command(cmd) };
-                for i in offset..offset + n {
-                    if reading {
-                        Self::wait(1 << 2, true).await?;
-                        read[i] = unsafe { vna_i2c_rx() };
-                    } else {
-                        Self::wait(1 << 1, true).await?;
-                        unsafe { vna_i2c_tx(write[i]) };
-                    }
-                }
-                offset += n;
-                let flag = if !last {
-                    7
-                } else if !reading && !read.is_empty() {
-                    6
-                } else {
-                    5
-                };
-                Self::wait(1 << flag, true).await?;
-                if last {
-                    break;
-                }
-            }
-        }
-        unsafe { vna_i2c_clear() };
-        transfer.0.active = false;
-        Ok(())
-    }
-}
+pub struct I2cPort(pub(super) ());
 impl I2c for I2cPort {
-    async fn write(&mut self, addr: Address7, bytes: &[u8]) -> Result<(), I2cError> {
-        self.run(addr, bytes, &mut []).await
+    fn write(&mut self, addr: Address7, bytes: &[u8]) -> Result<(), I2cError> {
+        self.write_read(addr, bytes, &mut [])
     }
-    async fn write_read(&mut self, addr: Address7, w: &[u8], r: &mut [u8]) -> Result<(), I2cError> {
-        self.run(addr, w, r).await
+    fn write_read(
+        &mut self,
+        addr: Address7,
+        write: &[u8],
+        read: &mut [u8],
+    ) -> Result<(), I2cError> {
+        // C finishes or resets the transfer before either slice borrow ends.
+        match unsafe {
+            vna_i2c_transfer(
+                addr.get(),
+                write.as_ptr(),
+                write.len(),
+                read.as_mut_ptr(),
+                read.len(),
+            )
+        } {
+            0 => Ok(()),
+            1 => Err(I2cError::Nack),
+            2 => Err(I2cError::Timeout),
+            _ => Err(I2cError::Bus),
+        }
     }
 }
 
@@ -232,39 +152,28 @@ impl Dac for DacPort {
 
 pub struct Usb(pub(super) ());
 pub struct Serial(pub(super) ());
-async fn stream(
-    uart: bool,
-    mask: u32,
-    len: usize,
-    mut attempt: impl FnMut() -> usize,
-) -> Result<usize, Error> {
-    if len == 0 {
+fn read(uart: bool, b: &mut [u8]) -> Result<usize, Error> {
+    if b.is_empty() {
         return Ok(0);
     }
-    poll_fn(|_| {
-        if !uart && !unsafe { vna_cdc_connected() } {
-            return Poll::Ready(Err(Error::Disconnected));
-        }
-        let n = attempt();
-        if n != 0 {
-            return Poll::Ready(Ok(n));
-        }
-        want(mask);
-        Poll::Pending
-    })
-    .await
+    if !uart && !unsafe { vna_cdc_connected() } {
+        return Err(Error::Disconnected);
+    }
+    Ok(unsafe { vna_stream_read(uart, b.as_mut_ptr(), b.len()) })
 }
-async fn read(uart: bool, b: &mut [u8]) -> Result<usize, Error> {
-    stream(uart, if uart { 4 } else { 1 }, b.len(), || unsafe {
-        vna_stream_read(uart, b.as_mut_ptr(), b.len())
-    })
-    .await
-}
-async fn write(uart: bool, b: &[u8]) -> Result<usize, Error> {
-    stream(uart, if uart { 8 } else { 2 }, b.len(), || unsafe {
-        vna_stream_write(uart, b.as_ptr(), b.len())
-    })
-    .await
+fn write(uart: bool, b: &[u8]) -> Result<usize, Error> {
+    if b.is_empty() {
+        return Ok(0);
+    }
+    if !uart && !unsafe { vna_cdc_connected() } {
+        return Err(Error::Disconnected);
+    }
+    // Limit one write to one USB packet, including on a permanently full queue.
+    let n = unsafe { vna_stream_write(uart, b.as_ptr(), b.len().min(64), 20) };
+    if n == 0 && !uart && !unsafe { vna_cdc_connected() } {
+        return Err(Error::Disconnected);
+    }
+    Ok(n)
 }
 impl Cdc for Usb {
     fn reset(&mut self, enabled: bool) {
@@ -274,11 +183,11 @@ impl Cdc for Usb {
     fn connected(&self) -> bool {
         unsafe { vna_cdc_connected() }
     }
-    async fn read(&mut self, b: &mut [u8]) -> Result<usize, Error> {
-        read(false, b).await
+    fn read(&mut self, b: &mut [u8]) -> Result<usize, Error> {
+        read(false, b)
     }
-    async fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
-        write(false, b).await
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
+        write(false, b)
     }
 }
 impl Uart for Serial {
@@ -293,11 +202,11 @@ impl Uart for Serial {
         unsafe { vna_uart_baud(baud) };
         Ok(())
     }
-    async fn read(&mut self, b: &mut [u8]) -> Result<usize, Error> {
-        read(true, b).await
+    fn read(&mut self, b: &mut [u8]) -> Result<usize, Error> {
+        read(true, b)
     }
-    async fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
-        write(true, b).await
+    fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
+        write(true, b)
     }
 }
 
@@ -473,30 +382,26 @@ pub(super) fn post(input: Input) {
         q.events[tail] = Some(event);
         q.len += 1;
     });
-    super::READY.store(true, core::sync::atomic::Ordering::Relaxed);
 }
 pub struct Inputs(pub(super) ());
 impl InputEdges for Inputs {
     type Input = Input;
     type Error = Error;
-    async fn next(&mut self) -> Result<Event, Error> {
-        poll_fn(|_| {
-            critical_section::with(|cs| {
-                let mut q = EDGES.borrow_ref_mut(cs);
-                if core::mem::take(&mut q.lost) {
-                    return Poll::Ready(Err(Error::Overrun));
-                }
-                if q.len == 0 {
-                    return Poll::Pending;
-                }
-                let head = q.head;
-                let event = q.events[head].take().unwrap();
-                q.head = (head + 1) % q.events.len();
-                q.len -= 1;
-                Poll::Ready(Ok(event))
-            })
+    fn poll(&mut self) -> Result<Option<Event>, Error> {
+        critical_section::with(|cs| {
+            let mut q = EDGES.borrow_ref_mut(cs);
+            if core::mem::take(&mut q.lost) {
+                return Err(Error::Overrun);
+            }
+            if q.len == 0 {
+                return Ok(None);
+            }
+            let head = q.head;
+            let event = q.events[head].take();
+            q.head = (head + 1) % q.events.len();
+            q.len -= 1;
+            Ok(event)
         })
-        .await
     }
 }
 pub struct System(pub(super) ());

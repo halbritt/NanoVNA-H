@@ -21,6 +21,7 @@ from unicorn.arm_const import (
     UC_ARM_REG_R0,
     UC_ARM_REG_R1,
     UC_ARM_REG_R2,
+    UC_ARM_REG_R3,
     UC_ARM_REG_PC,
     UC_ARM_REG_SP,
     UC_ARM_REG_XPSR,
@@ -181,14 +182,10 @@ def run(path, h4):
     wr(TIMER + 0x24, rd(TIMER + 0x24) + 100)
     step((stopped[-1] + 2) | 1)
     assert rd(syms["BOOT_HEARTBEAT"]) == 1, (at(pc()), stopped, sleeps)
-    if "VNA_FUTURE_SIZES" in syms:
-        sizes = (rd(syms["VNA_FUTURE_SIZES"]), rd(syms["VNA_FUTURE_SIZES"] + 4))
-        mode = f"Rust scheduler, futures {sizes} B"
-    else:
-        mode = "blocking Rust main loop"
+    assert "VNA_FUTURE_SIZES" not in syms
     print(
-        f"{Path(path).name}: retained reset and C board init -> {mode} -> 1 ms pulse; "
-        f"boot sleeps {sleeps} ticks; DFU word preserved"
+        f"{Path(path).name}: retained reset and C board init -> blocking Rust main -> "
+        f"first pulse; boot sleeps {sleeps} ticks; DFU word preserved"
     )
     uc.hook_del(boot_hook)
     if "vna_require_unlocked" in syms:
@@ -214,8 +211,8 @@ def run(path, h4):
     return uc, syms
 
 
-def plain_console(path):
-    machine, syms = run(path, False)
+def plain_console(path, h4=False):
+    machine, syms = run(path, h4)
     assert "VNA_FUTURE_SIZES" not in syms
     incoming = bytearray(b"AB")
     attempted = []
@@ -225,7 +222,7 @@ def plain_console(path):
         for n in (
             "vna_cdc_connected",
             "vna_stream_read",
-            "vna_console_write_bounded",
+            "vna_stream_write",
             "vna_io_ready",
         )
     }
@@ -240,10 +237,11 @@ def plain_console(path):
             assert uc.reg_read(UC_ARM_REG_R0) == 0 and uc.reg_read(UC_ARM_REG_R2) == 1
             assert incoming, "unexpected read before the two echoes completed"
             uc.mem_write(uc.reg_read(UC_ARM_REG_R1), bytes([incoming.pop(0)]))
-        elif name == "vna_console_write_bounded":
+        elif name == "vna_stream_write":
             assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
-            assert uc.reg_read(UC_ARM_REG_R1) == 1 and uc.reg_read(UC_ARM_REG_R2) == 20
-            value = bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R0), 1))
+            assert uc.reg_read(UC_ARM_REG_R0) == 0 and uc.reg_read(UC_ARM_REG_R2) == 1
+            assert uc.reg_read(UC_ARM_REG_R3) == 20
+            value = bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R1), 1))
             attempted.append(value)
             if len(attempted) == 1:
                 ret = 0  # first write times out
@@ -268,5 +266,5 @@ if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--plain":
         plain_console(sys.argv[2])
     else:
-        run(sys.argv[1], False)
-        run(sys.argv[2], True)
+        plain_console(sys.argv[1], False)
+        plain_console(sys.argv[2], True)

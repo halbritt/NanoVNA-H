@@ -34,7 +34,7 @@ void vna_arm_alarm(uint32_t deadline) {
   chSysUnlock();
 }
 
-/* Called with PRIMASK set, after the executor has polled both futures. */
+/* Read under the saved interrupt mask before entering WFI. */
 bool vna_timer_ready(void) { return timer_due; }
 
 extern uint32_t __main_stack_base__, __process_stack_base__;
@@ -97,19 +97,19 @@ int main(void) {
 
 bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
 
-/* A ChibiOS stream method receives caller memory only for this immediate call. */
+/* Queue operations consume or copy caller memory before returning. */
 size_t vna_stream_read(bool uart, uint8_t *bytes, size_t len) {
   vna_require_unlocked();
   if (uart) return chnReadTimeout(&SD1, bytes, len, TIME_IMMEDIATE);
   return chnReadTimeout(&SDU1, bytes, len, TIME_IMMEDIATE);
 }
-size_t vna_stream_write(bool uart, const uint8_t *bytes, size_t len) {
+size_t vna_stream_write(bool uart, const uint8_t *bytes, size_t len, uint32_t ticks) {
   vna_require_unlocked();
-  if (uart) return chnWriteTimeout(&SD1, bytes, len, TIME_IMMEDIATE);
-  return chnWriteTimeout(&SDU1, bytes, len, TIME_IMMEDIATE);
+  if (uart) return chnWriteTimeout(&SD1, bytes, len, ticks);
+  return chnWriteTimeout(&SDU1, bytes, len, ticks);
 }
 bool vna_io_ready(uint32_t mask) {
-  /* Read under PRIMASK in the executor's final readiness check. */
+  /* Read under PRIMASK in the main thread's final readiness check. */
   if ((mask & 3U) && !vna_cdc_connected()) return true;
   if ((mask & 1U) && (SDU1.ibqueue.ptr || !bqIsEmptyI(&SDU1.ibqueue))) return true;
   if ((mask & 2U) && (SDU1.obqueue.ptr || !bqIsFullI(&SDU1.obqueue))) return true;
@@ -123,18 +123,55 @@ void vna_uart_baud(uint32_t baud) {
   sdStart(&SD1, &settings);
 }
 
-/* The original blocking I2C routines can spin indefinitely. Expose their
-   STM32 transactions in steps, retaining the original clocks and timing setup. */
-uint32_t vna_i2c_status(void) { return I2C1->ISR; }
-void vna_i2c_command(uint32_t command) { I2C1->CR2 = command; }
-void vna_i2c_tx(uint8_t b) { I2C1->TXDR = b; }
-uint8_t vna_i2c_rx(void) { return I2C1->RXDR; }
-void vna_i2c_clear(void) { I2C1->ICR = I2C_ICR_STOPCF | I2C_ICR_NACKCF | I2C_ICR_BERRCF | I2C_ICR_ARLOCF | I2C_ICR_OVRCF; }
-void vna_i2c_abort(void) {
-  if (I2C1->ISR & I2C_ISR_BUSY) I2C1->CR2 |= I2C_CR2_STOP;
-  uint32_t timing = I2C1->TIMINGR;
-  i2c_set_timings(timing);
-  vna_i2c_clear();
+/* The original register driver supplies the pin clocks and bus timing. The
+   blocking transfer adds bounded flag waits, error recovery and NBYTES reload. */
+static uint8_t i2c_wait(uint32_t mask, bool set) {
+  uint32_t start = vna_ticks();
+  for (;;) {
+    uint32_t status = I2C1->ISR;
+    if (status & I2C_ISR_NACKF) return 1;
+    if (status & (I2C_ISR_BERR | I2C_ISR_ARLO | I2C_ISR_OVR)) return 3;
+    if (((status & mask) != 0) == set) return 0;
+    if (vna_ticks() - start >= 2000) return 2;
+  }
+}
+
+static uint8_t i2c_phase(uint8_t addr, const uint8_t *tx, uint8_t *rx,
+                         size_t len, bool reading, bool stop) {
+  uint32_t start = I2C_CR2_START;
+  do {
+    unsigned count = len > 255 ? 255 : (unsigned)len;
+    len -= count;
+    uint32_t command = ((uint32_t)addr << 1) | (count << 16) | start;
+    if (reading) command |= I2C_CR2_RD_WRN;
+    if (len) command |= I2C_CR2_RELOAD;
+    else if (stop) command |= I2C_CR2_AUTOEND;
+    I2C1->CR2 = command;
+    start = 0;
+    while (count--) {
+      uint8_t error = i2c_wait(reading ? I2C_ISR_RXNE : I2C_ISR_TXIS, true);
+      if (error) return error;
+      if (reading) *rx++ = I2C1->RXDR;
+      else I2C1->TXDR = *tx++;
+    }
+    uint8_t error = i2c_wait(len ? I2C_ISR_TCR : stop ? I2C_ISR_STOPF : I2C_ISR_TC, true);
+    if (error) return error;
+  } while (len);
+  return 0;
+}
+
+uint8_t vna_i2c_transfer(uint8_t addr, const uint8_t *tx, size_t wn, uint8_t *rx, size_t rn) {
+  const uint32_t clear = I2C_ICR_STOPCF | I2C_ICR_NACKCF | I2C_ICR_BERRCF | I2C_ICR_ARLOCF | I2C_ICR_OVRCF;
+  I2C1->ICR = clear;
+  uint8_t error = i2c_wait(I2C_ISR_BUSY, false);
+  if (!error && (wn || !rn)) error = i2c_phase(addr, tx, NULL, wn, false, !rn);
+  if (!error && rn) error = i2c_phase(addr, NULL, rx, rn, true, true);
+  if (error) {
+    if (I2C1->ISR & I2C_ISR_BUSY) I2C1->CR2 |= I2C_CR2_STOP;
+    i2c_set_timings(I2C1->TIMINGR);
+  }
+  I2C1->ICR = clear;
+  return error;
 }
 
 void vna_gpio_mode(uint8_t id, uint8_t mode) {
@@ -252,11 +289,6 @@ _Static_assert(sizeof(FRESULT) == 1 && sizeof(DRESULT) == 1 && sizeof(LBA_t) == 
 _Static_assert(FF_MAX_SS == 512 && FF_MIN_SS == 512 && !FF_USE_MKFS && !FF_USE_TRIM, "disk ioctl contract");
 
 void vna_thread_sleep(uint32_t ticks) { vna_require_unlocked(); chThdSleep(ticks); }
-size_t vna_console_write_bounded(const uint8_t *src, size_t len, uint32_t ticks) {
-  vna_require_unlocked();
-  return chnWriteTimeout(&SDU1, src, len, ticks);
-}
-
 /* Ordinary ChibiOS APIs may unconditionally re-enable interrupts on F072.
    Check before entering any such API from the Rust boundary. */
 static void vna_require_unlocked(void) {

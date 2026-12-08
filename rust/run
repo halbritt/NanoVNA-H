@@ -33,12 +33,19 @@ case "${1:-}" in
         ./run e1
         "${BOOT_PYTHON:-python3}" -B checks/stack.py "$CARGO_TARGET_DIR/e1-retained/$h/release/nanovna-h"
         ;;
-    e1|plain)
-        if [[ $1 == e1 ]]; then feature=size-probe; label=e1-retained; else feature=blocking-boot; label=plain-retained; fi
+    e1|e1-h4|plain)
+        chip=$h
+        board=nanovna-h
+        features=()
+        case "$1" in
+            e1) label=e1-retained; features=(--features size-probe) ;;
+            e1-h4) label=e1-retained-h4; chip=$h4; board=nanovna-h4; features=(--features size-probe) ;;
+            plain) label=plain-retained ;;
+        esac
         target="$CARGO_TARGET_DIR/$label"
         mkdir -p "$target"
-        cargo build --message-format=json-render-diagnostics --locked --release --target "$h" --package nanovna-h \
-            --features "$feature" --target-dir "$target" > "$target/outputs.jsonl"
+        cargo build --message-format=json-render-diagnostics --locked --release --target "$chip" --package "$board" \
+            "${features[@]}" --target-dir "$target" > "$target/outputs.jsonl"
         map_path=$(python3 - "$target/outputs.jsonl" <<'PYMAP'
 import json
 from pathlib import Path
@@ -52,7 +59,7 @@ if len(maps) != 1:
 print(maps[0])
 PYMAP
 )
-        checks/size-report "$target/$h/release/nanovna-h" "$arm_bin" --map "$map_path"
+        checks/size-report "$target/$chip/release/$board" "$arm_bin" --map "$map_path"
         ;;
     negative) checks/storage-boundary ;;
     boot)
@@ -61,5 +68,5 @@ PYMAP
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
     check) host_test; sizes ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|plain|stack|negative|boot|check}" >&2; exit 2 ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|e1-h4|plain|stack|negative|boot|check}" >&2; exit 2 ;;
 esac

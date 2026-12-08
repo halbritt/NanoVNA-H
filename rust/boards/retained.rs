@@ -2,12 +2,8 @@
 #![no_main]
 
 use core::cell::Cell;
-use core::future::poll_fn;
-use core::pin::pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use core::task::{RawWaker, RawWakerVTable, Waker};
 use critical_section::Mutex;
-use vna_core::runtime::{IrqSignal, Scheduler, Timebase, boot_pulses, observe_pulses};
 use vna_hal::{AudioBlock, Monotonic, workspace::HWorkspace};
 #[path = "retained/disk.rs"]
 pub mod disk;
@@ -36,12 +32,6 @@ pub fn capabilities() -> &'static vna_hal::board::Capabilities {
         &vna_hal::board::H
     }
 }
-const WAIT_IO: u32 = 16; // I2C and SPI DMA completion flags need a polled deadline.
-static INTEREST: AtomicU32 = AtomicU32::new(0);
-fn want(mask: u32) {
-    // Set only by the cooperative main thread between executor steps.
-    INTEREST.store(INTEREST.load(Ordering::Relaxed) | mask, Ordering::Relaxed);
-}
 pub struct Board {
     pub spi: spi::Spi,
     pub i2c: peripherals::I2cPort,
@@ -58,14 +48,14 @@ pub struct Board {
     pub workspace: &'static mut HWorkspace,
 }
 impl Board {
-    fn take() -> Option<Self> {
+    pub fn take() -> Option<Self> {
         static TAKEN: Mutex<Cell<bool>> = Mutex::new(Cell::new(false));
         if critical_section::with(|cs| TAKEN.borrow(cs).replace(true)) {
             return None;
         }
         Some(Self {
             spi: spi::Spi::new(),
-            i2c: peripherals::I2cPort::new(),
+            i2c: peripherals::I2cPort(()),
             pins: peripherals::Pins::new(),
             flash: peripherals::FlashPort(()),
             cdc: peripherals::Usb(()),
@@ -87,6 +77,7 @@ impl Board {
 
 unsafe extern "C" {
     fn vna_ticks() -> u32;
+    fn vna_thread_sleep(ticks: u32);
     fn vna_arm_alarm(deadline: u32);
     fn vna_timer_ready() -> bool;
     fn vna_stack_guards() -> bool;
@@ -113,103 +104,32 @@ const fn initial_config() -> ConfigImage {
 #[unsafe(no_mangle)]
 static mut config: ConfigImage = initial_config();
 
-static CLOCK: Timebase = Timebase::new();
-static CLOCK_EPOCH: Mutex<Cell<(u32, u64)>> = Mutex::new(Cell::new((0, 0)));
-static READY: AtomicBool = AtomicBool::new(false);
+// Extend the retained TIM2 counter. The system reads it at each service point
+// and at least once per bounded sleep interval (well below its 11.9 h wrap).
+static CLOCK_EPOCH: Mutex<Cell<(u32, u32)>> = Mutex::new(Cell::new((0, 0)));
 #[unsafe(no_mangle)]
 static BOOT_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
-#[unsafe(no_mangle)]
-static VNA_FUTURE_SIZES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 pub struct BoardClock;
-impl BoardClock {
-    fn live(&self) -> (u32, u64) {
-        critical_section::with(|cs| {
-            let tick = unsafe { vna_ticks() };
-            let (last, us) = CLOCK_EPOCH.borrow(cs).get();
-            let us = us + u64::from(tick.wrapping_sub(last)) * 10;
-            CLOCK_EPOCH.borrow(cs).set((tick, us));
-            (tick, us)
-        })
-    }
-
-    // Register or wake Rust task wakers only on the main thread.
-    fn sample(&self) -> u32 {
-        let (tick, us) = self.live();
-        CLOCK.advance(us - CLOCK.now_us());
-        tick
-    }
-}
 impl Monotonic for BoardClock {
     fn now_us(&self) -> u64 {
-        self.live().1
-    }
-    async fn wait_until(&self, deadline: u64) {
-        poll_fn(|cx| {
-            self.sample();
-            CLOCK.poll_until(deadline, cx)
+        critical_section::with(|cs| {
+            let ticks = unsafe { vna_ticks() };
+            let epoch = CLOCK_EPOCH.borrow(cs);
+            let (last, wraps) = epoch.get();
+            let wraps = wraps.wrapping_add(u32::from(ticks < last));
+            epoch.set((ticks, wraps));
+            ((u64::from(wraps) << 32) | u64::from(ticks)).wrapping_mul(10)
         })
-        .await
     }
-}
 
-static WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(
-    |_| raw_waker(),
-    |_| READY.store(true, Ordering::Relaxed),
-    |_| READY.store(true, Ordering::Relaxed),
-    |_| {},
-);
-fn raw_waker() -> RawWaker {
-    RawWaker::new(core::ptr::null(), &WAKER_VTABLE)
-}
-
-#[cfg(not(feature = "blocking-boot"))]
-#[unsafe(no_mangle)]
-extern "C" fn vna_rust_main() -> ! {
-    let mut board = Board::take().unwrap();
-    board.set_audio_callback(|seq, gap, block| {
-        // Bring-up observer until the acquisition worker installs its DSP sink.
-        BOOT_AUDIO.store(
-            (seq & 0x7fff) << 16 | u32::from(gap) << 31 | u32::from(block[0][0] as u16),
-            Ordering::Relaxed,
-        );
-    });
-    let pulse = IrqSignal::new();
-    let sweep = boot_pulses(&board.clock, &pulse);
-    let console = observe_pulses(&pulse, |n| BOOT_HEARTBEAT.store(n, Ordering::Relaxed));
-    VNA_FUTURE_SIZES[0].store(core::mem::size_of_val(&sweep) as u32, Ordering::Relaxed);
-    VNA_FUTURE_SIZES[1].store(core::mem::size_of_val(&console) as u32, Ordering::Relaxed);
-    let sweep = pin!(sweep);
-    let console = pin!(console);
-    let mut tasks = Scheduler::new(sweep, console);
-    // Static vtable owns no data. Waking only sets a single-core readiness bit.
-    let waker = unsafe { Waker::from_raw(raw_waker()) };
-    loop {
-        assert!(unsafe { vna_stack_guards() });
-        READY.store(false, Ordering::Relaxed);
-        INTEREST.store(0, Ordering::Relaxed);
-        let _ = tasks.step(&waker);
-        let ticks = BoardClock.sample();
-        let delay = CLOCK
-            .next_deadline_us()
-            .saturating_sub(CLOCK.now_us())
-            .div_ceil(10)
-            .min(1 << 30);
-        let mask = INTEREST.load(Ordering::Relaxed);
-        let delay = if mask & WAIT_IO != 0 {
-            delay.min(2)
-        } else {
-            delay
-        };
-        unsafe { vna_arm_alarm(ticks.wrapping_add(delay as u32)) };
-        critical_section::with(|_| {
-            if !READY.load(Ordering::Relaxed) && !unsafe { vna_timer_ready() || vna_io_ready(mask) }
-            {
-                // A pending enabled IRQ wakes WFI even with PRIMASK set.
-                cortex_m::asm::dsb();
-                cortex_m::asm::wfi();
-            }
-        });
+    fn delay_us(&self, mut us: u64) {
+        while us != 0 {
+            let part = us.min(1_000_000_000) as u32;
+            unsafe { vna_thread_sleep(part.div_ceil(10)) };
+            self.now_us();
+            us -= u64::from(part);
+        }
     }
 }
 
@@ -239,7 +159,6 @@ extern "C" fn i2s_lld_serve_rx_interrupt(flags: u32) {
     AUDIO_LOST.store(false, Ordering::Relaxed);
 }
 
-#[cfg(not(feature = "blocking-boot"))]
 #[unsafe(no_mangle)]
 extern "C" fn handle_button_interrupt(channel: u16) {
     use peripherals::Input;
@@ -251,7 +170,6 @@ extern "C" fn handle_button_interrupt(channel: u16) {
     };
     peripherals::post(input);
 }
-#[cfg(not(feature = "blocking-boot"))]
 #[unsafe(no_mangle)]
 extern "C" fn handle_touch_interrupt() {
     unsafe { vna_touch_mask() };
@@ -265,6 +183,5 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     }
 }
 
-#[cfg(feature = "blocking-boot")]
 #[path = "retained/plain.rs"]
 mod plain;
