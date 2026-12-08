@@ -26,26 +26,6 @@ pub(crate) mod v072 {
     #[cfg(target_os = "none")]
     static HOOK_072: HookSlot = HookSlot::new();
 
-    #[cfg(target_os = "none")]
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn strchr(s: *const c_char, c: core::ffi::c_int) -> *mut c_char {
-        let mut cur = s.cast::<u8>();
-        let target = c as u8;
-        // SAFETY: C `strchr` reads a NUL-terminated string provided by `FatFs/ff.c`.
-        unsafe {
-            loop {
-                let ch = *cur;
-                if ch == target {
-                    return cur.cast_mut().cast();
-                }
-                if ch == 0 {
-                    return core::ptr::null_mut();
-                }
-                cur = cur.add(1);
-            }
-        }
-    }
-
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_initialize"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_initialize"))]
     pub extern "C" fn disk_initialize(pdrv: u8) -> u8 {
