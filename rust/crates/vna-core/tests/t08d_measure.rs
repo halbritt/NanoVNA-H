@@ -14,7 +14,7 @@ mod world;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use vna_core::measure::{Arg, linear_interpolation, linear_regression};
+use vna_core::measure::{Arg, Mode, linear_interpolation, linear_regression};
 use world::{Bench, Log, Op, Setup, Word};
 
 const VECTORS: &str = include_str!("t08d_vectors.txt");
@@ -263,6 +263,18 @@ fn unused_helpers_match_c() {
         }
     }
     assert!(fits >= 8 && interpolations >= 8);
+}
+
+/// `plot_get_measure_channels` for each mode: the `option` column of the C
+/// table, read from the firmware images.
+#[test]
+fn channels_of_each_mode_match_c() {
+    let c = VECTORS.lines().find_map(|l| l.strip_prefix("channels "));
+    let rust: Vec<_> = (0..=u8::MAX)
+        .map_while(Mode::from_u8)
+        .map(|mode| mode.channels().to_string())
+        .collect();
+    assert_eq!(c, Some(rust.join(" ").as_str()));
 }
 
 /// Where C would read through a null pointer or the previous module's bytes,

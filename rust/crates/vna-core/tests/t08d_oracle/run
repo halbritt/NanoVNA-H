@@ -56,17 +56,26 @@ LD
     arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -nostdlib -Wl,-e,0 -Wl,--unresolved-symbols=ignore-all \
         -T "$out/helpers.ld" "$out/F072/obj/plot.o" -lgcc -o "$out/F072-helpers.elf"
 
-    # The probe is outside the workspace: give it the workspace's locked versions.
-    cp "$repo/rust/Cargo.lock" "$here/probe/Cargo.lock"
+    # The probe is outside the workspace and gets the workspace's locked versions.
+    # Its manifest is copied under the output directory so that no Cargo.lock is
+    # written into the checkout; cargo still runs from the checkout, which pins
+    # the toolchain.
+    probe=$out/probe-crate
+    rm -rf "$probe" && mkdir -p "$probe"
+    sed "s|path = \"../../..\"|path = \"$repo/rust/crates/vna-core\"|" "$here/probe/Cargo.toml" >"$probe/Cargo.toml"
+    cp "$repo/rust/Cargo.lock" "$probe/Cargo.lock"
+    ln -s "$here/probe/src" "$here/probe/build.rs" "$here/probe/probe.ld" "$probe/"
     # The F072 probe runs on libgcc's float routines, as the firmware does.
     rm -rf "$out/libgcc" && mkdir -p "$out/libgcc"
     libgcc=$(arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -print-libgcc-file-name)
     (cd "$out/libgcc" && arm-none-eabi-ar x "$libgcc" addsf3.o subsf3.o mulsf3.o divsf3.o fixsfsi.o \
         floatsisf.o floatunsisf.o _fixunssfsi.o _arm_cmpsf2.o eqsf2.o gesf2.o lesf2.o unordsf2.o _clzsi2.o)
+    # Debug information changes no code; `run size` attributes bytes with it.
     (cd "$here/probe" && PROBE_EXTRA_OBJECTS="$(echo "$out"/libgcc/*.o)" CARGO_TARGET_DIR="$out/probe" \
-        SIZE_MAP="$out/size-h.map" cargo build --quiet --release --target thumbv6m-none-eabi)
+        SIZE_MAP="$out/size-h.map" CARGO_PROFILE_RELEASE_DEBUG=2 \
+        cargo build --quiet --release --manifest-path "$probe/Cargo.toml" --target thumbv6m-none-eabi)
     (cd "$here/probe" && CARGO_TARGET_DIR="$out/probe" SIZE_MAP="$out/size-h4.map" \
-        cargo build --quiet --release --target thumbv7em-none-eabihf)
+        cargo build --quiet --release --manifest-path "$probe/Cargo.toml" --target thumbv7em-none-eabihf)
     # Strong definitions must have replaced compiler-builtins' weak ones.
     for symbol in addsf3:__aeabi_fadd mulsf3:__aeabi_fmul floatunsisf:__aeabi_ui2f divsf3:__aeabi_fdiv; do
         want=$(arm-none-eabi-nm -S "$out/libgcc/${symbol%:*}.o" | awk -v n="${symbol#*:}" '$4 == n {print $2}')
@@ -86,7 +95,7 @@ python="$out/venv/bin/python"
 }
 # -B: no __pycache__ in the checkout.
 export ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" READELF="$arm_bin/arm-none-eabi-readelf" \
-    ADDR2LINE="$arm_bin/arm-none-eabi-addr2line" REPO="$repo"
+    ADDR2LINE="$arm_bin/arm-none-eabi-addr2line" OBJDUMP="$arm_bin/arm-none-eabi-objdump" REPO="$repo"
 case "$command" in
     check) "$python" -B "$here/check.py" "$@" ;;
     vectors) "$python" -B "$here/check.py" --vectors "$here/../t08d_vectors.txt" ;;

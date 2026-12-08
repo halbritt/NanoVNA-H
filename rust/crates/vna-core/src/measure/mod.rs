@@ -172,34 +172,34 @@ impl Mode {
     /// `measure[].option` (`plot_get_measure_channels`): the channels a sweep
     /// must measure for this module, bit 0 for S11 and bit 1 for S21.
     pub const fn channels(self) -> u8 {
-        match self {
-            Self::None | Self::LcMatch => 0,
-            Self::Cable | Self::Resonance => 1,
-            Self::ShuntLc | Self::SeriesLc | Self::SeriesXtal | Self::Filter => 2,
-        }
-    }
-
-    /// Which result type the module keeps, as [`Results::family`] numbers them.
-    const fn family(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::LcMatch => 1,
-            Self::ShuntLc | Self::SeriesLc | Self::SeriesXtal => 2,
-            Self::Filter => 3,
-            Self::Cable => 4,
-            Self::Resonance => 5,
-        }
+        MODULES[self as usize][0]
     }
 
     /// `measure[].update`: the flags that make `prepare` run.
     const fn updates(self) -> u8 {
-        match self {
-            Self::None => 0,
-            Self::LcMatch | Self::Cable | Self::Resonance => UPDATE_SWEEP | UPDATE_FREQUENCY,
-            Self::ShuntLc | Self::SeriesLc | Self::SeriesXtal | Self::Filter => UPDATE_SWEEP,
-        }
+        MODULES[self as usize][1]
+    }
+
+    /// Which result type the module keeps, as [`Results::family`] numbers them.
+    const fn family(self) -> u8 {
+        MODULES[self as usize][2]
     }
 }
+
+const BOTH: u8 = UPDATE_SWEEP | UPDATE_FREQUENCY;
+
+/// `measure[]` (plot.c:1129) by mode number: `option`, `update` and, where C
+/// keeps its two function pointers, the result type. [`Results`] holds that
+/// value with its type, so the call itself is a match on it.
+#[rustfmt::skip]
+const MODULES: [[u8; 3]; 8] = [
+    [0, 0, 0],                                                       // none
+    [0, BOTH, 1],                                                    // L/C match
+    [2, UPDATE_SWEEP, 2], [2, UPDATE_SWEEP, 2], [2, UPDATE_SWEEP, 2], // shunt, series, crystal
+    [2, UPDATE_SWEEP, 3],                                            // filter
+    [1, BOTH, 4],                                                    // cable
+    [1, BOTH, 5],                                                    // resonance
+];
 
 /// `measure_enable`: the mode whose annotation is on the screen. The plot
 /// selects the measure colour before drawing when this is not [`Mode::None`].
@@ -269,15 +269,19 @@ impl Results {
         }
     }
 
-    /// The zeroed result of `mode`'s module.
-    fn zero(mode: Mode) -> Self {
+    /// Make this the zeroed result of `mode`'s module. In place: a returned
+    /// value is built elsewhere and copied, which links `__aeabi_memcpy4`.
+    #[inline(never)]
+    fn reset(&mut self, mode: Mode) {
         match mode {
-            Mode::None => Self::Empty,
-            Mode::LcMatch => Self::LcMatch(LcMatch::default()),
-            Mode::ShuntLc | Mode::SeriesLc | Mode::SeriesXtal => Self::Series(Series::default()),
-            Mode::Filter => Self::Filter(Filter::default()),
-            Mode::Cable => Self::Cable(Cable::default()),
-            Mode::Resonance => Self::Resonances(Resonances::default()),
+            Mode::None => *self = Self::Empty,
+            Mode::LcMatch => *self = Self::LcMatch(LcMatch::default()),
+            Mode::ShuntLc | Mode::SeriesLc | Mode::SeriesXtal => {
+                *self = Self::Series(Series::default());
+            }
+            Mode::Filter => *self = Self::Filter(Filter::default()),
+            Mode::Cable => *self = Self::Cable(Cable::default()),
+            Mode::Resonance => *self = Self::Resonances(Resonances::default()),
         }
     }
 }
@@ -337,7 +341,7 @@ impl Measure {
             return Redraw::NOTHING;
         }
         if self.results.family() != mode.family() {
-            self.results = Results::zero(mode);
+            self.results.reset(mode);
         }
         match &mut self.results {
             Results::Empty => Redraw::NOTHING,
@@ -362,11 +366,11 @@ impl Measure {
         let Some(mode) = active_mode(instrument) else {
             return;
         };
-        let zeroed;
+        let mut zeroed = Results::Empty;
         let results = if self.results.family() == mode.family() {
             &self.results
         } else {
-            zeroed = Results::zero(mode);
+            zeroed.reset(mode);
             &zeroed
         };
         let mut cell = Cell {

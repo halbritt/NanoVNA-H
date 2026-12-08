@@ -91,12 +91,13 @@ impl LcMatch {
         } else if self.count == 0 {
             cell.text(b"No need for LC match");
         } else {
+            // Three calls as in C: a list of strings would cost a table.
             let heading = cell.y;
-            for name in [&b"Src shunt"[..], b"Series", b"Load shunt"] {
-                cell.y = heading;
-                cell.text(name);
-                cell.x += width;
-            }
+            cell.text(b"Src shunt");
+            (cell.x, cell.y) = (left + width, heading);
+            cell.text(b"Series");
+            (cell.x, cell.y) = (left + 2 * width, heading);
+            cell.text(b"Load shunt");
             for solution in self.solutions.iter().take(self.count as usize) {
                 let row = cell.y;
                 if row >= bottom {

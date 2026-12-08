@@ -223,7 +223,11 @@ def write_vectors(path):
         "Words are IEEE-754 bit patterns or integers in hexadecimal.",
     ]
     with open(path, "w") as f:
-        f.write(vector_text(cases, expected, helper_lines(), header))
+        # `measure[].option` by mode, as both images hold it.
+        options = [[str(row[0]) for row in images[h4].table] for h4 in (False, True)]
+        assert options[0] == options[1]
+        extra = helper_lines() + ["channels " + " ".join(options[0])]
+        f.write(vector_text(cases, expected, extra, header))
     print(summary(cases, expected))
     print("wrote %s (%d bytes)" % (path, os.path.getsize(path)))
 
