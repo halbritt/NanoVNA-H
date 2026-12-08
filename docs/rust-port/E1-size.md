@@ -1,5 +1,54 @@
 # F072 fixed-cost and stack measurements
 
+## R11 board and simulator measurements
+
+**F072 fixed boundary F = 28,170 bytes, 4,170 above the 24,000-byte allowance.** The preceding A10 boundary used 28,546 bytes. The signature changes and corrected adapters reduce it by 376. FatFs contributes **5,894 bytes** of the new F. The remaining fixed code occupies **22,276 bytes**. The allowance applies to their sum.
+
+The measured code is `fd01ce8395c5d54bf7a54390252891a12da9b6fd`, with R11 signatures `7d2ec3550c17`, R11b signatures `851471c9b265` and the T09a changes through `4f15607`. The C source is commit `cb6427c9c20002ebe26efd55808e50daee837bce`, tree `a22dc043f817659232be8f45e5cfb0eef63835b8`. The board build used the shared baseline helper. For these measurements a staging checkout also resolved the FatFs source through that same read-only snapshot.
+
+| Image | Flash load bytes | Static main SRAM | Free main SRAM after stack and DFU reservations |
+|---|---:|---:|---:|
+| F072 boot | 23,044 | 5,684 | 8,252 |
+| F072 all methods | 28,828 | 5,716 | 8,220 |
+| F072 all methods, retained C compiled with `-Os` | 28,268 | 5,716 | 8,220 |
+| F303 boot | 23,440 | 5,996 | 32,528 |
+| F303 all methods | 29,828 | 6,028 | 32,496 |
+
+The all-method F072 link includes 2,220 bytes in its synthetic caller. DWARF assigns 658 to `probe.rs`. The rest includes 994 from `peripherals.rs`, 284 from `spi.rs`, 68 from `spi_clock.rs`, 134 from FatFs and workspace wrappers, 14 from `retained.rs` and 68 unassigned bytes. F deducts only the 658 probe instructions. The normal and line-table load binaries both hash to `d7553bdc08e24aee207f22fbfb8b59f9d2ae9668010bd3bc95784aee5116213a`. The separate retained-C `-Os` control gives F = 27,610, still 3,610 over.
+
+The F072 map attributes 5,894 load bytes to `libvna_fatfs(...ff.o)`. F303 has 10,029 from `ff.o` and 1,194 from `ffunicode.o`, totaling 11,223. Both ELFs define each of the six FatFs hooks once and contain no unresolved symbols. The F303 all-method load binary hashes to `41bcd3241e2b055ea9c08454b9e2ff32139cea4136d4b8b304b2ca081e915d0b`.
+
+### R11 review evidence
+
+| Finding | Implementation and checks |
+|---|---|
+| HIGH-1, CDC and USART | Timed writes and UART reads return the accepted prefix. The linked adapters call four concrete ChibiOS queues. Both target fixtures checked payloads, immediate refusal, partial completion and total timeout across wrap. A UART read spent 5 of its 23 ticks copying an available byte and passed the remaining 18 to the wait. USB suspend, reset and configure advance the generation. The echo used the ratified 100 ms first-write allowance, retried immediately on stall and discarded a stale pending byte after a complete reconfiguration between console passes. |
+| HIGH-2 and R11b MEDIUM-1, SPI transaction lifetime | Both targets sent a two-KiB display cell directly from the workspace while its other half was written. The model held BSY after DMA count reached zero and left one RX byte. Return and CS release occurred only after both cleared. Timeout and wrong-device cases checked the latch while CS remained held, 0xff reads, zero further wire operations, and one render callback per invocation. Clearing the latch allowed the next transaction to send. F303 also sent a three-byte source from CPU-only CCM. |
+| MEDIUM-1, synchronous transfer | The board and simulator tests cover empty, active and faulted callbacks. The simulator compares both render-shorter-than-wire and render-longer-than-wire durations. |
+| MEDIUM-2, clock | The board reads the 32-bit TIM2 tick in thread and IRQ context. Simulator byte polls accumulate fractional wire time. Thirty one-byte polls at 24 MHz advanced one 10 µs tick across wrap. |
+| MEDIUM-3, input, idle and interrupts | Each board booted into the 1 ms idle sleep. The mask fixture reached the halt guard before an ordinary kernel wait. The input fixture observed a pending overflow twice, then consumed it and four ordered, timestamped edges. F303 ADC12 priority 2 and F072 ADC priority 3 appear in the audio contract. |
+| MEDIUM-4, flash | Erase, program, saved-data view and full-program view are rooted in the all-method image. The default copying read and its formatted panic paths were removed. |
+| R11b LOW-1 and LOW-2 | The I²C fixture observed a 256-byte write and 257-byte repeated-start read across both 255-byte reloads. A NACK or timeout suppressed the next transfer until the caller cleared the latch. Both DAC registers received the low twelve bits. GPIO and ADC expose direct values. `clippy -p vna-hal --all-targets -- -D warnings` passed. |
+| Earlier RV-A | The board and simulator implement the SPI join and fault semantics (M4a), both console resets and timed I/O (M4b), and the signed optional battery reading (M4c). The saved-data and whole-program views share their flash owner (M3/L1). |
+
+The named F072 SPI, DMA and display sections occupy 886 bytes. The bounded join is 228, DMA submission 196, chip selection 80 and the chunked transfer loop 72. The common queue transfer occupies 200 bytes once across CDC and USART. The I²C coordinator, phase loop and flag wait occupy 144, 184 and 80 bytes. The 148-byte flash programmer enforces erased-halfword and write checks. The FatFs hook group occupies 340 bytes, including 52 for ioctl and 84 each for sector read and write. Inlined implementations and unassigned instructions remain charged in F.
+
+### F072 thread and interrupt stacks
+
+The modal service created and verified a 953-byte file through the scoped FatFs file API, real Rust SD driver and board DMA. Nine sector reads and nine writes reached the modeled card. The thread used **1,464 bytes**, or **1,500 of 1,792** including the maximum initial exception-entry allowance. That leaves **292 bytes** for additional nesting on this path. The IRQ fixture observed 244 bytes in audio, 320 with TIM2 and 328 with USART1, leaving **312 of 640 bytes** at the observed MSP maximum. Physical high-water and the integrated UI, console and DSP paths still need measurement.
+
+### What the emulator substitutes
+
+| Check | Board functions replaced | Other modeled behavior |
+|---|---|---|
+| Reset and heartbeat | None | Ready bits, elapsed kernel sleep and hardware exception state. The masked-call control observes entry to the real halt handler. |
+| Echo in `boot.py` | `vna_cdc_connected`, `vna_stream_read`, `vna_stream_write` | Supplies console input and accepted prefixes. The installed `vna_usb_event` executes. The downstream original `usb_event` is intercepted for this sequence. The old `af7fd26` echo also replaced `vna_cdc_write_ready`. |
+| `transport.py` | None | Executes the four real queues and the original configured USB callback. Supplies queue payloads, USART register state, positive kernel wait expiry and interrupt return state. |
+| `boundary.py` | None | Models SPI/DMA, I²C registers and TIM2. The Rust HAL and board adapters execute on each CPU. |
+| `stack.py` modal file path | `vna_cdc_connected`, `vna_stream_read` | Supplies a command byte, card responses, elapsed sleeps and IRQ state. Only the separate direct-C control replaces the five `disk_*` hooks. |
+
+Use `rust/run boot`, `transport`, `boundary`, `stack`, `negative`, `e1` and `e1-h4` with the pinned compiler and Unicorn 2.1.4. For F, build `e1` again with `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` in its own target directory. Pass its ELF and matching `firmware.map` to `rust/checks/size-report ELF ARM_GCC_BIN --map MAP --glue --probe-lines`. Compare the two flash binaries from GNU `objcopy -O binary` before subtracting probe bytes. A size gate pass still requires F at or below 24,000.
+
 ## First synchronous A10 implementation
 
 At `af7fd267b478d7f473e6c71672401f88159ca2b4`, the F072 fixed boundary **F is 28,546 bytes**, 4,546 above the 24,000-byte gate and 2,582 below the earlier scheduler boundary. The committed A10 signatures are `212adf9353a7cbf00014cd6269c875eb995240eb`. T09a's provisional `635b5fdcc791e7b496aa204990b6b32f1785f750` supplies the sole FatFs archive and disk-hook implementation. R11 requires a change to those signatures. These numbers record the implementation before that change.
