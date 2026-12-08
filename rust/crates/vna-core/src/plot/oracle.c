@@ -6,6 +6,7 @@
 // leaf functions for what other tasks own: cell primitives and glyphs, the
 // formatter, the math and the font and icon tables. A difference between the
 // two records is therefore a difference in what the plot decides to draw.
+#include <float.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -16,11 +17,19 @@
 
 #include "tests/host/stubs/hal.h"
 
+// The frame comparison needs single precision arithmetic as written, and the
+// unsigned char of ARM.
+_Static_assert(FLT_EVAL_METHOD == 0, "float expressions evaluate in float");
+_Static_assert((char)-1 > 0, "build with -funsigned-char");
+
 #define _base_sequential_stream_methods \
   size_t (*write)(void *, const uint8_t *, size_t); \
   size_t (*read)(void *, uint8_t *, size_t); \
   msg_t (*put)(void *, uint8_t); \
   msg_t (*get)(void *);
+
+// The firmware's chconf.h:527; without it every %f prints as "f".
+#define CHPRINTF_USE_FLOAT TRUE
 
 // What chprintf.c takes from the ChibiOS stream headers.
 struct t08b_vmt { _base_sequential_stream_methods };
@@ -182,6 +191,7 @@ EXPORT void t08b_load(const uint8_t *cfg, const uint8_t *props, const float *sam
 }
 
 EXPORT void t08b_measured(const float *samples) { memcpy(measured, samples, sizeof(measured)); }
+EXPORT void t08b_set_vbat(int16_t vbat) { g_vbat = vbat; }
 EXPORT void t08b_props_out(uint8_t *props) { memcpy(props, &current_props, sizeof(current_props)); }
 EXPORT const uint16_t *t08b_log(size_t *len) { *len = g_len; return g_log; }
 EXPORT void t08b_log_clear(void) { g_len = 0; }
@@ -198,6 +208,14 @@ EXPORT void t08b_marker_search_dir(int from, int dir) { marker_search_dir(from, 
 EXPORT int t08b_nearest(int x, int y, int t) { return search_nearest_index(x, y, t); }
 EXPORT int t08b_distance(int t, int index, int x, int y) { return distance_to_index(t, index, x, y); }
 EXPORT void t08b_toggle_store(void) { toogleStoredTrace(0); }
+EXPORT void t08b_set_trace_scale(int t, float scale) { set_trace_scale(t, scale); }
+EXPORT void t08b_set_trace_refpos(int t, float refpos) { set_trace_refpos(t, refpos); }
+EXPORT void t08b_set_trace_enable(int t, int enable) { set_trace_enable(t, enable != 0); }
+// The console's color command writes the entry and asks for a full redraw.
+EXPORT void t08b_set_palette(int i, int color) {
+  config._lcd_palette[i] = color;
+  request_to_redraw(REDRAW_ALL);
+}
 EXPORT void t08b_set_area(int w, int h) { set_area_size(w, h); }
 EXPORT void t08b_menu_cells(void) { request_to_draw_cells_behind_menu(); }
 EXPORT void t08b_battery_redraw(void) { request_battery_redraw(); }
@@ -206,7 +224,7 @@ EXPORT float t08b_value(int type, int channel, int index) {
   get_value_cb_t value = trace_info_list[type].get_value_cb;
   return value ? value(index, measured[channel][index]) : 0.0f;
 }
-EXPORT const char *t08b_type_name(int type) { return get_trace_typename(type, 0); }
+EXPORT const char *t08b_type_name(int type, int smith) { return get_trace_typename(type, smith); }
 EXPORT const char *t08b_smith_name(int format) { return get_smith_format_names(format); }
 
 // -------- Leaf functions for the Rust side --------
