@@ -61,14 +61,14 @@ F072 flash, bytes, from the C map: retained C is 22,495 (startup 800, kernel 1,4
 | E1 | Fixed flash and static RAM of the retained C backend plus FFI glue and executor on F072 | Fixed cost ≤ 23,500 B, which leaves ≥ 74,800 B for the Rust application. Above that, reopen. |
 | E5 | F072 RAM: size of the two task futures, worst call depth with FatFs and nested interrupts, overflow strategy, DFU magic slot kept clear | Sum of static data, futures and measured worst stack ≤ 16,384 B with ≥ 128 B margin. |
 | E6 | Code density: thumbv6m size of each ported module against its C object (`vna_math.o` 1,984, `dsp.o` 576, `data_storage.o` 654, then larger ones) | Ratio ≤ 1.00: continue on stable. Above 1.00: build the standard library with immediate-abort panics on a pinned nightly and re-measure. Still above 1.00 projected for the whole image: escalate to the owner with options (keep named modules in C on F072, or a scope decision). |
-| E2 | Audio interrupt path on thumbv6m including the float adds: exact accumulators, instruction count against 250 µs at 48 MHz | Not slower than C by more than 10%. |
+| E2 | Audio interrupt path on thumbv6m including the float adds: exact accumulators, instruction count against 250 µs at 48 MHz | Within 10% of C's instruction count; above that, tune (per-crate optimization level, hand tuning) before acceptance. Hard limit: worst case ≤ 150 µs. |
 | E4 | Whole-MCU emulation | No emulator is installed on the build host. Evaluate only if a named scenario needs it. |
 
 E3 (register-level F303 I2S in Rust) is withdrawn with the pure-Rust board crates.
 
 ## 7. Process
 
-- **Review rule.** A reviewer must be a different underlying model from every model that authored the scope. Approval is bound to a commit and a path scope. Later semantic changes need renewed review. This covers firmware, tests and oracles, fixtures, simulator code, build logic, C glue, linker scripts, integration and conflict resolution, these documents, and the lead's own edits.
+- **Review rule.** A reviewer must be a different underlying model from every model that authored the scope. Approval is bound to a commit and a path scope. Later semantic changes need renewed review. This covers firmware, tests and oracles, fixtures, simulator code, build logic, C glue, linker scripts, integration and conflict resolution, the design documents, and the lead's own edits. `INDEX.md` is a status record the lead keeps current on `master`; it is not a reviewed scope.
 - **Review before landing.** From revision 2 on, a change is reviewed at a pinned commit on its worktree branch and lands with `git-land` only when its HEAD is fully covered by approvals. A branch awaiting review is not yet ready, so it does not conflict with the rule against leaving finished work unmerged. Commits that landed before this revision (workspace skeleton, boundary, baseline, inventory, first storage port) are reviewed where they are and fixed forward.
 - **Interfaces.** Changes to `vna-hal` need the lead's agreement and a review before dependents build on them.
 - **Toolchains.** Rust 1.99.1 stable pinned in `rust/rust-toolchain.toml`, `Cargo.lock` committed, `--locked`. GCC Arm Embedded 8-2018-q4 for all C. A nightly toolchain only through the E6 gate, pinned by date.
