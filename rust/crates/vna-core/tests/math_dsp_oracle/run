@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# Author tests of vna-core's math and DSP against the ARM C object code.
+#
+#   run check [--cases N]   differential: C firmware vs the Rust probe, emulated
+#   run vectors             rewrite the golden vectors used by `cargo test`
+#   run e2                  instruction and cycle counts of the audio path
+#   run size                flash bytes of the F072 set against the C functions
+#   run fft-defect          what the F072 firmware's FFT does to one reflection
+#   run build               only build the images
+#
+# Builds the unchanged firmware with the repository Makefile for both targets,
+# and the probe image for both Rust targets, then runs the Python script under
+# Unicorn. Output goes under ~/.cache, never into the checkout.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+out=${ORACLE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/oracle-$(basename "$repo")}
+chibios=${CHIBIOS:-$HOME/.cache/toolchains/chibios-nanovna-h/ChibiOS}
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+export PATH="$arm_bin:$PATH"
+baseline=cb6427c9c20002ebe26efd55808e50daee837bce
+
+command=${1:-}
+case "$command" in
+    check | vectors | e2 | size | fft-defect | build) shift ;;
+    *) sed -n '2,15p' "$0" >&2; exit 2 ;;
+esac
+
+build() {
+    [[ -f $chibios/os/hal/hal.mk ]] || {
+        echo "ChibiOS not found: extract $repo/ChibiOS.7z and set CHIBIOS (now $chibios)" >&2
+        exit 2
+    }
+    git -C "$repo" diff --quiet "$baseline" -- '*.c' '*.h' Makefile NANOVNA_STM32_F072 NANOVNA_STM32_F303 \
+        ':(exclude)rust' ||
+        { echo "C sources differ from the baseline $baseline" >&2; exit 2; }
+    mkdir -p "$out"
+    # F303-unfused is the F303 firmware with -ffp-contract=off. It is not a
+    # shipped image: it separates the effect of C's fused multiply-add from any
+    # other difference.
+    for build in F072:F072: F303:F303: F303:F303-unfused:-ffp-contract=off; do
+        IFS=: read -r chip name copt <<<"$build"
+        make -C "$repo" -j"$(nproc)" TARGET="$chip" CHIBIOS="$chibios" BUILDDIR="$out/$name" VERSION=oracle \
+            USE_COPT="$copt" >"$out/$name.log" 2>&1 || { tail -30 "$out/$name.log" >&2; exit 1; }
+    done
+
+    # vna_math.o and dsp.o linked without section GC, for the functions the
+    # firmware link removes (fetch_amplitude, atan2f, modff). F303 vna_sqrtf is
+    # an inline in vna_math.h, so give it a symbol.
+    cat >"$out/oracle.ld" <<'EOF'
+MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 256K
+         RAM (rw)   : ORIGIN = 0x20000000, LENGTH = 40K }
+SECTIONS {
+  .text : { *(.text*) *(.rodata*) } > FLASH
+  .bss (NOLOAD) : { *(.bss*) *(COMMON) } > RAM
+}
+EOF
+    cat >"$out/vsqrt.c" <<'EOF'
+float oracle_vsqrtf(float x) { __asm__("vsqrt.f32 %0, %1" : "=t"(x) : "t"(x)); return x; }
+EOF
+    arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -nostdlib -Wl,-e,0 -T "$out/oracle.ld" \
+        "$out/F072/obj/vna_math.o" "$out/F072/obj/dsp.o" -lgcc -o "$out/F072-extra.elf"
+    for name in F303 F303-unfused; do
+        arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -O2 -nostdlib \
+            -Wl,-e,0 -T "$out/oracle.ld" "$out/$name/obj/vna_math.o" "$out/$name/obj/dsp.o" "$out/vsqrt.c" \
+            -lgcc -o "$out/$name-extra.elf"
+    done
+    python3 -I "$here/compare.py" "$out/F072-extra.elf" "$out/F072/H.elf"
+    python3 -I "$here/compare.py" "$out/F303-extra.elf" "$out/F303/H4.elf"
+    python3 -I "$here/compare.py" "$out/F303-unfused-extra.elf" "$out/F303-unfused/H4.elf"
+
+    for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
+        (cd "$here/probe" && CARGO_TARGET_DIR="$out/probe" cargo build --quiet --release --target $target)
+    done
+
+    # The same thumbv6m probe on libgcc's float routines instead of Rust's
+    # compiler-builtins: the firmware keeps the C runtime (DECISION section 2).
+    rm -rf "$out/libgcc" && mkdir -p "$out/libgcc"
+    libgcc=$(arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -print-libgcc-file-name)
+    (cd "$out/libgcc" && arm-none-eabi-ar x "$libgcc" addsf3.o subsf3.o mulsf3.o divsf3.o fixsfsi.o \
+        floatsisf.o floatunsisf.o _fixunssfsi.o _arm_cmpsf2.o eqsf2.o gesf2.o lesf2.o _clzsi2.o)
+    (cd "$here/probe" && PROBE_EXTRA_OBJECTS="$(echo "$out"/libgcc/*.o)" CARGO_TARGET_DIR="$out/probe-libgcc" \
+        SIZE_MAP="$out/size.map" cargo build --quiet --release --target thumbv6m-none-eabi)
+    # Strong definitions must have replaced compiler-builtins' weak ones. The
+    # binding stays local (hidden visibility), so compare the sizes.
+    for symbol in addsf3:__aeabi_fadd mulsf3:__aeabi_fmul floatsisf:__aeabi_i2f divsf3:__aeabi_fdiv; do
+        want=$(arm-none-eabi-nm -S "$out/libgcc/${symbol%:*}.o" | awk -v n="${symbol#*:}" '$4 == n {print $2}')
+        got=$(arm-none-eabi-nm -S "$out/probe-libgcc/thumbv6m-none-eabi/release/math-dsp-probe" |
+            awk -v n="${symbol#*:}" '$4 == n {print $2}')
+        [[ -n $want && $want == "$got" ]] || { echo "libgcc ${symbol#*:} was not linked" >&2; exit 1; }
+    done
+}
+
+build
+[[ $command == build ]] && exit 0
+
+python="$out/venv/bin/python"
+[[ -x $python ]] || {
+    uv venv --quiet --python 3.12 "$out/venv"
+    uv pip install --quiet --python "$python" unicorn==2.1.4
+}
+# -B: no __pycache__ in the checkout.
+case "$command" in
+    check) script=check.py ;;
+    vectors) script=vectors.py ;;
+    e2) script=e2.py ;;
+    size) script=size.py ;;
+    fft-defect) script=fft_defect.py ;;
+esac
+ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" OBJDUMP="$arm_bin/arm-none-eabi-objdump" \
+    REPO="$repo" "$python" -B "$here/$script" "$@"
