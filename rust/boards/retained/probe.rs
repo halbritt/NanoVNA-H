@@ -1,7 +1,6 @@
 //! Link roots for E1. No reset or interrupt vector enters this synthetic caller.
 use super::{
     Board,
-    disk::{Card, with_disk},
     peripherals::{AdcChannel, DacChannel},
 };
 use core::hint::black_box;
@@ -13,7 +12,7 @@ use vna_hal::{
 #[unsafe(no_mangle)]
 fn vna_e1_boundary(
     b: &mut Board,
-    card: &mut dyn Card,
+    disk: &mut dyn vna_fatfs::DiskBackend,
     render: &mut dyn FnMut(),
     mode: SpiMode,
     pin_mode: PinMode,
@@ -73,9 +72,8 @@ fn vna_e1_boundary(
             let _ = black_box(b.spi.idle_clocks(buf.len(), address));
         }
         18 => {
-            let _ = black_box(with_disk(&mut b.spi, card, || unsafe {
-                f_mount(core::ptr::null_mut(), c"".as_ptr().cast(), 0)
-            }));
+            let mut workspace = b.workspace.storage();
+            let _ = black_box(vna_fatfs::MountedVolume::mount(&mut workspace, disk));
         }
         19 => {
             let _ = black_box(b.flash.view(address, buf.len()));
@@ -152,7 +150,4 @@ fn vna_e1_boundary(
         }
         _ => b.clock.delay_us(u64::from(address)),
     }
-}
-unsafe extern "C" {
-    fn f_mount(fs: *mut u8, path: *const u8, immediate: u8) -> u8;
 }

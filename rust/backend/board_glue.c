@@ -282,8 +282,6 @@ void vna_dfu(void) {
   for (;;) {}
 }
 
-bool vna_in_thread(void) { return __get_IPSR() == 0; }
-
 #include "FatFs/diskio.h"
 _Static_assert(sizeof(FRESULT) == 1 && sizeof(DRESULT) == 1 && sizeof(LBA_t) == 4 && sizeof(UINT) == 4, "FatFs disk ABI");
 _Static_assert(FF_MAX_SS == 512 && FF_MIN_SS == 512 && !FF_USE_MKFS && !FF_USE_TRIM, "disk ioctl contract");

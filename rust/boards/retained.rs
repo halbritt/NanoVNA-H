@@ -4,9 +4,8 @@
 use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use critical_section::Mutex;
+use vna_fatfs as _;
 use vna_hal::{AudioBlock, Monotonic, workspace::HWorkspace};
-#[path = "retained/disk.rs"]
-pub mod disk;
 #[path = "retained/peripherals.rs"]
 pub mod peripherals;
 #[cfg(feature = "size-probe")]
