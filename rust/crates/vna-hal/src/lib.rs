@@ -188,3 +188,32 @@ pub trait Monotonic {
             .await;
     }
 }
+
+/// USART console transport. Nonempty reads and writes follow the CDC partial-byte contract.
+pub trait Uart {
+    type Error;
+    fn set_baud(&mut self, baud: u32) -> Result<(), Self::Error>;
+    async fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
+    async fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
+}
+
+/// Calibration output and retained words live in the RTC backup domain.
+pub trait RtcControl: Rtc {
+    fn trim_ppm(&self) -> f32;
+    fn set_trim_ppm(&mut self, ppm: f32) -> Result<(), Self::Error>;
+    fn output_512hz(&self) -> bool;
+    fn set_output_512hz(&mut self, enabled: bool);
+    fn backup_word(&self, index: u8) -> Result<u32, Self::Error>;
+    fn set_backup_word(&mut self, index: u8, word: u32) -> Result<(), Self::Error>;
+}
+
+/// Arm the board's touch window. A threshold crossing is reported through InputEdges.
+pub trait AdcWatchdog: Adc {
+    fn set_touch_watchdog(&mut self, enabled: bool) -> Result<(), Self::Error>;
+}
+
+/// Read-only memory view for the firmware dump. Writing saved data uses Flash instead.
+pub trait ProgramFlash {
+    type Error;
+    fn program_view(&self, address: u32, len: usize) -> Result<&[u8], Self::Error>;
+}
