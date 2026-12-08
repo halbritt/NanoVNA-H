@@ -2,7 +2,6 @@
 //! compiled on the host with an SPI byte-trace and framebuffer oracle.
 
 use std::cell::{Cell, RefCell};
-use std::convert::Infallible;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -221,6 +220,10 @@ struct MockTx<'a> {
 }
 
 impl SpiTransaction for MockTx<'_> {
+    fn faulted(&self) -> bool {
+        self.model.borrow().fault_latched
+    }
+
     fn set_display_data(&mut self, data: bool) {
         self.model.borrow_mut().dc_high = data;
     }
@@ -238,6 +241,7 @@ impl SpiTransaction for MockTx<'_> {
     fn read(&mut self, dst: &mut [u8]) {
         let mut m = self.model.borrow_mut();
         if m.fault_latched {
+            dst.fill(0xff);
             return;
         }
         for b in dst.iter_mut() {
@@ -261,6 +265,7 @@ impl SpiTransaction for MockTx<'_> {
     fn transfer_in_place(&mut self, data: &mut [u8]) {
         let mut m = self.model.borrow_mut();
         if m.fault_latched {
+            data.fill(0xff);
             return;
         }
         for b in data.iter_mut() {
@@ -271,6 +276,7 @@ impl SpiTransaction for MockTx<'_> {
 
     fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) {
         if self.model.borrow().fault_latched {
+            render();
             return;
         }
         if self.defer_start_write && !data.is_empty() {
@@ -315,16 +321,12 @@ impl SpiBus for MockSpi<'_> {
 struct RstPin<'a>(&'a RefCell<DisplayModel>);
 
 impl GpioPin for RstPin<'_> {
-    type Error = Infallible;
-    fn configure(&mut self, _mode: PinMode) -> Result<(), Self::Error> {
-        Ok(())
-    }
-    fn set_high(&mut self, high: bool) -> Result<(), Self::Error> {
+    fn configure(&mut self, _mode: PinMode) {}
+    fn set_high(&mut self, high: bool) {
         self.0.borrow_mut().rst_log.push(high);
-        Ok(())
     }
-    fn is_high(&self) -> Result<bool, Self::Error> {
-        Ok(*self.0.borrow().rst_log.last().unwrap_or(&true))
+    fn is_high(&self) -> bool {
+        *self.0.borrow().rst_log.last().unwrap_or(&true)
     }
 }
 
@@ -343,11 +345,8 @@ struct MockDac(RefCell<Vec<(u8, u16)>>);
 
 impl Dac for MockDac {
     type Channel = u8;
-    type Error = ();
-    fn write(&mut self, channel: Self::Channel, code: u16) -> Result<(), Self::Error> {
-        assert!(code <= 4095);
+    fn write(&mut self, channel: Self::Channel, code: u16) {
         self.0.borrow_mut().push((channel, code));
-        Ok(())
     }
 }
 
@@ -999,7 +998,7 @@ fn sleep_inversion_brightness_and_error_guards() {
     assert_eq!(brightness_dac_code(255), 4090);
 
     let mut dac = MockDac(RefCell::new(Vec::new()));
-    set_brightness(&mut dac, 2, 70).unwrap();
+    set_brightness(&mut dac, 2, 70);
     assert_eq!(dac.0.borrow().as_slice(), &[(2, 3073)]);
 
     // Guard against oversized cell and undersized readback buffers
@@ -1020,15 +1019,17 @@ fn sleep_inversion_brightness_and_error_guards() {
     let err = lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch, &mut small_out);
     assert_eq!(err, Err(Error::BufferTooSmall));
 
-    // Latched SPI fault clears via take_fault() and skips start_write render cleanly.
+    // Held SPI fault stops stream_cells early via tx.faulted() and clears via take_fault().
     model.borrow_mut().fault_latched = true;
+    let trace_before = model.borrow().trace.len();
     let mut calls = 0usize;
     let err = lcd.stream_cells(&mut spi, &mut ws, |_| {
         calls += 1;
         Some(CellRect { x: 0, y: 0, w: 8, h: 8 })
     });
     assert_eq!(err, Err(Error::SpiFault));
-    assert_eq!(calls, 1, "cell 0 pre-render ran, cell 1 start_write render skipped on fault");
+    assert_eq!(calls, 1, "cell 0 pre-render ran; loop stopped on tx.faulted() before sending");
+    assert_eq!(model.borrow().trace.len(), trace_before, "faulted stream_cells skips wire traffic");
     assert!(!spi.take_fault(), "fault latch must be cleared after stream_cells");
 }
 

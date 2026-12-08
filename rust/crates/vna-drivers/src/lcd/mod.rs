@@ -2,7 +2,6 @@
 
 pub mod commands;
 
-use core::convert::Infallible;
 use vna_hal::board::{self, DisplayController};
 use vna_hal::workspace::Workspace;
 use vna_hal::{Dac, GpioPin, Monotonic, SpiBus, SpiMode, SpiTransaction, Ticks};
@@ -68,12 +67,8 @@ pub const fn brightness_dac_code(percent: u8) -> u16 {
 }
 
 /// Write H4 backlight brightness percentage (`0..=100`) to the board DAC.
-pub fn set_brightness<D: Dac>(
-    dac: &mut D,
-    channel: D::Channel,
-    percent: u8,
-) -> Result<(), D::Error> {
-    dac.write(channel, brightness_dac_code(percent))
+pub fn set_brightness<D: Dac>(dac: &mut D, channel: D::Channel, percent: u8) {
+    dac.write(channel, brightness_dac_code(percent));
 }
 
 fn send_cmd_with_tx<T: SpiTransaction>(tx: &mut T, cmd: u8, data: &[u8]) {
@@ -301,7 +296,7 @@ pub struct Lcd<P, Panel = DynamicPanel> {
     sleeping: bool,
 }
 
-impl<P: GpioPin<Error = Infallible>> Lcd<P, DynamicPanel> {
+impl<P: GpioPin> Lcd<P, DynamicPanel> {
     pub const fn new(
         controller: DisplayController,
         width: u16,
@@ -331,21 +326,21 @@ impl<P: GpioPin<Error = Infallible>> Lcd<P, DynamicPanel> {
     }
 }
 
-impl<P: GpioPin<Error = Infallible>> Lcd<P, HPanel> {
+impl<P: GpioPin> Lcd<P, HPanel> {
     /// Specialized NanoVNA-H driver (ILI9341 + ST7789 only; dead-strips ST7796S).
     pub const fn for_h(rst: P) -> Self {
         Self::with_panel(HPanel::new(), rst)
     }
 }
 
-impl<P: GpioPin<Error = Infallible>> Lcd<P, H4Panel> {
+impl<P: GpioPin> Lcd<P, H4Panel> {
     /// Specialized NanoVNA-H4 driver (ST7796S only; dead-strips ILI9341/ST7789).
     pub const fn for_h4(rst: P) -> Self {
         Self::with_panel(H4Panel, rst)
     }
 }
 
-impl<P: GpioPin<Error = Infallible>, Panel: PanelFamily> Lcd<P, Panel> {
+impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     pub const fn with_panel(panel: Panel, rst: P) -> Self {
         Self {
             panel,
@@ -393,7 +388,7 @@ impl<P: GpioPin<Error = Infallible>, Panel: PanelFamily> Lcd<P, Panel> {
         clock: &M,
     ) -> Result<DisplayController, Error> {
         for high in [false, true] {
-            let Ok(()) = self.rst.set_high(high);
+            self.rst.set_high(high);
             clock.delay(RESET_DELAY);
         }
 
@@ -568,6 +563,9 @@ impl<P: GpioPin<Error = Infallible>, Panel: PanelFamily> Lcd<P, Panel> {
         };
         let mut tx = spi.select(SpiMode::DisplayWrite);
         loop {
+            if tx.faulted() {
+                break;
+            }
             let byte_len = usize::from(rect.w) * usize::from(rect.h) * 2;
             let Some(payload) = active.get(..byte_len) else {
                 drop(tx);
