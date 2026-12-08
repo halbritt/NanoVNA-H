@@ -2,6 +2,16 @@
 
 Source revision `cb6427c9c20002ebe26efd55808e50daee837bce`, Git version string `1.2.50-37-gcb6427c`. Builds used GNU Arm Embedded 8-2018-q4-major, GCC 8.2.1 20181213 (revision 267074), and bundled `ChibiOS.7z` (SHA-256 `11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21cb`). Both builds used the Makefile defaults with link GC, no LTO, and `-Os` on designated objects. H4 uses the hard-float ABI. See `README.md:21–39` and `Makefile:12–91,246–263,295–305`.
 
+## C changes after the baseline
+
+The campaign keeps build inputs, tests, image hashes, section sizes and compiled-order citations at `cb6427c`. The lead will set a new baseline after the current candidates land and the C changes stabilize. Port the affected behavior and move the oracles, images and size tables together at that pin.
+
+| C commit | Change to carry forward | Affected tasks |
+|---|---|---|
+| `03571dd` | An idle UI poll can queue a workspace command. Beginning physical input cancels a queued workspace command, and a pending break command skips the next sweep or idle wait. Protected workspace and remote-modal claims still cancel pending work. | T02 dispatch oracle, T06 loop order, T07 console admission, T08c UI input ownership |
+| `f091a82` | Bound the DMA wait used during SD import recovery. Keep incomplete sweep samples out of shell output, export, plots and marker operations. Retry recovery when a DMA callback returns. | T02 recovery oracle, T06 sweep and publication state, T07 shell availability, T08b plot, T08c UI, T09b files |
+| `95247c4` | A successful file import can publish a valid frozen trace while codec recovery remains pending. Physical acquisition and calibration wait for a complete DMA accumulation. | T02 recovery oracle, T05b calibration, T06 sweep and recovery, T07 shell replies, T08c calibration UI, T09b files |
+
 ## Images and linked sections
 
 | Target | Artifact | Bytes | SHA-256 |
