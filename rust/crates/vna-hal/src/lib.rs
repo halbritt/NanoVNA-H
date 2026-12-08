@@ -54,6 +54,9 @@ pub enum SpiMode {
 /// Owns chip select and bus configuration exclusively until dropped. Implementations
 /// must end all access to borrowed buffers even if a future is cancelled or forgotten.
 /// Hardware DMA needs owned static storage or internal staging for that guarantee.
+/// The first poll starts a nonempty transfer, or reports an error. Pending allows
+/// DMA to run while the other cell is rendered. Success means the wire is idle
+/// and the controller has released the buffer.
 pub trait SpiTransaction {
     type Error;
     async fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
@@ -62,6 +65,23 @@ pub trait SpiTransaction {
     /// Send a repeated 16-bit wire word, MSB first, without allocating a source buffer.
     async fn fill(&mut self, word: u16, count: usize) -> Result<(), Self::Error>;
     async fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error>;
+}
+
+/// Start a transfer, render into a separate cell, then join the transfer. An
+/// immediately completed transfer is polled exactly once. The caller retains
+/// the selected bus until this helper returns, including during rendering.
+pub async fn transfer_while<F: core::future::Future, T>(
+    mut transfer: core::pin::Pin<&mut F>,
+    work: impl FnOnce() -> T,
+) -> (F::Output, T) {
+    use core::task::Poll;
+    let first = core::future::poll_fn(|cx| Poll::Ready(transfer.as_mut().poll(cx))).await;
+    let value = work();
+    let result = match first {
+        Poll::Ready(result) => result,
+        Poll::Pending => transfer.await,
+    };
+    (result, value)
 }
 
 pub trait SpiBus {
@@ -242,4 +262,34 @@ pub trait AdcWatchdog: Adc {
 pub trait ProgramFlash {
     type Error;
     fn program_view(&self, address: u32, len: usize) -> Result<&[u8], Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transfer_while;
+    use core::cell::Cell;
+    use core::future::{Future, poll_fn};
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+
+    #[test]
+    fn starts_before_render_and_joins_once() {
+        for immediate in [false, true] {
+            let polls = Cell::new(0);
+            let rendered = Cell::new(false);
+            let transfer = pin!(poll_fn(|_| {
+                let n = polls.get();
+                polls.set(n + 1);
+                assert_eq!(rendered.get(), n != 0);
+                if n == 0 && !immediate { Poll::Pending } else { Poll::Ready(7) }
+            }));
+            let mut joined = pin!(transfer_while(transfer, || {
+                assert_eq!(polls.get(), 1);
+                rendered.set(true);
+                9
+            }));
+            assert_eq!(joined.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready((7, 9)));
+            assert_eq!(polls.get(), if immediate { 1 } else { 2 });
+        }
+    }
 }
