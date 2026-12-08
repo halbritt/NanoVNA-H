@@ -222,9 +222,9 @@ static void digest(long result) {
   for (unsigned i = 0; i < erased_count; i++) printf("%s%u", i ? "," : "", erased[i]);
   printf(" F%u,%u,%u,%u", getFrequency(0), getFrequency(sweep_points / 2),
          getFrequency(sweep_points - 1), getFrequencyStep());
-  printf(" C%u,%u,%u,%u P%u,%u R%ld\n", get_sweep_frequency(ST_CENTER),
+  printf(" C%u,%u,%u,%u P%u,%u X%08x R%ld\n", get_sweep_frequency(ST_CENTER),
          get_sweep_frequency(ST_SPAN), cal_power, sweep_capture_is_frozen(),
-         power_calls, power_value, result);
+         power_calls, power_value, current_props.magic, result);
 }
 
 int main(void) {
