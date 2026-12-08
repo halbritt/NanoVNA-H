@@ -1,11 +1,11 @@
 //! Author differential check of the application state against the C setters of
-//! main.c, compiled for the host from the pinned sources (`src/app/oracle.c`).
-//! Expected values come from the C program. The script is pseudo-random with a
-//! fixed seed.
+//! main.c, compiled for the host (`src/app/oracle.c`) from the pinned copy of
+//! the C baseline that `rust/checks/c-baseline` prints. Expected values come
+//! from the C program. The script is pseudo-random with a fixed seed.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use vna_core::app::{
@@ -405,9 +405,21 @@ impl<const POINTS: usize> Instrument<POINTS> {
     }
 }
 
+/// The directory of the C baseline. The helper verifies it on every call.
+fn c_baseline() -> PathBuf {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Command::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
+}
+
 fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../../..");
+    let baseline = c_baseline();
     let test_binary = std::env::current_exe().unwrap();
     let executable = test_binary
         .parent()
@@ -415,11 +427,14 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
         .join(format!("t06-state-oracle-{target}-{}", std::process::id()));
     let mut compiler = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
     compiler
-        .current_dir(&repo)
+        .current_dir(&baseline)
         .args([
             "-std=c11",
             "-O2",
             "-ffp-contract=off",
+            // The ABI of the firmware compiler: 1-byte enums and unsigned plain char.
+            "-fshort-enums",
+            "-funsigned-char",
             "-ffunction-sections",
             "-Wl,--gc-sections",
             "-Wno-int-to-pointer-cast",
