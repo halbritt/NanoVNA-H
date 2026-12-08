@@ -1,0 +1,6 @@
+# UBSan reports accepted without a patch. One per line: file:line:column, then the check.
+# The argument for each is in README.md ("UBSan triage, not patched").
+# The sanitizer build fails on any report that is not listed here.
+plot.c:298:32 shift-base
+plot.c:305:24 shift-base
+plot.c:306:24 shift-base
