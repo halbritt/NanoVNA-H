@@ -23,13 +23,28 @@ This file is the compact repository view. The lead updates it at milestones.
 
 Subscriptions: Claude accounts `claude` and `claude-harm`; Codex accounts `codex`, `codex-harm`, `codex-3`; Gemini account through `agy`. Work is spread by the quota observations at usage.harm.org.
 
+## Sessions
+
+Identities are as reported by each session and by its terminal footer. They are not provider attestation.
+
+| Cairn agent | Role | Model and effort | Runner, account | Worktree |
+|---|---|---|---|---|
+| agent-3608 | Lead, integration | Claude Fable 5.2, xhigh | Claude Code, `claude-harm` | primary checkout |
+| agent-3611 | T01 architecture | GPT-6.2 Astra, max | Codex, `codex` | `rp-t01` |
+| agent-3609 | T02 verification owner | Claude Opus 5.5, max | Claude Code, `claude` | `rp-t02` |
+| agent-3610 | T03 inventory and baseline | GPT-6.2 Sol, xhigh | Codex, `codex` | `rp-t03` |
+| agent-3613 | Reviewer, read-only | Gemini 4 Neon, xhigh | Antigravity CLI, `gemini` | primary checkout, read-only |
+| agent-3602 | Hardware bench (existing session, outside the campaign chain) | GPT-6.2 Astra | Codex | primary checkout |
+
+Substitution: T01 was first launched on account `codex-3`, which asked for an interactive sign-in. Nothing had been dispatched. It was relaunched on `codex`. `codex-3` stays unused until the owner signs in.
+
 ## Task graph
 
 | Key | Outcome | Depends on | State |
 |---|---|---|---|
-| T01 | Workspace skeleton, hardware boundary, board crates that link, E1 size experiment | none | assigned |
-| T02 | Verification foundation: C reference oracle on host, fixtures, numerical acceptance policy, gamma probe audit | none | assigned |
-| T03 | Feature-by-target inventory, compatibility classification, C baseline resource measurements | none | assigned |
+| T01 | Workspace skeleton, hardware boundary, board crates that link, E1 size experiment | none | dispatched to agent-3611 |
+| T02 | Verification foundation: C reference oracle on host, fixtures, numerical acceptance policy, gamma probe audit | none | dispatched to agent-3609 |
+| T03 | Feature-by-target inventory, compatibility classification, C baseline resource measurements | none | dispatched to agent-3610 |
 | T04 | Math and DSP core (`vna_math`, `dsp`), E2 | T01 workspace | planned |
 | T05 | Storage formats, checksum, calibration math | T01 workspace | planned |
 | T06 | Sweep engine and acquisition descriptor | T01 boundary, T04, T05 | planned |
@@ -50,7 +65,7 @@ One row per review scope. Approval is bound to the commit shown.
 
 | Scope (paths) | Author models | Reviewer model | Approved at | State |
 |---|---|---|---|---|
-| `docs/rust-port/DECISION.md` | Claude Fable 5.2 | to assign (not Fable) | | pending |
+| `docs/rust-port/DECISION.md` | Claude Fable 5.2 | Gemini 4 Neon (R01, agent-3613) | | in review at 76efd81 |
 
 ## Verification matrix
 
