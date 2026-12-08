@@ -2,12 +2,13 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-repo=$(git rev-parse --show-toplevel 2>/dev/null) || repo=$(cd .. && pwd -P)
+repo=$(cd .. && pwd -P)
 workspace=$(basename "$repo")
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/$workspace}
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 h=thumbv6m-none-eabi
 h4=thumbv7em-none-eabihf
+checks/c-baseline >/dev/null
 
 host_test() {
     cargo test --locked --workspace --exclude nanovna-h --exclude nanovna-h4
@@ -29,9 +30,15 @@ case "${1:-}" in
     build-h) build "$h" nanovna-h ;;
     build-h4) build "$h4" nanovna-h4 ;;
     size) sizes ;;
-    stack)
-        cargo build --locked --release --target "$h" -p nanovna-h --features stack-probe --target-dir "$CARGO_TARGET_DIR/stack"
-        "${BOOT_PYTHON:-python3}" -B checks/stack.py "$CARGO_TARGET_DIR/stack/$h/release/nanovna-h"
+    stack|boundary)
+        target="$CARGO_TARGET_DIR/stack"
+        cargo build --locked --release --target "$h" -p nanovna-h --features stack-probe --target-dir "$target"
+        if [[ $1 == stack ]]; then
+            "${BOOT_PYTHON:-python3}" -B checks/stack.py "$target/$h/release/nanovna-h"
+        else
+            cargo build --locked --release --target "$h4" -p nanovna-h4 --features stack-probe --target-dir "$target"
+            "${BOOT_PYTHON:-python3}" -B checks/boundary.py "$target/$h/release/nanovna-h" "$target/$h4/release/nanovna-h4"
+        fi
         ;;
     e1|e1-h4|plain)
         chip=$h
@@ -61,12 +68,17 @@ PYMAP
 )
         checks/size-report "$target/$chip/release/$board" "$arm_bin" --map "$map_path"
         ;;
+    transport)
+        build "$h" nanovna-h
+        build "$h4" nanovna-h4
+        "${BOOT_PYTHON:-python3}" -B checks/transport.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
+        ;;
     negative) checks/storage-boundary ;;
     boot)
         build "$h" nanovna-h
         build "$h4" nanovna-h4
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
-    check) host_test; sizes ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|e1-h4|plain|stack|negative|boot|check}" >&2; exit 2 ;;
+    check) checks/c-source-guard; host_test; sizes ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|e1-h4|plain|stack|boundary|transport|negative|boot|check}" >&2; exit 2 ;;
 esac

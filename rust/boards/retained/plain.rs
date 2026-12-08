@@ -4,18 +4,29 @@ use vna_hal::{Cdc, SystemControl};
 struct Echo {
     byte: u8,
     pending: bool,
+    stalled: bool,
+    generation: u32,
 }
 impl Echo {
     fn service(&mut self, cdc: &mut peripherals::Usb) {
-        if !cdc.connected() {
+        let generation = cdc.generation();
+        if generation != self.generation || !cdc.connected() {
+            self.generation = generation;
+            self.stalled = false;
             self.pending = false;
             return;
         }
         if !self.pending {
-            self.pending = cdc.read(core::slice::from_mut(&mut self.byte)) == Ok(1);
+            self.pending = cdc.read(core::slice::from_mut(&mut self.byte)) == 1;
         }
         if self.pending {
-            self.pending = cdc.write(core::slice::from_ref(&self.byte)) == Ok(0);
+            let timeout = if self.stalled {
+                Ticks::ZERO
+            } else {
+                Ticks::from_us(200)
+            };
+            self.pending = cdc.write(core::slice::from_ref(&self.byte), timeout) == 0;
+            self.stalled = self.pending;
         }
     }
 }
@@ -32,13 +43,15 @@ extern "C" fn vna_rust_main() -> ! {
     let mut echo = Echo {
         byte: 0,
         pending: false,
+        stalled: false,
+        generation: board.cdc.generation(),
     };
     let mut seq = 0u32;
     loop {
         assert!(unsafe { vna_stack_guards() });
         #[cfg(feature = "stack-probe")]
         if super::stack_probe::requested() {
-            super::stack_probe::modal_wait(&mut board);
+            super::stack_probe::run(&mut board);
         }
         echo.service(&mut board.cdc);
         board.system.idle();

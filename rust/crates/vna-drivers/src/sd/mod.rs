@@ -54,7 +54,7 @@ fn wait_ready_cmd<T: SpiTransaction, C: Monotonic, const CRC: bool>(
     let mut cnt = INIT_RETRIES;
     while send_cmd::<T, C, CRC>(tx, clock, cmd, arg) != 0 {
         cnt -= 1;
-        if cnt == 0 {
+        if cnt == 0 || tx.faulted() {
             return false;
         }
         clock.delay(INIT_RETRY_DELAY);
@@ -162,10 +162,10 @@ impl<const CRC: bool> SdCard<CRC> {
                             CT_SD2
                         };
                     }
-                    if CRC {
+                    if CRC && !tx.faulted() {
                         let _ = send_cmd::<_, _, CRC>(&mut tx, clock, CMD59, 1);
                     }
-                } else {
+                } else if !tx.faulted() {
                     let cmd = if send_cmd::<_, _, CRC>(&mut tx, clock, ACMD41, 0) <= 1 {
                         ACMD41
                     } else {
@@ -275,7 +275,7 @@ impl<const CRC: bool> SdCard<CRC> {
                         break;
                     }
                 }
-                if !single {
+                if !single && !tx.faulted() {
                     let _ = send_cmd::<_, _, CRC>(&mut tx, clock, CMD12, 0);
                 }
             }
@@ -315,7 +315,7 @@ impl<const CRC: bool> SdCard<CRC> {
                         break;
                     }
                 }
-                if !single {
+                if !single && !tx.faulted() {
                     let stop = [SD_TOKEN_STOP_M_BLOCK];
                     tx.write(&stop);
                 }

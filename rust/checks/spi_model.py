@@ -18,10 +18,20 @@ class SpiDma:
         self.hold = False
         self.selected = set()
         self.submissions = []
-        uc.hook_add(UC_HOOK_MEM_WRITE, self.control, begin=TX, end=TX)
-        uc.hook_add(UC_HOOK_MEM_READ, self.progress, begin=TX + 4, end=TX + 4)
-        uc.hook_add(UC_HOOK_MEM_WRITE, self.gpio, begin=GPIOB + 0x18, end=GPIOB + 0x28)
-        uc.hook_add(UC_HOOK_MEM_WRITE, self.clear_flags, begin=DMA + 4, end=DMA + 4)
+        self.hooks = [
+            uc.hook_add(UC_HOOK_MEM_WRITE, self.control, begin=TX, end=TX),
+            uc.hook_add(UC_HOOK_MEM_READ, self.progress, begin=TX + 4, end=TX + 4),
+            uc.hook_add(
+                UC_HOOK_MEM_WRITE, self.gpio, begin=GPIOB + 0x18, end=GPIOB + 0x28
+            ),
+            uc.hook_add(
+                UC_HOOK_MEM_WRITE, self.clear_flags, begin=DMA + 4, end=DMA + 4
+            ),
+        ]
+
+    def close(self):
+        for hook in self.hooks:
+            self.uc.hook_del(hook)
 
     def read32(self, addr):
         return int.from_bytes(self.uc.mem_read(addr, 4), "little")

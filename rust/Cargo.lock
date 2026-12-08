@@ -202,8 +202,6 @@ version = "0.1.0"
 dependencies = [
  "critical-section",
  "vna-core",
- "vna-drivers",
- "vna-fatfs",
  "vna-hal",
 ]
 

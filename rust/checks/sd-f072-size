@@ -47,6 +47,10 @@ struct ProbeTx;
 
 impl SpiTransaction for ProbeTx {
     #[inline(never)]
+    fn faulted(&self) -> bool {
+        black_box(false)
+    }
+    #[inline(never)]
     fn set_display_data(&mut self, data: bool) {
         let _ = black_box(data);
     }

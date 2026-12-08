@@ -774,6 +774,9 @@ struct SpiImgBus<'a, 'b>(&'a RefCell<ImageSpiCard<'b>>);
 struct SpiImgTx<'a, 'b>(&'a RefCell<ImageSpiCard<'b>>);
 
 impl SpiTransaction for SpiImgTx<'_, '_> {
+    fn faulted(&self) -> bool {
+        false
+    }
     fn set_display_data(&mut self, _data: bool) {}
     fn write(&mut self, data: &[u8]) {
         let mut c = self.0.borrow_mut();

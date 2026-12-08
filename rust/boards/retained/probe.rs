@@ -6,7 +6,8 @@ use super::{
 use core::hint::black_box;
 use vna_hal::{
     Adc, AdcWatchdog, Address7, Calendar, Cdc, Dac, Flash, GpioPin, I2c, InputEdges, Monotonic,
-    PinMode, ProgramFlash, Rtc, RtcControl, SpiBus, SpiMode, SpiTransaction, SystemControl, Uart,
+    PinMode, ProgramFlash, Rtc, RtcControl, SpiBus, SpiMode, SpiTransaction, SystemControl, Ticks,
+    Uart,
 };
 
 #[unsafe(no_mangle)]
@@ -28,7 +29,7 @@ fn vna_e1_boundary(
             let _ = black_box(b.cdc.read(buf));
         }
         1 => {
-            let _ = black_box(b.cdc.write(buf));
+            let _ = black_box(b.cdc.write(buf, Ticks(address)));
         }
         2 => {
             b.cdc.reset(address != 0);
@@ -37,10 +38,10 @@ fn vna_e1_boundary(
             black_box(b.cdc.connected());
         }
         4 => {
-            let _ = black_box(b.uart.read(buf));
+            let _ = black_box(b.uart.read(buf, Ticks(address)));
         }
         5 => {
-            let _ = black_box(b.uart.write(buf));
+            let _ = black_box(b.uart.write(buf, Ticks(address)));
         }
         6 => {
             let _ = black_box(b.uart.set_baud(address));
@@ -48,29 +49,23 @@ fn vna_e1_boundary(
         7 => {
             b.uart.reset();
         }
-        8 => {
-            let _ = black_box(b.i2c.write(i2c_addr, buf));
-        }
-        9 => {
-            let _ = black_box(b.i2c.write_read(i2c_addr, &[op], buf));
-        }
-        10..=16 => {
-            if let Ok(mut g) = b.spi.select(mode) {
-                let result = match op {
-                    10 => g.write(buf),
-                    11 => g.read(buf),
-                    12 => g.fill(address as u16, buf.len()),
-                    13 => g.transfer_in_place(buf),
-                    14 => g.start_write(buf, render),
-                    15 => g.finish(),
-                    _ => g.set_display_data(address != 0),
-                };
-                let _ = black_box(result);
+        8 => b.i2c.write(i2c_addr, buf),
+        9 => b.i2c.write_read(i2c_addr, &[op], buf),
+        10..=15 => {
+            let mut g = b.spi.select(mode);
+            match op {
+                10 => g.write(buf),
+                11 => g.read(buf),
+                12 => g.fill(address as u16, buf.len()),
+                13 => g.transfer_in_place(buf),
+                14 => g.start_write(buf, render),
+                _ => g.set_display_data(address != 0),
             }
         }
-        17 => {
-            let _ = black_box(b.spi.idle_clocks(buf.len(), address));
+        16 => {
+            black_box(b.spi.take_fault());
         }
+        17 => b.spi.idle_clocks(buf.len(), address),
         18 => {
             let mut workspace = b.workspace.storage();
             let _ = black_box(vna_fatfs::MountedVolume::mount(&mut workspace, disk));
@@ -79,7 +74,7 @@ fn vna_e1_boundary(
             let _ = black_box(b.flash.view(address, buf.len()));
         }
         20 => {
-            let _ = black_box(b.flash.read(address, buf));
+            black_box(b.cdc.generation());
         }
         21 => {
             let _ = black_box(b.flash.program_view(address, buf.len()));
@@ -146,11 +141,17 @@ fn vna_e1_boundary(
         37 => b.system.enter_dfu(),
         38 => b.system.idle(),
         39 => {
-            black_box(b.clock.now_us());
+            black_box(b.clock.now());
         }
         40 => {
             black_box(b.rtc.fat_timestamp());
         }
-        _ => b.clock.delay_us(u64::from(address)),
+        41 => {
+            black_box(b.i2c.take_error());
+        }
+        42 => {
+            black_box(b.inputs.pending());
+        }
+        _ => b.clock.delay(Ticks(address)),
     }
 }

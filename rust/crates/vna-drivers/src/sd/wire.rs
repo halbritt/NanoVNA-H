@@ -35,7 +35,11 @@ fn wait_byte<T: SpiTransaction, C: Monotonic>(
 ) -> bool {
     let start = clock.now();
     loop {
-        if rx_byte(tx) == target {
+        let byte = rx_byte(tx);
+        if tx.faulted() {
+            return false;
+        }
+        if byte == target {
             return true;
         }
         if clock.now().elapsed_since(start).0 >= wait.0 {
@@ -76,6 +80,9 @@ pub(crate) fn send_cmd<T: SpiTransaction, C: Monotonic, const CRC: bool>(
     let mut r1 = 0xFF;
     for _ in 0..R1_POLLS {
         r1 = rx_byte(tx);
+        if tx.faulted() {
+            return 0xFF;
+        }
         if (r1 & SD_R1_NOT_R1) == 0 {
             break;
         }
@@ -95,7 +102,7 @@ pub(crate) fn rx_data_block<T: SpiTransaction, C: Monotonic, const CRC: bool>(
     tx.read(dst);
     let mut rx_crc = [0u8; 2];
     tx.read(&mut rx_crc);
-    !CRC || rx_crc == crc16_wire(dst)
+    !tx.faulted() && (!CRC || rx_crc == crc16_wire(dst))
 }
 
 pub(crate) fn tx_data_block<T: SpiTransaction, const CRC: bool>(
@@ -110,6 +117,9 @@ pub(crate) fn tx_data_block<T: SpiTransaction, const CRC: bool>(
     let mut res = 0xFF;
     for _ in 0..DATA_ACCEPT_POLLS {
         res = rx_byte(tx);
+        if tx.faulted() {
+            return false;
+        }
         if res != 0xFF {
             break;
         }

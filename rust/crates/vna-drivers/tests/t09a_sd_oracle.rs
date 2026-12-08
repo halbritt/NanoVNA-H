@@ -44,6 +44,9 @@ impl TraceState {
     }
 
     fn xfer_byte(&mut self, tx: u8) -> u8 {
+        if self.fault {
+            return 0xFF;
+        }
         if let Some(left) = self.fail_after_bytes.as_mut() {
             if *left == 0 {
                 self.fault = true;
@@ -81,15 +84,28 @@ impl Drop for StubTx<'_> {
 }
 
 impl SpiTransaction for StubTx<'_> {
+    fn faulted(&self) -> bool {
+        self.0.borrow().fault
+    }
     fn set_display_data(&mut self, _data: bool) {}
     fn write(&mut self, data: &[u8]) {
         let mut s = self.0.borrow_mut();
+        if s.fault {
+            return;
+        }
         for &b in data {
             let _ = s.xfer_byte(b);
+            if s.fault {
+                break;
+            }
         }
     }
     fn read(&mut self, dst: &mut [u8]) {
         let mut s = self.0.borrow_mut();
+        if s.fault {
+            dst.fill(0xFF);
+            return;
+        }
         for slot in dst.iter_mut() {
             *slot = s.xfer_byte(0xFF);
         }
@@ -97,6 +113,10 @@ impl SpiTransaction for StubTx<'_> {
     fn fill(&mut self, _word: u16, _count: usize) {}
     fn transfer_in_place(&mut self, data: &mut [u8]) {
         let mut s = self.0.borrow_mut();
+        if s.fault {
+            data.fill(0xFF);
+            return;
+        }
         for b in data.iter_mut() {
             *b = s.xfer_byte(*b);
         }
@@ -131,6 +151,9 @@ impl SpiBus for StubBus<'_> {
 
     fn idle_clocks(&mut self, bytes: usize, max_hz: u32) {
         let mut s = self.0.borrow_mut();
+        if s.fault {
+            return;
+        }
         let spd = if max_hz <= 400_000 { 256 } else { 2 };
         s.cur_speed = spd;
         s.bus_ops.push((None, max_hz));
@@ -975,6 +998,11 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
             !st.borrow().cs_low,
             "CS left low on init error at {fail_at}"
         );
+        assert!(
+            st.borrow().time_us < 50_000,
+            "faulted init at {fail_at} spun timeout ({} us)",
+            st.borrow().time_us
+        );
     }
     let rx_ready = sdv2_init_script(true, false, 0);
     for op_kind in 0..5 {
@@ -1001,6 +1029,32 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
                 !st.borrow().cs_low,
                 "CS left low on op {op_kind} at {fail_at}"
             );
+            assert!(
+                st.borrow().time_us < 50_000,
+                "faulted op {op_kind} at {fail_at} spun timeout ({} us)",
+                st.borrow().time_us
+            );
         }
     }
+
+    // 6. Fault mid-way through first data block aborts multi-sector read/write via tx.faulted()
+    let mut multi_rx = sdv2_init_script(true, false, 0);
+    multi_rx.extend(cmd_reply(0x00, &[])); // CMD18
+    multi_rx.push(0xFE);
+    multi_rx.extend(vec![0xAAu8; 514]);
+    let st_m = RefCell::new(TraceState::new(multi_rx, 100));
+    let mut bus_m = StubBus(&st_m);
+    let clock_m = StubClock(&st_m);
+    let mut card_m = SdCard::c_compat();
+    assert_eq!(card_m.initialize(&mut bus_m, &clock_m), Ok(0));
+    // Fault right inside block 0 payload, before block 1 or CMD12.
+    st_m.borrow_mut().fail_after_bytes = Some(20);
+    let t_before = st_m.borrow().time_us;
+    let mut two_sectors = [0u8; 1024];
+    assert_eq!(
+        card_m.read_sectors(&mut bus_m, &clock_m, 0, &mut two_sectors),
+        Err(SdError::Bus)
+    );
+    assert!(!st_m.borrow().cs_low);
+    assert!(st_m.borrow().time_us - t_before < 10_000);
 }

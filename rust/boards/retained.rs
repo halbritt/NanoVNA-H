@@ -5,7 +5,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use critical_section::Mutex;
 use vna_fatfs as _;
-use vna_hal::{AudioBlock, Monotonic, workspace::HWorkspace};
+use vna_hal::{AudioBlock, Monotonic, Ticks, workspace::HWorkspace};
 #[path = "retained/peripherals.rs"]
 pub mod peripherals;
 #[cfg(feature = "size-probe")]
@@ -17,10 +17,8 @@ pub mod spi;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Range,
-    Timeout,
     Busy,
     Peripheral,
-    Disconnected,
     NotErased,
     Overrun,
 }
@@ -54,10 +52,10 @@ impl Board {
         }
         Some(Self {
             spi: spi::Spi::new(),
-            i2c: peripherals::I2cPort(()),
+            i2c: peripherals::I2cPort::new(),
             pins: peripherals::Pins::new(),
             flash: peripherals::FlashPort(()),
-            cdc: peripherals::Usb::new(),
+            cdc: peripherals::Usb(()),
             uart: peripherals::Serial(()),
             adc: peripherals::Analog(()),
             dac: peripherals::DacPort(()),
@@ -100,31 +98,17 @@ const fn initial_config() -> ConfigImage {
 #[unsafe(no_mangle)]
 static mut config: ConfigImage = initial_config();
 
-// Extend the retained TIM2 counter. The system reads it at each service point
-// and at least once per bounded sleep interval (well below its 11.9 h wrap).
-static CLOCK_EPOCH: Mutex<Cell<(u32, u32)>> = Mutex::new(Cell::new((0, 0)));
 #[unsafe(no_mangle)]
 static BOOT_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
 
 pub struct BoardClock;
 impl Monotonic for BoardClock {
-    fn now_us(&self) -> u64 {
-        critical_section::with(|cs| {
-            let ticks = unsafe { vna_ticks() };
-            let epoch = CLOCK_EPOCH.borrow(cs);
-            let (last, wraps) = epoch.get();
-            let wraps = wraps.wrapping_add(u32::from(ticks < last));
-            epoch.set((ticks, wraps));
-            ((u64::from(wraps) << 32) | u64::from(ticks)).wrapping_mul(10)
-        })
+    fn now(&self) -> Ticks {
+        Ticks(unsafe { vna_ticks() })
     }
-
-    fn delay_us(&self, mut us: u64) {
-        while us != 0 {
-            let part = us.min(1_000_000_000) as u32;
-            unsafe { vna_thread_sleep(part.div_ceil(10)) };
-            self.now_us();
-            us -= u64::from(part);
+    fn delay(&self, duration: Ticks) {
+        if duration != Ticks::ZERO {
+            unsafe { vna_thread_sleep(duration.0) };
         }
     }
 }

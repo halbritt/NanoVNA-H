@@ -32,6 +32,8 @@ pub enum I2cError {
 
 /// Each transfer waits through STOP or a bounded hardware error. The first error
 /// latches on the port. Later transfers skip the bus until `take_error` clears it.
+/// Drivers and raw I²C/Si5351 console commands must call `take_error` at the
+/// end of every public operation. The synthesizer and codec share I²C1.
 pub trait I2c {
     /// One START, address, payload and STOP.
     fn write(&mut self, address: Address7, bytes: &[u8]);
@@ -55,21 +57,25 @@ pub enum SpiMode {
 /// Owns chip select and clock for one transaction. Each operation joins TX,
 /// drains RX and releases DMA before returning. Drop waits for wire idle before
 /// deasserting chip select. A bounded hardware fault cancels the transfer,
-/// releases all caller memory and sets the bus fault latch.
+/// releases all caller memory and sets the bus fault latch. While faulted,
+/// subsequent operations skip the wire and return without waiting for it.
 pub trait SpiTransaction {
+    /// Inspect the latch while holding chip select. Only the bus clears it.
+    fn faulted(&self) -> bool;
     /// Change LCD D/C with the wire idle. A card selection latches a misuse fault.
     fn set_display_data(&mut self, data: bool);
     fn write(&mut self, data: &[u8]);
-    /// Read while clocking out ones. Check the bus latch before using the data.
+    /// Read while clocking out ones. A faulted read fills the destination with 0xff.
     fn read(&mut self, dst: &mut [u8]);
     /// Send count copies of word, most significant byte first.
     fn fill(&mut self, word: u16, count: usize);
+    /// Exchange bytes in place. A faulted exchange fills the buffer with 0xff.
     fn transfer_in_place(&mut self, data: &mut [u8]);
-    /// Start display DMA and call render once with the source slice still
-    /// borrowed. Render may modify the other cell. The call returns after the
-    /// last bit shifts out, RX drains and DMA releases the source. An empty
-    /// write calls render once. A fault before submission skips render. If
-    /// render unwinds, the implementation releases the source before unwinding.
+    /// Call render exactly once, including for empty input and on any fault.
+    /// On a display write the source stays borrowed across render, which may
+    /// modify the other cell while DMA transmits. A fault skips wire traffic.
+    /// The call joins the last wire bit, drains RX and releases DMA before
+    /// returning. Unwinding through render also releases the source.
     fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut());
 }
 
@@ -98,10 +104,9 @@ pub enum PinMode {
 }
 
 pub trait GpioPin {
-    type Error;
-    fn configure(&mut self, mode: PinMode) -> Result<(), Self::Error>;
-    fn set_high(&mut self, high: bool) -> Result<(), Self::Error>;
-    fn is_high(&self) -> Result<bool, Self::Error>;
+    fn configure(&mut self, mode: PinMode);
+    fn set_high(&mut self, high: bool);
+    fn is_high(&self) -> bool;
 }
 
 pub const AUDIO_FRAMES: usize = 48;
@@ -150,8 +155,7 @@ pub trait Adc {
     /// Cached battery reading in millivolts with the board offset, or absent.
     fn vbat(&mut self) -> Option<i16>;
     type Channel: Copy;
-    type Error;
-    fn sample(&mut self, channel: Self::Channel) -> Result<u16, Self::Error>;
+    fn sample(&mut self, channel: Self::Channel) -> u16;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -160,20 +164,24 @@ pub enum Edge {
     Falling,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EdgeEvent<I> {
+    Edge { input: I, edge: Edge, at: Ticks },
+    Overflow,
+}
+
 pub trait InputEdges {
     type Input: Copy;
-    type Error;
     /// Report a queued edge or overflow without consuming either.
     fn pending(&self) -> bool;
     /// Return the next edge and its original hardware tick. Report overflow.
-    fn poll(&mut self) -> Result<Option<(Self::Input, Edge, Ticks)>, Self::Error>;
+    fn poll(&mut self) -> Option<EdgeEvent<Self::Input>>;
 }
 
 pub trait Dac {
     type Channel: Copy;
-    type Error;
-    /// Write a 12-bit code, rejecting values above 4095.
-    fn write(&mut self, channel: Self::Channel, code: u16) -> Result<(), Self::Error>;
+    /// Write the low twelve bits of the code, matching the DAC register.
+    fn write(&mut self, channel: Self::Channel, code: u16);
 }
 
 pub trait SystemControl {
@@ -260,7 +268,7 @@ pub trait RtcControl: Rtc {
 
 /// Arm the board's touch window. A threshold crossing is reported through InputEdges.
 pub trait AdcWatchdog: Adc {
-    fn set_touch_watchdog(&mut self, enabled: bool) -> Result<(), Self::Error>;
+    fn set_touch_watchdog(&mut self, enabled: bool);
 }
 
 /// Read-only memory view for the firmware dump. Writing saved data uses Flash instead.
