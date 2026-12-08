@@ -28,11 +28,12 @@ pub enum I2cError {
     Bus,
 }
 
+/// The instrument thread waits through STOP or a bounded error. Interrupts stay enabled.
 pub trait I2c {
     /// One START, address, payload and STOP.
-    async fn write(&mut self, address: Address7, bytes: &[u8]) -> Result<(), I2cError>;
+    fn write(&mut self, address: Address7, bytes: &[u8]) -> Result<(), I2cError>;
     /// One transaction with a repeated START between register selection and read.
-    async fn write_read(
+    fn write_read(
         &mut self,
         address: Address7,
         write: &[u8],
@@ -51,23 +52,28 @@ pub enum SpiMode {
     SdWrite,
 }
 
-/// Owns chip select and bus configuration exclusively until dropped. Implementations
-/// must end all access to borrowed buffers even if a future is cancelled or forgotten.
-/// Hardware DMA needs owned static storage or internal staging for that guarantee.
-/// The first poll starts a nonempty transfer, or reports an error. Pending allows
-/// DMA to run while the other cell is rendered. Success means the wire is idle
-/// and the controller has released the buffer.
+/// Owns chip select and clock through the transaction. Each wire wait is
+/// bounded. Drop cancels outstanding DMA and deasserts chip select. Interrupts
+/// continue during a wait. Only the calling instrument thread uses the bus.
 pub trait SpiTransaction {
     type Error;
-    /// Change LCD D/C while chip select stays asserted. Require the last bit
-    /// to have left the wire and RX to be drained. A card selection returns an error.
+    /// Drain the wire before changing LCD D/C. A card selection returns an error.
     fn set_display_data(&mut self, data: bool) -> Result<(), Self::Error>;
-    async fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
-    /// Read while transmitting ones.
-    async fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error>;
-    /// Send a repeated 16-bit wire word, MSB first, without allocating a source buffer.
-    async fn fill(&mut self, word: u16, count: usize) -> Result<(), Self::Error>;
-    async fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error>;
+    fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
+    /// Read while clocking out ones.
+    fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error>;
+    /// Send count copies of word on the wire, most significant byte first.
+    fn fill(&mut self, word: u16, count: usize) -> Result<(), Self::Error>;
+    fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error>;
+    /// Start the cell transfer and invoke render once while the source borrow is
+    /// live. Render uses the other cell. On return, including an error, the DMA
+    /// may no longer read data. The final bytes may still be on the SPI wire.
+    /// For an empty cell call render once without starting DMA. An error before
+    /// submission skips render. The driver must stop DMA even if render unwinds.
+    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) -> Result<(), Self::Error>;
+    /// Join the wire transfer, drain RX and release the DMA channels. Safe to call
+    /// again on an idle selection. A timeout cancels the outstanding operation.
+    fn finish(&mut self) -> Result<(), Self::Error>;
 }
 
 /// Start a transfer, render into a separate cell, then join the transfer. An
@@ -93,37 +99,13 @@ pub trait SpiBus {
     where
         Self: 'a;
 
-    /// Assert exactly one chip select at the board's rate for this operation. Deselect on release.
+    /// Select the device at the specified clock. Wait for trailing DMA and the
+    /// last wire bit with a timeout. Reject a logically open selection immediately
+    /// (possible with a forgotten guard). FatFs exclusively borrows this same
+    /// concrete bus across the whole filesystem call, including its callbacks.
     fn select(&mut self, mode: SpiMode) -> Result<Self::Selected<'_>, Self::Error>;
-    /// Clock bytes of ones at the indicated SD rate with both chips deselected.
-    async fn idle_clocks(&mut self, bytes: usize, max_hz: u32) -> Result<(), Self::Error>;
-}
-
-/// Exclusive synchronous wire access inside a FatFs call. Each wait has a finite
-/// timeout. Interrupts (including audio) keep running while both tasks are parked.
-/// Dropping the selection cancels its DMA and releases the chip select.
-pub trait BlockingSpiTransaction {
-    type Error;
-    fn set_display_data(&mut self, data: bool) -> Result<(), Self::Error>;
-    fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
-    fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error>;
-    fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error>;
-}
-
-/// Implemented by the same exclusive owner as the asynchronous SPI bus. The
-/// filesystem borrows that owner for its entire synchronous call, including
-/// any callbacks that temporarily deselect the card.
-pub trait BlockingSpiBus: SpiBus {
-    type BlockingSelected<'a>: BlockingSpiTransaction<Error = Self::Error>
-    where
-        Self: 'a;
-
-    /// Wait a bounded time for any trailing display DMA and wire activity.
-    /// Return Timeout on expiry. Reject an open selection immediately (possible
-    /// after a forgotten guard, unreachable with normal workspace ownership).
-    fn select_blocking(&mut self, mode: SpiMode)
-    -> Result<Self::BlockingSelected<'_>, Self::Error>;
-    fn idle_clocks_blocking(&mut self, bytes: usize, max_hz: u32) -> Result<(), Self::Error>;
+    /// Clock bytes of ones with both chip selects high, at or below max_hz.
+    fn idle_clocks(&mut self, bytes: usize, max_hz: u32) -> Result<(), Self::Error>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -175,15 +157,17 @@ pub trait Flash {
     fn program(&mut self, address: u32, halfwords: &[u16]) -> Result<(), Self::Error>;
 }
 
-/// A non-empty request waits for at least one byte or returns an error (including
-/// disconnect). Partial writes preserve the unsent suffix with the caller.
+/// Console input reads the available prefix immediately; zero means no input.
+/// Output may block for a bounded time. Return the accepted prefix, including
+/// zero when full at timeout. The caller retains the unsent suffix. Report a
+/// disconnected nonempty request as an error. Empty requests return zero.
 pub trait Cdc {
     type Error;
     /// Reconfigure or disconnect the CDC queues on a console-mode change.
     fn reset(&mut self, enabled: bool);
     fn connected(&self) -> bool;
-    async fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
-    async fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
+    fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
+    fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
 }
 
 pub trait Adc {
@@ -203,8 +187,9 @@ pub enum Edge {
 pub trait InputEdges {
     type Input: Copy;
     type Error;
-    /// EXTI edge, input identity and monotonic timestamp in microseconds.
-    async fn next(&mut self) -> Result<(Self::Input, Edge, u64), Self::Error>;
+    /// Poll once. An event retains its original monotonic timestamp in
+    /// microseconds. An empty queue returns None; a lost edge is reported.
+    fn poll(&mut self) -> Result<Option<(Self::Input, Edge, u64)>, Self::Error>;
 }
 
 pub trait Dac {
@@ -238,25 +223,23 @@ pub trait Rtc {
     fn set(&mut self, time: Calendar) -> Result<(), Self::Error>;
 }
 
-/// Microseconds since boot from the live counter, with at least 10 us resolution.
-/// Reading now_us is safe in a task or interrupt. An expired deadline completes on its first poll.
+/// Live monotonic microseconds since boot, with at least 10 us resolution.
+/// now_us is safe in an interrupt. delay_us blocks the calling thread and
+/// advances virtual time in a host implementation. Zero returns immediately.
 pub trait Monotonic {
     fn now_us(&self) -> u64;
-    async fn wait_until(&self, deadline_us: u64);
-    async fn delay_us(&self, microseconds: u64) {
-        self.wait_until(self.now_us().saturating_add(microseconds))
-            .await;
-    }
+    fn delay_us(&self, microseconds: u64);
 }
 
-/// USART console transport. Nonempty reads and writes follow the CDC partial-byte contract.
+/// USART input is non-blocking. Output follows the same bounded partial-write
+/// contract as CDC. Reset flushes the receive and transmit queues.
 pub trait Uart {
     type Error;
     /// Flush both queues on a console-mode change.
     fn reset(&mut self);
     fn set_baud(&mut self, baud: u32) -> Result<(), Self::Error>;
-    async fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
-    async fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
+    fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
+    fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
 }
 
 /// Calibration output and retained words live in the RTC backup domain.
