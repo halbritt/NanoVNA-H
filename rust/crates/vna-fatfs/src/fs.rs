@@ -6,7 +6,7 @@ use core::ptr::null_mut;
 use vna_hal::workspace::StorageWorkspace;
 
 use crate::error::{FatError, OpenMode};
-use crate::hook::DiskBackend;
+use crate::hook::{DiskBackend, MountGuard};
 use crate::sys::FatFsVariant;
 
 const PATH_CAP: usize = 96;
@@ -98,12 +98,18 @@ impl FileInfo {
 }
 
 /// Active FAT/exFAT filesystem slots inside the second half of [`StorageWorkspace`].
+///
+/// # Single-Mount Invariant
+/// FatFs keeps one global volume pointer `FatFs[0]` per compiled variant (`ff.c:465,3727`),
+/// and `f_open`/`f_opendir` copy that pointer into `fp->obj.fs` (`ff.c:3442-3447,3886`)
+/// where later I/O dereferences it (`validate()` at `ff.c:3658`). At most one `Volume` per
+/// [`FatFsVariant`] may exist at a time, enforced by `MountGuard` acquired via
+/// `V::hook_slot().try_acquire_mount()` before `f_mount` and released only after
+/// `f_mount(NULL, "", 0)` clears `FatFs[0]`.
 pub struct Volume<'m, V: FatFsVariant> {
     fs_ptr: *mut V::FatFs,
     fil_ptr: *mut V::Fil,
-    mounted: bool,
-    #[cfg(not(target_os = "none"))]
-    _lib_guard: std::sync::MutexGuard<'static, ()>,
+    mount_guard: Option<MountGuard>,
     _lifetime: PhantomData<&'m mut ()>,
 }
 
@@ -126,6 +132,7 @@ impl<'m, const HALF: usize, V: FatFsVariant> MountedVolume<'m, HALF, V> {
             assert!(worst_case_workspace_bytes::<V>() <= HALF);
         }
 
+        let mount_guard = V::hook_slot().try_acquire_mount()?;
         let (scratch, objects) = storage.parts();
         let base = objects.as_mut_ptr();
         let fs_off = base.align_offset(core::mem::align_of::<V::FatFs>());
@@ -150,9 +157,7 @@ impl<'m, const HALF: usize, V: FatFsVariant> MountedVolume<'m, HALF, V> {
         let volume = Volume {
             fs_ptr,
             fil_ptr,
-            mounted: true,
-            #[cfg(not(target_os = "none"))]
-            _lib_guard: V::lib_lock().lock().unwrap_or_else(|e| e.into_inner()),
+            mount_guard: Some(mount_guard),
             _lifetime: PhantomData,
         };
         let handle = Self { volume, scratch };
@@ -229,7 +234,7 @@ impl<'m, const HALF: usize, V: FatFsVariant> MountedVolume<'m, HALF, V> {
 
 impl<'m, V: FatFsVariant> Volume<'m, V> {
     fn ensure_mounted(&self) -> Result<(), FatError> {
-        if self.mounted {
+        if self.mount_guard.is_some() {
             Ok(())
         } else {
             Err(FatError::MountInvalidated)
@@ -389,11 +394,12 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
     }
 
     fn detach_now(&mut self) {
-        if self.mounted {
+        if self.mount_guard.is_some() {
             let root = [0 as c_char];
             // SAFETY: `f_mount(NULL, "", 0)` clears `FatFs[0]` without performing disk I/O.
             let _ = unsafe { V::f_mount(null_mut(), root.as_ptr(), 0) };
-            self.mounted = false;
+            // Clear `FatFs[0]` before releasing the slot guard so a subsequent mount cannot race.
+            self.mount_guard = None;
         }
     }
 }

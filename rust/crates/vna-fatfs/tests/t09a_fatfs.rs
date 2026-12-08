@@ -742,3 +742,57 @@ fn end_to_end_fatfs_hooks_through_sd_spi_driver() {
     }
     assert_fsck_clean(&img_path, &sectors, false);
 }
+
+#[test]
+fn second_concurrent_mount_returns_error_without_deadlock_or_dangling_pointer() {
+    let (_p0, img_a) = create_mkfs_image("m1_a", 2, "fat12");
+    let (_p1, img_b) = create_mkfs_image("m1_b", 2, "fat12");
+
+    // F072: second mount in a separate workspace must fail immediately with AlreadyMounted
+    // rather than deadlocking or overwriting `FatFs[0]` while a file handle is live on A.
+    let mut disk_a = RamDisk::from_image(img_a);
+    let mut disk_b = RamDisk::from_image(img_b);
+    let mut ws_a = HWorkspace::new();
+    let mut ws_b = HWorkspace::new();
+    let mut st_a = ws_a.storage();
+    let mut vol_a = f072::MountedVolume::mount(&mut st_a, &mut disk_a).unwrap();
+    {
+        let mut st_b = ws_b.storage();
+        assert!(matches!(
+            f072::MountedVolume::mount(&mut st_b, &mut disk_b),
+            Err(FatError::AlreadyMounted)
+        ));
+    }
+    // Mount A's C `FatFs[0]` slot remained intact and usable after failed second mount + ws_b drop.
+    let mut file_a = vol_a
+        .open(&mut disk_a, "KEEP.TXT", OpenMode::READ_WRITE_CREATE_ALWAYS)
+        .unwrap();
+    assert_eq!(file_a.write(&mut disk_a, b"SAFE").unwrap(), 4);
+    file_a.close(&mut disk_a).unwrap();
+    drop(vol_a);
+
+    // After unmount, mounting B in a fresh workspace succeeds.
+    let mut st_b = ws_b.storage();
+    let vol_b = f072::MountedVolume::mount(&mut st_b, &mut disk_b).unwrap();
+    drop(vol_b);
+
+    // F303 enforces the same single-mount invariant independently of F072.
+    let (_p2, img_f303_a) = create_mkfs_image("m1_303_a", 34, "fat32");
+    let (_p3, img_f303_b) = create_mkfs_image("m1_303_b", 34, "fat32");
+    let mut d3a = RamDisk::from_image(img_f303_a);
+    let mut d3b = RamDisk::from_image(img_f303_b);
+    let mut w3a = H4Workspace::new();
+    let mut w3b = H4Workspace::new();
+    let mut s3a = w3a.storage();
+    let v3a = f303::MountedVolume::mount(&mut s3a, &mut d3a).unwrap();
+    {
+        let mut s3b = w3b.storage();
+        assert!(matches!(
+            f303::MountedVolume::mount(&mut s3b, &mut d3b),
+            Err(FatError::AlreadyMounted)
+        ));
+    }
+    drop(v3a);
+    let mut s3b = w3b.storage();
+    let _v3b = f303::MountedVolume::mount(&mut s3b, &mut d3b).unwrap();
+}

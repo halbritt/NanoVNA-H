@@ -23,6 +23,7 @@ pub enum FatError {
     TooManyOpenFiles,
     InvalidParameter,
     MountInvalidated,
+    AlreadyMounted,
     FileAlreadyOpen,
     Unknown(u32),
 }

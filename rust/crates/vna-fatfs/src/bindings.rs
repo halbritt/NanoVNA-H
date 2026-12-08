@@ -14,10 +14,14 @@ pub(crate) mod v072 {
     #[cfg(not(target_os = "none"))]
     std::thread_local! {
         static SLOT_072: core::cell::Cell<Option<core::ptr::NonNull<dyn crate::hook::DiskBackend + 'static>>> = const { core::cell::Cell::new(None) };
+        static MOUNTED_072: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     #[cfg(not(target_os = "none"))]
-    static HOOK_072: HookSlot = HookSlot::new(&SLOT_072);
+    static LOCK_072: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(target_os = "none"))]
+    static HOOK_072: HookSlot = HookSlot::new(&SLOT_072, &MOUNTED_072, &LOCK_072);
 
     #[cfg(target_os = "none")]
     static HOOK_072: HookSlot = HookSlot::new();
@@ -202,12 +206,6 @@ pub(crate) mod v072 {
             &HOOK_072
         }
 
-        #[cfg(not(target_os = "none"))]
-        fn lib_lock() -> &'static std::sync::Mutex<()> {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            &LOCK
-        }
-
         unsafe fn f_mount(fs: *mut Self::FatFs, path: *const c_char, opt: u8) -> FatRc {
             // SAFETY: Forwarded to `FatFs/ff.c` C ABI symbol under caller contract.
             unsafe { f_mount(fs, path, opt) }
@@ -311,10 +309,14 @@ pub(crate) mod v303 {
     #[cfg(not(target_os = "none"))]
     std::thread_local! {
         static SLOT_303: core::cell::Cell<Option<core::ptr::NonNull<dyn crate::hook::DiskBackend + 'static>>> = const { core::cell::Cell::new(None) };
+        static MOUNTED_303: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     #[cfg(not(target_os = "none"))]
-    static HOOK_303: HookSlot = HookSlot::new(&SLOT_303);
+    static LOCK_303: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(target_os = "none"))]
+    static HOOK_303: HookSlot = HookSlot::new(&SLOT_303, &MOUNTED_303, &LOCK_303);
 
     #[cfg(target_os = "none")]
     static HOOK_303: HookSlot = HookSlot::new();
@@ -477,12 +479,6 @@ pub(crate) mod v303 {
             let _ = disk_ioctl as extern "C" fn(u8, u8, *mut c_void) -> FatRc;
             let _ = get_fattime as extern "C" fn() -> u32;
             &HOOK_303
-        }
-
-        #[cfg(not(target_os = "none"))]
-        fn lib_lock() -> &'static std::sync::Mutex<()> {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            &LOCK
         }
 
         unsafe fn f_mount(fs: *mut Self::FatFs, path: *const c_char, opt: u8) -> FatRc {

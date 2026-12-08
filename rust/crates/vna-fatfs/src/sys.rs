@@ -185,8 +185,6 @@ pub trait FatFsVariant: Sized {
     fn filinfo_altname(info: &Self::FilInfo) -> Option<&[u8]>;
 
     fn hook_slot() -> &'static crate::hook::HookSlot;
-    #[cfg(not(target_os = "none"))]
-    fn lib_lock() -> &'static std::sync::Mutex<()>;
 
     unsafe fn f_mount(fs: *mut Self::FatFs, path: *const c_char, opt: u8) -> FatRc;
     unsafe fn f_open(fil: *mut Self::Fil, path: *const c_char, mode: u8) -> FatRc;

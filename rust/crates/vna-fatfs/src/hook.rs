@@ -1,5 +1,6 @@
 //! Scoped FatFs `disk_*` and `get_fattime` hook context without C context pointers.
 
+use crate::error::FatError;
 use crate::sys::FatRc;
 use core::cell::Cell;
 use core::ffi::c_void;
@@ -93,28 +94,72 @@ impl<B: SpiBus, C: Monotonic, F: FnMut() -> u32> DiskBackend for SdDisk<'_, B, C
 
 type ErasedBackend = NonNull<dyn DiskBackend + 'static>;
 
-/// Single active hook slot. Uses a TLS slot on host for parallel test isolation and a
-/// bare-metal single-core cell on target.
+/// Single active hook and mount slot per FatFs C variant (`FatFs[0]` in `ff.c`).
+///
+/// Uses TLS flags + a per-variant host mutex for parallel `cargo test` isolation while
+/// refusing same-thread second mounts before locking (no deadlock), and bare-metal
+/// single-core cells on target.
 #[cfg(not(target_os = "none"))]
 #[doc(hidden)]
-pub struct HookSlot(&'static std::thread::LocalKey<Cell<Option<ErasedBackend>>>);
+pub struct HookSlot {
+    slot: &'static std::thread::LocalKey<Cell<Option<ErasedBackend>>>,
+    mounted: &'static std::thread::LocalKey<Cell<bool>>,
+    lock: &'static std::sync::Mutex<()>,
+}
 
 #[cfg(not(target_os = "none"))]
 impl HookSlot {
     pub(crate) const fn new(
-        key: &'static std::thread::LocalKey<Cell<Option<ErasedBackend>>>,
+        slot: &'static std::thread::LocalKey<Cell<Option<ErasedBackend>>>,
+        mounted: &'static std::thread::LocalKey<Cell<bool>>,
+        lock: &'static std::sync::Mutex<()>,
     ) -> Self {
-        Self(key)
+        Self {
+            slot,
+            mounted,
+            lock,
+        }
     }
 
     fn replace(&self, val: Option<ErasedBackend>) -> Option<ErasedBackend> {
-        self.0.with(|cell| cell.replace(val))
+        self.slot.with(|cell| cell.replace(val))
+    }
+
+    /// Acquire exclusive ownership of the C `FatFs[0]` volume slot for this variant.
+    pub(crate) fn try_acquire_mount(&'static self) -> Result<MountGuard, FatError> {
+        if self.mounted.with(|m| m.get()) {
+            return Err(FatError::AlreadyMounted);
+        }
+        let guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let was_mounted = self.mounted.with(|m| m.replace(true));
+        debug_assert!(!was_mounted);
+        Ok(MountGuard {
+            slot: self,
+            _lib_guard: guard,
+        })
     }
 }
 
+#[cfg(not(target_os = "none"))]
+pub(crate) struct MountGuard {
+    slot: &'static HookSlot,
+    _lib_guard: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        self.slot.mounted.with(|m| m.set(false));
+    }
+}
+
+/// Single active hook and mount slot per FatFs C variant (`FatFs[0]` in `ff.c`).
 #[cfg(target_os = "none")]
 #[doc(hidden)]
-pub struct HookSlot(Cell<Option<ErasedBackend>>);
+pub struct HookSlot {
+    slot: Cell<Option<ErasedBackend>>,
+    mounted: Cell<bool>,
+}
 
 #[cfg(target_os = "none")]
 // SAFETY: Firmware targets are single-core cooperative tasks with no FatFs access from ISRs.
@@ -123,11 +168,34 @@ unsafe impl Sync for HookSlot {}
 #[cfg(target_os = "none")]
 impl HookSlot {
     pub(crate) const fn new() -> Self {
-        Self(Cell::new(None))
+        Self {
+            slot: Cell::new(None),
+            mounted: Cell::new(false),
+        }
     }
 
     fn replace(&self, val: Option<ErasedBackend>) -> Option<ErasedBackend> {
-        self.0.replace(val)
+        self.slot.replace(val)
+    }
+
+    /// Acquire exclusive ownership of the C `FatFs[0]` volume slot for this variant.
+    pub(crate) fn try_acquire_mount(&'static self) -> Result<MountGuard, FatError> {
+        if self.mounted.replace(true) {
+            return Err(FatError::AlreadyMounted);
+        }
+        Ok(MountGuard { slot: self })
+    }
+}
+
+#[cfg(target_os = "none")]
+pub(crate) struct MountGuard {
+    slot: &'static HookSlot,
+}
+
+#[cfg(target_os = "none")]
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        self.slot.mounted.set(false);
     }
 }
 
