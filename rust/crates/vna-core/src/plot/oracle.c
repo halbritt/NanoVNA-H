@@ -226,6 +226,10 @@ EXPORT float t08b_value(int type, int channel, int index) {
   get_value_cb_t value = trace_info_list[type].get_value_cb;
   return value ? value(index, measured[channel][index]) : 0.0f;
 }
+EXPORT void t08b_trace_default(int type, float *refpos, float *scale) {
+  *refpos = trace_info_list[type].refpos;
+  *scale = trace_info_list[type].scale_unit;
+}
 EXPORT const char *t08b_type_name(int type, int smith) { return get_trace_typename(type, smith); }
 EXPORT const char *t08b_smith_name(int format) { return get_smith_format_names(format); }
 

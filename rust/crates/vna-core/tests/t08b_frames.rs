@@ -109,6 +109,7 @@ oracle! {
     menu_cells();
     battery_redraw();
     value(kind: c_int, channel: c_int, index: c_int) -> f32;
+    trace_default(kind: c_int, refpos: *mut f32, scale: *mut f32);
     type_name(kind: c_int, smith: c_int) -> *const c_char;
     smith_name(format: c_int) -> *const c_char;
     cell_clear(cell: *mut u16, color: u16);
@@ -720,6 +721,14 @@ const FREQUENCIES: [u32; 9] = [
     2_700_000_000,
 ];
 
+/// The reference position and scale of a type in the C `trace_info_list`.
+fn c_defaults(board: usize, kind: u8) -> (f32, f32) {
+    let (mut refpos, mut scale) = (0.0, 0.0);
+    // SAFETY: reads one entry of a constant table into two floats.
+    unsafe { (oracle(board).trace_default)(c_int::from(kind), &mut refpos, &mut scale) };
+    (refpos, scale)
+}
+
 fn default_case<const N: usize>(board: usize, rng: &mut Rng) -> Case<N> {
     let mut state = Box::new(AppState::<N>::zeroed());
     let touch = [H_TOUCH_CALIBRATION, H4_TOUCH_CALIBRATION][board];
@@ -812,7 +821,7 @@ fn random_case<const N: usize>(board: usize, rng: &mut Rng) -> Case<N> {
         trace.kind = rng.below(u32::from(kind::COUNT)) as u8;
         trace.channel = rng.below(2) as u8;
         trace.smith_format = rng.below(13) as u8;
-        let (refpos, scale) = vna_core::plot::defaults(trace.kind);
+        let (refpos, scale) = c_defaults(board, trace.kind);
         trace.reference_position = if rng.chance(50) {
             refpos
         } else {
@@ -1221,7 +1230,7 @@ fn typed_case<const N: usize>(
     for (t, trace) in p.traces.iter_mut().enumerate() {
         trace.enabled = u8::from(t == 0);
     }
-    let (refpos, scale) = vna_core::plot::defaults(k);
+    let (refpos, scale) = c_defaults(board, k);
     p.traces[0].kind = k;
     p.traces[0].channel = channel;
     p.traces[0].smith_format = smith;
@@ -1414,6 +1423,42 @@ fn names_match() {
         let expected = text(unsafe { (c.smith_name)(c_int::from(smith)) });
         assert_eq!(smith_format_name(smith), expected, "format {smith}");
     }
+}
+
+#[test]
+fn defaults_match() {
+    for board in [H_BOARD, H4_BOARD] {
+        let _guard = lock(board);
+        for k in 0..kind::COUNT {
+            let expected = c_defaults(board, k);
+            assert_eq!(vna_core::plot::defaults(k), expected, "type {k}");
+        }
+        // The two sides do not agree by reading one value for every type.
+        assert_ne!(c_defaults(board, 0), c_defaults(board, 1));
+    }
+}
+
+/// A current trace outside the live ones, which the firmware does not set,
+/// neither stores nor searches the stored slot.
+#[test]
+fn only_a_live_trace_is_stored_or_searched() {
+    let mut state = Box::new(AppState::<101>::zeroed());
+    state.props.sweep.points = 101;
+    state.props.active_marker = 0;
+    state.props.markers[0].index = 7;
+    state.props.current_trace = 4;
+    let mut plot = Box::new(Plot::<H, Host<H_BOARD>, 101>::zeroed());
+    plot.toggle_stored_trace(&mut state);
+    assert_eq!(plot.stored_traces(), 0);
+    plot.marker_search(&mut state);
+    plot.marker_search_dir(&mut state, 7, 1);
+    assert_eq!(state.props.markers[0].index, 7);
+    // For a live trace both act.
+    state.props.current_trace = 0;
+    plot.toggle_stored_trace(&mut state);
+    assert_eq!(plot.stored_traces(), 1);
+    plot.marker_search(&mut state);
+    assert_eq!(state.props.markers[0].index, 0);
 }
 
 /// The comparison must see one flipped bit of one pixel, and a state that

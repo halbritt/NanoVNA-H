@@ -65,7 +65,9 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
 
     /// The points of the current trace and the active marker, for a search.
     fn search_target(&self, state: &AppState<N>) -> Option<(i8, &[Point; N])> {
-        let t = usize::try_from(state.props.current_trace).ok()?;
+        let t = usize::try_from(state.props.current_trace)
+            .ok()
+            .filter(|&t| t < TRACES)?;
         let marker = state.props.active_marker;
         (marker >= 0).then_some(())?;
         Some((marker, self.index.get(t)?))
