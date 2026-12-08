@@ -10,3 +10,4 @@ vna-core.workspace = true
 vna-hal.workspace = true
 vna-drivers.workspace = true
 vna-fatfs.workspace = true
+critical-section = { version = "1.2", features = ["std"] }
