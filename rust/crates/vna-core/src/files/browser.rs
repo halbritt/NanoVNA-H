@@ -6,10 +6,10 @@ fn matches(entry: &Entry, kind: Kind) -> bool {
     if entry.directory {
         return false;
     }
-    let name = entry.name();
-    name.iter()
-        .rposition(|&byte| byte == b'.')
-        .is_some_and(|dot| name[dot + 1..].eq_ignore_ascii_case(kind.extension()))
+    let Some((_, [b'.', a, b, c])) = entry.name().split_last_chunk::<4>() else {
+        return false;
+    };
+    [*a, *b, *c].eq_ignore_ascii_case(kind.extension())
 }
 
 /// Returns the number of matching files examined. For a known total the C
@@ -37,25 +37,32 @@ pub fn page(
     Ok(count)
 }
 
-pub fn select(fs: &mut dyn FileSystem, kind: Kind, index: usize) -> Result<Entry, FsError> {
+pub fn select(
+    fs: &mut dyn FileSystem,
+    kind: Kind,
+    index: usize,
+    selected: &mut Entry,
+) -> Result<(), FsError> {
     fs.mount()?;
     let mut left = index;
-    let mut found = None;
+    let mut found = false;
     fs.walk_dir(None, &mut |entry| {
         if matches(entry, kind) {
             if left == 0 {
-                found = Some(*entry);
+                *selected = *entry;
+                found = true;
                 return false;
             }
             left -= 1;
         }
         true
     })?;
-    found.ok_or(FsError::NoFile)
+    if found { Ok(()) } else { Err(FsError::NoFile) }
 }
 
 pub fn delete(fs: &mut dyn FileSystem, kind: Kind, index: usize) -> Result<(), FsError> {
-    let entry = select(fs, kind, index)?;
+    let mut entry = Entry::empty();
+    select(fs, kind, index, &mut entry)?;
     fs.unlink(entry.name())
 }
 
@@ -118,7 +125,8 @@ pub fn load(
     recovery: &mut dyn Recovery,
 ) -> Result<LoadReport, FsError> {
     use super::Error;
-    let entry = select(fs, kind, index)?;
+    let mut entry = Entry::empty();
+    select(fs, kind, index, &mut entry)?;
     let cal = kind == Kind::Cal;
     let mut stale = false;
     let mut display_domain = 0;

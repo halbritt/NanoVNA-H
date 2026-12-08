@@ -24,20 +24,21 @@ fn stream(
         for &byte in bytes {
             match byte {
                 b'\r' | b'\n' if used > 0 => {
-                    executor.execute_quiet(&mut line[..used]);
+                    executor.execute_quiet(line.get_mut(..used).ok_or(Error::Read)?);
                     used = 0;
                 }
                 0..=31 => {}
-                _ if used < line.len() => {
-                    line[used] = byte;
-                    used += 1;
+                _ => {
+                    if let Some(next) = line.get_mut(used) {
+                        *next = byte;
+                        used += 1;
+                    }
                 }
-                _ => {}
             }
         }
     }
     if used != 0 {
-        executor.execute_quiet(&mut line[..used]);
+        executor.execute_quiet(line.get_mut(..used).ok_or(Error::Read)?);
     }
     Ok(())
 }

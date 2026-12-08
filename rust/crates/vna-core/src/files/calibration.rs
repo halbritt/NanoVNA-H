@@ -1,6 +1,6 @@
 //! CAL byte images and two-pass install (ui.c:1961–2069).
 
-use super::{Error, FileSystem, OpenFile, Scratch, create, read_full, write_full};
+use super::{Error, FileSize, FileSystem, OpenFile, Scratch, create, read_full, write_full};
 use crate::cal::{
     APPLY, ISOLATION, LOAD, REFLECTION_TRACKING, SOURCE_MATCH, TRANSMISSION_TRACKING, can_apply,
 };
@@ -27,23 +27,72 @@ pub enum Loaded {
     StaleChecksum,
 }
 
-fn checksum(seed: u32, bytes: &[u8]) -> u32 {
-    bytes.as_chunks::<4>().0.iter().fold(seed, |value, word| {
+fn checksum(seed: u32, words: &[[u8; 4]]) -> u32 {
+    words.iter().fold(seed, |value, word| {
         value.rotate_left(1).wrapping_add(u32::from_le_bytes(*word))
     })
 }
 
-fn u16_at(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+#[derive(PartialEq, Eq)]
+struct Crc {
+    calculated: u32,
+    stored: u32,
 }
 
-fn u32_at(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        bytes[offset],
-        bytes[offset + 1],
-        bytes[offset + 2],
-        bytes[offset + 3],
-    ])
+fn check_header(buffer: &[u8; CHUNK], max_points: u16) -> Result<(), Error> {
+    let magic = u32::from_le_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]);
+    let sweep = u16::from_le_bytes([buffer[26], buffer[27]]);
+    let cal = u16::from_le_bytes([buffer[34], buffer[35]]);
+    let valid = MIN_POINTS..=max_points;
+    if magic != PROPERTIES_MAGIC || !valid.contains(&sweep) || !valid.contains(&cal) {
+        return Err(Error::Format);
+    }
+    Ok(())
+}
+
+fn read_pass(
+    fs: &mut dyn OpenFile,
+    buffer: &mut [u8; CHUNK],
+    length: usize,
+    max_points: u16,
+    mut destination: Option<&mut [u8]>,
+) -> Result<Crc, Error> {
+    let mut left = length;
+    let mut calculated = 0;
+    loop {
+        let count = left.min(CHUNK);
+        let chunk = buffer.get_mut(..count).ok_or(Error::Scratch)?;
+        if read_full(fs, chunk).is_err() {
+            return Err(if destination.is_some() && left != length {
+                Error::PartialImport
+            } else {
+                Error::Read
+            });
+        }
+        if let Some(image) = destination {
+            let (part, rest) = image.split_at_mut_checked(count).ok_or(Error::Format)?;
+            for (byte, &source) in part.iter_mut().zip(chunk.iter()) {
+                *byte = source;
+            }
+            destination = Some(rest);
+        } else if left == length {
+            check_header(buffer, max_points)?;
+        }
+        let words = buffer
+            .get(..count)
+            .ok_or(Error::Scratch)?
+            .as_chunks::<4>()
+            .0;
+        left -= count;
+        if left == 0 {
+            let (stored, words) = words.split_last().ok_or(Error::Format)?;
+            return Ok(Crc {
+                calculated: checksum(calculated, words),
+                stored: u32::from_le_bytes(*stored),
+            });
+        }
+        calculated = checksum(calculated, words);
+    }
 }
 
 pub fn save(fs: &mut dyn FileSystem, name: &[u8], record: &mut dyn Record) -> Result<(), Error> {
@@ -52,80 +101,45 @@ pub fn save(fs: &mut dyn FileSystem, name: &[u8], record: &mut dyn Record) -> Re
 
 pub fn load(
     fs: &mut dyn OpenFile,
-    size: u64,
+    size: FileSize,
     scratch: &mut Scratch,
     record: &mut dyn Record,
 ) -> Result<Loaded, Error> {
     let max_points = record.max_points();
     let length = HEADER + usize::from(max_points) * 40 + 4;
-    if size != length as u64 || record.image_mut().len() != length {
-        return Err(Error::Format);
-    }
-
-    let checksum_offset = length - 4;
-    let mut calculated = 0;
-    let mut stored = 0;
-    for offset in (0..length).step_by(CHUNK) {
-        let count = (length - offset).min(CHUNK);
-        let chunk = &mut scratch[..count];
-        read_full(fs, chunk).map_err(|_| Error::Read)?;
-        if offset == 0 {
-            if u32_at(chunk, 0) != PROPERTIES_MAGIC {
-                return Err(Error::Format);
-            }
-            for points_offset in [26, 34] {
-                if !(MIN_POINTS..=max_points).contains(&u16_at(chunk, points_offset)) {
-                    return Err(Error::Format);
-                }
-            }
-        }
-        let before_crc = checksum_offset.saturating_sub(offset).min(count);
-        calculated = checksum(calculated, &chunk[..before_crc]);
-        if before_crc != count {
-            stored = u32_at(chunk, before_crc);
-        }
-    }
-
-    fs.seek(0).map_err(|_| Error::Read)?;
     let destination = record.image_mut();
-    if destination.len() != length {
+    if size != length as FileSize || destination.len() != length {
         return Err(Error::Format);
     }
-    for (i, part) in destination.chunks_mut(CHUNK).enumerate() {
-        let chunk = &mut scratch[..part.len()];
-        if read_full(fs, chunk).is_err() {
-            return Err(if i == 0 {
-                Error::Read
-            } else {
-                Error::PartialImport
-            });
-        }
-        part.copy_from_slice(chunk);
-    }
-    if u32_at(destination, checksum_offset) != stored
-        || checksum(0, &destination[..checksum_offset]) != calculated
-    {
+    let buffer = scratch.first_chunk_mut().ok_or(Error::Scratch)?;
+    let valid = read_pass(fs, buffer, length, max_points, None)?;
+    fs.seek(0).map_err(|_| Error::Read)?;
+    let loaded = read_pass(fs, buffer, length, max_points, Some(destination))?;
+    if valid != loaded {
         return Err(Error::PartialImport);
     }
-    sanitize(destination, max_points);
+    sanitize(destination, max_points)?;
     record.install();
-    Ok(if calculated == stored {
+    Ok(if valid.calculated == valid.stored {
         Loaded::Clean
     } else {
         Loaded::StaleChecksum
     })
 }
 
-fn sanitize(image: &mut [u8], max_points: u16) {
-    for (offset, upper) in [(28, 4), (29, 8), (30, 8)] {
-        if !(-1..upper).contains(&(image[offset] as i8)) {
-            image[offset] = u8::MAX;
+fn sanitize(image: &mut [u8], max_points: u16) -> Result<(), Error> {
+    let (header, mut terms) = image
+        .split_first_chunk_mut::<HEADER>()
+        .ok_or(Error::Format)?;
+    for (field, upper) in header[28..31].iter_mut().zip([4, 8, 8]) {
+        if !(-1..upper).contains(&(*field as i8)) {
+            *field = u8::MAX;
         }
     }
-    if image[33] >= 8 {
-        image[33] = 0;
+    if header[33] >= 8 {
+        header[33] = 0;
     }
-    for trace in image[40..88].chunks_exact_mut(12) {
+    for trace in header[40..88].as_chunks_mut::<12>().0 {
         if trace[1] >= 30 {
             trace[0] = 0;
             trace[1] = 0;
@@ -137,17 +151,21 @@ fn sanitize(image: &mut [u8], max_points: u16) {
             trace[3] = 0;
         }
     }
-    let points = u16_at(image, 26);
-    for marker in image[88..152].chunks_exact_mut(8) {
-        if u16_at(marker, 2) >= points {
-            marker[2..4].copy_from_slice(&(points - 1).to_le_bytes());
+    let points = u16::from_le_bytes([header[26], header[27]]);
+    for marker in header[88..152].as_chunks_mut::<8>().0 {
+        if u16::from_le_bytes([marker[2], marker[3]]) >= points {
+            let [lo, hi] = points.wrapping_sub(1).to_le_bytes();
+            marker[2] = lo;
+            marker[3] = hi;
         }
     }
-    let status = u16_at(image, 36);
+    let status = u16::from_le_bytes([header[36], header[37]]);
     if !can_apply(status) {
-        image[36..38].copy_from_slice(&(status & !APPLY).to_le_bytes());
+        let [lo, hi] = (status & !APPLY).to_le_bytes();
+        header[36] = lo;
+        header[37] = hi;
     } else if status & APPLY != 0 {
-        let active = usize::from(u16_at(image, 34));
+        let active = usize::from(u16::from_le_bytes([header[34], header[35]]));
         let stride = usize::from(max_points) * 8;
         let masks = [
             LOAD,
@@ -156,23 +174,21 @@ fn sanitize(image: &mut [u8], max_points: u16) {
             TRANSMISSION_TRACKING,
             ISOLATION,
         ];
-        for (index, (row, mask)) in image[HEADER..]
-            .chunks_exact_mut(stride)
-            .zip(masks)
-            .enumerate()
-        {
+        for (index, mask) in masks.into_iter().enumerate() {
+            let (row, next) = terms.split_at_mut_checked(stride).ok_or(Error::Format)?;
+            terms = next;
             if status & mask != 0 {
                 continue;
             }
-            let re = if matches!(index, 2 | 3) {
-                1.0f32
+            let sample_bytes = if matches!(index, 2 | 3) {
+                [0, 0, 0x80, 0x3f, 0, 0, 0, 0] // 1.0 + j0.0
             } else {
-                0.0f32
+                [0; 8]
             };
-            for sample in row.chunks_exact_mut(8).take(active) {
-                sample[..4].copy_from_slice(&re.to_le_bytes());
-                sample[4..].fill(0);
+            for sample in row.as_chunks_mut::<8>().0.iter_mut().take(active) {
+                *sample = sample_bytes;
             }
         }
     }
+    Ok(())
 }

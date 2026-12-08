@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fs, io::Write};
 
 use vna_core::files::{
-    self, ClosedFile, Entry, Error, FileSystem, FsError, Kind, Open, OpenFile, Scratch, browser,
-    calibration,
+    self, ClosedFile, Entry, Error, FileSize, FileSystem, FsError, Kind, Open, OpenFile, Scratch,
+    browser, calibration,
     image::{self, Panel, Screen},
     script, shell, touchstone,
 };
@@ -61,8 +61,8 @@ impl OpenFile for Mock {
         Ok(count)
     }
 
-    fn seek(&mut self, offset: u64) -> Result<(), FsError> {
-        event(&mut self.log, b'S', offset as u32);
+    fn seek(&mut self, offset: u32) -> Result<(), FsError> {
+        event(&mut self.log, b'S', offset);
         self.pos = offset as usize;
         self.rewound = true;
         if let Some((i, xor)) = self.change_on_rewind {
@@ -87,7 +87,7 @@ impl FileSystem for Mock {
         &mut self,
         _: &[u8],
         mode: Open,
-        operation: &mut dyn FnMut(&mut dyn OpenFile, u64) -> Result<(), Error>,
+        operation: &mut dyn FnMut(&mut dyn OpenFile, FileSize) -> Result<(), Error>,
     ) -> Result<ClosedFile, FsError> {
         event(&mut self.log, b'O', if mode == Open::Read { 1 } else { 11 });
         if let Some(error) = self.open_error {
@@ -98,7 +98,7 @@ impl FileSystem for Mock {
         }
         self.pos = 0;
         self.rewound = false;
-        let len = self.file.len() as u64;
+        let len = self.file.len() as FileSize;
         let io = operation(self, len);
         event(&mut self.log, b'C', 0);
         let close = self.close_error.map_or(Ok(()), Err);
@@ -583,6 +583,14 @@ impl touchstone::Import for Capture {
 
 struct FixtureFormatter;
 
+fn fixture_float(token: &[u8]) -> f32 {
+    let decimal = std::str::from_utf8(token).unwrap();
+    if decimal == "++1" {
+        return 1.0;
+    }
+    decimal.replace(',', ".").parse().unwrap()
+}
+
 // The selected values have exact nine-digit decimal representations. The C
 // trace checks the arguments, signs, formatting request and emitted line bytes.
 impl touchstone::FormatRow for FixtureFormatter {
@@ -644,6 +652,7 @@ fn compare_touchstone(
             points,
             &mut [0; files::SCRATCH_BYTES],
             &mut capture,
+            fixture_float,
         )
     });
     assert_eq!(message(result), c_trace.one(b'A'), "{format}");
@@ -653,11 +662,23 @@ fn compare_touchstone(
     assert_eq!(fs.log, c_trace.fatfs, "{format}");
     let c_state = c_trace.values(b'G').flatten().copied().collect::<Vec<_>>();
     let rust_state = capture.expected_state();
-    assert!(
-        rust_state == c_state,
-        "{format}, first mismatched state byte {:?}",
-        rust_state.iter().zip(&c_state).position(|(a, b)| a != b)
-    );
+    let (c_metadata, c_samples) = c_state.split_at(32);
+    let (rust_metadata, rust_samples) = rust_state.split_at(32);
+    assert_eq!(rust_metadata, c_metadata);
+    // The fixture parser rounds a whole decimal once. The firmware parser
+    // rounds each operation. Exact test values still agree bit for bit.
+    for (a, b) in rust_samples
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(c_samples.as_chunks::<4>().0)
+    {
+        let (a, b) = (f32::from_le_bytes(*a), f32::from_le_bytes(*b));
+        assert!(
+            (a - b).abs() <= b.abs() * (2.0 * f32::EPSILON),
+            "{a} vs {b}"
+        );
+    }
 }
 
 #[test]
@@ -697,6 +718,22 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 &oracle,
                 format,
                 alternate.as_bytes(),
+                points,
+                None,
+                None,
+                Some(b""),
+            );
+
+            let mut rounded = String::new();
+            for row in 0..21u32 {
+                let nominal = START + (20_039 * row + 10) / 20;
+                let stored = nominal + u32::from(row == 9);
+                rounded.push_str(&format!("{stored} 0.5 -0.25 1 -0.5\n"));
+            }
+            compare_touchstone(
+                &oracle,
+                format,
+                rounded.as_bytes(),
                 points,
                 None,
                 None,
@@ -1013,6 +1050,7 @@ fn browser_directory_order_delete_and_partial_recovery_match_c() {
                         points,
                         &mut scratch,
                         &mut capture,
+                        fixture_float,
                     )
                     .map(|()| false)
                 },
@@ -1163,7 +1201,7 @@ fn both_screenshot_formats_match_c_bytes_and_write_calls() {
                 &mut mock,
                 b"TEST",
                 kind,
-                panel,
+                &panel,
                 &mut [0; files::SCRATCH_BYTES],
                 &mut Pixels::default(),
             )
@@ -1206,7 +1244,7 @@ fn c_screenshots_load_on_both_targets_and_truncation_is_rejected() {
                             handle,
                             b"TEST",
                             kind,
-                            panel,
+                            &panel,
                             &mut [0; files::SCRATCH_BYTES],
                             &mut display,
                         )
