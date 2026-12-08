@@ -162,12 +162,16 @@ class TargetEmu:
         self.uc.mem_write(RETURN_ADDR, b"\x00\xbe\x00\xbe")  # bkpt #0 sentinel
         self._scratch_top = SCRATCH_BASE
         self._allowed_writes = []
+        self._out_masks = []
         self._bad_writes = []
         self._metrics_log = {}
         self._sp_entry = STACK_BASE + STACK_SIZE - 64
         self._min_stack_write = self._sp_entry
         self._insn_count = 0
         self._counting = False
+        self._call_seq = 0
+        self._entry_hooks = {}
+        self._entry_hits = {}
 
         # Persistent write-range guard active on every emulated store.
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write)
@@ -192,10 +196,34 @@ class TargetEmu:
         if STACK_BASE <= address < self._sp_entry and address < self._min_stack_write:
             self._min_stack_write = address
         end = address + size
+        for lo, hi, mask in self._out_masks:
+            if address < hi and end > lo:
+                a = max(address, lo) - lo
+                b = min(end, hi) - lo
+                mask[a:b] = b"\x01" * (b - a)
         for lo, hi in self._allowed_writes:
             if lo <= address and end <= hi:
                 return
         self._bad_writes.append((address, size))
+
+    def _ensure_entry_hook(self, func):
+        if func not in self._entry_hooks:
+            self._entry_hits[func] = 0
+
+            def _on_entry(_uc, _addr, _size, _user, _f=func):
+                self._entry_hits[_f] += 1
+
+            self._entry_hooks[func] = self.uc.hook_add(
+                UC_HOOK_CODE, _on_entry, begin=func, end=func
+            )
+
+    def _poison_bytes(self, length, salt=0):
+        seq = self._call_seq
+        seed = (seq * 2654435761 + salt * 40503) & 0xFFFFFFFF
+        return bytes(
+            ((seed >> ((i & 3) * 8)) ^ ((i * 73 + seq * 13 + 0xA5) & 0xFF)) & 0xFF
+            for i in range(length)
+        )
 
     def scratch_reset(self):
         self._scratch_top = SCRATCH_BASE
@@ -258,6 +286,7 @@ class TargetEmu:
         args=(),
         result=None,
         writable=(),
+        outputs=(),
         abi_override=None,
     ):
         """Invoke `name` under the target's explicit ABI.
@@ -265,22 +294,28 @@ class TargetEmu:
         args: sequence of (kind, value) where kind is 'u32'/'ptr' or 'f32'
               (IEEE-754 binary32 bit pattern as int).
         result: None, 'u32', 'f32', or 'f32x2' (FloatPair returned by value).
-        writable: sequence of (addr, length) regions permitted for writes
-                  besides the stack (and implicit sret buffer on F072).
+        writable: sequence of (addr, length) read-modify-write / scratch regions
+                  permitted for writes besides the stack.
+        outputs: sequence of (addr, length) pure output buffers; pre-filled with
+                 per-call varying poison and checked that every byte is written.
         abi_override: None (strict target ABI) or a negative-control override:
                       'f303_float_arg_in_r0', 'f303_read_result_from_r0'.
         """
         actual_name = self.symbol_map.get(name, name)
         func = self.elf.func_addr(actual_name)
         uc = self.uc
+        self._call_seq += 1
 
-        # Poison caller-saved registers so stale values can never mask ABI bugs.
-        for r in CORE_ARG_REGS + (A.UC_ARM_REG_R12,):
-            uc.reg_write(r, 0xCAFEBABE)
+        # Poison caller-saved registers with per-call varying patterns so stale
+        # values can never mask ABI bugs or skipped returns.
+        core_poison = (0xCAFE0000 ^ ((self._call_seq * 0x01010101) & 0xFFFFFFFF)) & 0xFFFFFFFF
+        for i, r in enumerate(CORE_ARG_REGS + (A.UC_ARM_REG_R12,)):
+            uc.reg_write(r, (core_poison ^ (i * 0x11111111)) & 0xFFFFFFFF)
         if self.hard_float:
-            # 0x3E800000 = +0.25f: finite non-zero poison for unused s-registers.
-            for sr in VFP_ARG_REGS:
-                uc.reg_write(sr, 0x3E800000)
+            # Finite non-zero poison in [0.25, 0.28125) that varies per call.
+            vfp_base = 0x3E800000 | ((self._call_seq * 17) & 0x000FFFFF)
+            for i, sr in enumerate(VFP_ARG_REGS):
+                uc.reg_write(sr, (vfp_base ^ (i << 12)) & 0x3EFFFFFF)
             uc.reg_write(A.UC_ARM_REG_FPSCR, 0)
             if uc.reg_read(A.UC_ARM_REG_FPSCR) != 0:
                 raise RuntimeError(f"{self.target} {name}: failed to clear FPSCR at entry")
@@ -288,11 +323,19 @@ class TargetEmu:
         sret_addr = None
         core_vals = []
         vfp_vals = []
+        out_ranges = list(outputs)
 
         if result == "f32x2" and not self.hard_float:
             # Base AAPCS: 8-byte composite returned via hidden pointer in r0.
-            sret_addr = self.alloc(8, align=8, poison=0xDE)
+            sret_addr = self.alloc(8, align=8)
             core_vals.append(sret_addr)
+            out_ranges.append((sret_addr, 8))
+
+        # Pre-fill every declared output buffer with per-call varying poison.
+        out_masks = []
+        for idx, (addr, length) in enumerate(out_ranges):
+            uc.mem_write(addr, self._poison_bytes(length, salt=idx + 1))
+            out_masks.append((addr, addr + length, bytearray(length)))
 
         for kind, val in args:
             val &= 0xFFFFFFFF
@@ -337,14 +380,17 @@ class TargetEmu:
         allowed = [(STACK_BASE, STACK_BASE + STACK_SIZE)]
         for addr, length in writable:
             allowed.append((addr, addr + length))
-        if sret_addr is not None:
-            allowed.append((sret_addr, sret_addr + 8))
+        for addr, length in out_ranges:
+            allowed.append((addr, addr + length))
         self._allowed_writes = allowed
+        self._out_masks = out_masks
         self._bad_writes = []
         self._sp_entry = sp_entry
         self._min_stack_write = sp_entry
         self._insn_count = 0
         self._counting = self.measure_metrics
+        self._ensure_entry_hook(func)
+        self._entry_hits[func] = 0
 
         try:
             uc.emu_start(func | 1, RETURN_ADDR, count=INSN_LIMIT)
@@ -355,11 +401,17 @@ class TargetEmu:
             ) from exc
         finally:
             self._counting = False
+            self._out_masks = []
 
         pc = uc.reg_read(A.UC_ARM_REG_PC)
         if pc != RETURN_ADDR:
             raise RuntimeError(
                 f"{self.target} {name}: did not return to sentinel (pc=0x{pc:08x})"
+            )
+        hits = self._entry_hits[func]
+        if hits != 1:
+            raise RuntimeError(
+                f"{self.target} {name}: entry point 0x{func:08x} executed {hits} time(s), expected 1"
             )
         if uc.reg_read(A.UC_ARM_REG_SP) != sp_entry:
             raise RuntimeError(
@@ -378,6 +430,12 @@ class TargetEmu:
         if self._bad_writes:
             bad = ", ".join(f"0x{a:08x}+{n}" for a, n in self._bad_writes[:4])
             raise RuntimeError(f"{self.target} {name}: writes outside allowed ranges: {bad}")
+        for lo, hi, mask in out_masks:
+            if 0 in mask:
+                missing = mask.count(0)
+                raise RuntimeError(
+                    f"{self.target} {name}: output 0x{lo:08x}+{hi - lo} had {missing} unwritten byte(s)"
+                )
 
         stack_bytes = sp_entry - self._min_stack_write
         self._record_metric(

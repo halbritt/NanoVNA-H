@@ -56,6 +56,22 @@ def _tool_versions(arm_bin):
     }
 
 
+def _harness_hashes(harness_root):
+    files = sorted(
+        p
+        for p in harness_root.rglob("*")
+        if p.is_file() and "__pycache__" not in p.parts
+    )
+    per_file = {
+        str(p.relative_to(harness_root)): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in files
+    }
+    combined = hashlib.sha256(
+        "".join(f"{k}:{v}\n" for k, v in per_file.items()).encode("utf-8")
+    ).hexdigest()
+    return {"combined": combined, "files": per_file}
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(
         prog="tests/target-emu/run",
@@ -375,6 +391,16 @@ def _execute_once(args, repo, arm_bin, out_dir):
                     ctrl_dir,
                 )
             )
+        for target in ("F072", "F303"):
+            if ("storage.checksum", target) in candidate_paths:
+                control_results.append(
+                    ctrls.control_unwritten_output_rejected(
+                        emus[("storage", target)],
+                        "emu_checksum_step",
+                        [("u32", 0), ("ptr", 4), ("u32", 0)],
+                        f"storage.checksum-{target}",
+                    )
+                )
         for cr in control_results:
             tag = "OK-FAIL" if cr["ok"] else "UNEXPECTED-PASS"
             print(f"[control {tag}] {cr['name']}: {cr['judge_output']}")
@@ -400,6 +426,7 @@ def _execute_once(args, repo, arm_bin, out_dir):
             "self_check_output": sc_out,
         },
         "tools": tools,
+        "harness_sha256": _harness_hashes(HERE.parent),
         "builds": {
             f"{g}:{t}": {
                 "rust_rev": info["rust_rev"],

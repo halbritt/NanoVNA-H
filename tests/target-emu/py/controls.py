@@ -224,3 +224,30 @@ def control_f303_accumulator_on_f072(
         "exit_code": rc,
         "judge_output": out.splitlines()[0] if out else "",
     }
+
+
+def control_unwritten_output_rejected(emu, sym, args, label):
+    """Declare a 4-byte output buffer the callee never writes; TargetEmu must FAIL."""
+    emu.scratch_reset()
+    dummy = emu.alloc(4, align=4)
+    try:
+        emu.call(sym, args=args, result="u32", outputs=[(dummy, 4)])
+    except RuntimeError as exc:
+        msg = str(exc)
+        ok = "unwritten byte(s)" in msg
+        return {
+            "name": f"unwritten-output-rejected ({label})",
+            "expected": "FAIL",
+            "actual": "FAIL" if ok else "ERROR",
+            "ok": ok,
+            "exit_code": 1 if ok else 0,
+            "judge_output": msg,
+        }
+    return {
+        "name": f"unwritten-output-rejected ({label})",
+        "expected": "FAIL",
+        "actual": "PASS",
+        "ok": False,
+        "exit_code": 0,
+        "judge_output": "TargetEmu did not reject unwritten output buffer",
+    }

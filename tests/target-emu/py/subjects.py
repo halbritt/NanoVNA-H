@@ -223,7 +223,7 @@ def validate_candidate_strict(fixture_path, candidate_path, fixture_mod):
 def _storage_sizes(emu):
     emu.scratch_reset()
     out_addr = emu.alloc(12, align=4)
-    emu.call("emu_storage_sizes", args=[("ptr", out_addr)], writable=[(out_addr, 12)])
+    emu.call("emu_storage_sizes", args=[("ptr", out_addr)], outputs=[(out_addr, 12)])
     return struct.unpack("<3I", emu.read(out_addr, 12))
 
 
@@ -260,7 +260,7 @@ def run_storage_layout(emu, columns, raw_rows, split_row_fn, target, **_kw):
             "emu_layout_entry",
             args=[("u32", board_id), ("u32", idx), ("ptr", out_addr)],
             result="u32",
-            writable=[(out_addr, 8)],
+            outputs=[(out_addr, 8)],
         )
         if ok != 1:
             raise RuntimeError(f"emu_layout_entry failed for {v['name']}")
@@ -283,7 +283,8 @@ def run_storage_constants(emu, columns, raw_rows, split_row_fn, target, **_kw):
             "emu_constant",
             args=[("u32", board_id), ("u32", idx), ("ptr", app_addr), ("ptr", out_addr)],
             result="u32",
-            writable=[(app_addr, app_sz), (out_addr, 4)],
+            writable=[(app_addr, app_sz)],
+            outputs=[(out_addr, 4)],
         )
         if ok != 1:
             raise RuntimeError(f"emu_constant failed for {v['name']}")
@@ -308,7 +309,8 @@ def run_storage_device(emu, columns, raw_rows, split_row_fn, fixtures_dir, **_kw
                 "emu_device_check_config",
                 args=[("ptr", img_addr), ("u32", len(flash_bytes)), ("ptr", cfg_addr), ("ptr", ck_addr)],
                 result="u32",
-                writable=[(cfg_addr, cfg_sz), (ck_addr, 4)],
+                writable=[(cfg_addr, cfg_sz)],
+                outputs=[(ck_addr, 4)],
             )
         elif region.startswith("slot"):
             slot = int(region[4:], 10)
@@ -323,7 +325,8 @@ def run_storage_device(emu, columns, raw_rows, split_row_fn, fixtures_dir, **_kw
                     ("ptr", ck_addr),
                 ],
                 result="u32",
-                writable=[(props_addr, props_sz), (ck_addr, 4)],
+                writable=[(props_addr, props_sz)],
+                outputs=[(ck_addr, 4)],
             )
         else:
             raise ValueError(f"unknown device region: {region}")
@@ -344,13 +347,13 @@ def run_storage_device_fields(emu, columns, raw_rows, split_row_fn, fixtures_dir
         "emu_device_check_slot",
         args=[("ptr", img_addr), ("u32", len(flash_bytes)), ("u32", 0), ("ptr", props_addr), ("ptr", ck_addr)],
         result="u32",
-        writable=[(props_addr, props_sz), (ck_addr, 4)],
+        outputs=[(props_addr, props_sz), (ck_addr, 4)],
     )
     stc = emu.call(
         "emu_device_check_config",
         args=[("ptr", img_addr), ("u32", len(flash_bytes)), ("ptr", cfg_addr), ("ptr", ck_addr)],
         result="u32",
-        writable=[(cfg_addr, cfg_sz), (ck_addr, 4)],
+        outputs=[(cfg_addr, cfg_sz), (ck_addr, 4)],
     )
     if st0 != 0 or stc != 0:
         raise RuntimeError(f"device recall failed: slot0={st0}, config={stc}")
@@ -395,7 +398,7 @@ def run_dsp_table(emu, columns, raw_rows, split_row_fn, **_kw):
         emu.call(
             "emu_dsp_table",
             args=[("u32", offset & 0xFFFFFFFF), ("ptr", out_addr)],
-            writable=[(out_addr, 192)],
+            outputs=[(out_addr, 192)],
         )
         vals = struct.unpack("<96h", emu.read(out_addr, 192))
         results.append({"table": [str(x) for x in vals]})
@@ -436,12 +439,12 @@ def run_dsp_accumulate(
         emu.call(
             "emu_dsp_table",
             args=[("u32", offset & 0xFFFFFFFF), ("ptr", table_addr)],
-            writable=[(table_addr, 192)],
+            outputs=[(table_addr, 192)],
         )
         emu.call(
             reset_sym,
             args=[("ptr", acc_addr)],
-            writable=[(acc_addr, acc_size)],
+            outputs=[(acc_addr, acc_size)],
         )
         for _ in range(repeat):
             for blk_addr in block_addrs:
@@ -453,7 +456,7 @@ def run_dsp_accumulate(
         emu.call(
             read_sym,
             args=[("ptr", acc_addr), ("ptr", out_addr)],
-            writable=[(out_addr, read_size)],
+            outputs=[(out_addr, read_size)],
         )
         raw = emu.read(out_addr, read_size)
         if target == "F072":

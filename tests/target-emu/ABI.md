@@ -17,7 +17,9 @@ floats behind integer bit-pattern wrappers.
 | `f32` return | Bit pattern in `r0` | `s0` |
 | `FloatPair` (`{ f32, f32 }`, 8 B) return | Hidden `sret` pointer in `r0` (shifts all parameters by 1 core register); callee stores `{ a, b }` to `[r0+0]`, `[r0+4]` | Homogeneous Floating-point Aggregate (HFA) returned directly in `s0` (`a`) and `s1` (`b`); no hidden `r0` pointer |
 | Callee-saved registers (checked with canaries) | `r4`–`r11` | `r4`–`r11`, `s16`–`s31` |
-| Caller-saved poison before every call | `r0`–`r3`, `r12` = `0xCAFEBABE` | `r0`–`r3`, `r12` = `0xCAFEBABE`; `s0`–`s15` = `0x3E800000` (`+0.25f`) |
+| Caller-saved poison before every call | Per-call varying pattern in `r0`–`r3`, `r12` (`0xCAFE0000 ^ (seq * 0x01010101) ^ (i * 0x11111111)`) | Same core poison plus per-call varying finite non-zero floats in `s0`–`s15` (`[0.25, 0.28125)`) |
+| Declared output poison & write coverage | Every pure output buffer (including 8 B `sret`) pre-filled with per-call varying bytes; every byte verified written by `_on_write` | Every pure output buffer pre-filled with per-call varying bytes; every byte verified written by `_on_write` |
+| Entry-point execution check | Ranged `UC_HOOK_CODE` at `func..=func` verifies entry point executes exactly once per call (explicit `RuntimeError`, never `assert`) | Ranged `UC_HOOK_CODE` at `func..=func` verifies entry point executes exactly once per call (explicit `RuntimeError`, never `assert`) |
 | `FPSCR` at entry | N/A (no FPU) | Explicitly cleared to `0` before every call; control bits `0x07C00000` checked `0` after return |
 | Stack alignment at entry | 8-byte aligned (`SP` restored exactly on return) | 8-byte aligned (`SP` restored exactly on return) |
 | Return sentinel | `LR = 0x2FFF0001` (`RETURN_ADDR | 1`); `PC == 0x2FFF0000` verified | `LR = 0x2FFF0001` (`RETURN_ADDR | 1`); `PC == 0x2FFF0000` verified |
