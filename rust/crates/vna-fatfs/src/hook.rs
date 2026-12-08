@@ -62,7 +62,7 @@ impl<B: SpiBus, C: Monotonic, F: FnMut() -> u32> DiskBackend for SdDisk<'_, B, C
         match self.card.read_sectors(self.bus, self.clock, sector, dst) {
             Ok(()) => DiskResult::Ok,
             Err(SdError::Disk(err)) => err,
-            Err(SdError::Bus(_)) => DiskResult::Error,
+            Err(SdError::Bus) => DiskResult::Error,
         }
     }
 
@@ -70,7 +70,7 @@ impl<B: SpiBus, C: Monotonic, F: FnMut() -> u32> DiskBackend for SdDisk<'_, B, C
         match self.card.write_sectors(self.bus, self.clock, sector, src) {
             Ok(()) => DiskResult::Ok,
             Err(SdError::Disk(err)) => err,
-            Err(SdError::Bus(_)) => DiskResult::Error,
+            Err(SdError::Bus) => DiskResult::Error,
         }
     }
 
@@ -78,7 +78,7 @@ impl<B: SpiBus, C: Monotonic, F: FnMut() -> u32> DiskBackend for SdDisk<'_, B, C
         match self.card.sync(self.bus, self.clock) {
             Ok(()) => DiskResult::Ok,
             Err(SdError::Disk(err)) => err,
-            Err(SdError::Bus(_)) => DiskResult::Error,
+            Err(SdError::Bus) => DiskResult::Error,
         }
     }
 

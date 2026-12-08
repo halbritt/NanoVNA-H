@@ -1,6 +1,6 @@
 //! SD card protocol constants and synchronous `vna-hal` re-exports.
 
-pub use vna_hal::{Monotonic, SpiBus, SpiMode, SpiTransaction};
+pub use vna_hal::{Monotonic, SpiBus, SpiMode, SpiTransaction, Ticks};
 
 pub const SECTOR_SIZE: usize = 512;
 
@@ -53,8 +53,8 @@ pub(crate) const SD_WORK_MAX_HZ: u32 = 24_000_000;
 pub(crate) const R1_POLLS: u32 = 100;
 pub(crate) const DATA_ACCEPT_POLLS: u32 = 100;
 pub(crate) const INIT_RETRIES: u32 = 100;
-pub(crate) const INIT_RETRY_MS: u32 = 10;
-pub(crate) const DATA_TOKEN_TIMEOUT_US: u64 = 100_000;
-pub(crate) const CMD_BUSY_TIMEOUT_US: u64 = 500_000;
-pub(crate) const MULTI_WRITE_BUSY_TIMEOUT_US: u64 = 250_000;
-pub(crate) const SYNC_BUSY_TIMEOUT_US: u64 = 200_000;
+pub(crate) const INIT_RETRY_DELAY: Ticks = Ticks::from_ms(10);
+pub(crate) const DATA_TOKEN_TIMEOUT: Ticks = Ticks::from_us(100_000);
+pub(crate) const CMD_BUSY_TIMEOUT: Ticks = Ticks::from_us(500_000);
+pub(crate) const MULTI_WRITE_BUSY_TIMEOUT: Ticks = Ticks::from_us(250_000);
+pub(crate) const SYNC_BUSY_TIMEOUT: Ticks = Ticks::from_us(200_000);
