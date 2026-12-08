@@ -204,7 +204,7 @@ impl<'a> CellSurface<'a> {
         }
         let x1 = x + w as i32 + 2;
         let y1 = y + h as i32 + 2;
-        if x1 < 0 || y1 < 0 {
+        if x1 <= 0 || y1 <= 0 {
             return;
         }
         let bmp_w = ((w as usize) + 7) >> 3;

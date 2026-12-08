@@ -812,3 +812,50 @@ fn generated_tables_match_c_and_color_macros_match() {
     assert_eq!(Pixel::from_hex(0x0000ff), Pixel::from_rgb(0, 0, 255));
     assert_eq!(Pixel::from_hex(0xf8fc00).to_hex(), 0xf8fc00);
 }
+
+#[test]
+fn blit_bitmap_and_shadow_clip_negative_y_without_panic() {
+    let fg = Pixel(0x1234);
+    let shadow = Pixel(0x5678);
+    let mut cell_buf = [0u8; CELL_BYTES];
+    let mut cell = CellSurface::new(&mut cell_buf).unwrap();
+    cell.set_colors(fg, shadow);
+
+    // y + h <= 0 (including y == -h) and shadow y + h + 2 <= 0 must be no-ops without indexing.
+    cell.clear(Pixel::BLACK);
+    let empty_before = cell.as_bytes().to_vec();
+    cell.blit_bitmap(4, -(REFERENCE_HEIGHT as i32), u32::from(REFERENCE_WIDTH), u32::from(REFERENCE_HEIGHT), &[]);
+    cell.blit_bitmap(4, -(REFERENCE_HEIGHT as i32) - 3, u32::from(REFERENCE_WIDTH), u32::from(REFERENCE_HEIGHT), &[]);
+    cell.blit_bitmap_shadow(4, -13, 11, 11, &[]);
+    cell.blit_bitmap_shadow(4, -20, 11, 11, &[]);
+    assert_eq!(cell.as_bytes(), empty_before.as_slice());
+
+    // Negative y with y + h > 0 clips the top -y rows cleanly without mutating earlier rows.
+    let top_clipped = [0b1111_0000, 0b1010_0000, 0b0101_0000];
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap(2, -1, 4, 3, &top_clipped);
+    for col in 0..4 {
+        assert_eq!(cell.get_pixel(2 + col, 0), Some(if col % 2 == 0 { fg } else { Pixel::BLACK }));
+        assert_eq!(cell.get_pixel(2 + col, 1), Some(if col % 2 == 1 { fg } else { Pixel::BLACK }));
+        assert_eq!(cell.get_pixel(2 + col, 2), Some(Pixel::BLACK));
+    }
+
+    // Shadowed blit spans [y, y + h + 2) (1px top shadow + h body rows + 1px bottom shadow):
+    // at y == -(h + 1) only the bottom shadow lands on row 0; at y == -h the last body row lands on row 0.
+    let solid_row = [0x80u8, 0x80];
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap_shadow(5, -3, 1, 2, &solid_row);
+    assert_eq!(cell.get_pixel(5, 0), Some(shadow));
+    assert_eq!(cell.get_pixel(6, 0), Some(shadow));
+    assert_eq!(cell.get_pixel(7, 0), Some(shadow));
+    assert_eq!(cell.get_pixel(6, 1), Some(Pixel::BLACK));
+
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap_shadow(5, -2, 1, 2, &solid_row);
+    assert_eq!(cell.get_pixel(5, 0), Some(shadow));
+    assert_eq!(cell.get_pixel(6, 0), Some(fg));
+    assert_eq!(cell.get_pixel(7, 0), Some(shadow));
+    assert_eq!(cell.get_pixel(5, 1), Some(shadow));
+    assert_eq!(cell.get_pixel(6, 1), Some(shadow));
+    assert_eq!(cell.get_pixel(7, 1), Some(shadow));
+}
