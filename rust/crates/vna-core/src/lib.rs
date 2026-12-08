@@ -7,6 +7,8 @@ pub mod cal;
 
 pub mod dsp;
 
+pub mod gfx;
+
 pub mod math;
 
 pub mod storage;

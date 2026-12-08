@@ -1,0 +1,1024 @@
+//! Author differential tests comparing `vna_drivers::lcd` against `lcd.c`
+//! compiled on the host with an SPI byte-trace and framebuffer oracle.
+
+use core::future::Future;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+use std::cell::RefCell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use vna_drivers::lcd::commands::{BGR_ROTATIONS, ST7789_ROTATIONS};
+use vna_drivers::lcd::{CellRect, Error, Lcd, Rotation, brightness_dac_code, set_brightness};
+use vna_hal::board::{self, DisplayController};
+use vna_hal::workspace::{H4Workspace, HWorkspace};
+use vna_hal::{Dac, GpioPin, Monotonic, PinMode, SpiBus, SpiMode, SpiTransaction};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TraceByte {
+    dc: u8,
+    byte: u8,
+}
+
+struct DisplayModel {
+    controller: DisplayController,
+    width: u16,
+    height: u16,
+    rddid: u32,
+    madctl: u8,
+    col_start: u16,
+    col_end: u16,
+    row_start: u16,
+    row_end: u16,
+    cx: u16,
+    cy: u16,
+    cmd: u8,
+    param_idx: usize,
+    params: [u8; 16],
+    half_pending: Option<u8>,
+    rx_queue: Vec<u8>,
+    gram: Vec<u16>,
+    trace: Vec<TraceByte>,
+    dc_high: bool,
+    rst_log: Vec<bool>,
+    modes: Vec<SpiMode>,
+    in_flight: bool,
+}
+
+impl DisplayModel {
+    fn new(controller: DisplayController, width: u16, height: u16, rddid: u32) -> Self {
+        Self {
+            controller,
+            width,
+            height,
+            rddid,
+            madctl: 0,
+            col_start: 0,
+            col_end: width - 1,
+            row_start: 0,
+            row_end: height - 1,
+            cx: 0,
+            cy: 0,
+            cmd: 0,
+            param_idx: 0,
+            params: [0; 16],
+            half_pending: None,
+            rx_queue: Vec::new(),
+            gram: vec![0xA55A; usize::from(width) * usize::from(height)],
+            trace: Vec::new(),
+            dc_high: false,
+            rst_log: Vec::new(),
+            modes: Vec::new(),
+            in_flight: false,
+        }
+    }
+
+    fn write_byte(&mut self, byte: u8) {
+        let dc = u8::from(self.dc_high);
+        self.trace.push(TraceByte { dc, byte });
+        if !self.dc_high {
+            self.cmd = byte;
+            self.param_idx = 0;
+            self.half_pending = None;
+            if byte == 0x04 {
+                self.rx_queue = self.rddid.to_be_bytes().to_vec();
+            } else if byte == 0x2E {
+                self.cx = self.col_start;
+                self.cy = self.row_start;
+                self.rx_queue.clear();
+                self.rx_queue.push(0x00); // dummy 8-bit clock
+            }
+            return;
+        }
+
+        match self.cmd {
+            0x2A => {
+                if self.param_idx < 4 {
+                    self.params[self.param_idx] = byte;
+                    self.param_idx += 1;
+                    if self.param_idx == 4 {
+                        self.col_start = u16::from_be_bytes([self.params[0], self.params[1]]);
+                        self.col_end = u16::from_be_bytes([self.params[2], self.params[3]]);
+                        self.cx = self.col_start;
+                    }
+                }
+            }
+            0x2B => {
+                if self.param_idx < 4 {
+                    self.params[self.param_idx] = byte;
+                    self.param_idx += 1;
+                    if self.param_idx == 4 {
+                        self.row_start = u16::from_be_bytes([self.params[0], self.params[1]]);
+                        self.row_end = u16::from_be_bytes([self.params[2], self.params[3]]);
+                        self.cy = self.row_start;
+                    }
+                }
+            }
+            0x36 => {
+                if self.param_idx == 0 {
+                    self.madctl = byte;
+                    self.param_idx = 1;
+                }
+            }
+            0x2C => {
+                if let Some(first) = self.half_pending.take() {
+                    let pixel = u16::from_le_bytes([first, byte]);
+                    self.write_gram_pixel(pixel);
+                } else {
+                    self.half_pending = Some(byte);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn write_gram_pixel(&mut self, pixel: u16) {
+        if self.cx < self.width && self.cy < self.height {
+            let (px, py) = self.physical_coords(self.cx, self.cy);
+            if px < self.width && py < self.height {
+                self.gram[usize::from(py) * usize::from(self.width) + usize::from(px)] = pixel;
+            }
+        }
+        if self.cx >= self.col_end {
+            self.cx = self.col_start;
+            if self.cy >= self.row_end {
+                self.cy = self.row_start;
+            } else {
+                self.cy += 1;
+            }
+        } else {
+            self.cx += 1;
+        }
+    }
+
+    fn physical_coords(&self, x: u16, y: u16) -> (u16, u16) {
+        // Check against each controller's MADCTL Deg180 (flip) vs Deg0 byte.
+        let flip_byte = match self.controller {
+            DisplayController::Ili9341 | DisplayController::St7796s => BGR_ROTATIONS[2],
+            DisplayController::St7789 => ST7789_ROTATIONS[2],
+        };
+        if self.madctl == flip_byte {
+            (self.width - 1 - x, self.height - 1 - y)
+        } else {
+            (x, y)
+        }
+    }
+
+    fn read_byte(&mut self) -> u8 {
+        if !self.rx_queue.is_empty() {
+            return self.rx_queue.remove(0);
+        }
+        if self.cmd == 0x2E {
+            let (px, py) = self.physical_coords(self.cx, self.cy);
+            let pixel = if px < self.width && py < self.height {
+                self.gram[usize::from(py) * usize::from(self.width) + usize::from(px)]
+            } else {
+                0
+            };
+            if self.cx >= self.col_end {
+                self.cx = self.col_start;
+                if self.cy >= self.row_end {
+                    self.cy = self.row_start;
+                } else {
+                    self.cy += 1;
+                }
+            } else {
+                self.cx += 1;
+            }
+            let [b0, b1] = pixel.to_le_bytes();
+            match self.controller {
+                DisplayController::St7796s => {
+                    self.rx_queue.push(b1);
+                    return b0;
+                }
+                DisplayController::Ili9341 | DisplayController::St7789 => {
+                    // Reconstruct 18-bit RGB888 bytes that round-trip cleanly through C RGB565(r, g, b).
+                    let r = b0 & 0xf8;
+                    let g = ((b0 & 0x07) << 5) | ((b1 & 0xe0) >> 3);
+                    let b = (b1 & 0x1f) << 3;
+                    self.rx_queue.push(g);
+                    self.rx_queue.push(b);
+                    return r;
+                }
+            }
+        }
+        0xff
+    }
+}
+
+struct MockSpi<'a> {
+    model: &'a RefCell<DisplayModel>,
+    yield_first_write: bool,
+}
+
+struct MockTx<'a> {
+    model: &'a RefCell<DisplayModel>,
+    yield_next_write: bool,
+}
+
+impl SpiTransaction for MockTx<'_> {
+    type Error = ();
+
+    async fn write(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+        if self.yield_next_write && data.len() > 8 {
+            self.yield_next_write = false;
+            self.model.borrow_mut().in_flight = true;
+            let mut yielded = false;
+            core::future::poll_fn(|_| {
+                if !yielded {
+                    yielded = true;
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            })
+            .await;
+            self.model.borrow_mut().in_flight = false;
+        }
+        let mut m = self.model.borrow_mut();
+        for &b in data {
+            m.write_byte(b);
+        }
+        Ok(())
+    }
+
+    async fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        let mut m = self.model.borrow_mut();
+        for b in dst.iter_mut() {
+            m.write_byte(0xff);
+            *b = m.read_byte();
+        }
+        Ok(())
+    }
+
+    async fn fill(&mut self, word: u16, count: usize) -> Result<(), Self::Error> {
+        let [hi, lo] = word.to_be_bytes();
+        let mut m = self.model.borrow_mut();
+        for _ in 0..count {
+            m.write_byte(hi);
+            m.write_byte(lo);
+        }
+        Ok(())
+    }
+
+    async fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error> {
+        let mut m = self.model.borrow_mut();
+        for b in data.iter_mut() {
+            m.write_byte(*b);
+            *b = m.read_byte();
+        }
+        Ok(())
+    }
+}
+
+impl SpiBus for MockSpi<'_> {
+    type Error = ();
+    type Selected<'a>
+        = MockTx<'a>
+    where
+        Self: 'a;
+
+    fn select(&mut self, mode: SpiMode) -> Result<Self::Selected<'_>, Self::Error> {
+        self.model.borrow_mut().modes.push(mode);
+        Ok(MockTx {
+            model: self.model,
+            yield_next_write: self.yield_first_write,
+        })
+    }
+
+    async fn idle_clocks(&mut self, _bytes: usize, _max_hz: u32) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+struct DcPin<'a>(&'a RefCell<DisplayModel>);
+struct RstPin<'a>(&'a RefCell<DisplayModel>);
+
+impl GpioPin for DcPin<'_> {
+    type Error = ();
+    fn configure(&mut self, _mode: PinMode) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn set_high(&mut self, high: bool) -> Result<(), Self::Error> {
+        self.0.borrow_mut().dc_high = high;
+        Ok(())
+    }
+    fn is_high(&self) -> Result<bool, Self::Error> {
+        Ok(self.0.borrow().dc_high)
+    }
+}
+
+impl GpioPin for RstPin<'_> {
+    type Error = ();
+    fn configure(&mut self, _mode: PinMode) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn set_high(&mut self, high: bool) -> Result<(), Self::Error> {
+        self.0.borrow_mut().rst_log.push(high);
+        Ok(())
+    }
+    fn is_high(&self) -> Result<bool, Self::Error> {
+        Ok(*self.0.borrow().rst_log.last().unwrap_or(&true))
+    }
+}
+
+struct MockClock(RefCell<u64>);
+
+impl Monotonic for MockClock {
+    fn now_us(&self) -> u64 {
+        *self.0.borrow()
+    }
+    async fn wait_until(&self, deadline_us: u64) {
+        *self.0.borrow_mut() = deadline_us;
+    }
+}
+
+struct MockDac(RefCell<Vec<(u8, u16)>>);
+
+impl Dac for MockDac {
+    type Channel = u8;
+    type Error = ();
+    fn write(&mut self, channel: Self::Channel, code: u16) -> Result<(), Self::Error> {
+        assert!(code <= 4095);
+        self.0.borrow_mut().push((channel, code));
+        Ok(())
+    }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const HOST_SPI_H: &str = r#"
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct {
+  volatile uint32_t CR1;
+  volatile uint32_t CR2;
+  volatile uint32_t SR;
+  volatile uint32_t DR;
+} SPI_TypeDef;
+
+typedef struct { int dummy; } DMA_Channel_TypeDef;
+
+extern SPI_TypeDef host_spi1;
+extern DMA_Channel_TypeDef host_dma_rx;
+extern DMA_Channel_TypeDef host_dma_tx;
+
+#define SPI1 (&host_spi1)
+#define DMA1_Channel2 (&host_dma_rx)
+#define DMA1_Channel3 (&host_dma_tx)
+#define GPIOB_LCD_CS 6
+#define GPIOA_LCD_RESET 15
+#define GPIOB_LCD_CD 7
+#define GPIOB_SD_CS 11
+#define GPIOA ((GPIO_TypeDef *)1)
+#define GPIOB ((GPIO_TypeDef *)2)
+
+#define SPI_CR1_MSTR (1u << 2)
+#define SPI_CR1_SSM (1u << 9)
+#define SPI_CR1_SSI (1u << 8)
+#define SPI_CR1_CPHA (1u << 0)
+#define SPI_CR1_CPOL (1u << 1)
+#define SPI_CR1_SPE (1u << 6)
+#define SPI_CR1_BR (7u << 3)
+#define SPI_CR2_8BIT 0x0700u
+#define SPI_CR2_FRXTH (1u << 12)
+#define SPI_CR2_TXDMAEN (1u << 1)
+#define SPI_CR2_RXDMAEN (1u << 0)
+#define SPI_BR_DIV2 0u
+#define SPI_BR_DIV4 (1u << 3)
+#define SPI_BR_DIV8 (2u << 3)
+#define SPI_BR_DIV16 (3u << 3)
+#define SPI_BR_DIV256 (7u << 3)
+
+#define STM32_SPI_SPI1_DMA_PRIORITY 1
+#define STM32_DMA_CR_PL(x) ((uint32_t)(x) << 12)
+#define STM32_DMA_CR_DIR_M2P (1u << 4)
+#define STM32_DMA_CR_DIR_P2M 0u
+#undef STM32_DMA_CR_BYTE
+#undef STM32_DMA_CR_HWORD
+#define STM32_DMA_CR_BYTE 0u
+#define STM32_DMA_CR_HWORD (1u << 10)
+#define STM32_DMA_CR_MINC (1u << 7)
+#define STM32_DMA_CR_EN (1u << 0)
+
+#define _base_sequential_stream_methods void *p0; void *p1; msg_t (*put)(void *, uint8_t); void *p3;
+
+void oracle_spi_write8(uint8_t b);
+void oracle_spi_write16(uint16_t w);
+uint8_t oracle_spi_read8(void);
+void oracle_pal_clear(void *port, int pad);
+void oracle_pal_set(void *port, int pad);
+void oracle_dma_set_mem(DMA_Channel_TypeDef *ch, const void *mem);
+void oracle_dma_set_len(DMA_Channel_TypeDef *ch, uint32_t len);
+void oracle_dma_set_mode(DMA_Channel_TypeDef *ch, uint32_t mode);
+void oracle_dma_wait(DMA_Channel_TypeDef *ch);
+uint16_t oracle_dma_left(DMA_Channel_TypeDef *ch);
+void oracle_dma_set_periph(DMA_Channel_TypeDef *ch, volatile void *periph);
+
+#undef palClearPad
+#undef palSetPad
+#undef dmaChannelSetMemory
+#undef dmaChannelSetTransactionSize
+#undef dmaChannelSetMode
+#undef dmaChannelWaitCompletion
+#undef dmaChannelGetTransactionSize
+#undef dmaChannelSetPeripheral
+
+#define palClearPad(p, pad) oracle_pal_clear((p), (pad))
+#define palSetPad(p, pad) oracle_pal_set((p), (pad))
+#define rccEnableSPI1(x) ((void)(x))
+#define SPI_BR_SET(spi, br) ((void)(spi), (void)(br))
+#define SPI_IS_BUSY(spi) 0
+#define SPI_TX_IS_NOT_EMPTY(spi) 0
+#define SPI_RX_IS_EMPTY(spi) 0
+#define SPI_RX_IS_NOT_EMPTY(spi) 0
+#define SPI_WRITE_8BIT(spi, d) oracle_spi_write8((uint8_t)(d))
+#define SPI_WRITE_16BIT(spi, d) oracle_spi_write16((uint16_t)(d))
+#define SPI_READ_8BIT(spi) oracle_spi_read8()
+#define dmaChannelSetMemory(c, m) oracle_dma_set_mem((c), (m))
+#define dmaChannelSetTransactionSize(c, n) oracle_dma_set_len((c), (n))
+#define dmaChannelSetMode(c, m) oracle_dma_set_mode((c), (m))
+#define dmaChannelWaitCompletion(c) oracle_dma_wait((c))
+#define dmaChannelGetTransactionSize(c) oracle_dma_left((c))
+#define dmaChannelSetPeripheral(c, p) oracle_dma_set_periph((c), (p))
+#define __REV16(x) ((((uint32_t)(x) & 0x00ff00ffu) << 8) | (((uint32_t)(x) & 0xff00ff00u) >> 8))
+"#;
+
+const ORACLE_C: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ch.h"
+#include "hal.h"
+#include "nanovna.h"
+#include "host_spi.h"
+
+SPI_TypeDef host_spi1;
+DMA_Channel_TypeDef host_dma_rx;
+DMA_Channel_TypeDef host_dma_tx;
+systime_t host_systime = 0;
+GPIO_TypeDef host_gpioc;
+RTC_TypeDef host_rtc;
+USBDriver USBD1;
+SerialUSBDriver SD1;
+uint8_t sweep_mode = 0;
+
+void host_wfi_hook(void) {}
+uint32_t rtc_get_FAT(void) { return 0; }
+void send_region(remote_region_t *rd, uint8_t *buf, uint16_t size) {
+  (void)rd; (void)buf; (void)size;
+}
+int shell_printf(const char *fmt, ...) { (void)fmt; return 0; }
+
+typedef struct { uint8_t dc; uint8_t byte; } trace_entry_t;
+static trace_entry_t *g_trace = NULL;
+static size_t g_trace_len = 0;
+static size_t g_trace_cap = 0;
+static uint8_t g_dc_high = 0;
+static uint32_t g_rddid = 0;
+static uint16_t *g_gram = NULL;
+static uint16_t g_col_start = 0, g_col_end = LCD_WIDTH - 1;
+static uint16_t g_row_start = 0, g_row_end = LCD_HEIGHT - 1;
+static uint16_t g_cx = 0, g_cy = 0;
+static uint8_t g_cmd = 0, g_param_idx = 0, g_params[16], g_madctl = 0;
+static int g_half_pending = -1;
+static uint8_t g_rx_q[8];
+static size_t g_rx_head = 0, g_rx_len = 0;
+static uint8_t g_last_miso = 0xff;
+static int g_rx_bpp =
+#ifdef LCD_DRIVER_ST7796S
+  2;
+#else
+  3;
+#endif
+
+static void record_byte(uint8_t byte) {
+  if (g_trace_len == g_trace_cap) {
+    g_trace_cap = g_trace_cap ? g_trace_cap * 2 : 65536;
+    g_trace = realloc(g_trace, g_trace_cap * sizeof(trace_entry_t));
+  }
+  g_trace[g_trace_len++] = (trace_entry_t){g_dc_high, byte};
+}
+
+static void phys_coords(uint16_t x, uint16_t y, uint16_t *px, uint16_t *py) {
+  uint8_t flip_val =
+#ifdef LCD_DRIVER_ST7796S
+    0xE8;
+#else
+    (g_rddid == (0x858552u << 7) || g_rddid == (0x8181B3u << 7)) ? 0xA0 : 0xE8;
+#endif
+  if (g_madctl == flip_val) {
+    *px = LCD_WIDTH - 1 - x;
+    *py = LCD_HEIGHT - 1 - y;
+  } else {
+    *px = x;
+    *py = y;
+  }
+}
+
+static uint8_t next_miso_byte(void) {
+  if (g_rx_head < g_rx_len) {
+    return g_rx_q[g_rx_head++];
+  }
+  if (g_cmd == 0x2E) {
+    uint16_t px, py;
+    phys_coords(g_cx, g_cy, &px, &py);
+    uint16_t val = (px < LCD_WIDTH && py < LCD_HEIGHT) ? g_gram[py * LCD_WIDTH + px] : 0;
+    if (g_cx >= g_col_end) {
+      g_cx = g_col_start;
+      g_cy = (g_cy >= g_row_end) ? g_row_start : g_cy + 1;
+    } else {
+      g_cx++;
+    }
+    uint8_t b0 = val & 0xff;
+    uint8_t b1 = val >> 8;
+    if (g_rx_bpp == 2) {
+      g_rx_head = 0; g_rx_len = 1; g_rx_q[0] = b1;
+      return b0;
+    } else {
+      uint8_t r = b0 & 0xf8;
+      uint8_t g = ((b0 & 0x07) << 5) | ((b1 & 0xe0) >> 3);
+      uint8_t b = (b1 & 0x1f) << 3;
+      g_rx_head = 0; g_rx_len = 2; g_rx_q[0] = g; g_rx_q[1] = b;
+      return r;
+    }
+  }
+  return 0xff;
+}
+
+void oracle_spi_write8(uint8_t b) {
+  record_byte(b);
+  g_last_miso = 0xff;
+  if (!g_dc_high) {
+    g_cmd = b;
+    g_param_idx = 0;
+    g_half_pending = -1;
+    if (b == 0x04) {
+      g_rx_head = 0;
+      g_rx_len = 4;
+      g_rx_q[0] = (g_rddid >> 24) & 0xff;
+      g_rx_q[1] = (g_rddid >> 16) & 0xff;
+      g_rx_q[2] = (g_rddid >> 8) & 0xff;
+      g_rx_q[3] = g_rddid & 0xff;
+    } else if (b == 0x2E) {
+      g_cx = g_col_start;
+      g_cy = g_row_start;
+      g_rx_head = 0;
+      g_rx_len = 1;
+      g_rx_q[0] = 0x00;
+    }
+    return;
+  }
+  if (g_cmd == 0x04 || g_cmd == 0x2E) {
+    g_last_miso = next_miso_byte();
+    return;
+  }
+  if (g_cmd == 0x2A && g_param_idx < 4) {
+    g_params[g_param_idx++] = b;
+    if (g_param_idx == 4) {
+      g_col_start = (g_params[0] << 8) | g_params[1];
+      g_col_end = (g_params[2] << 8) | g_params[3];
+      g_cx = g_col_start;
+    }
+  } else if (g_cmd == 0x2B && g_param_idx < 4) {
+    g_params[g_param_idx++] = b;
+    if (g_param_idx == 4) {
+      g_row_start = (g_params[0] << 8) | g_params[1];
+      g_row_end = (g_params[2] << 8) | g_params[3];
+      g_cy = g_row_start;
+    }
+  } else if (g_cmd == 0x36 && g_param_idx == 0) {
+    g_madctl = b;
+    g_param_idx = 1;
+  } else if (g_cmd == 0x2C) {
+    if (g_half_pending >= 0) {
+      uint16_t px_val = (uint16_t)g_half_pending | ((uint16_t)b << 8);
+      g_half_pending = -1;
+      uint16_t px, py;
+      phys_coords(g_cx, g_cy, &px, &py);
+      if (px < LCD_WIDTH && py < LCD_HEIGHT)
+        g_gram[py * LCD_WIDTH + px] = px_val;
+      if (g_cx >= g_col_end) {
+        g_cx = g_col_start;
+        g_cy = (g_cy >= g_row_end) ? g_row_start : g_cy + 1;
+      } else {
+        g_cx++;
+      }
+    } else {
+      g_half_pending = b;
+    }
+  }
+}
+
+void oracle_spi_write16(uint16_t w) {
+  oracle_spi_write8((uint8_t)(w & 0xff));
+  oracle_spi_write8((uint8_t)(w >> 8));
+}
+
+uint8_t oracle_spi_read8(void) {
+  uint8_t v = g_last_miso;
+  g_last_miso = 0xff;
+  return v;
+}
+
+void oracle_pal_clear(void *port, int pad) {
+  if (port == GPIOB && pad == GPIOB_LCD_CD) g_dc_high = 0;
+}
+void oracle_pal_set(void *port, int pad) {
+  if (port == GPIOB && pad == GPIOB_LCD_CD) g_dc_high = 1;
+}
+
+static const void *g_tx_mem = NULL;
+static void *g_rx_mem = NULL;
+static uint32_t g_tx_len = 0, g_rx_len_dma = 0;
+
+void oracle_dma_set_mem(DMA_Channel_TypeDef *ch, const void *mem) {
+  if (ch == DMA1_Channel3) g_tx_mem = mem;
+  else g_rx_mem = (void *)mem;
+}
+void oracle_dma_set_len(DMA_Channel_TypeDef *ch, uint32_t len) {
+  if (ch == DMA1_Channel3) g_tx_len = len;
+  else g_rx_len_dma = len;
+}
+void oracle_dma_set_mode(DMA_Channel_TypeDef *ch, uint32_t mode) {
+  if (!(mode & STM32_DMA_CR_EN)) return;
+  if (ch == DMA1_Channel3 && (mode & STM32_DMA_CR_DIR_M2P)) {
+    if (mode & STM32_DMA_CR_HWORD) {
+      const uint16_t *p = (const uint16_t *)g_tx_mem;
+      for (uint32_t i = 0; i < g_tx_len; i++) {
+        oracle_spi_write16((mode & STM32_DMA_CR_MINC) ? p[i] : p[0]);
+      }
+    } else if (g_rx_len_dma == 0) {
+      const uint8_t *p = (const uint8_t *)g_tx_mem;
+      for (uint32_t i = 0; i < g_tx_len; i++) {
+        oracle_spi_write8((mode & STM32_DMA_CR_MINC) ? p[i] : p[0]);
+      }
+    } else {
+      uint8_t *dst = (uint8_t *)g_rx_mem;
+      for (uint32_t i = 0; i < g_rx_len_dma; i++) {
+        oracle_spi_write8(0xff);
+        dst[i] = oracle_spi_read8();
+      }
+      g_rx_len_dma = 0;
+    }
+  }
+}
+void oracle_dma_wait(DMA_Channel_TypeDef *ch) { (void)ch; }
+uint16_t oracle_dma_left(DMA_Channel_TypeDef *ch) { (void)ch; return 0; }
+void oracle_dma_set_periph(DMA_Channel_TypeDef *ch, volatile void *periph) { (void)ch; (void)periph; }
+
+config_t config = {
+  ._lcd_palette = LCD_DEFAULT_PALETTE,
+};
+
+static inline msg_t streamPut(void *ip, uint8_t b) {
+  typedef struct { void *p0; void *p1; msg_t (*put)(void *, uint8_t); void *p3; } vmt_t;
+  typedef struct { const vmt_t *vmt; } base_t;
+  return ((base_t *)ip)->vmt->put(ip, b);
+}
+
+#include "chprintf.c"
+#include "fonts/Font5x7.c"
+#include "fonts/Font6x10.c"
+#include "fonts/Font7x11b.c"
+#include "fonts/numfont16x22.c"
+#include "lcd_host.c"
+
+static void emit_u32(uint32_t v) {
+  uint8_t b[4] = {v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff};
+  fwrite(b, 1, 4, stdout);
+}
+
+int main(int argc, char **argv) {
+  g_rddid = (argc > 1) ? (uint32_t)strtoul(argv[1], NULL, 0) : 0u;
+  g_gram = malloc(sizeof(uint16_t) * LCD_WIDTH * LCD_HEIGHT);
+  for (size_t i = 0; i < LCD_WIDTH * LCD_HEIGHT; i++) g_gram[i] = 0xA55A;
+
+  // 1. Controller init sequence only (same reset + get_lcd_init() loop as lcd_init)
+  const uint8_t *seq = get_lcd_init();
+  while (*seq) {
+    lcd_send_command(seq[0], seq[1], &seq[2]);
+    seq += 2 + seq[1];
+  }
+
+  // 2. Fill rect + full screen fill
+  background_color = 0xE007;
+  lcd_fill(10, 20, 40, 30);
+  background_color = 0x00F8;
+  lcd_fill(0, 0, LCD_WIDTH, LCD_HEIGHT);
+
+  // 3. Bulk pixel transfer
+  for (int i = 0; i < 16 * 8; i++) {
+    spi_buffer[i] = (uint16_t)(0x1234 + i * 17);
+  }
+  lcd_bulk(5, 6, 16, 8);
+
+  // 4. Double-buffered cell streaming (4 cells, including partial cell)
+  static const int cells[4][4] = {{0, 0, 32, 32}, {32, 0, 32, 32}, {64, 0, 16, 24}, {0, 32, 32, 32}};
+  for (int c = 0; c < 4; c++) {
+    pixel_t *buf = lcd_get_cell_buffer();
+    int n = cells[c][2] * cells[c][3];
+    for (int i = 0; i < n; i++) buf[i] = (uint16_t)(0x2000 + c * 256 + i);
+    lcd_bulk_continue(cells[c][0], cells[c][1], cells[c][2], cells[c][3]);
+  }
+  lcd_bulk_finish();
+
+  // 5. Read-back (ILI9341/ST7789 receive 3 bytes/px into out before packing to u16)
+  uint16_t readback[72 * 2];
+  lcd_read_memory(10, 0, 12, 6, readback);
+
+  // 6. Rotations & flip
+  lcd_set_rotation(DISPLAY_ROTATION_90);
+  lcd_set_flip(true);
+  background_color = 0xFFFF;
+  lcd_fill(2, 3, 10, 4);
+  lcd_set_flip(false);
+
+  emit_u32((uint32_t)g_trace_len);
+  fwrite(g_trace, sizeof(trace_entry_t), g_trace_len, stdout);
+  emit_u32(LCD_WIDTH * LCD_HEIGHT);
+  fwrite(g_gram, sizeof(uint16_t), LCD_WIDTH * LCD_HEIGHT, stdout);
+  emit_u32(72);
+  fwrite(readback, sizeof(uint16_t), 72, stdout);
+  return 0;
+}
+"#;
+
+fn run_c_oracle(target: &str, rddid: u32) -> (Vec<TraceByte>, Vec<u16>, Vec<u16>) {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = crate_dir.join("../../..");
+    let test_bin = std::env::current_exe().unwrap();
+    let out_dir = test_bin.parent().unwrap();
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let scratch_path = out_dir.join(format!("t08a-lcd-{target}-{rddid}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch_path);
+    fs::create_dir_all(&scratch_path).unwrap();
+    let scratch = Scratch(scratch_path);
+
+    fs::write(scratch.0.join("host_spi.h"), HOST_SPI_H).unwrap();
+    let lcd_c = fs::read_to_string(repo.join("lcd.c")).unwrap();
+    let lcd_host = lcd_c.replace("#include \"spi.h\"", "#include \"host_spi.h\"");
+    fs::write(scratch.0.join("lcd_host.c"), lcd_host).unwrap();
+    let oracle_c = scratch.0.join("oracle.c");
+    fs::write(&oracle_c, ORACLE_C).unwrap();
+    let exe = scratch.0.join("oracle");
+
+    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    cc.current_dir(&repo)
+        .args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast", "-I"])
+        .arg(&scratch.0)
+        .args(["-Itests/host/stubs", "-I."])
+        .arg(format!("-INANOVNA_STM32_{target}"))
+        .arg(&oracle_c)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-lm");
+    if target == "F303" {
+        cc.arg("-DNANOVNA_F303");
+    }
+    let compiled = cc.output().unwrap();
+    assert!(
+        compiled.status.success(),
+        "C LCD oracle failed to compile: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let run = Command::new(&exe).arg(format!("{rddid}")).output().unwrap();
+    assert!(
+        run.status.success(),
+        "C LCD oracle failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let mut bytes = run.stdout.as_slice();
+    let take_u32 = |b: &mut &[u8]| -> u32 {
+        let (head, rest) = b.split_at(4);
+        *b = rest;
+        u32::from_le_bytes(head.try_into().unwrap())
+    };
+
+    let trace_len = take_u32(&mut bytes) as usize;
+    let mut trace = Vec::with_capacity(trace_len);
+    for _ in 0..trace_len {
+        let (pair, rest) = bytes.split_at(2);
+        bytes = rest;
+        trace.push(TraceByte {
+            dc: pair[0],
+            byte: pair[1],
+        });
+    }
+
+    let gram_len = take_u32(&mut bytes) as usize;
+    let mut gram = Vec::with_capacity(gram_len);
+    for _ in 0..gram_len {
+        let (pair, rest) = bytes.split_at(2);
+        bytes = rest;
+        gram.push(u16::from_le_bytes([pair[0], pair[1]]));
+    }
+
+    let rb_len = take_u32(&mut bytes) as usize;
+    let mut readback = Vec::with_capacity(rb_len);
+    for _ in 0..rb_len {
+        let (pair, rest) = bytes.split_at(2);
+        bytes = rest;
+        readback.push(u16::from_le_bytes([pair[0], pair[1]]));
+    }
+    assert!(bytes.is_empty());
+    (trace, gram, readback)
+}
+
+fn verify_controller(
+    caps: &board::Capabilities,
+    target: &str,
+    rddid: u32,
+    expected_ctrl: DisplayController,
+    corrupt_trace_for_neg_control: bool,
+) {
+    let (c_trace, c_gram, c_readback) = run_c_oracle(target, rddid);
+
+    let model = RefCell::new(DisplayModel::new(
+        caps.controllers[0],
+        caps.lcd_size.0,
+        caps.lcd_size.1,
+        rddid,
+    ));
+    let mut spi = MockSpi {
+        model: &model,
+        yield_first_write: true,
+    };
+    let clock = MockClock(RefCell::new(0));
+    let mut lcd = Lcd::for_board(caps, DcPin(&model), RstPin(&model));
+
+    let detected = block_on(lcd.init(&mut spi, &clock)).unwrap();
+    assert_eq!(detected, expected_ctrl);
+    model.borrow_mut().controller = detected;
+
+    // Verify reset pulse (low then high) and 5ms+5ms+per-cmd 2ms delays
+    assert_eq!(model.borrow().rst_log, vec![false, true]);
+    assert!(*clock.0.borrow() > 10_000);
+
+    block_on(lcd.fill(&mut spi, 10, 20, 40, 30, 0xE007)).unwrap();
+    block_on(lcd.fill(&mut spi, 0, 0, caps.lcd_size.0, caps.lcd_size.1, 0x00F8)).unwrap();
+
+    let mut bulk_bytes = [0u8; 16 * 8 * 2];
+    for i in 0..(16 * 8) {
+        let px = (0x1234u16 + (i as u16) * 17).to_le_bytes();
+        bulk_bytes[i * 2] = px[0];
+        bulk_bytes[i * 2 + 1] = px[1];
+    }
+    block_on(lcd.bulk(&mut spi, 5, 6, 16, 8, &bulk_bytes)).unwrap();
+
+    // Double-buffered Workspace cell streaming: verify next cell renders while previous is Pending.
+    let cells = [(0u16, 0u16, 32u16, 32u16), (32, 0, 32, 32), (64, 0, 16, 24), (0, 32, 32, 32)];
+    let mut ws = HWorkspace::new();
+    let mut idx = 0usize;
+    let mut ptrs: Vec<usize> = Vec::new();
+    let mut overlap_observed = false;
+    block_on(lcd.stream_cells(&mut spi, &mut ws, |buf| {
+        if idx == 1 {
+            overlap_observed = model.borrow().in_flight;
+        }
+        if idx >= cells.len() {
+            return None;
+        }
+        ptrs.push(buf.as_ptr() as usize);
+        let (x, y, w, h) = cells[idx];
+        for i in 0..(usize::from(w) * usize::from(h)) {
+            let px = (0x2000u16 + (idx as u16) * 256 + i as u16).to_le_bytes();
+            buf[i * 2] = px[0];
+            buf[i * 2 + 1] = px[1];
+        }
+        idx += 1;
+        Some(CellRect { x, y, w, h })
+    }))
+    .unwrap();
+    assert!(overlap_observed, "cell 1 must render while cell 0 DMA is in flight");
+    assert_eq!(ptrs.len(), 4);
+    assert_ne!(ptrs[0], ptrs[1], "cells must alternate workspace halves");
+    assert_eq!(ptrs[0], ptrs[2]);
+    assert_eq!(ptrs[1], ptrs[3]);
+
+    let mut readback = [0u16; 72];
+    let mut scratch_buf = H4Workspace::new();
+    block_on(lcd.read_memory(&mut spi, 10, 0, 12, 6, scratch_buf.display(), &mut readback)).unwrap();
+
+    block_on(lcd.set_rotation(&mut spi, Rotation::Deg90)).unwrap();
+    block_on(lcd.set_flip(&mut spi, true)).unwrap();
+    block_on(lcd.fill(&mut spi, 2, 3, 10, 4, 0xFFFF)).unwrap();
+    block_on(lcd.set_flip(&mut spi, false)).unwrap();
+
+    let mut r_trace = model.borrow().trace.clone();
+    if corrupt_trace_for_neg_control {
+        r_trace[10].byte ^= 0x01;
+        assert_ne!(r_trace, c_trace, "negative control must detect SPI byte mismatch");
+        return;
+    }
+
+    assert_eq!(r_trace.len(), c_trace.len(), "SPI trace length mismatch for {expected_ctrl:?}");
+    assert_eq!(r_trace, c_trace, "SPI command/data trace mismatch for {expected_ctrl:?}");
+    assert_eq!(model.borrow().gram, c_gram, "framebuffer mismatch for {expected_ctrl:?}");
+    assert_eq!(readback.as_slice(), c_readback.as_slice(), "readback mismatch for {expected_ctrl:?}");
+
+    // Verify SpiMode transitions include DisplayIdentify/DisplayRead/DisplayWrite
+    let modes = &model.borrow().modes;
+    assert!(modes.contains(&SpiMode::DisplayWrite));
+    assert!(modes.contains(&SpiMode::DisplayRead(expected_ctrl)));
+    if caps.controllers.len() > 1 {
+        assert!(modes.contains(&SpiMode::DisplayIdentify));
+    }
+}
+
+#[test]
+fn ili9341_matches_c_oracle() {
+    verify_controller(&board::H, "F072", 0, DisplayController::Ili9341, false);
+}
+
+#[test]
+fn st7789v_and_p3_match_c_oracle() {
+    verify_controller(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, false);
+    verify_controller(&board::H, "F072", 0x8181B3 << 7, DisplayController::St7789, false);
+}
+
+#[test]
+fn st7796s_matches_c_oracle() {
+    verify_controller(&board::H4, "F303", 0, DisplayController::St7796s, false);
+}
+
+#[test]
+fn negative_control_detects_corrupted_spi_byte() {
+    verify_controller(&board::H, "F072", 0, DisplayController::Ili9341, true);
+}
+
+#[test]
+fn sleep_inversion_brightness_and_error_guards() {
+    let model = RefCell::new(DisplayModel::new(DisplayController::St7796s, 480, 320, 0));
+    let mut spi = MockSpi {
+        model: &model,
+        yield_first_write: false,
+    };
+    let mut lcd = Lcd::for_board(&board::H4, DcPin(&model), RstPin(&model));
+
+    block_on(lcd.set_inversion(&mut spi, true)).unwrap();
+    block_on(lcd.set_inversion(&mut spi, false)).unwrap();
+    block_on(lcd.set_sleep(&mut spi, true)).unwrap();
+    block_on(lcd.set_sleep(&mut spi, false)).unwrap();
+    block_on(lcd.set_display_on(&mut spi, false)).unwrap();
+    block_on(lcd.set_display_on(&mut spi, true)).unwrap();
+
+    let cmds: Vec<u8> = model
+        .borrow()
+        .trace
+        .iter()
+        .filter(|t| t.dc == 0)
+        .map(|t| t.byte)
+        .collect();
+    assert_eq!(cmds, vec![0x21, 0x20, 0x10, 0x11, 0x28, 0x29]);
+
+    // H4 brightness DAC curve (`700 + b * (4090 - 700) / 100`)
+    assert_eq!(brightness_dac_code(0), 700);
+    assert_eq!(brightness_dac_code(70), (700 + 70u32 * 3390 / 100) as u16);
+    assert_eq!(brightness_dac_code(100), 4090);
+    assert_eq!(brightness_dac_code(255), 4090);
+
+    let mut dac = MockDac(RefCell::new(Vec::new()));
+    set_brightness(&mut dac, 2, 70).unwrap();
+    assert_eq!(dac.0.borrow().as_slice(), &[(2, 3073)]);
+
+    // Guard against oversized cell and undersized readback buffers
+    let mut ws = HWorkspace::new();
+    let mut first = true;
+    let err = block_on(lcd.stream_cells(&mut spi, &mut ws, |_| {
+        if first {
+            first = false;
+            Some(CellRect { x: 0, y: 0, w: 64, h: 32 })
+        } else {
+            None
+        }
+    }));
+    assert_eq!(err, Err(Error::BufferTooSmall));
+
+    let mut small_out = [0u16; 2];
+    let mut scratch = [0u8; 16];
+    let err = block_on(lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch, &mut small_out));
+    assert_eq!(err, Err(Error::BufferTooSmall));
+}

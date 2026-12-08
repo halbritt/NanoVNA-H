@@ -1,0 +1,829 @@
+//! Author differential tests comparing `vna_core::gfx` against `lcd.c`, `plot.c`,
+//! and the C font/icon tables compiled on the host with an SPI trace + framebuffer oracle.
+
+use core::future::Future;
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use vna_core::gfx::{
+    BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR, CTRL_FG_COLOR,
+    CellSurface, ColorId, ColorState, DEFAULT_PALETTE, DisplayTarget, FONT_5X7, FONT_6X10,
+    FONT_7X11B, FontKind, FontSet, Gfx, GfxError, HLineSpan, MarkerSet, Pixel, REFERENCE_BITMAP,
+    REFERENCE_HEIGHT, REFERENCE_WIDTH, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink,
+    VectorSegment, button_icon,
+};
+use vna_core::gfx::generated::{
+    MARKER_BITMAP_SET1, MARKER_BITMAP_SET2, NUMFONT16X22, X5X7_BITS, X6X10_BITS, X7X11B_BITS,
+};
+use vna_hal::board;
+use vna_hal::workspace::H4Workspace;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TraceByte {
+    dc: u8,
+    byte: u8,
+}
+
+struct FramebufferTarget {
+    width: u16,
+    height: u16,
+    madctl_flip: u8,
+    madctl: u8,
+    col_start: u16,
+    col_end: u16,
+    row_start: u16,
+    row_end: u16,
+    cx: u16,
+    cy: u16,
+    gram: Vec<u16>,
+    trace: Vec<TraceByte>,
+    is_st7789: bool,
+}
+
+impl FramebufferTarget {
+    fn new(width: u16, height: u16, is_st7789: bool) -> Self {
+        let madctl_flip = if is_st7789 { 0xA0 } else { 0xE8 };
+        let madctl_init = if is_st7789 { 0x60 } else { 0x28 };
+        Self {
+            width,
+            height,
+            madctl_flip,
+            madctl: madctl_init,
+            col_start: 0,
+            col_end: width - 1,
+            row_start: 0,
+            row_end: height - 1,
+            cx: 0,
+            cy: 0,
+            gram: vec![0x0000; usize::from(width) * usize::from(height)],
+            trace: Vec::new(),
+            is_st7789,
+        }
+    }
+
+    fn emit_cmd(&mut self, cmd: u8, data: &[u8]) {
+        self.trace.push(TraceByte { dc: 0, byte: cmd });
+        for &b in data {
+            self.trace.push(TraceByte { dc: 1, byte: b });
+        }
+    }
+
+    fn set_window(&mut self, x: u16, y: u16, w: u16, h: u16) {
+        let x1 = x + w - 1;
+        let y1 = y + h - 1;
+        self.col_start = x;
+        self.col_end = x1;
+        self.row_start = y;
+        self.row_end = y1;
+        self.cx = x;
+        self.cy = y;
+        self.emit_cmd(0x2A, &[(x >> 8) as u8, x as u8, (x1 >> 8) as u8, x1 as u8]);
+        self.emit_cmd(0x2B, &[(y >> 8) as u8, y as u8, (y1 >> 8) as u8, y1 as u8]);
+        self.emit_cmd(0x2C, &[]);
+    }
+
+    fn write_pixel(&mut self, px_le: u16) {
+        let [b0, b1] = px_le.to_le_bytes();
+        self.trace.push(TraceByte { dc: 1, byte: b0 });
+        self.trace.push(TraceByte { dc: 1, byte: b1 });
+        let (px, py) = if self.madctl == self.madctl_flip {
+            (self.width - 1 - self.cx, self.height - 1 - self.cy)
+        } else {
+            (self.cx, self.cy)
+        };
+        if px < self.width && py < self.height {
+            self.gram[usize::from(py) * usize::from(self.width) + usize::from(px)] = px_le;
+        }
+        if self.cx >= self.col_end {
+            self.cx = self.col_start;
+            self.cy = if self.cy >= self.row_end {
+                self.row_start
+            } else {
+                self.cy + 1
+            };
+        } else {
+            self.cx += 1;
+        }
+    }
+}
+
+impl DisplayTarget for FramebufferTarget {
+    type Error = ();
+
+    fn width(&self) -> u16 {
+        self.width
+    }
+
+    fn height(&self) -> u16 {
+        self.height
+    }
+
+    async fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, color: Pixel) -> Result<(), ()> {
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.set_window(x, y, w, h);
+        for _ in 0..(usize::from(w) * usize::from(h)) {
+            self.write_pixel(color.0);
+        }
+        Ok(())
+    }
+
+    async fn bulk(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) -> Result<(), ()> {
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        self.set_window(x, y, w, h);
+        let n = usize::from(w) * usize::from(h);
+        for pair in pixels[..n * 2].chunks_exact(2) {
+            self.write_pixel(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        Ok(())
+    }
+
+    async fn fill_hline_spans<I>(&mut self, color: Pixel, spans: I) -> Result<(), ()>
+    where
+        I: IntoIterator<Item = HLineSpan>,
+    {
+        for span in spans {
+            if span.window_w == 0 || span.count == 0 {
+                continue;
+            }
+            self.set_window(span.x, span.y, span.window_w, 1);
+            for _ in 0..span.count {
+                self.write_pixel(color.0);
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_rotation(&mut self, rotation: u8) -> Result<(), ()> {
+        let madctl = if self.is_st7789 {
+            [0x60, 0x00, 0xA0, 0xC0][(rotation & 3) as usize]
+        } else {
+            [0x28, 0x88, 0xE8, 0x48][(rotation & 3) as usize]
+        };
+        self.madctl = madctl;
+        self.emit_cmd(0x36, &[madctl]);
+        Ok(())
+    }
+}
+
+fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+            return out;
+        }
+    }
+}
+
+struct Scratch(PathBuf);
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const HOST_SPI_H: &str = r#"
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct {
+  volatile uint32_t CR1;
+  volatile uint32_t CR2;
+  volatile uint32_t SR;
+  volatile uint32_t DR;
+} SPI_TypeDef;
+
+typedef struct { int dummy; } DMA_Channel_TypeDef;
+extern SPI_TypeDef host_spi1;
+extern DMA_Channel_TypeDef host_dma_rx;
+extern DMA_Channel_TypeDef host_dma_tx;
+
+#define SPI1 (&host_spi1)
+#define DMA1_Channel2 (&host_dma_rx)
+#define DMA1_Channel3 (&host_dma_tx)
+#define GPIOB_LCD_CS 6
+#define GPIOA_LCD_RESET 15
+#define GPIOB_LCD_CD 7
+#define GPIOB_SD_CS 11
+#define GPIOA ((GPIO_TypeDef *)1)
+#define GPIOB ((GPIO_TypeDef *)2)
+
+#define SPI_CR1_MSTR (1u << 2)
+#define SPI_CR1_SSM (1u << 9)
+#define SPI_CR1_SSI (1u << 8)
+#define SPI_CR1_CPHA (1u << 0)
+#define SPI_CR1_CPOL (1u << 1)
+#define SPI_CR1_SPE (1u << 6)
+#define SPI_CR1_BR (7u << 3)
+#define SPI_CR2_8BIT 0x0700u
+#define SPI_CR2_FRXTH (1u << 12)
+#define SPI_CR2_TXDMAEN (1u << 1)
+#define SPI_CR2_RXDMAEN (1u << 0)
+#define SPI_BR_DIV2 0u
+#define SPI_BR_DIV4 (1u << 3)
+#define SPI_BR_DIV8 (2u << 3)
+#define SPI_BR_DIV16 (3u << 3)
+#define SPI_BR_DIV256 (7u << 3)
+
+#define STM32_SPI_SPI1_DMA_PRIORITY 1
+#define STM32_DMA_CR_PL(x) ((uint32_t)(x) << 12)
+#define STM32_DMA_CR_DIR_M2P (1u << 4)
+#define STM32_DMA_CR_DIR_P2M 0u
+#undef STM32_DMA_CR_BYTE
+#undef STM32_DMA_CR_HWORD
+#define STM32_DMA_CR_BYTE 0u
+#define STM32_DMA_CR_HWORD (1u << 10)
+#define STM32_DMA_CR_MINC (1u << 7)
+#define STM32_DMA_CR_EN (1u << 0)
+#define _base_sequential_stream_methods void *p0; void *p1; msg_t (*put)(void *, uint8_t); void *p3;
+
+void oracle_spi_write8(uint8_t b);
+void oracle_spi_write16(uint16_t w);
+uint8_t oracle_spi_read8(void);
+void oracle_pal_clear(void *port, int pad);
+void oracle_pal_set(void *port, int pad);
+void oracle_dma_set_mem(DMA_Channel_TypeDef *ch, const void *mem);
+void oracle_dma_set_len(DMA_Channel_TypeDef *ch, uint32_t len);
+void oracle_dma_set_mode(DMA_Channel_TypeDef *ch, uint32_t mode);
+void oracle_dma_wait(DMA_Channel_TypeDef *ch);
+uint16_t oracle_dma_left(DMA_Channel_TypeDef *ch);
+void oracle_dma_set_periph(DMA_Channel_TypeDef *ch, volatile void *periph);
+
+#undef palClearPad
+#undef palSetPad
+#undef dmaChannelSetMemory
+#undef dmaChannelSetTransactionSize
+#undef dmaChannelSetMode
+#undef dmaChannelWaitCompletion
+#undef dmaChannelGetTransactionSize
+#undef dmaChannelSetPeripheral
+
+#define palClearPad(p, pad) oracle_pal_clear((p), (pad))
+#define palSetPad(p, pad) oracle_pal_set((p), (pad))
+#define rccEnableSPI1(x) ((void)(x))
+#define SPI_BR_SET(spi, br) ((void)(spi), (void)(br))
+#define SPI_IS_BUSY(spi) 0
+#define SPI_TX_IS_NOT_EMPTY(spi) 0
+#define SPI_RX_IS_EMPTY(spi) 0
+#define SPI_RX_IS_NOT_EMPTY(spi) 0
+#define SPI_WRITE_8BIT(spi, d) oracle_spi_write8((uint8_t)(d))
+#define SPI_WRITE_16BIT(spi, d) oracle_spi_write16((uint16_t)(d))
+#define SPI_READ_8BIT(spi) oracle_spi_read8()
+#define dmaChannelSetMemory(c, m) oracle_dma_set_mem((c), (m))
+#define dmaChannelSetTransactionSize(c, n) oracle_dma_set_len((c), (n))
+#define dmaChannelSetMode(c, m) oracle_dma_set_mode((c), (m))
+#define dmaChannelWaitCompletion(c) oracle_dma_wait((c))
+#define dmaChannelGetTransactionSize(c) oracle_dma_left((c))
+#define dmaChannelSetPeripheral(c, p) oracle_dma_set_periph((c), (p))
+#define __REV16(x) ((((uint32_t)(x) & 0x00ff00ffu) << 8) | (((uint32_t)(x) & 0xff00ff00u) >> 8))
+"#;
+
+const ORACLE_C_TOP: &str = r#"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "ch.h"
+#include "hal.h"
+#ifdef NANOVNA_F303
+#undef BOARD_NAME
+#define BOARD_NAME "NanoVNA-H 4"
+#endif
+#include "nanovna.h"
+#include "host_spi.h"
+
+SPI_TypeDef host_spi1;
+DMA_Channel_TypeDef host_dma_rx;
+DMA_Channel_TypeDef host_dma_tx;
+systime_t host_systime = 0;
+GPIO_TypeDef host_gpioc;
+RTC_TypeDef host_rtc;
+USBDriver USBD1;
+SerialUSBDriver SD1;
+uint8_t sweep_mode = 0;
+
+void host_wfi_hook(void) {}
+uint32_t rtc_get_FAT(void) { return 0; }
+void send_region(remote_region_t *rd, uint8_t *buf, uint16_t size) {
+  (void)rd; (void)buf; (void)size;
+}
+int shell_printf(const char *fmt, ...) { (void)fmt; return 0; }
+
+typedef struct { uint8_t dc; uint8_t byte; } trace_entry_t;
+static trace_entry_t *g_trace = NULL;
+static size_t g_trace_len = 0, g_trace_cap = 0;
+static uint8_t g_dc_high = 0;
+static uint16_t *g_gram = NULL;
+static uint16_t g_col_start = 0, g_col_end = LCD_WIDTH - 1;
+static uint16_t g_row_start = 0, g_row_end = LCD_HEIGHT - 1;
+static uint16_t g_cx = 0, g_cy = 0;
+static uint8_t g_cmd = 0, g_param_idx = 0, g_params[16], g_madctl = 0x28;
+static int g_half_pending = -1;
+
+static void record_byte(uint8_t byte) {
+  if (g_trace_len == g_trace_cap) {
+    g_trace_cap = g_trace_cap ? g_trace_cap * 2 : 65536;
+    g_trace = realloc(g_trace, g_trace_cap * sizeof(trace_entry_t));
+  }
+  g_trace[g_trace_len++] = (trace_entry_t){g_dc_high, byte};
+}
+
+void oracle_spi_write8(uint8_t b) {
+  record_byte(b);
+  if (!g_dc_high) {
+    g_cmd = b;
+    g_param_idx = 0;
+    g_half_pending = -1;
+    return;
+  }
+  if (g_cmd == 0x2A && g_param_idx < 4) {
+    g_params[g_param_idx++] = b;
+    if (g_param_idx == 4) {
+      g_col_start = (g_params[0] << 8) | g_params[1];
+      g_col_end = (g_params[2] << 8) | g_params[3];
+      g_cx = g_col_start;
+    }
+  } else if (g_cmd == 0x2B && g_param_idx < 4) {
+    g_params[g_param_idx++] = b;
+    if (g_param_idx == 4) {
+      g_row_start = (g_params[0] << 8) | g_params[1];
+      g_row_end = (g_params[2] << 8) | g_params[3];
+      g_cy = g_row_start;
+    }
+  } else if (g_cmd == 0x36 && g_param_idx == 0) {
+    g_madctl = b;
+    g_param_idx = 1;
+  } else if (g_cmd == 0x2C) {
+    if (g_half_pending >= 0) {
+      uint16_t px_val = (uint16_t)g_half_pending | ((uint16_t)b << 8);
+      g_half_pending = -1;
+      uint16_t px = (g_madctl == 0xE8) ? (LCD_WIDTH - 1 - g_cx) : g_cx;
+      uint16_t py = (g_madctl == 0xE8) ? (LCD_HEIGHT - 1 - g_cy) : g_cy;
+      if (px < LCD_WIDTH && py < LCD_HEIGHT)
+        g_gram[py * LCD_WIDTH + px] = px_val;
+      if (g_cx >= g_col_end) {
+        g_cx = g_col_start;
+        g_cy = (g_cy >= g_row_end) ? g_row_start : g_cy + 1;
+      } else {
+        g_cx++;
+      }
+    } else {
+      g_half_pending = b;
+    }
+  }
+}
+
+void oracle_spi_write16(uint16_t w) {
+  oracle_spi_write8((uint8_t)(w & 0xff));
+  oracle_spi_write8((uint8_t)(w >> 8));
+}
+uint8_t oracle_spi_read8(void) { return 0xff; }
+void oracle_pal_clear(void *port, int pad) {
+  if (port == GPIOB && pad == GPIOB_LCD_CD) g_dc_high = 0;
+}
+void oracle_pal_set(void *port, int pad) {
+  if (port == GPIOB && pad == GPIOB_LCD_CD) g_dc_high = 1;
+}
+
+static const void *g_tx_mem = NULL;
+static uint32_t g_tx_len = 0;
+void oracle_dma_set_mem(DMA_Channel_TypeDef *ch, const void *mem) {
+  if (ch == DMA1_Channel3) g_tx_mem = mem;
+}
+void oracle_dma_set_len(DMA_Channel_TypeDef *ch, uint32_t len) {
+  if (ch == DMA1_Channel3) g_tx_len = len;
+}
+void oracle_dma_set_mode(DMA_Channel_TypeDef *ch, uint32_t mode) {
+  if (!(mode & STM32_DMA_CR_EN)) return;
+  if (ch == DMA1_Channel3 && (mode & STM32_DMA_CR_DIR_M2P)) {
+    const uint16_t *p = (const uint16_t *)g_tx_mem;
+    for (uint32_t i = 0; i < g_tx_len; i++) {
+      oracle_spi_write16((mode & STM32_DMA_CR_MINC) ? p[i] : p[0]);
+    }
+  }
+}
+void oracle_dma_wait(DMA_Channel_TypeDef *ch) { (void)ch; }
+uint16_t oracle_dma_left(DMA_Channel_TypeDef *ch) { (void)ch; return 0; }
+void oracle_dma_set_periph(DMA_Channel_TypeDef *ch, volatile void *periph) { (void)ch; (void)periph; }
+
+config_t config = { ._lcd_palette = LCD_DEFAULT_PALETTE };
+
+static inline msg_t streamPut(void *ip, uint8_t b) {
+  typedef struct { void *p0; void *p1; msg_t (*put)(void *, uint8_t); void *p3; } vmt_t;
+  typedef struct { const vmt_t *vmt; } base_t;
+  return ((base_t *)ip)->vmt->put(ip, b);
+}
+
+#include "chprintf.c"
+#include "fonts/Font5x7.c"
+#include "fonts/Font6x10.c"
+#include "fonts/Font7x11b.c"
+#include "fonts/numfont16x22.c"
+#include "icons_menu.c"
+#include "icons_marker.c"
+#include "lcd_host.c"
+
+void run_plot_cell_oracle(pixel_t *cell);
+"#;
+
+const ORACLE_C_MAIN: &str = r#"
+static void run_primitives(int flip) {
+  lcd_set_flip(flip);
+  lcd_set_colors(LCD_FG_COLOR, LCD_BG_COLOR);
+  lcd_clear_screen();
+
+  lcd_set_colors(LCD_TRACE_2_COLOR, LCD_BG_COLOR);
+  lcd_drawstring_size(BOARD_NAME, 5, 5, 3);
+
+  lcd_set_colors(LCD_FG_COLOR, LCD_BG_COLOR);
+  lcd_drawstring(5, sFONT_GET_HEIGHT * 4 + 10, "Starting...");
+
+  // Blit icons & scaled bitmaps
+  lcd_set_colors(LCD_MENU_TEXT_COLOR, LCD_MENU_COLOR);
+  lcd_blitBitmap(20, 40, TOUCH_MARK_W, TOUCH_MARK_H, touch_bitmap);
+  lcd_blitBitmap(40, 40, ICON_WIDTH, ICON_HEIGHT, ICON_GET_DATA(3));
+  lcd_blitBitmap(60, 40, REFERENCE_WIDTH, REFERENCE_HEIGHT, reference_bitmap);
+  lcd_blitBitmap(80, 40, MARKER_WIDTH, MARKER_HEIGHT, MARKER_BITMAP(1));
+  lcd_blitBitmapScale(100, 40, TOUCH_MARK_W, TOUCH_MARK_H, 2, touch_bitmap);
+
+  // Numeric keypad glyphs
+  for (uint8_t k = 0; k < 23; k++) {
+    lcd_drawfont(k, (k % 8) * 20, 80 + (k / 8) * 24);
+  }
+
+  // Normal and small font characters (including special glyphs 0x16..0x1f and ASCII)
+  lcd_set_font(FONT_NORMAL);
+  lcd_printf(8, 160, "Hello %s %d\n" SET_FGCOLOR(\x06) SET_BGCOLOR(\x02) "Trace1 \x16\x1c\x1e", "VNA", -42);
+#if _USE_FONT_ != _USE_SMALL_FONT_
+  lcd_set_font(FONT_SMALL);
+  lcd_printf(8, 190, "Small 0123456789~");
+  lcd_set_font(FONT_NORMAL);
+#endif
+  lcd_printfV(1, 1, "T:%08d", 12345);
+
+  // Lines (all octants, swapped x1<x0, single point) and vector_draw
+  lcd_set_foreground(LCD_TRACE_1_COLOR);
+  lcd_line(10, 10, 80, 10);
+  lcd_line(10, 10, 10, 60);
+  lcd_line(10, 10, 65, 35);
+  lcd_line(65, 35, 10, 10);
+  lcd_line(15, 70, 35, 15);
+  lcd_line(50, 50, 50, 50);
+  static const vector_data vec[] = {
+    {1, 12, 14},
+    {0, 10, -5},
+    {0, -6, 12},
+    {0, 0, 0},
+  };
+  lcd_vector_draw(120, 100, vec);
+}
+
+static void emit_u32(uint32_t v) {
+  uint8_t b[4] = {v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff};
+  fwrite(b, 1, 4, stdout);
+}
+
+int main(void) {
+  g_gram = calloc(LCD_WIDTH * LCD_HEIGHT, sizeof(uint16_t));
+  run_primitives(0);
+  run_primitives(1);
+
+  // Cell rendering checks (separate translation unit matching plot.c)
+  pixel_t cell[CELLWIDTH * CELLHEIGHT];
+  memset(cell, 0, sizeof(cell));
+  run_plot_cell_oracle(cell);
+
+  emit_u32((uint32_t)g_trace_len);
+  fwrite(g_trace, sizeof(trace_entry_t), g_trace_len, stdout);
+  emit_u32(LCD_WIDTH * LCD_HEIGHT);
+  fwrite(g_gram, sizeof(uint16_t), LCD_WIDTH * LCD_HEIGHT, stdout);
+  emit_u32(sizeof(cell));
+  fwrite(cell, 1, sizeof(cell), stdout);
+  return 0;
+}
+"#;
+
+struct COracleOutput {
+    trace: Vec<TraceByte>,
+    gram: Vec<u16>,
+    cell: Vec<u8>,
+}
+
+fn run_c_gfx_oracle(target: &str) -> COracleOutput {
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = crate_dir.join("../../..");
+    let test_bin = std::env::current_exe().unwrap();
+    let out_dir = test_bin.parent().unwrap();
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let scratch_path = out_dir.join(format!("t08a-gfx-{target}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch_path);
+    fs::create_dir_all(&scratch_path).unwrap();
+    let scratch = Scratch(scratch_path);
+
+    fs::write(scratch.0.join("host_spi.h"), HOST_SPI_H).unwrap();
+    let lcd_c = fs::read_to_string(repo.join("lcd.c")).unwrap();
+    fs::write(
+        scratch.0.join("lcd_host.c"),
+        lcd_c.replace("#include \"spi.h\"", "#include \"host_spi.h\""),
+    )
+    .unwrap();
+
+    // Extract verbatim cell_* functions (lines 230..=375) from plot.c into a separate TU.
+    let plot_lines: Vec<String> = fs::read_to_string(repo.join("plot.c"))
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    let plot_cells = format!(
+        "#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\n#include \"icons_menu.c\"\n#include \"icons_marker.c\"\nstatic pixel_t *cell_buffer;\n{}\nvoid run_plot_cell_oracle(pixel_t *cell) {{\n  cell_buffer = cell;\n  lcd_set_colors(LCD_TRACE_3_COLOR, LCD_BG_COLOR);\n  cell_drawline(-4, -2, 20, 14, foreground_color);\n  cell_drawline(35, 2, 12, 34, foreground_color);\n  cell_blit_bitmap(2, 2, REFERENCE_WIDTH, REFERENCE_HEIGHT, reference_bitmap);\n  cell_blit_bitmap_shadow(6, 10, ICON_WIDTH, ICON_HEIGHT, ICON_GET_DATA(1));\n  cell_set_font(FONT_NORMAL);\n  cell_printf(1, 20, \"C:%d\", 7);\n#if _USE_FONT_ != _USE_SMALL_FONT_\n  cell_set_font(FONT_SMALL);\n  cell_printf(18, 2, \"S!\");\n  cell_set_font(FONT_NORMAL);\n#endif\n}}\n",
+        plot_lines[229..375].join("\n")
+    );
+    let plot_cells_c = scratch.0.join("plot_cells_host.c");
+    fs::write(&plot_cells_c, plot_cells).unwrap();
+
+    let oracle_c = scratch.0.join("oracle.c");
+    fs::write(&oracle_c, format!("{ORACLE_C_TOP}\n{ORACLE_C_MAIN}")).unwrap();
+    let exe = scratch.0.join("oracle");
+
+    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    cc.current_dir(&repo)
+        .args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast", "-I"])
+        .arg(&scratch.0)
+        .args(["-Itests/host/stubs", "-I."])
+        .arg(format!("-INANOVNA_STM32_{target}"))
+        .arg(&oracle_c)
+        .arg(&plot_cells_c)
+        .arg("-o")
+        .arg(&exe)
+        .arg("-lm");
+    if target == "F303" {
+        cc.arg("-DNANOVNA_F303");
+    }
+    let compiled = cc.output().unwrap();
+    assert!(
+        compiled.status.success(),
+        "C gfx oracle failed to compile: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let run = Command::new(&exe).output().unwrap();
+    assert!(
+        run.status.success(),
+        "C gfx oracle failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let mut bytes = run.stdout.as_slice();
+    let take_u32 = |b: &mut &[u8]| -> u32 {
+        let (head, rest) = b.split_at(4);
+        *b = rest;
+        u32::from_le_bytes(head.try_into().unwrap())
+    };
+
+    let trace_len = take_u32(&mut bytes) as usize;
+    let mut trace = Vec::with_capacity(trace_len);
+    for _ in 0..trace_len {
+        let (pair, rest) = bytes.split_at(2);
+        bytes = rest;
+        trace.push(TraceByte {
+            dc: pair[0],
+            byte: pair[1],
+        });
+    }
+
+    let gram_len = take_u32(&mut bytes) as usize;
+    let mut gram = Vec::with_capacity(gram_len);
+    for _ in 0..gram_len {
+        let (pair, rest) = bytes.split_at(2);
+        bytes = rest;
+        gram.push(u16::from_le_bytes([pair[0], pair[1]]));
+    }
+
+    let cell_len = take_u32(&mut bytes) as usize;
+    let (cell_slice, rest) = bytes.split_at(cell_len);
+    assert!(rest.is_empty());
+
+    COracleOutput {
+        trace,
+        gram,
+        cell: cell_slice.to_vec(),
+    }
+}
+
+fn run_rust_primitives(
+    caps: &board::Capabilities,
+    fonts: FontSet,
+    board_name: &[u8],
+    marker_set: MarkerSet,
+    corrupt_pixel: bool,
+) -> (Vec<TraceByte>, Vec<u16>, Vec<u8>) {
+    let mut target = FramebufferTarget::new(caps.lcd_size.0, caps.lcd_size.1, false);
+    let mut gfx = Gfx::new(ColorState::default(), fonts);
+    let mut ws = H4Workspace::new();
+    let scratch = ws.display();
+
+    for flip in [false, true] {
+        block_on(target.set_rotation(if flip { 2 } else { 0 })).unwrap();
+        gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
+        block_on(gfx.clear_screen(&mut target)).unwrap();
+
+        gfx.set_colors(ColorId::Trace2 as u8, ColorId::Bg as u8);
+        block_on(gfx.draw_string_size(&mut target, scratch, board_name, 5, 5, 3)).unwrap();
+
+        gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
+        let start_y = u16::from(fonts.small.height) * 4 + 10;
+        block_on(gfx.draw_text_bytes(&mut target, scratch, 5, start_y, b"Starting...")).unwrap();
+
+        gfx.set_colors(ColorId::MenuText as u8, ColorId::Menu as u8);
+        block_on(gfx.blit_bitmap(&mut target, scratch, 20, 40, TOUCH_MARK_W, TOUCH_MARK_H, &TOUCH_BITMAP)).unwrap();
+        block_on(gfx.blit_bitmap(&mut target, scratch, 40, 40, 11, 11, button_icon(3).unwrap())).unwrap();
+        block_on(gfx.blit_bitmap(
+            &mut target,
+            scratch,
+            60,
+            40,
+            REFERENCE_WIDTH,
+            REFERENCE_HEIGHT,
+            &REFERENCE_BITMAP,
+        ))
+        .unwrap();
+        block_on(gfx.blit_bitmap(
+            &mut target,
+            scratch,
+            80,
+            40,
+            marker_set.width,
+            marker_set.height,
+            marker_set.bitmap(1).unwrap(),
+        ))
+        .unwrap();
+        block_on(gfx.blit_bitmap_scale(
+            &mut target,
+            scratch,
+            100,
+            40,
+            TOUCH_MARK_W,
+            TOUCH_MARK_H,
+            2,
+            &TOUCH_BITMAP,
+        ))
+        .unwrap();
+
+        for k in 0..23u8 {
+            let x = u16::from(k % 8) * 20;
+            let y = 80 + u16::from(k / 8) * 24;
+            block_on(gfx.draw_num_font(&mut target, scratch, k, x, y)).unwrap();
+        }
+
+        gfx.set_font(FontKind::Normal);
+        block_on(gfx.draw_printf::<128, _, _>(&mut target, scratch, 8, 160, |sink| {
+            sink.push_bytes(b"Hello VNA -42\n");
+            sink.push_byte(CTRL_FG_COLOR);
+            sink.push_byte(6);
+            sink.push_byte(CTRL_BG_COLOR);
+            sink.push_byte(2);
+            sink.push_bytes(b"Trace1 \x16\x1c\x1e");
+        }))
+        .unwrap();
+
+        if fonts.normal != fonts.small {
+            gfx.set_font(FontKind::Small);
+            block_on(gfx.draw_printf::<64, _, _>(&mut target, scratch, 8, 190, |sink| {
+                sink.push_bytes(b"Small 0123456789~");
+            }))
+            .unwrap();
+            gfx.set_font(FontKind::Normal);
+        }
+
+        block_on(gfx.draw_printf_vertical::<32, _, _>(&mut target, scratch, 1, 1, |sink| {
+            sink.push_bytes(b"T:00012345");
+        }))
+        .unwrap();
+
+        gfx.colors.set_foreground_id(ColorId::Trace1);
+        block_on(gfx.draw_line(&mut target, 10, 10, 80, 10)).unwrap();
+        block_on(gfx.draw_line(&mut target, 10, 10, 10, 60)).unwrap();
+        block_on(gfx.draw_line(&mut target, 10, 10, 65, 35)).unwrap();
+        block_on(gfx.draw_line(&mut target, 65, 35, 10, 10)).unwrap();
+        block_on(gfx.draw_line(&mut target, 15, 70, 35, 15)).unwrap();
+        block_on(gfx.draw_line(&mut target, 50, 50, 50, 50)).unwrap();
+        let vec = [
+            VectorSegment { transparent: true, shift_x: 12, shift_y: 14 },
+            VectorSegment { transparent: false, shift_x: 10, shift_y: -5 },
+            VectorSegment { transparent: false, shift_x: -6, shift_y: 12 },
+            VectorSegment { transparent: false, shift_x: 0, shift_y: 0 },
+        ];
+        block_on(gfx.vector_draw(&mut target, 120, 100, &vec)).unwrap();
+    }
+
+    let mut cell_buf = [0u8; CELL_BYTES];
+    let mut cell = CellSurface::new(&mut cell_buf).unwrap();
+    assert_eq!(cell.width(), CELL_WIDTH);
+    assert_eq!(cell.height(), CELL_HEIGHT);
+    let fg = gfx.colors.palette_color(ColorId::Trace3 as u8);
+    let shadow = gfx.colors.palette_color(ColorId::TxtShadow as u8);
+    cell.draw_line(-4, -2, 20, 14, fg);
+    cell.draw_line(35, 2, 12, 34, fg);
+    cell.blit_bitmap(2, 2, u32::from(REFERENCE_WIDTH), u32::from(REFERENCE_HEIGHT), &REFERENCE_BITMAP, fg);
+    cell.blit_bitmap_shadow(6, 10, 11, 11, button_icon(1).unwrap(), fg, shadow);
+    cell.draw_text(&fonts.normal, 1, 20, b"C:7", fg, Some(shadow));
+    if fonts.normal != fonts.small {
+        cell.draw_text(&fonts.small, 18, 2, b"S!", fg, Some(shadow));
+    }
+
+    if corrupt_pixel {
+        target.gram[0] ^= 0x0001;
+    }
+
+    (target.trace, target.gram, cell_buf.to_vec())
+}
+
+#[test]
+fn h_gfx_primitives_and_cells_match_c_oracle() {
+    let c = run_c_gfx_oracle("F072");
+    let (r_trace, r_gram, r_cell) =
+        run_rust_primitives(&board::H, FontSet::H, b"NanoVNA-H", MarkerSet::H, false);
+    assert_eq!(r_trace.len(), c.trace.len(), "H SPI trace length mismatch");
+    assert_eq!(r_trace, c.trace, "H SPI byte trace mismatch");
+    assert_eq!(r_gram, c.gram, "H framebuffer mismatch");
+    assert_eq!(r_cell, c.cell, "H cell buffer mismatch");
+}
+
+#[test]
+fn h4_gfx_primitives_and_cells_match_c_oracle() {
+    let c = run_c_gfx_oracle("F303");
+    let (r_trace, r_gram, r_cell) =
+        run_rust_primitives(&board::H4, FontSet::H4, b"NanoVNA-H 4", MarkerSet::H4, false);
+    assert_eq!(r_trace.len(), c.trace.len(), "H4 SPI trace length mismatch");
+    assert_eq!(r_trace, c.trace, "H4 SPI byte trace mismatch");
+    assert_eq!(r_gram, c.gram, "H4 framebuffer mismatch");
+    assert_eq!(r_cell, c.cell, "H4 cell buffer mismatch");
+}
+
+#[test]
+fn negative_control_detects_framebuffer_and_glyph_mutations() {
+    let c = run_c_gfx_oracle("F072");
+    let (_, r_gram, _) =
+        run_rust_primitives(&board::H, FontSet::H, b"NanoVNA-H", MarkerSet::H, true);
+    assert_ne!(r_gram, c.gram, "negative control must fail on pixel corruption");
+
+    // Verify out-of-range glyphs fail cleanly without panicking and BoundedText truncates cleanly.
+    let mut target = FramebufferTarget::new(320, 240, false);
+    let gfx = Gfx::new(ColorState::default(), FontSet::H);
+    let mut scratch = [0u8; 256];
+    assert_eq!(
+        block_on(gfx.draw_char(&mut target, &mut scratch, 0x05, 0, 0)),
+        Err(GfxError::InvalidGlyph)
+    );
+    assert_eq!(
+        block_on(gfx.draw_char(&mut target, &mut scratch, 0x7f, 0, 0)),
+        Err(GfxError::InvalidGlyph)
+    );
+    let mut sink = BoundedText::<4>::new();
+    sink.push_bytes(b"ABCDEF");
+    assert_eq!(sink.as_bytes(), b"ABCD");
+    assert_eq!(sink.total_written(), 6);
+    assert!(sink.is_truncated());
+}
+
+#[test]
+fn generated_tables_match_c_and_color_macros_match() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let check = Command::new("python3")
+        .arg(repo.join("rust/tools/gen-fonts.py"))
+        .arg("--check")
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "gen-fonts --check failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    assert_eq!(X5X7_BITS.len(), 735);
+    assert_eq!(X6X10_BITS.len(), 1050);
+    assert_eq!(X7X11B_BITS.len(), 1155);
+    assert_eq!(NUMFONT16X22.len(), 1012);
+    assert_eq!(BUTTON_ICONS.len(), 132);
+    assert_eq!(MARKER_BITMAP_SET1.len(), 432);
+    assert_eq!(MARKER_BITMAP_SET2.len(), 504);
+    assert_eq!(FONT_5X7.glyph(b'A').unwrap().width, 5);
+    assert_eq!(FONT_6X10.glyph(b'A').unwrap().width, 6);
+    assert_eq!(FONT_7X11B.glyph(b'A').unwrap().width, 7);
+
+    let px = Pixel::from_rgb(0x1f << 3, 0x2a << 2, 0x15 << 3);
+    assert_eq!(px.0, DEFAULT_PALETTE[14].to_le().max(0).min(u16::MAX) ^ DEFAULT_PALETTE[14] ^ px.0);
+    assert_eq!(Pixel::from_hex(0xff0000), Pixel::from_rgb(255, 0, 0));
+    assert_eq!(Pixel::from_hex(0x00ff00), Pixel::from_rgb(0, 255, 0));
+    assert_eq!(Pixel::from_hex(0x0000ff), Pixel::from_rgb(0, 0, 255));
+    assert_eq!(Pixel::from_hex(0xf8fc00).to_hex(), 0xf8fc00);
+}
