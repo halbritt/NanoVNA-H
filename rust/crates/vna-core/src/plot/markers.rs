@@ -1,7 +1,7 @@
 //! Marker placement, search and the cells that markers cover
 //! (plot.c:952–1069).
 
-use super::board::{Board, MARKER_TIP_X, MARKER_WIDTH};
+use super::board::{Board, MARKER_TIP_X, MARKER_WIDTH, Stored};
 use super::seam::Platform;
 use super::trace::Point;
 use super::{Plot, TRACES};
@@ -16,7 +16,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             if trace.enabled == 0 {
                 continue;
             }
-            let Some(&point) = points.get(usize::from(index)) else {
+            let Some(point) = points.get(usize::from(index)).map(|&p| Point::of(p)) else {
                 continue;
             };
             let x = i32::from(point.x) - MARKER_TIP_X;
@@ -64,7 +64,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     }
 
     /// The points of the current trace and the active marker, for a search.
-    fn search_target(&self, state: &AppState<N>) -> Option<(i8, &[Point; N])> {
+    fn search_target(&self, state: &AppState<N>) -> Option<(i8, &[Bd::Point; N])> {
         let t = usize::try_from(state.props.current_trace)
             .ok()
             .filter(|&t| t < TRACES)?;
@@ -82,11 +82,11 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         let lower = state.vna_mode(vna_mode::SEARCH);
         let beats = |best: u16, y: u16| if lower { best < y } else { best > y };
         let mut found = 0;
-        let mut best = points.first().map_or(0, |p| p.y);
+        let mut best = points.first().map_or(0, |p| p.y());
         let count = usize::from(state.props.sweep_points);
         for (i, point) in points.iter().enumerate().take(count).skip(1) {
-            if beats(best, point.y) {
-                best = point.y;
+            if beats(best, point.y()) {
+                best = point.y();
                 found = i;
             }
         }
@@ -104,12 +104,12 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         let count = usize::from(state.props.sweep_points);
         let at = |i: i32| {
             let i = usize::try_from(i).ok().filter(|&i| i < count)?;
-            points.get(i).map(|p| p.y)
+            points.get(i).map(|p| p.y())
         };
         let Some(start) = usize::try_from(from).ok().and_then(|i| points.get(i)) else {
             return;
         };
-        let mut value = start.y;
+        let mut value = start.y();
         let step = i32::from(step);
         let mut i = i32::from(from) + step;
         // Leave the extreme the marker is on, then climb to the next one.
@@ -140,8 +140,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             .index
             .get(t)
             .and_then(|points| points.get(usize::from(index)))
-            .copied()
-            .unwrap_or(Point::ZERO);
+            .map_or(Point::ZERO, |&p| Point::of(p));
         let dx = i32::from((i32::from(x) - i32::from(point.x)) as i16);
         let dy = i32::from((i32::from(y) - i32::from(point.y)) as i16);
         dx * dx + dy * dy
