@@ -76,6 +76,31 @@ pub trait SpiBus {
     async fn idle_clocks(&mut self, bytes: usize, max_hz: u32) -> Result<(), Self::Error>;
 }
 
+/// Exclusive synchronous wire access inside a FatFs call. Each wait has a finite
+/// timeout. Interrupts (including audio) keep running while both tasks are parked.
+/// Dropping the selection cancels its DMA and releases the chip select.
+pub trait BlockingSpiTransaction {
+    type Error;
+    fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
+    fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error>;
+    fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error>;
+}
+
+/// Implemented by the same exclusive owner as the asynchronous SPI bus. The
+/// filesystem borrows that owner for its entire synchronous call, including
+/// any callbacks that temporarily deselect the card.
+pub trait BlockingSpiBus: SpiBus {
+    type BlockingSelected<'a>: BlockingSpiTransaction<Error = Self::Error>
+    where
+        Self: 'a;
+
+    /// Wait a bounded time for any trailing display DMA and wire activity.
+    /// Return Timeout on expiry. Reject an open selection immediately (possible
+    /// after a forgotten guard, unreachable with normal workspace ownership).
+    fn select_blocking(&mut self, mode: SpiMode) -> Result<Self::BlockingSelected<'_>, Self::Error>;
+    fn idle_clocks_blocking(&mut self, bytes: usize, max_hz: u32) -> Result<(), Self::Error>;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PinMode {
     Analog,
@@ -97,7 +122,8 @@ pub const AUDIO_FRAMES: usize = 48;
 /// Interleaved signed 16-bit [reference, measurement] at 192 kHz on both boards.
 pub type AudioBlock = [[i16; 2]; AUDIO_FRAMES];
 
-/// Allocation-free, lock-free callback in the highest configurable priority IRQ.
+/// Allocation-free, lock-free callback at the retained board's audio priority.
+/// On F072, the system timer, UART and ADC interrupts can preempt it.
 /// Called synchronously from the DMA interrupt with a completed half-buffer.
 /// The next sequence wraps at u32::MAX. The driver flags an overrun explicitly.
 pub trait AudioBlockSink {
