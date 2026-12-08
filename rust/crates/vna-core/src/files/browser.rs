@@ -1,0 +1,158 @@
+//! File browser traversal in the order supplied by FatFs.
+
+use super::{Entry, FileSystem, FsError, Kind, Open, OpenFile};
+
+fn matches(entry: &Entry, kind: Kind) -> bool {
+    if entry.directory {
+        return false;
+    }
+    let name = entry.name();
+    name.iter()
+        .rposition(|&byte| byte == b'.')
+        .is_some_and(|dot| name[dot + 1..].eq_ignore_ascii_case(kind.extension()))
+}
+
+/// Returns the number of matching files examined. For a known total the C
+/// browser stops at the end of the page. A first pass counts the whole list.
+pub fn page(
+    fs: &mut dyn FileSystem,
+    kind: Kind,
+    first: usize,
+    capacity: usize,
+    count_known: bool,
+    receive: &mut dyn FnMut(usize, &Entry),
+) -> Result<usize, FsError> {
+    fs.mount()?;
+    let mut count = 0;
+    let end = first.saturating_add(capacity);
+    fs.walk_dir(None, &mut |entry| {
+        if matches(entry, kind) {
+            if count >= first && count < end {
+                receive(count - first, entry);
+            }
+            count += 1;
+        }
+        !count_known || count != end
+    })?;
+    Ok(count)
+}
+
+pub fn select(fs: &mut dyn FileSystem, kind: Kind, index: usize) -> Result<Entry, FsError> {
+    fs.mount()?;
+    let mut left = index;
+    let mut found = None;
+    fs.walk_dir(None, &mut |entry| {
+        if matches(entry, kind) {
+            if left == 0 {
+                found = Some(*entry);
+                return false;
+            }
+            left -= 1;
+        }
+        true
+    })?;
+    found.ok_or(FsError::NoFile)
+}
+
+pub fn delete(fs: &mut dyn FileSystem, kind: Kind, index: usize) -> Result<(), FsError> {
+    let entry = select(fs, kind, index)?;
+    fs.unlink(entry.name())
+}
+
+/// State transitions after close, when the shared file workspace is safe to release.
+pub trait Recovery {
+    fn restore_calibration(&mut self) -> bool;
+    fn remeasure(&mut self);
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadStatus {
+    Loaded,
+    StaleChecksum,
+    Remeasured,
+    SlotRestored,
+    Uncalibrated,
+    Failed(super::Error),
+}
+
+impl LoadStatus {
+    pub fn message(self) -> Option<&'static [u8]> {
+        use super::Error;
+        match self {
+            Self::Loaded => None,
+            Self::StaleChecksum => Some(b"Bad CRC! Loaded"),
+            Self::Remeasured => Some(b"Read err: remeasured"),
+            Self::SlotRestored => Some(b"Read err: slot restored"),
+            Self::Uncalibrated => Some(b"Read err: uncalibrated"),
+            Self::Failed(Error::Format) => Some(b"Format err"),
+            Self::Failed(_) => Some(b"Read err"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct LoadReport {
+    pub status: LoadStatus,
+    pub close_failed: bool,
+}
+
+impl LoadReport {
+    pub fn message(&self) -> Option<&'static [u8]> {
+        self.status.message().or(if self.close_failed {
+            Some(b"File loaded")
+        } else {
+            None
+        })
+    }
+}
+
+/// The callback uses the already-open file and returns whether a CAL image
+/// had a stale checksum. Reacquisition always runs after closing/detaching.
+pub fn load(
+    fs: &mut dyn FileSystem,
+    kind: Kind,
+    index: usize,
+    reader: &mut dyn FnMut(&mut dyn OpenFile, &Entry) -> Result<bool, super::Error>,
+    recovery: &mut dyn Recovery,
+) -> Result<LoadReport, FsError> {
+    use super::Error;
+    let entry = select(fs, kind, index)?;
+    let mut stale = false;
+    let closed = fs.with_file(entry.name(), Open::Read, &mut |file, _| {
+        stale = reader(file, &entry)?;
+        Ok(())
+    })?;
+    let close_failed = closed.close.is_err();
+    let loaded = closed.io;
+    let cal = kind == Kind::Cal;
+    let status = match loaded {
+        Ok(()) => {
+            if cal {
+                recovery.remeasure();
+            }
+            if stale {
+                LoadStatus::StaleChecksum
+            } else {
+                LoadStatus::Loaded
+            }
+        }
+        Err(Error::PartialImport) => {
+            let outcome = if cal {
+                if recovery.restore_calibration() {
+                    LoadStatus::SlotRestored
+                } else {
+                    LoadStatus::Uncalibrated
+                }
+            } else {
+                LoadStatus::Remeasured
+            };
+            recovery.remeasure();
+            outcome
+        }
+        Err(error) => LoadStatus::Failed(error),
+    };
+    Ok(LoadReport {
+        status,
+        close_failed,
+    })
+}
