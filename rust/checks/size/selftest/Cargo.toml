@@ -1,0 +1,28 @@
+# Negative controls for size.py: one clean probe and two that must fail the
+# density checks. Not a workspace member; `size.py selftest` builds it.
+[package]
+name = "size-selftest"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+test = false
+doctest = false
+bench = false
+
+[features]
+# Formats an integer with core::fmt: the tool must report core::fmt and fail.
+fmt = []
+# Keeps panic messages and source locations: the tool must report panic strings and fail.
+panic-strings = []
+
+[workspace]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
