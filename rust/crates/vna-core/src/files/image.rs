@@ -6,21 +6,6 @@ const BMP_HEADER: usize = 122;
 const TIFF_HEADER: usize = 104;
 const RGB_START: usize = 128;
 
-#[derive(Clone, Copy)]
-pub enum Panel {
-    H,
-    H4,
-}
-
-impl Panel {
-    fn dimensions(self) -> (usize, usize) {
-        match self {
-            Self::H => (320, 240),
-            Self::H4 => (480, 320),
-        }
-    }
-}
-
 /// Rows use the display's RGB565 wire byte order (most significant byte first).
 pub trait Screen {
     fn prepare_save(&mut self) {}
@@ -104,6 +89,29 @@ const H4_BMP: [u8; BMP_HEADER] = bmp_header(480, 320);
 const H_TIFF: [u8; TIFF_HEADER] = tiff_header(320, 240);
 const H4_TIFF: [u8; TIFF_HEADER] = tiff_header(480, 320);
 
+#[derive(Clone, Copy)]
+pub struct Panel {
+    width: u16,
+    height: u16,
+    bmp: &'static [u8; BMP_HEADER],
+    tiff: &'static [u8; TIFF_HEADER],
+}
+
+impl Panel {
+    pub const H: Self = Self {
+        width: 320,
+        height: 240,
+        bmp: &H_BMP,
+        tiff: &H_TIFF,
+    };
+    pub const H4: Self = Self {
+        width: 480,
+        height: 320,
+        bmp: &H4_BMP,
+        tiff: &H4_TIFF,
+    };
+}
+
 pub fn save(
     fs: &mut dyn FileSystem,
     name: &[u8],
@@ -128,14 +136,9 @@ fn save_bmp(
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
-    let (width, height) = panel.dimensions();
-    let header = match panel {
-        Panel::H => &H_BMP,
-        Panel::H4 => &H4_BMP,
-    };
-    write_full(fs, header)?;
-    let row = &mut scratch[..width * 2];
-    for y in (0..height as u16).rev() {
+    write_full(fs, panel.bmp)?;
+    let row = &mut scratch[..usize::from(panel.width) * 2];
+    for y in (0..panel.height).rev() {
         screen.read_row(y, row)?;
         for pair in row.chunks_exact_mut(2) {
             pair.swap(0, 1);
@@ -153,13 +156,9 @@ fn save_tiff(
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
-    let (width, height) = panel.dimensions();
-    let header = match panel {
-        Panel::H => &H_TIFF,
-        Panel::H4 => &H4_TIFF,
-    };
-    write_full(fs, header)?;
-    for y in 0..height as u16 {
+    let width = usize::from(panel.width);
+    write_full(fs, panel.tiff)?;
+    for y in 0..panel.height {
         screen.read_row(y, &mut scratch[..width * 2])?;
         for x in (0..width).rev() {
             let color = u16::from_be_bytes([scratch[2 * x], scratch[2 * x + 1]]);
@@ -221,19 +220,19 @@ pub fn load(
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
-    let (width, height) = panel.dimensions();
+    let (width, height) = (usize::from(panel.width), panel.height);
     match kind {
         Kind::Bmp => {
             let header = &mut scratch[..BMP_HEADER];
             read_full(fs, header).map_err(|_| Error::Format)?;
-            if read16(header, 18) as usize != width
-                || read16(header, 22) as usize != height
+            if read16(header, 18) != panel.width
+                || read16(header, 22) != height
                 || read16(header, 28) != 16
             {
                 return Err(Error::Format);
             }
             let row = &mut scratch[..width * 2];
-            for y in (0..height as u16).rev() {
+            for y in (0..height).rev() {
                 read_full(fs, row).map_err(|_| Error::Format)?;
                 for pair in row.chunks_exact_mut(2) {
                     pair.swap(0, 1);
@@ -245,14 +244,14 @@ pub fn load(
             let header = &mut scratch[..TIFF_HEADER];
             read_full(fs, header).map_err(|_| Error::Format)?;
             if read16(header, 0) != 0x4949
-                || read16(header, 18) as usize != width
-                || read16(header, 30) as usize != height
+                || read16(header, 18) != panel.width
+                || read16(header, 30) != height
                 || read16(header, 54) != 0x8005
             {
                 return Err(Error::Format);
             }
             let row = &mut scratch[..width * 3];
-            for y in 0..height as u16 {
+            for y in 0..height {
                 let mut offset = 0;
                 while offset < row.len() {
                     let mut tag = [0; 2];

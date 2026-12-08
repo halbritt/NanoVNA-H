@@ -61,8 +61,10 @@ pub fn delete(fs: &mut dyn FileSystem, kind: Kind, index: usize) -> Result<(), F
 
 /// State transitions after close, when the shared file workspace is safe to release.
 pub trait Recovery {
-    fn restore_calibration(&mut self) -> bool;
-    fn remeasure(&mut self);
+    fn display_domain(&self) -> u8;
+    fn capture_is_frozen(&self) -> bool;
+    fn restore_calibration(&mut self, display_domain: u8) -> bool;
+    fn remeasure(&mut self, preserve_frozen: bool);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -117,18 +119,22 @@ pub fn load(
 ) -> Result<LoadReport, FsError> {
     use super::Error;
     let entry = select(fs, kind, index)?;
+    let cal = kind == Kind::Cal;
     let mut stale = false;
+    let mut display_domain = 0;
+    let mut frozen = false;
     let closed = fs.with_file(entry.name(), Open::Read, &mut |file, _| {
+        display_domain = recovery.display_domain();
+        frozen = !cal && recovery.capture_is_frozen();
         stale = reader(file, &entry)?;
         Ok(())
     })?;
     let close_failed = closed.close.is_err();
     let loaded = closed.io;
-    let cal = kind == Kind::Cal;
     let status = match loaded {
         Ok(()) => {
             if cal {
-                recovery.remeasure();
+                recovery.remeasure(false);
             }
             if stale {
                 LoadStatus::StaleChecksum
@@ -138,7 +144,7 @@ pub fn load(
         }
         Err(Error::PartialImport) => {
             let outcome = if cal {
-                if recovery.restore_calibration() {
+                if recovery.restore_calibration(display_domain) {
                     LoadStatus::SlotRestored
                 } else {
                     LoadStatus::Uncalibrated
@@ -146,7 +152,7 @@ pub fn load(
             } else {
                 LoadStatus::Remeasured
             };
-            recovery.remeasure();
+            recovery.remeasure(frozen);
             outcome
         }
         Err(error) => LoadStatus::Failed(error),

@@ -1,11 +1,13 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{fs, io::Write};
 
 use vna_core::files::{
-    self, ClosedFile, Entry, Error, FileSystem, FsError, Kind, Open, OpenFile,
+    self, ClosedFile, Entry, Error, FileSystem, FsError, Kind, Open, OpenFile, Scratch, browser,
+    calibration,
     image::{self, Panel, Screen},
+    script, shell, touchstone,
 };
 
 fn event(log: &mut Vec<u8>, tag: u8, len: u32) {
@@ -26,11 +28,16 @@ struct Mock {
     second_limit: Option<usize>,
     change_on_rewind: Option<(usize, u8)>,
     rewound: bool,
+    open_error: Option<FsError>,
+    read_error_after: Option<usize>,
 }
 
 impl OpenFile for Mock {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
         event(&mut self.log, b'R', buf.len() as u32);
+        if self.read_error_after.is_some_and(|after| self.pos >= after) {
+            return Err(FsError::Io);
+        }
         let mut end = self.file.len();
         if self.rewound
             && let Some(limit) = self.second_limit
@@ -83,6 +90,9 @@ impl FileSystem for Mock {
         operation: &mut dyn FnMut(&mut dyn OpenFile, u64) -> Result<(), Error>,
     ) -> Result<ClosedFile, FsError> {
         event(&mut self.log, b'O', if mode == Open::Read { 1 } else { 11 });
+        if let Some(error) = self.open_error {
+            return Err(error);
+        }
         if mode == Open::Replace {
             self.file.clear();
         }
@@ -100,12 +110,26 @@ impl FileSystem for Mock {
 
     fn walk_dir(
         &mut self,
-        _: Option<&[u8]>,
+        pattern: Option<&[u8]>,
         visit: &mut dyn FnMut(&Entry) -> bool,
     ) -> Result<(), FsError> {
         event(&mut self.log, b'L', 0);
-        for entry in &self.entries {
-            if !visit(entry) {
+        let mut entries = self.entries.iter();
+        loop {
+            event(
+                &mut self.log,
+                if pattern.is_some() { b'N' } else { b'J' },
+                0,
+            );
+            let entry = entries.find(|entry| match pattern {
+                None | Some(b"*.*") => true,
+                Some(b"*.s1p") => entry
+                    .name()
+                    .get(entry.name().len().saturating_sub(4)..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(b".s1p")),
+                _ => panic!("unconfigured wildcard"),
+            });
+            if !entry.is_some_and(&mut *visit) {
                 break;
             }
         }
@@ -140,9 +164,13 @@ impl Screen for Pixels {
 }
 
 fn between<'a>(source: &'a str, first: &str, next: &str) -> &'a str {
-    let start = source.find(first).unwrap();
+    let start = source
+        .find(first)
+        .unwrap_or_else(|| panic!("missing {first:?}"));
     let tail = &source[start..];
-    &tail[..tail.find(next).unwrap()]
+    &tail[..tail
+        .find(next)
+        .unwrap_or_else(|| panic!("missing {next:?} after {first:?}"))]
 }
 
 struct Oracle(PathBuf);
@@ -162,18 +190,49 @@ impl Oracle {
         let oracle = Self(dir);
         let ui = fs::read_to_string(repo.join("ui.c")).unwrap();
         let common = fs::read_to_string(repo.join("common.c")).unwrap();
+        let storage = fs::read_to_string(repo.join("data_storage.c")).unwrap();
+        let main = fs::read_to_string(repo.join("main.c")).unwrap();
+        let browser = fs::read_to_string(repo.join("vna_modules/vna_browser.c")).unwrap();
         let functions = [
             between(
                 &ui,
-                "static __attribute__((noinline)) FRESULT sd_write_full",
-                "static FILE_SAVE_CALLBACK(save_snp)",
+                "static const char s1_file_header",
+                "// Bitmap file header",
+            ),
+            between(&common, "static inline char* _strpbrk", "/*\n * Swap byte"),
+            between(
+                &common,
+                "#define _isdigit",
+                "//\n// Function used for search",
             ),
             between(&common, "void swap_bytes(", "void _delay_8t("),
             between(&ui, "#define BMP_UINT32", "// Calibration save / load"),
             between(
+                &storage,
+                "uint32_t properties_checksum_step",
+                "static bool verify_flash_block",
+            ),
+            between(&main, "void\ncal_eterm_defaults", "void\ncal_done"),
+            between(
+                &ui,
+                "static FILE_SAVE_CALLBACK(save_cal)",
+                "#ifdef __SD_FILE_BROWSER__",
+            ),
+            between(
                 &ui,
                 "static FRESULT ui_create_file(",
                 "static bool save_retry_notice",
+            ),
+            between(
+                &main,
+                "bool sd_card_load_config",
+                "#endif\n\n#ifdef VNA_SHELL_THREAD",
+            ),
+            between(&main, "static FRESULT cmd_sd_card_mount", "#endif"),
+            between(
+                &browser,
+                "static bool compare_ext",
+                "static void browser_open_file",
             ),
         ];
         fs::write(oracle.0.join("t09b-functions.inc"), functions.join("\n")).unwrap();
@@ -182,7 +241,7 @@ impl Oracle {
             .args([
                 "-std=c11",
                 "-O2",
-                "-fno-fast-math",
+                "-ffast-math",
                 "-ffp-contract=off",
                 "-Itests/host/stubs",
                 "-I.",
@@ -208,9 +267,26 @@ impl Oracle {
     }
 
     fn run(&self, format: &str, read: Option<&[u8]>) -> Vec<u8> {
+        self.run_with(format, read, None, None)
+    }
+
+    fn run_with(
+        &self,
+        format: &str,
+        read: Option<&[u8]>,
+        limit: Option<usize>,
+        mutation: Option<(usize, u8)>,
+    ) -> Vec<u8> {
         let mut command = Command::new(self.0.join("oracle"));
         command.args([format, if read.is_some() { "read" } else { "write" }]);
         if let Some(bytes) = read {
+            let (offset, xor) = mutation.unwrap_or((0, 0));
+            command.args([
+                bytes.len().to_string(),
+                limit.unwrap_or(bytes.len()).to_string(),
+                offset.to_string(),
+                xor.to_string(),
+            ]);
             let data = self.0.join("input");
             fs::write(&data, bytes).unwrap();
             command.stdin(fs::File::open(data).unwrap());
@@ -244,6 +320,836 @@ fn payload(mut trace: &[u8]) -> Vec<u8> {
         }
     }
     bytes
+}
+
+#[derive(Default)]
+struct Trace {
+    fatfs: Vec<u8>,
+    output: Vec<(u8, Vec<u8>)>,
+}
+
+impl Trace {
+    fn with_data(mut raw: &[u8]) -> Self {
+        let mut trace = Self::default();
+        while let Some((&op, rest)) = raw.split_first() {
+            let (parameter, after) = rest.split_at(4);
+            let n = u32::from_le_bytes(parameter.try_into().unwrap());
+            raw = after;
+            match op {
+                b'M' | b'O' | b'R' | b'S' | b'C' | b'L' | b'X' | b'J' | b'N' => {
+                    event(&mut trace.fatfs, op, n)
+                }
+                b'F' | b'I' | b'E' => trace.output.push((op, parameter.to_vec())),
+                b'U' | b'P' | b'G' | b'A' | b'Q' | b'T' | b'H' => {
+                    let (data, after) = raw.split_at(n as usize);
+                    if op == b'U' {
+                        event(&mut trace.fatfs, op, n);
+                        trace.fatfs.extend_from_slice(data);
+                    } else {
+                        trace.output.push((op, data.to_vec()));
+                    }
+                    raw = after;
+                }
+                _ => panic!("unrecognized trace tag {op}"),
+            }
+        }
+        trace
+    }
+
+    fn values(&self, op: u8) -> impl Iterator<Item = &[u8]> {
+        self.output
+            .iter()
+            .filter(move |(tag, _)| *tag == op)
+            .map(|(_, data)| data.as_slice())
+    }
+
+    fn one(&self, op: u8) -> &[u8] {
+        let mut values = self.values(op);
+        let value = values.next().expect("missing trace entry");
+        assert!(values.next().is_none());
+        value
+    }
+}
+
+fn read_result(
+    fs: &mut Mock,
+    read: &mut dyn FnMut(&mut dyn OpenFile, u64) -> Result<(), Error>,
+) -> Result<(), Error> {
+    fs.mount().unwrap();
+    fs.with_file(b"TEST", Open::Read, read).unwrap().io
+}
+
+fn message(result: Result<(), Error>) -> &'static [u8] {
+    match result {
+        Ok(()) => b"",
+        Err(Error::PartialImport) => b"Partial SD import",
+        Err(Error::Format) => b"Format err",
+        Err(_) => b"Read err",
+    }
+}
+
+const BOARDS: [(&str, u16); 2] = [("F072", 101), ("F303", 401)];
+const PROPERTIES_MAGIC: u32 = vna_core::storage::PROPERTIES_MAGIC;
+
+struct Record {
+    points: u16,
+    image: Vec<u8>,
+    installed: bool,
+}
+
+impl calibration::Record for Record {
+    fn max_points(&self) -> u16 {
+        self.points
+    }
+
+    fn export(&mut self) -> &[u8] {
+        let end = self.image.len() - 4;
+        self.image[..4].copy_from_slice(&PROPERTIES_MAGIC.to_le_bytes());
+        let words: Vec<_> = self.image[..end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| u32::from_le_bytes(*word))
+            .collect();
+        self.image[end..]
+            .copy_from_slice(&vna_core::storage::checksum_step(0, &words).to_le_bytes());
+        &self.image
+    }
+
+    fn image_mut(&mut self) -> &mut [u8] {
+        &mut self.image
+    }
+
+    fn install(&mut self) {
+        self.installed = true;
+    }
+}
+
+#[test]
+fn calibration_save_load_and_media_changes_match_c() {
+    for (chip, points) in BOARDS {
+        let oracle = Oracle::new(chip);
+        let c_save = oracle.run("cal", None);
+        let file = payload(&c_save);
+        let initial = Trace::with_data(&oracle.run("cal", Some(b"")))
+            .one(b'P')
+            .to_vec();
+        let mut record = Record {
+            points,
+            image: initial.clone(),
+            installed: false,
+        };
+        let mut fs = Mock::default();
+        calibration::save(&mut fs, b"TEST", &mut record).unwrap();
+        assert_eq!(fs.log, c_save);
+        assert_eq!(fs.file, file);
+
+        let mut stale = file.clone();
+        *stale.last_mut().unwrap() ^= 128;
+        let mut wrong_points = file.clone();
+        wrong_points[34..36].copy_from_slice(&(points + 1).to_le_bytes());
+        let mut wrong_magic = file.clone();
+        wrong_magic[0] ^= 16;
+        for (data, limit, mutation, expected) in [
+            (&file[..], None, None, &b""[..]),
+            (&stale, None, None, b"Bad CRC! Loaded"),
+            (&wrong_points, None, None, b"Format err"),
+            (&wrong_magic, None, None, b"Format err"),
+            (&file[..file.len() - 1], None, None, b"Format err"),
+            (&file, Some(0), None, b"Read err"),
+            (&file, Some(64), None, b"Partial SD import"),
+            (&file, None, Some((file.len() - 1, 1)), b"Partial SD import"),
+        ] {
+            let trace = Trace::with_data(&oracle.run_with("cal", Some(data), limit, mutation));
+            let mut fs = Mock {
+                file: data.to_vec(),
+                second_limit: limit,
+                change_on_rewind: mutation,
+                ..Default::default()
+            };
+            let mut record = Record {
+                points,
+                image: initial.clone(),
+                installed: false,
+            };
+            let mut stale = false;
+            let result = read_result(&mut fs, &mut |handle, size| {
+                stale =
+                    calibration::load(handle, size, &mut [0; files::SCRATCH_BYTES], &mut record)?
+                        == calibration::Loaded::StaleChecksum;
+                Ok(())
+            });
+            let rust = if stale {
+                &b"Bad CRC! Loaded"[..]
+            } else {
+                message(result)
+            };
+            assert_eq!(rust, expected, "{chip}");
+            assert_eq!(trace.one(b'A'), expected, "{chip}");
+            assert_eq!(fs.log, trace.fatfs);
+            assert_eq!(record.installed, trace.one(b'I')[0] != 0);
+            assert!(record.image == trace.one(b'P'), "{chip} {expected:?}");
+        }
+    }
+}
+
+const CHANNELS: [[f32; 2]; 2] = [[0.5, -0.25], [1.0, -0.5]];
+const START: u32 = 1_000_000;
+const STEP: u32 = 1_000;
+
+struct Capture {
+    before: touchstone::Capture,
+    restored: bool,
+    begin: bool,
+    end: Option<(u32, u32, u16)>,
+    channels: Vec<[[f32; 2]; 2]>,
+}
+
+impl Capture {
+    fn new(points: u16) -> Self {
+        Self {
+            before: touchstone::Capture::Ready,
+            restored: false,
+            begin: false,
+            end: None,
+            channels: vec![CHANNELS; points.into()],
+        }
+    }
+
+    fn expected_state(&self) -> Vec<u8> {
+        let (a, b, n) = self.end.unwrap_or((0, 0, 21));
+        let mut state: Vec<_> = [
+            self.begin as u32,
+            self.end.is_some() as u32,
+            a,
+            b,
+            u32::from(n),
+            if self.end.is_some() { 0 } else { 5 },
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let delay: [f32; 2] = if self.end.is_some() {
+            [0.0; 2]
+        } else {
+            [1.25, 2.0]
+        };
+        state.extend(delay.into_iter().flat_map(f32::to_le_bytes));
+        state.extend(
+            self.channels
+                .iter()
+                .flatten()
+                .flatten()
+                .flat_map(|v| v.to_le_bytes()),
+        );
+        state
+    }
+}
+
+impl touchstone::Export for Capture {
+    fn prepare(&mut self, _: touchstone::Ports) -> touchstone::Capture {
+        self.before
+    }
+
+    fn points(&self) -> u16 {
+        21
+    }
+
+    fn sample(&self, index: u16) -> (u32, [[f32; 2]; 2]) {
+        (
+            START + u32::from(index) * STEP,
+            self.channels[usize::from(index)],
+        )
+    }
+
+    fn restore_time_display(&mut self) {
+        self.restored = true;
+    }
+}
+
+impl touchstone::Import for Capture {
+    fn begin(&mut self) {
+        self.begin = true;
+    }
+
+    fn sample(&mut self, index: u16, values: [[f32; 2]; 2]) {
+        self.channels[usize::from(index)] = values;
+    }
+
+    fn finish(&mut self, start: u32, stop: u32, count: u16) {
+        self.end = Some((start, stop, count));
+    }
+}
+
+struct FixtureFormatter;
+
+// The selected values have exact nine-digit decimal representations. The C
+// trace checks the arguments, signs, formatting request and emitted line bytes.
+impl touchstone::FormatRow for FixtureFormatter {
+    fn format_dot(
+        &mut self,
+        format: &[u8],
+        args: &[touchstone::Arg],
+        mut out: &mut [u8],
+    ) -> Result<usize, Error> {
+        use touchstone::Arg::{Float, Unsigned};
+        let capacity = out.len();
+        let [Unsigned(hz), values @ ..] = args else {
+            panic!("missing frequency");
+        };
+        write!(out, "{hz}").unwrap();
+        for value in values {
+            let Float(value) = *value else {
+                panic!("nonfloat sample");
+            };
+            let sign = if value < 0.0 { '-' } else { ' ' };
+            write!(out, " {sign}{:.9}", value.abs()).unwrap();
+        }
+        match (format, args.len()) {
+            (b"%u % f % f\r\n", 3) => out.write_all(b"\r\n").unwrap(),
+            (b"%u % f % f % f % f 0 0 0 0\r\n", 5) => out.write_all(b" 0 0 0 0\r\n").unwrap(),
+            _ => panic!("unexpected write format"),
+        }
+        Ok(capacity - out.len())
+    }
+}
+
+fn compare_touchstone(
+    oracle: &Oracle,
+    format: &str,
+    bytes: &[u8],
+    points: u16,
+    limit: Option<usize>,
+    change: Option<(usize, u8)>,
+    expected: Option<&[u8]>,
+) {
+    let c_trace = Trace::with_data(&oracle.run_with(format, Some(bytes), limit, change));
+    let ports = if format == "s1p" {
+        touchstone::Ports::One
+    } else {
+        touchstone::Ports::Two
+    };
+    let mut fs = Mock {
+        file: bytes.to_vec(),
+        second_limit: limit,
+        change_on_rewind: change,
+        ..Default::default()
+    };
+    let mut capture = Capture::new(points);
+    let result = read_result(&mut fs, &mut |file, size| {
+        touchstone::load(
+            file,
+            size,
+            ports,
+            points,
+            &mut [0; files::SCRATCH_BYTES],
+            &mut capture,
+        )
+    });
+    assert_eq!(message(result), c_trace.one(b'A'), "{format}");
+    if let Some(expected) = expected {
+        assert_eq!(message(result), expected, "{format}");
+    }
+    assert_eq!(fs.log, c_trace.fatfs, "{format}");
+    let c_state = c_trace.values(b'G').flatten().copied().collect::<Vec<_>>();
+    let rust_state = capture.expected_state();
+    assert!(
+        rust_state == c_state,
+        "{format}, first mismatched state byte {:?}",
+        rust_state.iter().zip(&c_state).position(|(a, b)| a != b)
+    );
+}
+
+#[test]
+fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
+    for (chip, points) in BOARDS {
+        let oracle = Oracle::new(chip);
+        for (format, ports) in [
+            ("s1p", touchstone::Ports::One),
+            ("s2p", touchstone::Ports::Two),
+        ] {
+            let c_save = oracle.run(format, None);
+            let file = payload(&c_save);
+            let mut fs = Mock::default();
+            touchstone::save(
+                &mut fs,
+                b"TEST",
+                ports,
+                &mut [0; files::SCRATCH_BYTES],
+                &mut Capture::new(points),
+                &mut FixtureFormatter,
+            )
+            .unwrap();
+            assert!(
+                fs.file == file,
+                "{chip} {format}: {} vs {}",
+                String::from_utf8_lossy(&fs.file[..90]),
+                String::from_utf8_lossy(&file[..90])
+            );
+            assert_eq!(fs.log, c_save);
+            compare_touchstone(&oracle, format, &file, points, None, None, Some(b""));
+
+            let mut alternate = String::from("# kHZ s ri r 50.0\r\n");
+            for i in 0..21 {
+                alternate.push_str(&format!("{}.0 ++1 .5 -1 1,5 ! comment\n", 1000 + i));
+            }
+            compare_touchstone(
+                &oracle,
+                format,
+                alternate.as_bytes(),
+                points,
+                None,
+                None,
+                Some(b""),
+            );
+
+            let row = file.windows(7).position(|b| b == b"1001000").unwrap();
+            let mut wrong_grid = file.clone();
+            wrong_grid[row + 6] = b'7';
+            compare_touchstone(
+                &oracle,
+                format,
+                &wrong_grid,
+                points,
+                None,
+                None,
+                Some(b"Format err"),
+            );
+            compare_touchstone(
+                &oracle,
+                format,
+                &file,
+                points,
+                None,
+                Some((row + 6, 7)),
+                Some(b"Partial SD import"),
+            );
+            compare_touchstone(
+                &oracle,
+                format,
+                &file,
+                points,
+                Some(row),
+                None,
+                Some(b"Partial SD import"),
+            );
+            compare_touchstone(
+                &oracle,
+                format,
+                &file[..row],
+                points,
+                None,
+                None,
+                Some(b"Format err"),
+            );
+            for rejected in [
+                b"# Hz S DB R 50\n".to_vec(),
+                b"# Hz S RI R 75\n".to_vec(),
+                vec![b'1'; 128],
+            ] {
+                compare_touchstone(
+                    &oracle,
+                    format,
+                    &rejected,
+                    points,
+                    None,
+                    None,
+                    Some(b"Format err"),
+                );
+            }
+            let oversize = (0..=u32::from(points))
+                .map(|i| format!("{} 0 0 0 0\n", START + STEP * i))
+                .collect::<String>();
+            compare_touchstone(
+                &oracle,
+                format,
+                oversize.as_bytes(),
+                points,
+                None,
+                None,
+                Some(b"Format err"),
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct QuietLines(Vec<Vec<u8>>);
+
+impl script::ScriptExecutor for QuietLines {
+    fn execute_quiet(&mut self, line: &mut [u8]) {
+        self.0.push(line.to_vec());
+        line.fill(b'!');
+    }
+}
+
+fn compare_script(oracle: &Oracle, format: &str, data: &[u8]) {
+    let trace = Trace::with_data(&oracle.run(format, Some(data)));
+    let mut fs = Mock {
+        file: data.to_vec(),
+        ..Default::default()
+    };
+    let mut scratch: Scratch = [0; files::SCRATCH_BYTES];
+    let mut lines = QuietLines::default();
+    if format == "config" {
+        script::load_config(&mut fs, &mut scratch, &mut lines).unwrap();
+        assert_eq!(trace.one(b'E'), [0; 4]);
+    } else {
+        read_result(&mut fs, &mut |f, _| {
+            script::load_cmd(f, &mut scratch, &mut lines)
+        })
+        .unwrap();
+        assert_eq!(trace.one(b'A'), b"");
+    }
+    assert_eq!(fs.log, trace.fatfs);
+    assert_eq!(lines.0, trace.values(b'Q').collect::<Vec<_>>());
+}
+
+#[test]
+fn scripts_and_firmware_dump_match_c_calls_and_bytes() {
+    let mut commands = b"\n\rinit\r\nfr\x00eq\t\x01 3\r".to_vec();
+    commands.extend([b'x'; 490]);
+    commands.extend_from_slice(b"\r\n\nend");
+    let flash: Vec<_> = (0..=255).map(|byte| byte ^ 0x93).collect();
+    for (chip, _) in BOARDS {
+        let oracle = Oracle::new(chip);
+        compare_script(&oracle, "cmd", &commands);
+        compare_script(&oracle, "config", &commands);
+        let mut fs = Mock::default();
+        files::create(&mut fs, b"TEST", &mut |file| {
+            files::dump_firmware(file, &flash)
+        })
+        .unwrap();
+        assert_eq!(fs.log, oracle.run("bin", None));
+    }
+}
+
+#[test]
+fn write_protection_full_media_and_card_removal_match_c_calls() {
+    let flash: Vec<_> = (0..=255).map(|byte| byte ^ 0x93).collect();
+    for (chip, _) in BOARDS {
+        let oracle = Oracle::new(chip);
+        for (mode, error) in [
+            ("writer_full", Error::Write),
+            ("writer_write_protected", Error::Fs(FsError::WriteProtected)),
+            ("writer_removed", Error::Fs(FsError::Io)),
+        ] {
+            let mut fs = Mock {
+                short_write: mode == "writer_full",
+                open_error: (mode == "writer_write_protected").then_some(FsError::WriteProtected),
+                write_error: (mode == "writer_removed").then_some(FsError::Io),
+                ..Default::default()
+            };
+            let result = files::create(&mut fs, b"TEST", &mut |file| {
+                files::dump_firmware(file, &flash)
+            });
+            assert_eq!(result, Err(error));
+            let trace = oracle.run(mode, None);
+            let (calls, status) = trace.split_at(trace.len() - 5);
+            assert_eq!(status[0], b'E');
+            assert_ne!(&status[1..], [0; 4]);
+            assert_eq!(fs.log, calls);
+        }
+    }
+}
+
+#[derive(Default)]
+struct Clock(Vec<u8>);
+
+impl files::NameClock for Clock {
+    fn fat_time(&mut self) -> u32 {
+        self.0.push(b'F');
+        0x5a8b7231
+    }
+
+    fn time_bcd(&mut self) -> u32 {
+        self.0.push(b'T');
+        0x235959
+    }
+
+    fn date_bcd(&mut self) -> u32 {
+        self.0.push(b'D');
+        0x241231
+    }
+}
+
+#[test]
+fn save_names_match_c_and_read_rtc_in_order() {
+    for (chip, _) in BOARDS {
+        let oracle = Oracle::new(chip);
+        let trace = Trace::with_data(&oracle.run("name", None));
+        let long_names = chip == "F303";
+        let mut args = trace.values(b'A');
+        let mut clock = Clock::default();
+        let automatic = files::auto_name(&mut clock, long_names);
+        let mut full_name = [0; files::SAVE_NAME_BYTES];
+        assert_eq!(
+            files::file_name(automatic, Kind::Tiff, &mut full_name),
+            args.next().unwrap()
+        );
+        let manual = files::FileName::Manual(b"12345678901234567890123456789");
+        assert_eq!(
+            files::file_name(manual, Kind::Bmp, &mut full_name),
+            args.next().unwrap()
+        );
+        assert_eq!(clock.0, if long_names { &b"TD"[..] } else { b"F" });
+    }
+}
+
+fn directory(size: usize) -> Vec<Entry> {
+    [
+        b"Z.S1P".as_slice(),
+        b"DIR.S1P",
+        b"MID.CAL",
+        b"B.S1P",
+        b"S.S2P",
+        b"X.s1P",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, text)| {
+        let mut name = [0; files::ENTRY_NAME_BYTES];
+        name[..text.len()].copy_from_slice(text);
+        Entry {
+            name,
+            size: size as u64,
+            directory: i == 1,
+        }
+    })
+    .collect()
+}
+
+#[derive(Default)]
+struct Recovery {
+    domain: u8,
+    frozen: bool,
+    restore: Option<u8>,
+    remeasure: Option<bool>,
+}
+
+impl browser::Recovery for Recovery {
+    fn display_domain(&self) -> u8 {
+        self.domain
+    }
+    fn capture_is_frozen(&self) -> bool {
+        self.frozen
+    }
+    fn restore_calibration(&mut self, domain: u8) -> bool {
+        self.restore = Some(domain);
+        false
+    }
+    fn remeasure(&mut self, frozen: bool) {
+        self.remeasure = Some(frozen);
+    }
+}
+
+#[test]
+fn browser_directory_order_delete_and_partial_recovery_match_c() {
+    for (chip, points) in BOARDS {
+        let oracle = Oracle::new(chip);
+        let mut fs = Mock {
+            entries: directory(0),
+            ..Default::default()
+        };
+        let mut listing = Vec::new();
+        let found = browser::page(&mut fs, Kind::S1p, 0, 2, false, &mut |i, entry| {
+            assert_eq!(i, listing.len());
+            listing.push(entry.name().to_vec());
+        })
+        .unwrap();
+        assert_eq!(found, 3);
+        assert_eq!(listing, [b"Z.S1P", b"B.S1P"]);
+
+        let c_delete = Trace::with_data(&oracle.run("browser_delete", Some(b"")));
+        fs.log.clear();
+        browser::delete(&mut fs, Kind::S1p, 1).unwrap();
+        assert_eq!(fs.log, c_delete.fatfs);
+
+        let s1p = payload(&oracle.run("s1p", None));
+        let s1p_change = s1p.windows(7).position(|row| row == b"1001000").unwrap() + 6;
+        let cal = payload(&oracle.run("cal", None));
+        for (mode, kind, contents, change, close_error) in [
+            ("browser_snp", Kind::S1p, &s1p, (s1p_change, 7), None),
+            (
+                "browser_cal_recover",
+                Kind::Cal,
+                &cal,
+                (cal.len() - 1, 1),
+                Some(FsError::Io),
+            ),
+        ] {
+            let c = Trace::with_data(&oracle.run_with(mode, Some(contents), None, Some(change)));
+            let mut fs = Mock {
+                file: contents.clone(),
+                entries: directory(contents.len()),
+                change_on_rewind: Some(change),
+                close_error,
+                ..Default::default()
+            };
+            let mut capture = Capture::new(points);
+            let mut record = Record {
+                points,
+                image: vec![0; cal.len()],
+                installed: false,
+            };
+            let mut recovery = Recovery {
+                frozen: true,
+                ..Default::default()
+            };
+            let mut scratch = [0; files::SCRATCH_BYTES];
+            let report = browser::load(
+                &mut fs,
+                kind,
+                usize::from(kind == Kind::S1p),
+                &mut |file, entry| {
+                    if kind == Kind::Cal {
+                        return calibration::load(file, entry.size, &mut scratch, &mut record)
+                            .map(|state| state == calibration::Loaded::StaleChecksum);
+                    }
+                    touchstone::load(
+                        file,
+                        entry.size,
+                        touchstone::Ports::One,
+                        points,
+                        &mut scratch,
+                        &mut capture,
+                    )
+                    .map(|()| false)
+                },
+                &mut recovery,
+            )
+            .unwrap();
+            assert_eq!(fs.log, c.fatfs);
+            assert_eq!(report.message().unwrap_or_default(), c.one(b'A'));
+            assert_eq!(report.close_failed, c.one(b'T') == b"SD close failed");
+            assert_eq!(recovery.restore, c.values(b'F').next().map(|b| b[0]));
+            assert_eq!(recovery.remeasure, Some(c.one(b'I')[0] != 0));
+        }
+    }
+}
+
+#[test]
+fn console_listing_read_delete_and_failures_match_c() {
+    let data: Vec<_> = (0..900).map(|n| n as u8).collect();
+    for (chip, _) in BOARDS {
+        let oracle = Oracle::new(chip);
+        for mode in [
+            "sd_list",
+            "sd_read",
+            "sd_delete",
+            "sd_no_card",
+            "sd_no_file",
+            "sd_close_fail",
+            "sd_removed",
+        ] {
+            let trace = Trace::with_data(&oracle.run(mode, Some(&data)));
+            let mut fs = Mock {
+                file: data.clone(),
+                entries: directory(data.len()),
+                mount_error: (mode == "sd_no_card").then_some(FsError::NoCard),
+                open_error: (mode == "sd_no_file").then_some(FsError::NoFile),
+                close_error: (mode == "sd_close_fail").then_some(FsError::Io),
+                read_error_after: (mode == "sd_removed").then_some(512),
+                ..Default::default()
+            };
+            let mut bytes = Vec::new();
+            let mut text = Vec::new();
+            let result = match mode {
+                "sd_list" => shell::list(&mut fs, b"*.s1p", &mut |entry| {
+                    text.push(
+                        format!(
+                            "{} {}\r\n",
+                            String::from_utf8_lossy(entry.name()),
+                            entry.size
+                        )
+                        .into_bytes(),
+                    );
+                    Ok(())
+                }),
+                "sd_delete" => shell::delete(&mut fs, b"TEST")
+                    .map(|()| {
+                        text.push(b"delete: TEST OK\r\n".to_vec());
+                    })
+                    .map_err(Error::Fs),
+                _ => shell::read(
+                    &mut fs,
+                    b"TEST",
+                    &mut [0; files::SCRATCH_BYTES],
+                    &mut |chunk| {
+                        bytes.push(chunk.to_vec());
+                        Ok(())
+                    },
+                ),
+            };
+            match result {
+                Err(Error::Fs(FsError::NoCard)) => text.push(b"err: no card\r\n".to_vec()),
+                Err(Error::Fs(FsError::NoFile)) => text.push(b"err: no file\r\n".to_vec()),
+                Err(Error::Fs(FsError::Io)) if matches!(mode, "sd_close_fail" | "sd_removed") => {}
+                outcome => assert_eq!(outcome, Ok(())),
+            }
+            assert_eq!(fs.log, trace.fatfs, "{chip} {mode}");
+            assert_eq!(
+                bytes,
+                trace.values(b'H').collect::<Vec<_>>(),
+                "{chip} {mode}"
+            );
+            assert_eq!(
+                text,
+                trace.values(b'T').collect::<Vec<_>>(),
+                "{chip} {mode}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires the original SD backup files from the campaign device"]
+fn read_only_device_backups_match_the_c_loader() {
+    let base =
+        PathBuf::from(std::env::var_os("T09B_DEVICE_FIXTURES").expect("device backup directory"));
+    for (chip, points) in BOARDS {
+        let oracle = Oracle::new(chip);
+        for (name, expected) in [("TEST1.S1P", &b""[..]), ("BADSNP.S1P", b"Format err")] {
+            let data = fs::read(base.join(name)).unwrap();
+            compare_touchstone(&oracle, "s1p", &data, points, None, None, Some(expected));
+        }
+        let mut mock = Mock {
+            file: fs::read(base.join("BADCAL.CAL")).unwrap(),
+            ..Default::default()
+        };
+        let c = Trace::with_data(&oracle.run("cal", Some(&mock.file)));
+        let mut record = Record {
+            points,
+            image: vec![0; 212 + 40 * usize::from(points)],
+            installed: false,
+        };
+        let result = read_result(&mut mock, &mut |file, size| {
+            calibration::load(file, size, &mut [0; files::SCRATCH_BYTES], &mut record).map(|_| ())
+        });
+        assert_eq!(message(result), c.one(b'A'));
+        assert_eq!(mock.log, c.fatfs);
+        assert!(!record.installed);
+        compare_script(&oracle, "cmd", &fs::read(base.join("SYN23.CMD")).unwrap());
+        let data = fs::read(base.join("HELLO.TXT")).unwrap();
+        let c = Trace::with_data(&oracle.run("sd_read", Some(&data)));
+        let mut fs = Mock {
+            file: data,
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        shell::read(
+            &mut fs,
+            b"HELLO.TXT",
+            &mut [0; files::SCRATCH_BYTES],
+            &mut |chunk| {
+                bytes.push(chunk.to_vec());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(bytes, c.values(b'H').collect::<Vec<_>>());
+        assert_eq!(fs.log, c.fatfs);
+    }
 }
 
 #[test]
