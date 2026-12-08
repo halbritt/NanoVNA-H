@@ -1,0 +1,284 @@
+"""Main CLI driver for tests/target-emu/run."""
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import unicorn
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+import build as bld  # noqa: E402
+import controls as ctrls  # noqa: E402
+from emu import TargetEmu  # noqa: E402
+from subjects import SUBJECTS, replace_outputs, write_candidate  # noqa: E402
+
+DEFAULT_FIXTURES_REV = "67baf7f"
+DEFAULT_STORAGE_REV = "5178cf9"
+DEFAULT_MATH_REV = "e24b4b9"
+
+
+def _load_fixture_mod(fixture_py):
+    spec = importlib.util.spec_from_file_location("t02_fixture", str(fixture_py))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run_verify(verify_py, args):
+    res = subprocess.run(
+        [sys.executable, "-I", "-B", str(verify_py), *args],
+        text=True,
+        capture_output=True,
+    )
+    return res.returncode, (res.stdout + res.stderr).strip()
+
+
+def _tool_versions(arm_bin):
+    gcc = Path(arm_bin) / "arm-none-eabi-gcc"
+    gcc_ver = bld.run_cmd([str(gcc), "--version"]).splitlines()[0].strip()
+    return {
+        "python": sys.version.split()[0],
+        "unicorn": unicorn.__version__,
+        "arm_gcc": gcc_ver,
+    }
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(
+        prog="tests/target-emu/run",
+        description="Run target-built production Rust under Unicorn and judge against T02 fixtures.",
+    )
+    ap.add_argument("--rust-rev", default=None, help="Git commit for all Rust subjects")
+    ap.add_argument(
+        "--storage-rev",
+        default=None,
+        help=f"Git commit for storage subjects (default: --rust-rev or {DEFAULT_STORAGE_REV})",
+    )
+    ap.add_argument(
+        "--math-rev",
+        default=None,
+        help=f"Git commit for math/DSP subjects (default: --rust-rev or {DEFAULT_MATH_REV})",
+    )
+    ap.add_argument(
+        "--fixtures-rev",
+        default=DEFAULT_FIXTURES_REV,
+        help=f"Git commit providing rust/fixtures and verify.py (default: {DEFAULT_FIXTURES_REV})",
+    )
+    ap.add_argument(
+        "--subject",
+        action="append",
+        dest="subjects",
+        help="Subject to run (repeatable; default: all implemented subjects)",
+    )
+    ap.add_argument(
+        "--target",
+        action="append",
+        dest="targets",
+        choices=["F072", "F303"],
+        help="Target to run (repeatable; default: F072 and F303)",
+    )
+    ap.add_argument("--out", default=None, help="Output directory (must not be under /tmp)")
+    ap.add_argument("--clean", action="store_true", help="Remove output/build dir before running")
+    ap.add_argument("--controls", action="store_true", help="Run negative controls")
+    ap.add_argument("--no-controls", action="store_true", help="Skip negative controls")
+    ap.add_argument("--metrics", action="store_true", help="Measure per-call stack depth and insn count")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv or sys.argv[1:])
+    repo = Path(os.environ["TARGET_EMU_REPO"]).resolve()
+    arm_bin = Path(os.environ["TARGET_EMU_ARM_BIN"]).resolve()
+    out_dir = Path(args.out or os.environ["TARGET_EMU_DEFAULT_OUT"]).resolve()
+    if str(out_dir).startswith("/tmp/"):
+        raise SystemExit(f"refusing build/output directory under /tmp: {out_dir}")
+    if args.clean and out_dir.exists():
+        shutil.rmtree(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    targets = args.targets or ["F072", "F303"]
+    subjects = args.subjects or list(SUBJECTS.keys())
+    for s in subjects:
+        if s not in SUBJECTS:
+            raise SystemExit(f"unknown subject: {s!r} (valid: {', '.join(SUBJECTS)})")
+
+    group_revs = {
+        "storage": args.storage_rev or args.rust_rev or DEFAULT_STORAGE_REV,
+        "math-dsp": args.math_rev or args.rust_rev or DEFAULT_MATH_REV,
+    }
+
+    # 1. Extract fixtures + judge unchanged and run verify.py --self-check FIRST.
+    fx_bundle = bld.extract_fixtures_and_judge(
+        repo, args.fixtures_rev, out_dir / "fixtures-checkout"
+    )
+    sc_rc, sc_out = _run_verify(
+        fx_bundle["verify_py"],
+        ["--fixtures", str(fx_bundle["fixtures_dir"]), "--self-check"],
+    )
+    print(f"[self-check] rc={sc_rc}: {sc_out}")
+    if sc_rc != 0:
+        raise SystemExit("fixture self-check FAILED; refusing to proceed")
+
+    fixture_mod = _load_fixture_mod(fx_bundle["fixture_py"])
+    shim_src = HERE.parent / "shim"
+    tools = _tool_versions(arm_bin)
+
+    # 2. Build needed (group, target) shims and inspect ABI disassembly.
+    needed_builds = sorted(
+        {(SUBJECTS[s]["group"], t) for s in subjects for t in targets if t in SUBJECTS[s]["fixtures"]}
+    )
+    builds = {}
+    emus = {}
+    for group, target in needed_builds:
+        rev = group_revs[group]
+        req_float = target == "F072" and group == "math-dsp"
+        info = bld.build_shim(
+            repo=repo,
+            rust_rev=rev,
+            target=target,
+            features=group,
+            shim_src_dir=shim_src,
+            build_dir=out_dir / "build",
+            arm_bin=arm_bin,
+            require_float_syms=req_float,
+        )
+        syms = sorted(
+            {
+                sym
+                for s in subjects
+                if SUBJECTS[s]["group"] == group and target in SUBJECTS[s]["fixtures"]
+                for sym in SUBJECTS[s]["symbols"]
+            }
+        )
+        info["abi_disassembly"] = bld.inspect_disassembly_abi(
+            info["elf"], target, arm_bin, syms
+        )
+        builds[(group, target)] = info
+        emus[(group, target)] = TargetEmu(
+            info["elf"], target, measure_metrics=args.metrics
+        )
+
+    # 3. Run subjects, write candidates, and judge with unchanged verify.py.
+    verdicts = []
+    candidate_paths = {}
+    any_fail = False
+    for subj in subjects:
+        spec = SUBJECTS[subj]
+        group = spec["group"]
+        for target in targets:
+            if target not in spec["fixtures"]:
+                continue
+            rel = spec["fixtures"][target]
+            fx_path = fx_bundle["fixtures_dir"] / rel
+            header, columns, raw_rows = fixture_mod.parse(str(fx_path))
+            emu = emus[(group, target)]
+            computed = spec["driver"](emu, columns, raw_rows, fixture_mod.split_row)
+            cand_lines = replace_outputs(
+                columns, raw_rows, fixture_mod.split_row, spec["outputs"], computed
+            )
+            cand_path = out_dir / "candidates" / target / rel
+            write_candidate(fx_path, cand_path, cand_lines)
+            cand_sha = hashlib.sha256(cand_path.read_bytes()).hexdigest()
+            candidate_paths[(subj, target)] = (fx_path, cand_path)
+
+            rc, jout = _run_verify(
+                fx_bundle["verify_py"],
+                ["--fixture", str(fx_path), "--candidate", str(cand_path)],
+            )
+            status = "PASS" if rc == 0 else "FAIL"
+            if rc != 0:
+                any_fail = True
+            print(f"[{status}] {subj} ({target}, {len(raw_rows)} rows): {jout}")
+            verdicts.append(
+                {
+                    "subject": subj,
+                    "target": target,
+                    "triple": bld.TARGETS[target],
+                    "rust_rev": builds[(group, target)]["rust_rev"],
+                    "fixture": rel,
+                    "rows": len(raw_rows),
+                    "candidate": str(cand_path),
+                    "candidate_sha256": cand_sha,
+                    "status": status,
+                    "exit_code": rc,
+                    "judge_output": jout,
+                }
+            )
+
+    # 4. Run negative controls (enabled by default unless --no-controls).
+    control_results = []
+    if not args.no_controls:
+        ctrl_dir = out_dir / "controls"
+        ctrl_dir.mkdir(parents=True, exist_ok=True)
+        control_results.append(
+            ctrls.control_modified_fixture_refused(
+                fx_bundle["verify_py"], fx_bundle["fixtures_dir"], ctrl_dir
+            )
+        )
+        for (subj, target), (fx_path, cand_path) in sorted(candidate_paths.items()):
+            if subj in ("storage.checksum", "math.sincos", "dsp.gamma"):
+                control_results.append(
+                    ctrls.control_flip_one_output_bit(
+                        fx_bundle["verify_py"],
+                        fixture_mod,
+                        fx_path,
+                        cand_path,
+                        ctrl_dir,
+                        f"{subj}-{target}",
+                    )
+                )
+        for cr in control_results:
+            tag = "OK-FAIL" if cr["ok"] else "UNEXPECTED-PASS"
+            print(f"[control {tag}] {cr['name']}: {cr['judge_output']}")
+            if not cr["ok"]:
+                any_fail = True
+
+    # 5. Write structured result record.
+    record = {
+        "schema": "nanovna-target-emu/1",
+        "note": (
+            "Build of the same production Rust source with a pure marshalling shim, "
+            "not the linked firmware image's bytes. CPU emulation under Unicorn only: "
+            "no claim about hardware timing, interrupts, or silicon behavior."
+        ),
+        "command": os.environ.get("TARGET_EMU_CMD", " ".join(sys.argv)),
+        "fixtures": {
+            "rev": fx_bundle["rev"],
+            "manifest_sha256": fx_bundle["manifest_sha256"],
+            "self_check_output": sc_out,
+        },
+        "tools": tools,
+        "builds": {
+            f"{g}:{t}": {
+                "rust_rev": info["rust_rev"],
+                "target": info["target"],
+                "triple": info["triple"],
+                "profile": info["profile"],
+                "rustc_vv": info["rustc_vv"],
+                "elf": str(info["elf"]),
+                "elf_sha256": info["elf_sha256"],
+                "float_runtime": info["float_runtime"],
+                "abi_disassembly": info["abi_disassembly"],
+                "metrics": emus[(g, t)].metrics_summary() if args.metrics else None,
+            }
+            for (g, t), info in sorted(builds.items())
+        },
+        "verdicts": verdicts,
+        "controls": control_results,
+    }
+    record_path = out_dir / "result.json"
+    record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    print(f"result record: {record_path}")
+    return 1 if any_fail else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

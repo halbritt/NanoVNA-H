@@ -1,0 +1,41 @@
+# Target ABI contract (`tests/target-emu`)
+
+Every marshalling entry in `tests/target-emu/shim/src/main.rs` uses `extern "C"`
+with real `f32` arguments and by-value `#[repr(C)] struct FloatPair { a: f32, b: f32 }`
+returns so both ARM procedure call standards run directly rather than hiding
+floats behind integer bit-pattern wrappers.
+
+## Target calling conventions
+
+| Property | NanoVNA-H (`F072`, `thumbv6m-none-eabi`) | NanoVNA-H4 (`F303`, `thumbv7em-none-eabihf`) |
+|---|---|---|
+| CPU model (Unicorn) | Cortex-M0 (`UC_CPU_ARM_CORTEX_M0`) | Cortex-M4F (`UC_CPU_ARM_CORTEX_M4`, FPv4-SP) |
+| Calling standard | AAPCS32 base (soft-float) | AAPCS32-VFP (hard-float) |
+| Integer / pointer arguments | `r0`–`r3`, overflow on 8-byte-aligned stack (`[sp+0]`, ...) | `r0`–`r3`, overflow on 8-byte-aligned stack (`[sp+0]`, ...) |
+| `f32` arguments | Bit patterns in `r0`–`r3` (in declaration order with integers; overflow on stack) | Single-precision VFP registers `s0`–`s15` (independent of `r0`–`r3`) |
+| `u32` return | `r0` | `r0` |
+| `f32` return | Bit pattern in `r0` | `s0` |
+| `FloatPair` (`{ f32, f32 }`, 8 B) return | Hidden `sret` pointer in `r0` (shifts all parameters by 1 core register); callee stores `{ a, b }` to `[r0+0]`, `[r0+4]` | Homogeneous Floating-point Aggregate (HFA) returned directly in `s0` (`a`) and `s1` (`b`); no hidden `r0` pointer |
+| Callee-saved registers (checked with canaries) | `r4`–`r11` | `r4`–`r11`, `s16`–`s31` |
+| Caller-saved poison before every call | `r0`–`r3`, `r12` = `0xCAFEBABE` | `r0`–`r3`, `r12` = `0xCAFEBABE`; `s0`–`s15` = `0x3E800000` (`+0.25f`) |
+| `FPSCR` at entry | N/A (no FPU) | Explicitly cleared to `0` before every call; control bits `0x07C00000` checked `0` after return |
+| Stack alignment at entry | 8-byte aligned (`SP` restored exactly on return) | 8-byte aligned (`SP` restored exactly on return) |
+| Return sentinel | `LR = 0x2FFF0001` (`RETURN_ADDR | 1`); `PC == 0x2FFF0000` verified | `LR = 0x2FFF0001` (`RETURN_ADDR | 1`); `PC == 0x2FFF0000` verified |
+| Memory write guard (`UC_HOOK_MEM_WRITE`) | Stack `[0x2FF00000, 0x2FF10000)` + declared outputs + implicit 8 B `sret` buffer | Stack `[0x2FF00000, 0x2FF10000)` + declared outputs |
+| Float runtime | GNU Arm Embedded 8-2018-q4 `libgcc.a` (`thumb/v6-m/nofp`), verified by symbol size against `.o` members; zero `compiler_builtins::float` | Hardware FPv4-SP instructions (`vadd.f32`, `vmul.f32`, `vdiv.f32`, etc.) |
+
+## Entry-point mapping verified against `arm-none-eabi-objdump -d`
+
+Toolchains: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, release profile (`opt-level="z"`, `lto=true`, `codegen-units=1`, `panic="abort"`), `arm-none-eabi-objdump` 8-2018-q4-major.
+
+| Shim symbol | Signature | `thumbv6m-none-eabi` (observed disassembly) | `thumbv7em-none-eabihf` (observed disassembly) |
+|---|---|---|---|
+| `emu_checksum_step` | `(u32, *const u32, usize) -> u32` | `r0=initial`, `r1=words`, `r2=word_count` -> `r0` (`rors r0, r1; ldmia r3!, {r1}; adds r0, r1, r0`, 0 VFP) | `r0=initial`, `r1=words`, `r2=word_count` -> `r0` (`ldmia r1!, {r3}; add.w r0, r3, r0, ror #31`, 0 VFP) |
+| `emu_sincosf` | `(f32) -> FloatPair` | `r0=sret`, `r1=angle` -> `mov r4, r0; mov r0, r1; bl sincosf; stmia r4!, {r0, r1}` (0 VFP) | `s0=angle` -> tail-call `b.w sincosf` returning `(s0, s1)` (VFP) |
+| `emu_gamma_f072` | `(f32, f32, f32, f32) -> FloatPair` | `r0=sret`, `r1=samp_s`, `r2=samp_c`, `r3=ref_s`, `[sp+0]=ref_c` -> `ldr r0, [r7, #8]; stmia r0!, {r1,r2,r3}; bl gamma; stmia r4!, {r0,r1}` (0 VFP) | `s0=samp_s`, `s1=samp_c`, `s2=ref_s`, `s3=ref_c` -> `vstmia r0, {s0-s3}; bl gamma; vldmia sp, {s0-s1}` (VFP) |
+| `emu_gamma_f303` | `(*const [i64; 4]) -> FloatPair` | `r0=sret`, `r1=sums` -> calls libgcc `__aeabi_l2f` + `gamma`, `stmia r2!, {r0, r1}` (0 VFP) | `r0=sums` -> `bl __aeabi_l2f` + `gamma`, `vldmia sp, {s0-s1}` (VFP) |
+| `emu_dsp_table` | `(i32, *mut [[i16; 2]; 48])` | `r0=offset_hz`, `r1=out` (writes 192 B to `out`) | `r0=offset_hz`, `r1=out` (writes 192 B to `out`) |
+| `emu_f072_acc_*` | `(acc, [table, block | out])` | `r0=acc`, `r1=table/out`, `r2=block` | `r0=acc`, `r1=table/out`, `r2=block` |
+| `emu_f303_acc_*` | `(acc, [table, block | out])` | `r0=acc`, `r1=table/out`, `r2=block` | `r0=acc`, `r1=table/out`, `r2=block` |
+
+Every run programmatically re-checks the disassembly of each built ELF via `inspect_disassembly_abi` in `tests/target-emu/py/build.py` and records the result in `result.json`.
