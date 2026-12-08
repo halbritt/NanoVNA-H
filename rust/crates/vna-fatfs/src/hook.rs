@@ -199,6 +199,13 @@ impl Drop for MountGuard {
     }
 }
 
+/// RAII guard restoring the previous `HookSlot` pointer (`None`) on drop.
+///
+/// # Safety Invariant (No-Forget Rule)
+/// Callers must never pass this guard to `core::mem::forget` or store it inside a leaked
+/// container (`ManuallyDrop` without drop): forgetting `HookGuard` leaves an erased
+/// `DiskBackend` pointer installed in `HookSlot` past `&'a mut dyn DiskBackend`'s lifetime,
+/// turning any subsequent `disk_*` C callback into a dangling-pointer dereference.
 pub(crate) struct HookGuard<'a> {
     slot: &'a HookSlot,
     prev: Option<ErasedBackend>,
@@ -224,23 +231,12 @@ impl Drop for RestoreGuard<'_> {
     }
 }
 
-unsafe fn write_u16_le(buff: *mut c_void, value: u16) {
-    const { assert!(cfg!(target_endian = "little")) };
-    // SAFETY: Caller guarantees `buff` points to at least 2 writable bytes.
-    unsafe { buff.cast::<[u8; 2]>().write(value.to_le_bytes()) };
-}
-
-unsafe fn write_u32_le(buff: *mut c_void, value: u32) {
-    const { assert!(cfg!(target_endian = "little")) };
-    // Volatile byte writes avoid pulling in `__aeabi_uwrite4` on `thumbv6m`.
-    let dst = buff.cast::<u8>();
-    for (i, byte) in value.to_le_bytes().into_iter().enumerate() {
-        // SAFETY: Caller guarantees `buff` points to at least 4 writable bytes.
-        unsafe { dst.add(i).write_volatile(byte) };
-    }
-}
-
 impl HookSlot {
+    /// Install `backend` into `self` for one synchronous FatFs call, returning a `HookGuard`
+    /// that restores the previous slot value on drop.
+    ///
+    /// No-forget rule: the returned `HookGuard` must always run `Drop` before `backend` goes
+    /// out of scope (`mem::forget` would leave a dangling backend pointer in `self`).
     pub(crate) fn enter<'a>(&'a self, backend: &'a mut dyn DiskBackend) -> HookGuard<'a> {
         let raw: *mut dyn DiskBackend = backend;
         // SAFETY: `ErasedBackend` erases only the borrow lifetime of `backend`, while
@@ -363,40 +359,20 @@ impl HookSlot {
     }
 
     /// # Safety
-    /// For `cmd` `1` (`GET_SECTOR_COUNT`), `2` (`GET_SECTOR_SIZE`), or `3` (`GET_BLOCK_SIZE`),
-    /// non-null `buff` must point to at least 4 (or 2 for `cmd == 2`) writable bytes.
-    pub(crate) unsafe fn on_disk_ioctl(&self, pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
+    /// Signature matches FatFs C `disk_ioctl`; only `CTRL_SYNC` (`cmd == 0`) is compiled into
+    /// this configuration and `_buff` is unused.
+    pub(crate) unsafe fn on_disk_ioctl(&self, pdrv: u8, cmd: u8, _buff: *mut c_void) -> FatRc {
         if pdrv != 0 {
             return DiskResult::NotReady as FatRc;
+        }
+        if cmd != 0 {
+            return DiskResult::InvalidParameter as FatRc;
         }
         let Some((_restore, ptr)) = self.take_active() else {
             return DiskResult::NotReady as FatRc;
         };
         // SAFETY: `take_active` guarantees exclusive `&mut` access until `_restore` drops.
-        let b = unsafe { &mut *ptr };
-        match cmd {
-            0 => b.sync() as FatRc,
-            1..=3 if buff.is_null() => DiskResult::InvalidParameter as FatRc,
-            1 => match b.sector_count() {
-                Some(sectors) => {
-                    // SAFETY: FatFs `GET_SECTOR_COUNT` passes a 4-byte `LBA_t*` out buffer.
-                    unsafe { write_u32_le(buff, sectors) };
-                    DiskResult::Ok as FatRc
-                }
-                None => DiskResult::InvalidParameter as FatRc,
-            },
-            2 => {
-                // SAFETY: FatFs `GET_SECTOR_SIZE` passes a 2-byte `WORD*` out buffer.
-                unsafe { write_u16_le(buff, SECTOR_SIZE as u16) };
-                DiskResult::Ok as FatRc
-            }
-            3 => {
-                // SAFETY: FatFs `GET_BLOCK_SIZE` passes a 4-byte `DWORD*` out buffer.
-                unsafe { write_u32_le(buff, 1) };
-                DiskResult::Ok as FatRc
-            }
-            _ => DiskResult::InvalidParameter as FatRc,
-        }
+        unsafe { (&mut *ptr).sync() as FatRc }
     }
 
     pub(crate) fn on_get_fattime(&self) -> u32 {

@@ -1162,3 +1162,170 @@ fn arm_fatfs_objects_match_firmware_flags() {
         }
     }
 }
+
+#[test]
+fn hook_slot_clears_after_every_volume_file_and_dir_call_and_n3_boundaries() {
+    // N1: verify the hook slot is empty (same-thread `disk_status(0) == STA_NOINIT`) after
+    // every Volume, File, and Dir operation so a mutated `HookGuard::drop` cannot hide.
+    assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+    assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+    // F072: full Volume + File + Dir lifecycle check
+    let (_p0, img0) = create_mkfs_image("n1_f072", 2, "fat12");
+    let mut disk0 = RamDisk::from_image(img0);
+    let mut ws0 = HWorkspace::new();
+    {
+        let mut st0 = ws0.storage();
+        let mut vol = f072::MountedVolume::mount(&mut st0, &mut disk0).unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+        vol.mkdir(&mut disk0, b"DIR").unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+        // N3 (12-char 8.3 SFN boundary): verify last byte of an exact 12-byte SFN survives copy_capped.
+        vol.with_file(
+            &mut disk0,
+            b"DIR/ABCDEFGH.XYZ",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |file| {
+                assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+                assert_eq!(file.write(b"0123456789").unwrap(), 10);
+                assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+                file.sync().unwrap();
+                assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+                file.seek(2).unwrap();
+                assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+                let mut buf = [0u8; 4];
+                assert_eq!(file.read(&mut buf).unwrap(), 4);
+                assert_eq!(&buf, b"2345");
+                assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+        let mut info = f072::FileInfo::empty();
+        vol.stat(&mut disk0, b"DIR/ABCDEFGH.XYZ", &mut info)
+            .unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+        assert_eq!(info.name_bytes(), b"ABCDEFGH.XYZ");
+        assert_eq!(info.name_bytes()[11], b'Z');
+
+        let (mut dir, found) = vol.find_first(&mut disk0, b"DIR", b"*", &mut info).unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+        assert!(found);
+        assert_eq!(info.name_bytes(), b"ABCDEFGH.XYZ");
+        assert!(!dir.find_next(&mut disk0, &mut info).unwrap());
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+        drop(dir);
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+        let mut dir2 = vol.opendir(&mut disk0, b"DIR").unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+        assert!(dir2.read_next(&mut disk0, &mut info).unwrap());
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+        drop(dir2);
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+        vol.rename(&mut disk0, b"DIR/ABCDEFGH.XYZ", b"DIR/RENAMED.TX1")
+            .unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+        let _ = vol.free_clusters(&mut disk0).unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+        vol.unlink(&mut disk0, b"DIR/RENAMED.TX1").unwrap();
+        assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+    }
+    assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+    // F303: hook-slot clearing + N3 (95-byte path limit & 32-char LFN / 12-char SFN last-byte boundaries)
+    let (_p3, img3) = create_mkfs_image("n1_n3_f303", 34, "fat32");
+    let mut disk3 = RamDisk::from_image(img3);
+    let mut ws3 = H4Workspace::new();
+    {
+        let mut st3 = ws3.storage();
+        let mut vol3 = f303::MountedVolume::mount(&mut st3, &mut disk3).unwrap();
+        assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+        // N3 path limit: nested directories (each component <= FF_MAX_LFN = 22) reaching
+        // an exact 95-byte path (`<= 95` succeeds) and a 96-byte path (`Err(InvalidName)`).
+        vol3.mkdir(&mut disk3, b"D123456789012345678").unwrap(); // 19
+        vol3.mkdir(&mut disk3, b"D123456789012345678/D123456789012345678")
+            .unwrap(); // 39
+        vol3.mkdir(
+            &mut disk3,
+            b"D123456789012345678/D123456789012345678/D123456789012345678",
+        )
+        .unwrap(); // 59
+        vol3.mkdir(
+            &mut disk3,
+            b"D123456789012345678/D123456789012345678/D123456789012345678/D123456789012345678",
+        )
+        .unwrap(); // 79
+        let p95 = b"D123456789012345678/D123456789012345678/D123456789012345678/D123456789012345678/FILE1234567.TXZ";
+        assert_eq!(p95.len(), 95);
+        vol3.with_file(
+            &mut disk3,
+            p95,
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |file| {
+                assert_eq!(file.write(b"95").unwrap(), 2);
+                assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+        let mut info3 = f303::FileInfo::empty();
+        vol3.stat(&mut disk3, p95, &mut info3).unwrap();
+        assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+        assert_eq!(info3.name_bytes(), b"FILE1234567.TXZ");
+
+        // Exact 22-char F303 LFN (`FF_MAX_LFN = 22`) + 12-char SFN altname last byte.
+        let lfn22 = b"LONGNAME_22CHARS_01.XY";
+        assert_eq!(lfn22.len(), 22);
+        vol3.with_file(
+            &mut disk3,
+            lfn22,
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |file| {
+                assert_eq!(file.write(b"22").unwrap(), 2);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        vol3.stat(&mut disk3, lfn22, &mut info3).unwrap();
+        assert_eq!(info3.name_bytes(), lfn22);
+        assert_eq!(info3.name_bytes()[21], b'Y');
+        let lfn_alt12 = b"LONGFILENAME_12.XYZ";
+        vol3.with_file(
+            &mut disk3,
+            lfn_alt12,
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |file| {
+                assert_eq!(file.write(b"12").unwrap(), 2);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        vol3.stat(&mut disk3, lfn_alt12, &mut info3).unwrap();
+        assert_eq!(info3.altname_bytes().len(), 12);
+        assert_eq!(info3.altname_bytes()[11], b'Z');
+
+        let mut dir3 = vol3.opendir(&mut disk3, b"").unwrap();
+        assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+        assert!(dir3.read_next(&mut disk3, &mut info3).unwrap());
+        assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+        drop(dir3);
+        assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+
+        let p96 = [b'A'; 96];
+        assert_eq!(
+            vol3.stat(&mut disk3, &p96, &mut info3),
+            Err(FatError::InvalidName)
+        );
+        assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+    }
+    assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
+}

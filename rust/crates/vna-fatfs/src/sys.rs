@@ -3,11 +3,13 @@
 use core::ffi::{c_char, c_void};
 
 /// Exact C `FRESULT` / `DRESULT` ABI return width (`arm-none-eabi-gcc` uses 1-byte minimal enums).
-#[cfg(target_os = "none")]
+#[cfg(fatfs_short_enums)]
 pub(crate) type FatRc = u8;
 /// Exact C `FRESULT` / `DRESULT` ABI return width (host targets use 4-byte enums).
-#[cfg(not(target_os = "none"))]
+#[cfg(not(fatfs_short_enums))]
 pub(crate) type FatRc = u32;
+
+const _: () = assert!(core::mem::size_of::<FatRc>() == if cfg!(fatfs_short_enums) { 1 } else { 4 });
 
 #[cfg(any(fatfs_target = "f072", fatfs_target = "host"))]
 #[allow(dead_code)]
