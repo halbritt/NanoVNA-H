@@ -6,7 +6,7 @@ Cairn campaign: `nanovna-rust-port`. Lead: `role/nanovna-rust-port/root`.
 Assignments, blockers and decisions are tracked in the Cairn campaign ledger (`cairn ledger get --campaign nanovna-rust-port`).
 This file is the status record of the campaign. The documentarian keeps it current on `master`. It is not a reviewed scope.
 
-Snapshot: 2026-12-08 14:22 PST, code on `master` at `1287628`.
+Snapshot: 2026-12-08 14:25 PST, code on `master` at `1287628`.
 
 - Architecture: [DECISION.md](DECISION.md) revision 3 is approved (R03, `0371d49`): the Rust application runs on the retained C board support on both targets. Revision 4 (`bdef7b2` on `wt/rp-lead`) is in review R09 and is not approved.
 - Process: a different model reviews a change at a pinned commit before it lands. Commits that landed earlier are reviewed on `master` and fixed forward.
@@ -34,8 +34,8 @@ Models are as each session reports them to Cairn. They are not provider attestat
 
 | Cairn agent | Role | Model and effort | Subscription | Worktree |
 |---|---|---|---|---|
-| agent-3608 | Lead, integration (handing over) | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
-| agent-3624 | Successor lead, readiness check dispatched | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
+| agent-3608 | Lead until 14:21 PST, closed after the handover | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
+| agent-3624 | Lead, integration (since 14:21 PST) | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
 | agent-3609 | T02 verification owner | Claude Opus 5.5, max | claude | rp-t02 |
 | agent-3610 | T03 inventory and baseline, T07 formatter and console | GPT-6.2 Sol, xhigh | codex | rp-t03 |
 | agent-3611 | T01 boundary and board glue, E1, E5, A10 | GPT-6.2 Astra, max | codex | rp-t01 |
