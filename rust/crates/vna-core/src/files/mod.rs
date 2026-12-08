@@ -11,6 +11,9 @@ use vna_hal::board;
 
 pub const SCRATCH_BYTES: usize = board::H.workspace_bytes / 2;
 pub type Scratch = [u8; SCRATCH_BYTES];
+// FatFs/ffconf_{072,303}.h and FatFs/ff.h. FILINFO adds a byte for NUL.
+pub const SAVE_NAME_BYTES: usize = 32;
+pub const ENTRY_NAME_BYTES: usize = SAVE_NAME_BYTES + 1;
 
 const _: () = {
     assert!(SCRATCH_BYTES == board::H4.workspace_bytes / 2);
@@ -33,7 +36,7 @@ pub enum Open {
 
 #[derive(Clone, Copy)]
 pub struct Entry {
-    pub name: [u8; 23],
+    pub name: [u8; ENTRY_NAME_BYTES],
     pub size: u64,
     pub directory: bool,
 }
@@ -197,15 +200,15 @@ fn hex(output: &mut [u8], value: u32) {
 pub fn file_name<'a>(
     base: FileName<'_>,
     kind: Kind,
-    long_names: bool,
-    output: &'a mut [u8; 23],
+    output: &'a mut [u8; SAVE_NAME_BYTES],
 ) -> &'a [u8] {
-    let limit = if long_names { 22 } else { 12 };
+    let limit = output.len() - 1;
     let n = match base {
         FileName::Manual(name) => {
-            let n = name.len().min(limit);
-            output[..n].copy_from_slice(&name[..n]);
-            n
+            let name = name.splitn(2, |&byte| byte == 0).next().unwrap_or_default();
+            let len = name.len().min(limit);
+            output[..len].copy_from_slice(&name[..len]);
+            len
         }
         FileName::FatTime(time) => {
             hex(&mut output[..8], time);

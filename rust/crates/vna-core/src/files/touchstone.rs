@@ -178,17 +178,30 @@ fn read_decimal(mut token: &[u8]) -> Result<f32, Error> {
     if matches!(first, b'-' | b'+') {
         token = &token[1..];
     }
+    // my_atof calls my_atoi after consuming its sign. my_atoi handles a
+    // second sign itself, while my_atof advances only over decimal digits.
+    let signed_token = token.strip_prefix(b"-");
+    let digits = signed_token.unwrap_or(token);
+    let mut digits = digits.strip_prefix(b"+").unwrap_or(digits);
+    let unsigned_prefix = digits.len() == token.len();
     let mut integer = 0i32;
-    while let Some((&byte, rest)) = token.split_first() {
+    while let Some((&byte, rest)) = digits.split_first() {
         if !byte.is_ascii_digit() {
             break;
         }
         integer = integer
             .wrapping_mul(10)
             .wrapping_add(i32::from(byte - b'0'));
-        token = rest;
+        digits = rest;
     }
-    let mut value = integer as f32;
+    if unsigned_prefix {
+        token = digits;
+    }
+    let mut value = if signed_token.is_some() {
+        integer.wrapping_neg()
+    } else {
+        integer
+    } as f32;
     if let Some((&(b'.' | b','), rest)) = token.split_first() {
         token = rest;
         let mut factor = 1.0f32;
