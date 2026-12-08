@@ -77,6 +77,7 @@ impl<const POINTS: usize> Properties<POINTS> {
         measured: &[Sample; POINTS],
     ) -> Result<(), InvalidGrid> {
         Self::point_count(grid)?;
+        self.calibration_power = self.power;
         if !self.calibration_on(grid) {
             self.set_calibration_grid(grid);
             self.calibration_status = 0;
@@ -137,6 +138,8 @@ impl<const POINTS: usize> Properties<POINTS> {
     }
 
     /// Solve the collected standards in place, following `cal_done`.
+    /// After success, the caller must detach the selected flash slot, as C
+    /// does by setting `lastsaveid = NO_SAVE_SLOT` in main.c.
     pub fn finish(&mut self, sweep: Grid) -> Result<(), InvalidGrid> {
         let points = Self::point_count(self.calibration_grid())?;
         let mut status = self.calibration_status;
@@ -300,6 +303,7 @@ fn solve_reflection(measured: Sample, source: Sample, load: Sample, open_only: b
     }
 }
 
+#[inline(always)]
 fn subtract([a_re, a_im]: Sample, [b_re, b_im]: Sample) -> Sample {
     [a_re - b_re, a_im - b_im]
 }
