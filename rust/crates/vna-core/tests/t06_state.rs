@@ -291,13 +291,11 @@ impl<const POINTS: usize> Instrument<POINTS> {
             }
             "import" => app.mark_imported_sweep(),
             "invalidate" => app.invalidate_sweep_capture(),
-            "calgrid" => {
-                app.props.calibration.grid = Grid {
-                    start: a,
-                    stop: b,
-                    points: c as u16,
-                }
-            }
+            "calgrid" => app.props.set_calibration_grid(Grid {
+                start: a,
+                stop: b,
+                points: c as u16,
+            }),
             "need" => result = i64::from(app.need_interpolate(a, b, c as u16)),
             "mio" => {
                 if a != 0 {
@@ -319,12 +317,12 @@ impl<const POINTS: usize> Instrument<POINTS> {
         let props = &app.props;
         let mut line = format!(
             "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
-            props.sweep.start,
-            props.sweep.stop,
-            props.sweep.points,
+            props.sweep_start,
+            props.sweep_stop,
+            props.sweep_points,
             props.mode,
             props.frequency_step,
-            props.calibration.status,
+            props.calibration_status,
             props.current_trace,
             props.active_marker,
             props.previous_marker,
@@ -379,7 +377,7 @@ impl<const POINTS: usize> Instrument<POINTS> {
             erased.join(",")
         )
         .unwrap();
-        let points = props.sweep.points;
+        let points = props.sweep_points;
         write!(
             line,
             " F{},{},{},{}",
@@ -391,13 +389,14 @@ impl<const POINTS: usize> Instrument<POINTS> {
         .unwrap();
         write!(
             line,
-            " C{},{},{},{} P{},{} R{}",
+            " C{},{},{},{} P{},{} X{:08x} R{}",
             app.sweep_frequency(Stimulus::Center),
             app.sweep_frequency(Stimulus::Span),
             props.calibration_power,
             u8::from(app.sweep_capture_is_frozen()),
             self.power_calls,
             self.power_value,
+            props.magic,
             result
         )
         .unwrap();
@@ -567,6 +566,8 @@ fn default_configuration_matches_the_c_initializer() {
         (&H_DEFAULT_CONFIG, [530, 795, 3460, 3350]),
         (&H4_DEFAULT_CONFIG, [380, 665, 3600, 3450]),
     ] {
+        assert_eq!(config.magic, 0x434f_4e56);
+        assert_eq!(config.checksum, 0);
         assert_eq!(config.harmonic_threshold, 300_000_110);
         assert_eq!(config.if_frequency, 12_000);
         assert_eq!(config.touch_calibration, expected_touch);

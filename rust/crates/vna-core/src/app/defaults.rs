@@ -1,8 +1,8 @@
 //! Power-on values of the configuration and properties (main.c:976–1071).
 
 use super::consts::*;
-use crate::cal::{Calibration, Grid};
-use crate::storage::{Config, Marker, Properties, Trace};
+use crate::cal::Grid;
+use crate::storage::{CONFIG_MAGIC, Config, Marker, PROPERTIES_MAGIC, Properties, Trace};
 
 /// `DEFAULT_TOUCH_CONFIG` of the 2.8 inch panels (NanoVNA-H), nanovna.h:1171.
 pub const H_TOUCH_CALIBRATION: [i16; 4] = [530, 795, 3460, 3350];
@@ -58,6 +58,7 @@ const PALETTE: [u16; 32] = {
 /// The initializer of the C `config` object, main.c:976–999.
 pub const fn default_config(touch_calibration: [i16; 4]) -> Config {
     Config {
+        magic: CONFIG_MAGIC,
         harmonic_threshold: FREQUENCY_THRESHOLD,
         if_frequency: FREQUENCY_OFFSET,
         touch_calibration,
@@ -74,88 +75,15 @@ pub const fn default_config(touch_calibration: [i16; 4]) -> Config {
         measurement_resistance: 50.0,
         band_mode: 2,
         reserved: [0; 3],
+        checksum: 0,
     }
 }
 
-/// All-zero configuration, the state of the C object before `.data` is copied.
 /// The `config` initializer of the NanoVNA-H image: one read-only record that
 /// [`super::AppState::init`] copies, as the C startup code copies `.data`.
 pub static H_DEFAULT_CONFIG: Config = default_config(H_TOUCH_CALIBRATION);
 /// The `config` initializer of the NanoVNA-H4 image.
 pub static H4_DEFAULT_CONFIG: Config = default_config(H4_TOUCH_CALIBRATION);
-
-pub(super) const ZERO_CONFIG: Config = Config {
-    harmonic_threshold: 0,
-    if_frequency: 0,
-    touch_calibration: [0; 4],
-    mode: 0,
-    dac: 0,
-    battery_offset: 0,
-    bandwidth: 0,
-    lever_mode: 0,
-    brightness: 0,
-    palette: [0; 32],
-    palette_padding: [0; 2],
-    serial_speed: 0,
-    crystal_frequency: 0,
-    measurement_resistance: 0.0,
-    band_mode: 0,
-    reserved: [0; 3],
-};
-
-const ZERO_TRACE: Trace = Trace {
-    enabled: 0,
-    kind: 0,
-    channel: 0,
-    smith_format: 0,
-    scale: 0.0,
-    reference_position: 0.0,
-};
-
-const ZERO_MARKER: Marker = Marker {
-    enabled: 0,
-    reserved: 0,
-    index: 0,
-    frequency: 0,
-};
-
-const ZERO_GRID: Grid = Grid {
-    start: 0,
-    stop: 0,
-    points: 0,
-};
-
-/// `current_props` in `.bss`, main.c:1001.
-pub(super) const fn zero_properties<const POINTS: usize>() -> Properties<POINTS> {
-    Properties {
-        sweep: ZERO_GRID,
-        calibration: Calibration {
-            grid: ZERO_GRID,
-            status: 0,
-            data: [[[0.0; 2]; POINTS]; 5],
-        },
-        frequency_step: 0,
-        mode: 0,
-        current_trace: 0,
-        active_marker: 0,
-        previous_marker: 0,
-        power: 0,
-        calibration_power: 0,
-        measurement: 0,
-        calibration_padding: [0; 2],
-        traces: [ZERO_TRACE; 4],
-        markers: [ZERO_MARKER; 8],
-        reserved: 0,
-        velocity_factor: 0,
-        delay_padding: [0; 2],
-        electrical_delay: [0.0; 2],
-        delay_step: 0.0,
-        transmission_offset: 0.0,
-        port_impedance: 0.0,
-        calibration_load: 0.0,
-        reserved_words: [0; 7],
-    }
-}
 
 const TRC_LOGMAG: u8 = 0;
 const TRC_PHASE: u8 = 1;
@@ -185,7 +113,12 @@ const DEFAULT_TRACES: [Trace; 4] = [
 
 /// `def_markers`, main.c:1011–1034: marker n at (20 + 10 n) % of the default points.
 const DEFAULT_MARKERS: [Marker; 8] = {
-    let mut markers = [ZERO_MARKER; 8];
+    let mut markers = [Marker {
+        enabled: 0,
+        reserved: 0,
+        index: 0,
+        frequency: 0,
+    }; 8];
     let mut index = 0;
     while index < markers.len() {
         markers[index].index = (20 + 10 * index as u16) * POINTS_COUNT_DEFAULT / 100 - 1;
@@ -203,10 +136,11 @@ pub(super) fn load_default_properties<const POINTS: usize>(props: &mut Propertie
         stop: 900_000_000,
         points: POINTS_COUNT_DEFAULT,
     };
-    props.sweep = range;
+    props.magic = PROPERTIES_MAGIC;
+    props.set_sweep(range);
     props.frequency_step = 0;
-    props.calibration.grid = range;
-    props.calibration.status = 0;
+    props.set_calibration_grid(range);
+    props.calibration_status = 0;
     props.traces = DEFAULT_TRACES;
     props.markers = DEFAULT_MARKERS;
     props.electrical_delay = [0.0; 2];

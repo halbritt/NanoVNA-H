@@ -105,13 +105,28 @@ pub struct AppState<const POINTS: usize> {
     pub measured: [[Sample; POINTS]; 2],
 }
 
+// The retained C board support reads `config._vna_mode` (usbcfg.c:255) and
+// `config._vbat_offset` (the ADC drivers) through the C symbol `config`. The
+// board crate places that symbol at `AppState::CONFIG_OFFSET`, so the field
+// must have the layout of `config_t` (nanovna.h:1039–1057).
+const _: () = {
+    assert!(core::mem::size_of::<Config>() == 116);
+    assert!(core::mem::offset_of!(Config, magic) == 0);
+    assert!(core::mem::offset_of!(Config, mode) == 20);
+    assert!(core::mem::offset_of!(Config, battery_offset) == 24);
+    assert!(core::mem::offset_of!(Config, checksum) == 112);
+};
+
 impl<const POINTS: usize> AppState<POINTS> {
+    /// Where the C symbol `config` lies in a state instance.
+    pub const CONFIG_OFFSET: usize = core::mem::offset_of!(Self, config);
+
     /// Every byte zero, so a static instance needs no flash initializer. Call
     /// [`Self::init`] before use.
     pub const fn zeroed() -> Self {
         Self {
-            config: defaults::ZERO_CONFIG,
-            props: defaults::zero_properties(),
+            config: Config::zeroed(),
+            props: Properties::zeroed(),
             measured: [[[0.0; 2]; POINTS]; 2],
             grid: stimulus::SweepGrid::ZERO,
             redraw: 0,
@@ -194,7 +209,7 @@ impl<const POINTS: usize> AppState<POINTS> {
     /// both channels on the active grid and is frozen.
     pub fn mark_imported_sweep(&mut self) {
         self.capture = capture::FROZEN | capture::CH0 | capture::CH1;
-        self.sweep_point = self.props.sweep.points;
+        self.sweep_point = self.props.sweep_points;
     }
 
     /// `invalidate_sweep_capture`, main.c:402.
