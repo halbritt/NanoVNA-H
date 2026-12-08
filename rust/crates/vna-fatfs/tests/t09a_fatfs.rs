@@ -198,34 +198,40 @@ fn unmounted_hooks_return_not_ready() {
 
     assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
     assert_eq!(f072::unmounted_hooks::disk_initialize(0), STA_NOINIT);
-    assert_eq!(
-        f072::unmounted_hooks::disk_read(0, sector.as_mut_ptr(), 0, 1),
-        DiskResult::NotReady as u32
-    );
-    assert_eq!(
-        f072::unmounted_hooks::disk_write(0, sector.as_ptr(), 0, 1),
-        DiskResult::NotReady as u32
-    );
-    assert_eq!(
-        f072::unmounted_hooks::disk_ioctl(0, 0, (&raw mut word).cast()),
-        DiskResult::NotReady as u32
-    );
+    // SAFETY: `sector` holds 512 bytes for 1 sector, and `word` is valid for ioctl test.
+    unsafe {
+        assert_eq!(
+            f072::unmounted_hooks::disk_read(0, sector.as_mut_ptr(), 0, 1),
+            DiskResult::NotReady as u32
+        );
+        assert_eq!(
+            f072::unmounted_hooks::disk_write(0, sector.as_ptr(), 0, 1),
+            DiskResult::NotReady as u32
+        );
+        assert_eq!(
+            f072::unmounted_hooks::disk_ioctl(0, 0, (&raw mut word).cast()),
+            DiskResult::NotReady as u32
+        );
+    }
     assert_eq!(f072::unmounted_hooks::get_fattime(), 0);
 
     assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
     assert_eq!(f303::unmounted_hooks::disk_initialize(0), STA_NOINIT);
-    assert_eq!(
-        f303::unmounted_hooks::disk_read(0, sector.as_mut_ptr(), 0, 1),
-        DiskResult::NotReady as u32
-    );
-    assert_eq!(
-        f303::unmounted_hooks::disk_write(0, sector.as_ptr(), 0, 1),
-        DiskResult::NotReady as u32
-    );
-    assert_eq!(
-        f303::unmounted_hooks::disk_ioctl(0, 0, (&raw mut word).cast()),
-        DiskResult::NotReady as u32
-    );
+    // SAFETY: `sector` holds 512 bytes for 1 sector, and `word` is valid for ioctl test.
+    unsafe {
+        assert_eq!(
+            f303::unmounted_hooks::disk_read(0, sector.as_mut_ptr(), 0, 1),
+            DiskResult::NotReady as u32
+        );
+        assert_eq!(
+            f303::unmounted_hooks::disk_write(0, sector.as_ptr(), 0, 1),
+            DiskResult::NotReady as u32
+        );
+        assert_eq!(
+            f303::unmounted_hooks::disk_ioctl(0, 0, (&raw mut word).cast()),
+            DiskResult::NotReady as u32
+        );
+    }
     assert_eq!(f303::unmounted_hooks::get_fattime(), 0);
 }
 

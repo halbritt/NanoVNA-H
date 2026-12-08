@@ -292,7 +292,16 @@ impl HookSlot {
         unsafe { (&*ptr).status() }
     }
 
-    pub(crate) fn on_disk_read(&self, pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
+    /// # Safety
+    /// When `count > 0` and an active backend is installed, `buff` must point to at least
+    /// `count * SECTOR_SIZE` writable bytes for the duration of the call.
+    pub(crate) unsafe fn on_disk_read(
+        &self,
+        pdrv: u8,
+        buff: *mut u8,
+        sector: u32,
+        count: u32,
+    ) -> FatRc {
         if pdrv != 0 {
             return DiskResult::NotReady as FatRc;
         }
@@ -318,7 +327,10 @@ impl HookSlot {
         unsafe { (&mut *ptr).read(sector, slice) as FatRc }
     }
 
-    pub(crate) fn on_disk_write(
+    /// # Safety
+    /// When `count > 0` and an active backend is installed, `buff` must point to at least
+    /// `count * SECTOR_SIZE` readable bytes for the duration of the call.
+    pub(crate) unsafe fn on_disk_write(
         &self,
         pdrv: u8,
         buff: *const u8,
@@ -350,7 +362,10 @@ impl HookSlot {
         unsafe { (&mut *ptr).write(sector, slice) as FatRc }
     }
 
-    pub(crate) fn on_disk_ioctl(&self, pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
+    /// # Safety
+    /// For `cmd` `1` (`GET_SECTOR_COUNT`), `2` (`GET_SECTOR_SIZE`), or `3` (`GET_BLOCK_SIZE`),
+    /// non-null `buff` must point to at least 4 (or 2 for `cmd == 2`) writable bytes.
+    pub(crate) unsafe fn on_disk_ioctl(&self, pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
         if pdrv != 0 {
             return DiskResult::NotReady as FatRc;
         }

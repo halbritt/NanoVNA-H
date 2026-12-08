@@ -185,28 +185,73 @@ pub trait FatFsVariant: Sized {
 
     fn hook_slot() -> &'static crate::hook::HookSlot;
 
+    /// # Safety
+    /// Unless `fs` is null (unmount), `fs` must point to zeroed/valid aligned `FATFS` storage
+    /// outliving the active mount, `path` must be a valid NUL-terminated string, and the matching
+    /// [`Self::hook_slot`] must hold an active [`DiskBackend`] when `opt != 0`.
     unsafe fn f_mount(fs: *mut Self::FatFs, path: *const c_char, opt: u8) -> FatRc;
+    /// # Safety
+    /// `fil` must point to exclusive aligned `FIL` storage, `path` must be NUL-terminated, and
+    /// [`Self::hook_slot`] must be entered for the call duration.
     unsafe fn f_open(fil: *mut Self::Fil, path: *const c_char, mode: u8) -> FatRc;
+    /// # Safety
+    /// `fil` must point to an initialized open `FIL` on a mounted volume, with [`Self::hook_slot`]
+    /// entered for flushing buffered data.
     unsafe fn f_close(fil: *mut Self::Fil) -> FatRc;
+    /// # Safety
+    /// `fil` must point to an open `FIL`, `buff` writable for `btr` bytes, `br` valid and aligned,
+    /// and [`Self::hook_slot`] entered.
     unsafe fn f_read(fil: *mut Self::Fil, buff: *mut c_void, btr: u32, br: *mut u32) -> FatRc;
+    /// # Safety
+    /// `fil` must point to an open `FIL`, `buff` readable for `btw` bytes, `bw` valid and aligned,
+    /// and [`Self::hook_slot`] entered.
     unsafe fn f_write(fil: *mut Self::Fil, buff: *const c_void, btw: u32, bw: *mut u32) -> FatRc;
+    /// # Safety
+    /// `fil` must point to an open `FIL`, and [`Self::hook_slot`] must be entered.
     unsafe fn f_lseek(fil: *mut Self::Fil, ofs: Self::FSize) -> FatRc;
+    /// # Safety
+    /// `fil` must point to an open `FIL`, and [`Self::hook_slot`] must be entered.
     unsafe fn f_sync(fil: *mut Self::Fil) -> FatRc;
+    /// # Safety
+    /// `fil` must point to an open `FIL`, and [`Self::hook_slot`] must be entered.
     unsafe fn f_truncate(fil: *mut Self::Fil) -> FatRc;
+    /// # Safety
+    /// `path` must be a valid NUL-terminated string, and [`Self::hook_slot`] must be entered.
     unsafe fn f_unlink(path: *const c_char) -> FatRc;
+    /// # Safety
+    /// `old` and `new` must be valid NUL-terminated strings, and [`Self::hook_slot`] entered.
     unsafe fn f_rename(old: *const c_char, new: *const c_char) -> FatRc;
+    /// # Safety
+    /// `path` must be a valid NUL-terminated string, and [`Self::hook_slot`] must be entered.
     unsafe fn f_mkdir(path: *const c_char) -> FatRc;
+    /// # Safety
+    /// `path` must be NUL-terminated, `fno` valid/aligned `FILINFO`, and [`Self::hook_slot`] entered.
     unsafe fn f_stat(path: *const c_char, fno: *mut Self::FilInfo) -> FatRc;
+    /// # Safety
+    /// `dp` must point to aligned `DIR`, `path` NUL-terminated, and [`Self::hook_slot`] entered.
     unsafe fn f_opendir(dp: *mut Self::Dir, path: *const c_char) -> FatRc;
+    /// # Safety
+    /// `dp` must point to an initialized `DIR`; with `FF_FS_LOCK == 0` no disk I/O occurs.
     unsafe fn f_closedir(dp: *mut Self::Dir) -> FatRc;
+    /// # Safety
+    /// `dp` and `fno` must point to valid aligned `DIR` and `FILINFO`, with [`Self::hook_slot`] entered.
     unsafe fn f_readdir(dp: *mut Self::Dir, fno: *mut Self::FilInfo) -> FatRc;
+    /// # Safety
+    /// `dp` and `fno` must be valid/aligned, `path` and `pat` NUL-terminated (`dp.pat` aliases
+    /// `pat` until cleared or re-assigned), and [`Self::hook_slot`] entered.
     unsafe fn f_findfirst(
         dp: *mut Self::Dir,
         fno: *mut Self::FilInfo,
         path: *const c_char,
         pat: *const c_char,
     ) -> FatRc;
+    /// # Safety
+    /// `dp` must be opened by `f_findfirst` with valid `dp.pat`, `fno` valid/aligned, and
+    /// [`Self::hook_slot`] entered.
     unsafe fn f_findnext(dp: *mut Self::Dir, fno: *mut Self::FilInfo) -> FatRc;
+    /// # Safety
+    /// `path` must be NUL-terminated, `nclst` and `fatfs` valid out pointers, and
+    /// [`Self::hook_slot`] entered.
     unsafe fn f_getfree(
         path: *const c_char,
         nclst: *mut u32,

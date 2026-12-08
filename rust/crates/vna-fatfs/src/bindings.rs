@@ -58,22 +58,36 @@ pub(crate) mod v072 {
         HOOK_072.on_disk_status(pdrv)
     }
 
+    /// # Safety
+    /// `buff` must be valid for `count * 512` writable bytes when `count > 0` and `pdrv == 0`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_read"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_read"))]
-    pub extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
-        HOOK_072.on_disk_read(pdrv, buff, sector, count)
+    pub unsafe extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
+        // SAFETY: Caller satisfies `disk_read` buffer preconditions.
+        unsafe { HOOK_072.on_disk_read(pdrv, buff, sector, count) }
     }
 
+    /// # Safety
+    /// `buff` must be valid for `count * 512` readable bytes when `count > 0` and `pdrv == 0`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_write"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_write"))]
-    pub extern "C" fn disk_write(pdrv: u8, buff: *const u8, sector: u32, count: u32) -> FatRc {
-        HOOK_072.on_disk_write(pdrv, buff, sector, count)
+    pub unsafe extern "C" fn disk_write(
+        pdrv: u8,
+        buff: *const u8,
+        sector: u32,
+        count: u32,
+    ) -> FatRc {
+        // SAFETY: Caller satisfies `disk_write` buffer preconditions.
+        unsafe { HOOK_072.on_disk_write(pdrv, buff, sector, count) }
     }
 
+    /// # Safety
+    /// Non-null `buff` must satisfy FatFs `disk_ioctl` size requirements for `cmd`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_ioctl"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_ioctl"))]
-    pub extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
-        HOOK_072.on_disk_ioctl(pdrv, cmd, buff)
+    pub unsafe extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
+        // SAFETY: Caller satisfies `disk_ioctl` buffer preconditions.
+        unsafe { HOOK_072.on_disk_ioctl(pdrv, cmd, buff) }
     }
 
     #[cfg_attr(target_os = "none", unsafe(export_name = "get_fattime"))]
@@ -195,9 +209,9 @@ pub(crate) mod v072 {
         fn hook_slot() -> &'static HookSlot {
             let _ = disk_initialize as extern "C" fn(u8) -> u8;
             let _ = disk_status as extern "C" fn(u8) -> u8;
-            let _ = disk_read as extern "C" fn(u8, *mut u8, u32, u32) -> FatRc;
-            let _ = disk_write as extern "C" fn(u8, *const u8, u32, u32) -> FatRc;
-            let _ = disk_ioctl as extern "C" fn(u8, u8, *mut c_void) -> FatRc;
+            let _ = disk_read as unsafe extern "C" fn(u8, *mut u8, u32, u32) -> FatRc;
+            let _ = disk_write as unsafe extern "C" fn(u8, *const u8, u32, u32) -> FatRc;
+            let _ = disk_ioctl as unsafe extern "C" fn(u8, u8, *mut c_void) -> FatRc;
             let _ = get_fattime as extern "C" fn() -> u32;
             &HOOK_072
         }
@@ -329,22 +343,36 @@ pub(crate) mod v303 {
         HOOK_303.on_disk_status(pdrv)
     }
 
+    /// # Safety
+    /// `buff` must be valid for `count * 512` writable bytes when `count > 0` and `pdrv == 0`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_read"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f303_disk_read"))]
-    pub extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
-        HOOK_303.on_disk_read(pdrv, buff, sector, count)
+    pub unsafe extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
+        // SAFETY: Caller satisfies `disk_read` buffer preconditions.
+        unsafe { HOOK_303.on_disk_read(pdrv, buff, sector, count) }
     }
 
+    /// # Safety
+    /// `buff` must be valid for `count * 512` readable bytes when `count > 0` and `pdrv == 0`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_write"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f303_disk_write"))]
-    pub extern "C" fn disk_write(pdrv: u8, buff: *const u8, sector: u32, count: u32) -> FatRc {
-        HOOK_303.on_disk_write(pdrv, buff, sector, count)
+    pub unsafe extern "C" fn disk_write(
+        pdrv: u8,
+        buff: *const u8,
+        sector: u32,
+        count: u32,
+    ) -> FatRc {
+        // SAFETY: Caller satisfies `disk_write` buffer preconditions.
+        unsafe { HOOK_303.on_disk_write(pdrv, buff, sector, count) }
     }
 
+    /// # Safety
+    /// Non-null `buff` must satisfy FatFs `disk_ioctl` size requirements for `cmd`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_ioctl"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f303_disk_ioctl"))]
-    pub extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
-        HOOK_303.on_disk_ioctl(pdrv, cmd, buff)
+    pub unsafe extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
+        // SAFETY: Caller satisfies `disk_ioctl` buffer preconditions.
+        unsafe { HOOK_303.on_disk_ioctl(pdrv, cmd, buff) }
     }
 
     #[cfg_attr(target_os = "none", unsafe(export_name = "get_fattime"))]
@@ -466,9 +494,9 @@ pub(crate) mod v303 {
         fn hook_slot() -> &'static HookSlot {
             let _ = disk_initialize as extern "C" fn(u8) -> u8;
             let _ = disk_status as extern "C" fn(u8) -> u8;
-            let _ = disk_read as extern "C" fn(u8, *mut u8, u32, u32) -> FatRc;
-            let _ = disk_write as extern "C" fn(u8, *const u8, u32, u32) -> FatRc;
-            let _ = disk_ioctl as extern "C" fn(u8, u8, *mut c_void) -> FatRc;
+            let _ = disk_read as unsafe extern "C" fn(u8, *mut u8, u32, u32) -> FatRc;
+            let _ = disk_write as unsafe extern "C" fn(u8, *const u8, u32, u32) -> FatRc;
+            let _ = disk_ioctl as unsafe extern "C" fn(u8, u8, *mut c_void) -> FatRc;
             let _ = get_fattime as extern "C" fn() -> u32;
             &HOOK_303
         }
