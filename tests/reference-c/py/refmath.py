@@ -52,7 +52,7 @@ def gamma_tolerance(mag_upper, extended=False, units=GAMMA_BOUND_UNITS):
     return units * U * mag_upper
 
 
-SINCOS_MARGIN = 1.001
+SINCOS_MARGIN = Fraction(1001, 1000)   # exact, so the tolerance is computed in rationals (R12 M3)
 
 
 def sincos_exact(angle, table):

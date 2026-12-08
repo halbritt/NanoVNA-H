@@ -16,6 +16,7 @@ F303 (H4): Cortex-M4F, ARMv7E-M with FPv4-SP, AAPCS-VFP (hard float: float
 import struct
 
 from unicorn import Uc, UcError, UC_ARCH_ARM, UC_MODE_THUMB, UC_MODE_MCLASS, UC_PROT_ALL
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE
 from unicorn import arm_const as A
 
 PAGE = 0x1000
@@ -143,6 +144,7 @@ class ArmImage:
             if self.uc.reg_read(A.UC_ARM_REG_FPSCR) & 0x07C00000:
                 raise RuntimeError("FPSCR rounding/flush/default-NaN bits are not clear")
         self._scratch_top = SCRATCH_BASE
+        self._poison_count = 0
 
     @staticmethod
     def _merge(regions):
@@ -183,8 +185,22 @@ class ArmImage:
             self.write(addr, b"\0" * size)
         return addr
 
+    def poison(self, n):
+        """Fill pattern for an output buffer: different bytes on every call
+        (a counter through the SplitMix64 finalizer), so an output the
+        function leaves unwritten cannot repeat an earlier call's value."""
+        self._poison_count += 1
+        out = bytearray()
+        z = (self._poison_count * 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+        while len(out) < n:
+            z = (z + 0x9E3779B97F4A7C15) & 0xFFFFFFFFFFFFFFFF
+            x = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & 0xFFFFFFFFFFFFFFFF
+            x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & 0xFFFFFFFFFFFFFFFF
+            out += (x ^ (x >> 31)).to_bytes(8, "little")
+        return bytes(out[:n])
+
     # -- calls ----------------------------------------------------------
-    def call(self, name, iargs=(), fargs=(), result=None, writable=None):
+    def call(self, name, iargs=(), fargs=(), result=None, writable=None, must_write=(), entries=None):
         """Call a function.
 
         iargs: integer/pointer arguments (core registers, in order).
@@ -193,11 +209,18 @@ class ArmImage:
         result: None, 'u32' (r0) or 'f32' (r0 soft / s0 hard, as bit pattern).
         writable: optional list of (address, length) ranges the call may write
                besides its own stack; any other store raises.
+        must_write: (address, length) ranges every byte of which the call
+               must store to (its outputs); fill them with poison() first.
+        entries: optional {symbol: count}: each function must be entered
+               exactly that many times during the call.
         Mixed argument orders are not needed by the functions under test.
 
-        Harness checks on every call: the function returns to the sentinel
-        with SP restored, within INSN_LIMIT instructions, and leaves the
-        AAPCS callee-saved registers (r4-r11, and s16-s31 on F303) unchanged.
+        Harness checks on every call: the instruction at the function's entry
+        point executes exactly once (a code hook); the function returns to
+        the sentinel with SP restored, within INSN_LIMIT instructions, and
+        leaves the AAPCS callee-saved registers (r4-r11, and s16-s31 on F303)
+        unchanged; it stores only inside `writable` and the stack, and to
+        every byte of `must_write`.
         """
         func = self.elf.symbol(name, kind=2)[0] & ~1
         regs = [A.UC_ARM_REG_R0, A.UC_ARM_REG_R1, A.UC_ARM_REG_R2, A.UC_ARM_REG_R3]
@@ -216,24 +239,40 @@ class ArmImage:
         canaries = [(0xC0DE0000 | (i * 0x111)) & 0xFFFFFFFF for i in range(len(saved))]
         for reg, val in zip(saved, canaries):
             self.uc.reg_write(reg, val)
-        hook = None
+        hooks = []
         bad_writes = []
-        if writable is not None:
-            allowed = list(writable) + [(STACK_BASE, STACK_SIZE)]
+        must = [(lo, n) for lo, n in must_write]
+        written = set()
+        allowed = None if writable is None else list(writable) + [(STACK_BASE, STACK_SIZE)] + must
 
-            def on_write(_uc, _access, address, size, _value, _user):
-                if not any(lo <= address and address + size <= lo + n for lo, n in allowed):
-                    bad_writes.append((address, size))
-            from unicorn import UC_HOOK_MEM_WRITE
-            hook = self.uc.hook_add(UC_HOOK_MEM_WRITE, on_write)
+        def on_write(_uc, _access, address, size, _value, _user):
+            if allowed is not None and not any(lo <= address and address + size <= lo + n for lo, n in allowed):
+                bad_writes.append((address, size))
+            for lo, n in must:
+                if address < lo + n and lo < address + size:
+                    written.update(range(max(lo, address), min(lo + n, address + size)))
+        if allowed is not None or must:
+            hooks.append(self.uc.hook_add(UC_HOOK_MEM_WRITE, on_write))
+        want = {name: 1}
+        want.update(entries or {})
+        counts = {sym: 0 for sym in want}
+
+        def on_entry(_uc, _address, _size, sym):
+            counts[sym] += 1
+        for sym in want:
+            entry = self.elf.symbol(sym, kind=2)[0] & ~1
+            hooks.append(self.uc.hook_add(UC_HOOK_CODE, on_entry, user_data=sym, begin=entry, end=entry))
         try:
             self.uc.emu_start(func | 1, RETURN_ADDR, count=INSN_LIMIT)
         except UcError as exc:
             pc = self.uc.reg_read(A.UC_ARM_REG_PC)
             raise RuntimeError(f"{self.target} {name}: emulation error {exc} at pc=0x{pc:08x}") from exc
         finally:
-            if hook is not None:
-                self.uc.hook_del(hook)
+            for h in hooks:
+                self.uc.hook_del(h)
+        for sym, n in want.items():
+            if counts[sym] != n:
+                raise RuntimeError(f"{self.target} {name}: entry of {sym} executed {counts[sym]} times, expected {n}")
         pc = self.uc.reg_read(A.UC_ARM_REG_PC)
         if pc != RETURN_ADDR:
             raise RuntimeError(f"{self.target} {name}: did not return (pc=0x{pc:08x})")
@@ -245,6 +284,9 @@ class ArmImage:
         if bad_writes:
             raise RuntimeError(f"{self.target} {name}: writes outside the allowed ranges: "
                                + ", ".join(f"0x{a:08x}+{n}" for a, n in bad_writes[:4]))
+        missing = sum(n for _lo, n in must) - len(written)
+        if missing:
+            raise RuntimeError(f"{self.target} {name}: {missing} output bytes were not written")
         if result is None:
             return None
         if result == "u32":

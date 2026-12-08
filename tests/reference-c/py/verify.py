@@ -7,11 +7,17 @@
 
     verify.py --fixture FILE --candidate FILE
         Judge a candidate: a copy of the fixture file in which an
-        implementation has replaced the output columns with its own results
-        (inputs unchanged).  Exit status 1 when any row fails.
+        implementation has replaced the output columns with its own results.
+        The candidate's header lines must equal the fixture's, its rows must
+        follow the format strictly, and every token must have its column's
+        exact form (check_type); input columns must be unchanged.
+
+Exit status: 0 when the self-check or the candidate passes; 1 when anything
+fails or a file is malformed (always with a message, never a traceback);
+2 when the command is incomplete (argparse usage error).
 
 judge() is the normative statement of the numerical acceptance policy and
-is what controls.py exercises.
+is what controls.py exercises; judge_files() adds the file-level checks.
 """
 
 import argparse
@@ -19,6 +25,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import struct
 import sys
 from fractions import Fraction
@@ -88,6 +95,8 @@ def judge(header, columns, fixture_rows, candidate_rows):
                   rule bound                finite, |out[k] - exact[k]| <= tol[k] (F303)
     """
     subject = header["subject"]
+    if subject not in OUTPUTS:
+        return [(-1, f"unknown subject {subject!r}")]
     outs = OUTPUTS[subject]
     if len(fixture_rows) != len(candidate_rows):
         return [(-1, f"row count {len(candidate_rows)} != {len(fixture_rows)}")]
@@ -95,8 +104,16 @@ def judge(header, columns, fixture_rows, candidate_rows):
     for i, (frow, crow) in enumerate(zip(fixture_rows, candidate_rows)):
         try:
             f = fx.split_row(columns, frow)
+            for name, typ in columns:
+                check_type(typ, f[name])
+        except ValueError as exc:
+            fails.append((i, f"malformed fixture row: {exc}"))
+            continue
+        try:
             c = fx.split_row(columns, crow)
-        except (ValueError, KeyError, IndexError) as exc:
+            for name, typ in columns:
+                check_type(typ, c[name])
+        except ValueError as exc:
             fails.append((i, f"malformed row: {exc}"))
             continue
         for name, _typ in columns:
@@ -186,77 +203,129 @@ def self_check(root):
             problems.append(f"{rel}: sha256 or size differs from MANIFEST.json")
         if not rel.endswith(".vec"):
             continue
-        header, columns, rows = fx.parse(os.path.join(root, rel))
-        first = data.split(b"\n", 1)[0].decode()
-        if first != f"# {fx.FORMAT}":
-            problems.append(f"{rel}: first line is not '# {fx.FORMAT}'")
+        try:
+            header, columns, rows = fx.parse(os.path.join(root, rel))
+        except fx.FormatError as exc:
+            problems.append(str(exc))
+            continue
         for key in ("subject", "target", "oracle"):
             if header.get(key) != entry[key]:
                 problems.append(f"{rel}: header {key} {header.get(key)} != manifest {entry[key]}")
-        if int(header["rows"]) != len(rows) or len(rows) != entry["rows"]:
-            problems.append(f"{rel}: row count mismatch")
+        if len(rows) != entry["rows"]:
+            problems.append(f"{rel}: {len(rows)} rows, manifest says {entry['rows']}")
+        if header["subject"] not in OUTPUTS:
+            problems.append(f"{rel}: subject {header['subject']} has no acceptance rule in verify.OUTPUTS")
         for i, row in enumerate(rows):
             try:
                 vals = fx.split_row(columns, row)
                 for name, typ in columns:
-                    _check_type(typ, vals[name])
-            except (ValueError, KeyError, IndexError) as exc:
+                    check_type(typ, vals[name])
+            except ValueError as exc:
                 problems.append(f"{rel}: row {i}: {exc}")
                 break
         rows_total += len(rows)
     return problems, len(present), rows_total
 
 
-def _check_type(typ, val):
+_HEX8 = re.compile(r"0x[0-9a-f]{8}")
+_HEX16 = re.compile(r"0x[0-9a-f]{16}")
+_DECIMAL = re.compile(r"0|-?[1-9][0-9]*")
+_BYTES = re.compile(r"-|(?:[0-9a-f]{2})+")
+_STR = re.compile(r"[!-~]+")
+_INT_RANGE = {"u32": (0, 2**32 - 1), "i32": (-2**31, 2**31 - 1), "i64": (-2**63, 2**63 - 1),
+              "u64": (0, 2**64 - 1), "i16": (-2**15, 2**15 - 1)}
+
+
+def check_type(typ, val):
+    """Raise FormatError unless val (a token, or a list for T[N]) has the
+    exact form of column type typ (fixture.py module docstring)."""
     base = typ.split("[", 1)[0]
-    items = val if isinstance(val, list) else [val]
-    for tok in items:
-        if base in ("u32", "i32", "i64", "u64", "i16"):
-            v = int(tok, 10)
-            lo, hi = {"u32": (0, 2**32 - 1), "i32": (-2**31, 2**31 - 1), "i64": (-2**63, 2**63 - 1),
-                      "u64": (0, 2**64 - 1), "i16": (-2**15, 2**15 - 1)}[base]
-            if not lo <= v <= hi:
-                raise ValueError(f"{tok} out of range for {base}")
+    if ("[" in typ) != isinstance(val, list):
+        raise fx.FormatError(f"{typ}: wrong shape")
+    for tok in (val if isinstance(val, list) else [val]):
+        if base in _INT_RANGE:
+            if not _DECIMAL.fullmatch(tok):
+                raise fx.FormatError(f"{tok[:40]!r} is not a decimal {base}")
+            lo, hi = _INT_RANGE[base]
+            if not lo <= int(tok) <= hi:
+                raise fx.FormatError(f"{tok} is out of range for {base}")
         elif base in ("x32", "f32"):
-            if not (tok.startswith("0x") and len(tok) == 10):
-                raise ValueError(f"bad {base} token {tok}")
-            int(tok, 16)
+            if not _HEX8.fullmatch(tok):
+                raise fx.FormatError(f"{tok[:40]!r} is not a {base} token (0x and 8 lowercase hex digits)")
         elif base in ("x64", "f64"):
-            if not (tok.startswith("0x") and len(tok) == 18):
-                raise ValueError(f"bad {base} token {tok}")
-            int(tok, 16)
+            if not _HEX16.fullmatch(tok):
+                raise fx.FormatError(f"{tok[:40]!r} is not a {base} token (0x and 16 lowercase hex digits)")
         elif base == "bytes":
-            if tok != "-":
-                bytes.fromhex(tok)
-        elif base != "str":
-            raise ValueError(f"unknown type {typ}")
+            if not _BYTES.fullmatch(tok):
+                raise fx.FormatError(f"{tok[:40]!r} is not a bytes token")
+        elif base == "str":
+            if not _STR.fullmatch(tok):
+                raise fx.FormatError(f"{tok[:40]!r} is not a str token")
+        else:
+            raise fx.FormatError(f"unknown column type {typ}")
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--fixtures")
-    ap.add_argument("--self-check", action="store_true")
-    ap.add_argument("--fixture")
-    ap.add_argument("--candidate")
-    args = ap.parse_args()
+def judge_files(fixture_path, candidate_path):
+    """judge() plus the file-level checks: both files parse strictly, and the
+    candidate's header (format line, subject, target, oracle, seed, columns,
+    rows, notes) equals the fixture's.  Raises FormatError for a malformed
+    file; returns the list of failures otherwise."""
+    header, columns, frows = fx.parse(fixture_path, "fixture")
+    cheader, _ccolumns, crows = fx.parse(candidate_path, "candidate")
+    fails = []
+    for key in fx.HEADER_KEYS + ("note",):
+        if cheader.get(key) != header.get(key):
+            fails.append((-1, f"candidate header {key} {cheader.get(key)!r} != fixture {header.get(key)!r}"))
+    if fails:
+        return fails
+    return judge(header, columns, frows, crows)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Fixture self-check, or judge a candidate against a fixture.")
+    ap.add_argument("--fixtures", metavar="DIR", help="fixture directory (with --self-check)")
+    ap.add_argument("--self-check", action="store_true", help="check MANIFEST.json and every fixture file")
+    ap.add_argument("--fixture", metavar="FILE", help="fixture file (with --candidate)")
+    ap.add_argument("--candidate", metavar="FILE", help="candidate file (with --fixture)")
+    args = ap.parse_args(argv)
+    judging = args.fixture is not None or args.candidate is not None
+    if args.self_check and judging:
+        ap.error("--self-check and --fixture/--candidate are separate commands")
     if args.self_check:
+        if not args.fixtures:
+            ap.error("--self-check needs --fixtures DIR")
         problems, nfiles, nrows = self_check(args.fixtures)
         for p in problems:
             print("verify.py:", p)
         if problems:
-            sys.exit(1)
+            return 1
         print(f"verify.py: self-check passed ({nfiles} files, {nrows} rows)")
-    if args.candidate:
-        header, columns, frows = fx.parse(args.fixture)
-        _h2, _c2, crows = fx.parse(args.candidate)
-        fails = judge(header, columns, frows, crows)
-        for row, msg in fails[:50]:
-            print(f"verify.py: row {row}: {msg}")
-        if fails:
-            print(f"verify.py: {len(fails)} failures")
-            sys.exit(1)
-        print(f"verify.py: candidate passes ({len(frows)} rows)")
+        return 0
+    if not judging:
+        ap.error("nothing to do: give --self-check --fixtures DIR, or --fixture FILE --candidate FILE")
+    if args.fixture is None or args.candidate is None:
+        ap.error("judging needs both --fixture FILE and --candidate FILE")
+    fails = judge_files(args.fixture, args.candidate)
+    for row, msg in fails[:50]:
+        print(f"verify.py: row {row}: {msg}")
+    if fails:
+        print(f"verify.py: {len(fails)} failures")
+        return 1
+    print(f"verify.py: candidate passes ({len(fx.parse(args.candidate, 'candidate')[2])} rows)")
+    return 0
+
+
+def cli(argv=None):
+    """main() with every error turned into a message and exit status 1."""
+    try:
+        return main(argv)
+    except (fx.FormatError, OSError) as exc:
+        print(f"verify.py: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:   # never a traceback and never a pass
+        print(f"verify.py: internal error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(cli())

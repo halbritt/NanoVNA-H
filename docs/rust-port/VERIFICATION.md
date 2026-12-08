@@ -58,8 +58,10 @@ fixtures from each. It fails unless all of the following hold:
 
 Each build does the following:
 
-- Extracts the baseline with `git archive` and checks ChibiOS.7z against its
-  pinned sha256.
+- Extracts the baseline with `git archive cb6427c` (`run.sh:73`) and checks
+  ChibiOS.7z against its pinned sha256. The C sources never come from a
+  working tree (baseline ruling). When the shared baseline helper from
+  agent-3617 lands, `run.sh` uses it and this section names it.
 - Builds both production images with GNU Arm Embedded 8-2018-q4-major and
   `SOURCE_DATE_EPOCH=1796754994`, because the images embed
   `__DATE__`/`__TIME__`.
@@ -72,8 +74,8 @@ The Python driver runs from a venv whose packages are pinned with hashes
 Build output goes under `~/.cache/build/nanovna-rust-port/reference-c/`, and
 `run.sh` refuses a build directory under `/tmp`.
 
-Results at the reviewed commit: `run.sh check` exits 0 in 49 s. It writes 21
-fixture files (1,052,303 bytes, 4,434 rows), and 53 of 53 controls behave as
+Results for this revision: `run.sh check` exits 0 in about 50 s. It writes 21
+fixture files (1,055,843 bytes, 4,434 rows), and 74 of 74 controls behave as
 designed.
 
 ## 2. Oracles and what each build proves
@@ -85,7 +87,9 @@ Two builds of the same C run side by side.
 - Compiles the production `dsp.c`, `vna_math.c` and `data_storage.c` for
   x86-64, once per board configuration: F072 with `-DARM_MATH_CM0`, F303 with
   `-DARM_MATH_CM4 -DNANOVNA_F303` (`run.sh` `build_host`). Both use the
-  production optimisation and float flags.
+  production optimisation and float flags, then `-ffp-contract=off` and
+  `-funsigned-char`. `oracle_core.c` refuses to compile without unsigned
+  `char` or with FMA enabled.
 - F303 adds a model of `SMLAL` (`host/shim/dsp.h`).
 - This is the first host build of the F303 configuration. The existing
   `tests/host` suites cover F072 only: they compile selected files with
@@ -115,9 +119,10 @@ was found at the baseline, and what was done about each:
 | Hazard | Finding at the baseline | Consequence |
 |---|---|---|
 | Struct layout | `arm/layout.c` is compiled with the exact command line the production build used for `main.c`. Its 59 offsets and sizes per target equal the host's. The image objects `config` and `current_props` are 116 and 4,252 bytes (F072) and 116 and 16,252 bytes (F303). | The ARM compiler governs layout; the host is checked against it. |
-| Float contraction | F303 contracts. `calculate_gamma` fuses `rr` (`vfma.f32` at H4.elf 0x080095ac) and both numerators (0x0800960c, 0x08009610). `vna_sincosf` fuses both interpolations (0x080120e6, 0x080120ea). F072 is soft float. The host build (SSE, no FMA) matches F072 bit for bit on every non-exempt case. | F303 floats are judged against exact references. The host is a functional cross-check for F303, not an oracle. |
+| Float contraction | F303 contracts. `calculate_gamma` fuses `rr` (`vfma.f32` at H4.elf 0x080095ac) and both numerators (0x0800960c, 0x08009610). `vna_sincosf` fuses both interpolations (0x080120e6, 0x080120ea). F072 is soft float. The host build (SSE, no FMA, `-ffp-contract=off`) matches F072 bit for bit on every non-exempt case. | F303 floats are judged against exact references. The host is a functional cross-check for F303, not an oracle. |
 | Compiler transforms (`-ffast-math`) | Both images compute the DSP step as `(float)offset * 0x36aec33e` (fl(1/192000)), not as a division: H.elf `generate_DSP_Table` 0x0800943c, H4.elf 0x08009488. R01 reports one division replaced by a reciprocal in `apply_CH0_error_term`. T04 reports reassociation in the F072 `fft` and `vna_cbrtf`. | F072 bit-exactness is claimed only where the image's operation sequence was read from its disassembly and an independent model reproduces it on every case. |
 | x87 excess precision | None: x86-64 SSE. `FLT_EVAL_METHOD == 0` is asserted at compile time (`oracle_core.c:24`). `gen.py` refuses an MXCSR with flush-to-zero, denormals-are-zero or non-nearest rounding. | — |
+| Plain `char` | Signed on x86-64, unsigned on ARM (`__CHAR_UNSIGNED__`; found in review R10). The covered sources use plain `char` only for ASCII strings and declarations. | The host is built with `-funsigned-char`, which later subjects (chprintf, console, Touchstone) need. |
 | libm | The covered subjects call no libm: `vna_sincosf` interpolates `sin_table_512`. | Later subjects that reach libm are governed by the image (newlib-nano). |
 | Undefined behaviour | The F072 per-block `int32` sums can overflow at full scale and wrap on ARM. `(int32_t)angle` in `vna_sincosf` saturates on ARM, while x86-64 returns `INT32_MIN`. | The host is built with `-fwrapv`. Out-of-range angles are governed by the image, with the host exempt (class `ood`). |
 | Bit reversal | With `ARM_MATH_CM4` hidden, the host compiles `vna_math.c`'s table reversal, which is not RBIT (section 8). | The host `fft` is valid for neither target, and no fixture uses it. |
@@ -142,8 +147,14 @@ was found at the baseline, and what was done about each:
 
 `tests/reference-c/py/verify.py` (`judge`) is the normative implementation.
 `verify.py --fixture F --candidate C` judges a candidate file: a copy of a
-fixture whose output columns hold an implementation's results. Errors are
-evaluated in exact rational arithmetic.
+fixture whose output columns hold an implementation's results. The candidate's
+header lines must equal the fixture's. Both files must follow the format
+exactly (`fixture.py`), and every token must have its column's exact form
+(`check_type`): `0x` and 8 lowercase hex digits for `f32` and `x32`, decimal
+integers without leading zeros or a signed zero, and so on. A malformed file
+ends with exit status 1 and a message, never with a pass or a traceback; an
+incomplete command ends with exit status 2. Errors are evaluated in exact
+rational arithmetic.
 
 ### 3.1 Exact: integers, bytes, decisions and single correctly rounded steps
 
@@ -187,7 +198,7 @@ the compiled order breaks the order ruling, not numerical correctness.
 C's own score against the exact reference, for gamma over integer-valued
 binary32 inputs with |acc| ≤ 2⁶⁰: the bound is γ₆ with **B = 6.001**, by the
 derivation in 3.3 without the conversions. The F072 image is within it on
-every case, at worst 3.08 units of u·|Γ|.
+every case, at worst 2.89 units of u·|Γ|.
 
 **NaN.** No in-domain case produces a NaN: 0 of the 1,185 gamma rows outside
 the `ood_*` classes. The `ood_*` classes (250 gamma and 12 sincos cases) are
@@ -260,13 +271,15 @@ Special cases:
   |Γ| = |S|/|R| and holds for every nonzero integer R. The fixture covers
   |R| ≤ 1024 (`small`) and one-axis references (`axis_ref`).
 - **Noise floor.** No absolute floor is granted. The upstream integer DSP is
-  exact, so this binary32 tail is the only error source. The bound is rigorous
-  down to |Γ| = 2⁻⁴⁰ (`stratified`, about −240 dB). A zero sample
+  exact, so this binary32 tail is the only error source. The bound holds for
+  every nonzero Γ in the domain. `stratified` tests it from |Γ| = 2⁻⁴³·⁴
+  (F303; 2⁻⁴¹·⁴ on F072, about −250 dB) up to 2⁹·⁸, with S ≠ 0 in every row.
+  A zero sample
   (`zero_samp`, Γ = 0) gives tol = 0, so the result must be ±0.
 - **NaN and Inf** cannot occur from `int64` inputs, because every
   intermediate is at most 2¹²⁷ < FLT_MAX. Any non-finite result fails.
 - **C's own score against the same reference:** the F303 image is within B on
-  all 1,244 cases, at worst 3.15 units. The host build is at worst 3.20
+  all 1,244 cases, at worst 3.00 units. The host build is at worst 3.24
   units. Models of the unfused order and of the image's fused pattern also
   pass.
 
@@ -281,7 +294,8 @@ specification. Then:
 - An implementation rounds the product and the sum, or rounds once if fused,
   so |out − exact| ≤ u|exact| + u(1+u)|frac·d|, plus 2⁻¹⁵⁰ for each
   rounding into the subnormal range.
-- **tol = 1.001·u·(|exact| + |frac·d|) + 2⁻¹⁴⁹** per output.
+- **tol = 1.001·u·(|exact| + |frac·d|) + 2⁻¹⁴⁹** per output, computed in exact
+  rational arithmetic and rounded up to binary64 (`refmath.sincos_tolerance`).
 
 Out-of-range angles (|angle| ≥ 2³¹, or not finite) follow the image under
 `nan_any`. Both F303 evaluations, the fused image and the unfused order, are
@@ -339,6 +353,15 @@ For T06's case, the answer is option (a): equality with the unfused reference
 order, with the H4 image's fused result recorded as a known one-count
 difference at half-integer boundaries.
 
+Printed numbers are the same case. `ftoa` computes the fractional digits as
+`(uint32_t)((num - l)*multi + 0.5)` (`chprintf.c:182`). H4.elf fuses the
+multiply-add (`vfma.f32` at 0x080027da, inside `ftoa` at 0x080027a8); H.elf
+does not. Run under the T02 emulator with precision 3, 0x3a03126e
+(0.00049999997) prints `0.001` from H.elf and `0.000` from H4.elf. An exact
+model gives k = 1 unfused and k = 0 fused. (Reported from the campaign
+reviews; confirmed here.) The chprintf subject will expect the unfused F072
+digits on both targets and record the H4 digits as a known difference.
+
 ### 3.6 E2: the audio interrupt gate (F072)
 
 DECISION E2 counts instructions within 10% of C, with a hard limit of 150 µs.
@@ -347,19 +370,49 @@ ratio of 1.054 was 1.154 in modelled cycles, because loads take 2 cycles and
 the Rust loop does 8 loads per frame against C's 5. The gate is therefore
 defined in cycles.
 
-**Before hardware**, all of the following must hold:
+**The interrupt path in the C image** (H.elf, read from the disassembly):
 
-1. **Model:** one documented Cortex-M0 cycle model at 48 MHz with one flash
-   wait state, applied to C's `dsp_process` (H.elf 0x080094a4) and to the
-   Rust path. Both use the same inputs: every block of
-   `dsp/accumulate-F072.vec`, through both the reset and the process
-   branches.
-2. **Ratio:** Rust's worst-case modelled cycles per 48-sample buffer must be at
-   most 1.10 × C's worst case on the same model.
-3. **Absolute:** Rust's worst case, plus the fixed path the C image keeps,
-   must be at most 7,200 cycles (150 µs). The fixed path is exception entry
-   and exit, the ChibiOS interrupt wrapper and `i2s_lld_serve_rx_interrupt`,
-   measured on the C image under the same model.
+- `Vector6C` (0x080126a8, `NANOVNA_STM32_F072/dma_v1.c:49`) reads and clears
+  the DMA1 flags and calls `i2s_lld_serve_rx_interrupt` with the channel 4
+  flags. It has no ChibiOS IRQ prologue or epilogue.
+- `i2s_lld_serve_rx_interrupt` (0x080068b8, `main.c:1195-1208`) returns at
+  once when no measurement waits or its settling time has not passed.
+  Otherwise it dispatches: when `wait >= dsp_wait_reset` (the first buffer
+  after `DSP_START`) it calls `reset_dsp_accumerator` (0x08009658), else
+  `dsp_process` (0x080094a4) on the 48-sample half buffer.
+
+**The cycle model is not frozen yet, and no E2 result is accepted until it
+is.** The absolute limit depends on it. SYSCLK is 48 MHz (HSI/2 × 12,
+`NANOVNA_STM32_F072/mcuconf.h:46-50`), and the flash runs with one wait state
+and the prefetch buffer on (`STM32_FLASHBITS` 0x11 for HCLK above 24 MHz,
+`ChibiOS/os/hal/ports/STM32/STM32F0xx/hal_lld.h:917-921` in ChibiOS.7z). Taken branches, flash loads and the
+multiplier option therefore all count. T02 freezes the model as a reviewed
+milestone before any E2 claim is assessed:
+
+- a per-instruction cost table cited from the ARM Cortex-M0 TRM (DDI 0432);
+- the STM32F072's multiplier option and the flash wait-state and prefetch
+  behaviour, cited from ST's documentation (PM0215 Rev 2 states no cycle
+  counts);
+- exception entry and return costs;
+- an implementation that applies the table to each image's instruction trace
+  under the T02 emulator.
+
+This section then names the model and its version.
+
+**Before hardware**, all of the following must hold under the frozen model:
+
+1. **Inputs:** every block of `dsp/accumulate-F072.vec`, in both branches. The
+   process branch is C's `dsp_process` against the Rust function that
+   replaces it. The reset branch is C's `reset_dsp_accumerator` against the
+   Rust reset.
+2. **Ratio:** in the process branch, Rust's worst-case modelled cycles per
+   48-sample buffer must be at most 1.10 × C's worst case for `dsp_process`
+   on the same model.
+3. **Absolute:** Rust's worst case over both branches, plus the C interrupt
+   path that stays, must be at most 7,200 cycles (150 µs). That path is
+   exception entry and return, `Vector6C` and the dispatch in
+   `i2s_lld_serve_rx_interrupt`, measured on the C image under the same
+   model.
 4. **Exactness:** the accumulators equal the fixture bit for bit at the same
    time.
 
@@ -371,15 +424,13 @@ measurement must show:
 
 - service time from interrupt entry to exit, measured with a free-running
   timer or a GPIO edge (the M0 has no cycle counter);
-- for the C and Rust images under identical settings: every bandwidth, the
-  default and menu IFs, with LCD drawing and console traffic running;
-- at least 100,000 interrupts per setting;
+- for the C and Rust images under identical settings, every cell of the
+  Cartesian product of the F072 menu's bandwidths and its IF offsets (the
+  default and each menu value), with LCD drawing and console traffic running;
+- at least 100,000 interrupts in each cell;
 - worst case at most 150 µs;
 - zero missed half-buffers;
-- the Rust/C worst-case ratio reported.
-
-The audio interrupt has the lowest priority (DECISION §8), so preemption is
-reported separately from service time.
+- the Rust/C worst-case ratio, per cell and overall.
 
 ## 4. Fixtures and provenance
 
@@ -461,11 +512,11 @@ The full provenance, including the console record, is in
 ## 5. Negative controls
 
 `tests/reference-c/py/controls.py` (run by `run.sh check` and `run.sh
-controls`) defines 53 controls:
+controls`) defines 74 controls:
 
-- 16 positive controls: correct independent implementations that the judge
-  must accept.
-- 37 negative controls: deliberate mutations that the judge must reject.
+- 17 positive controls: correct independent implementations that the judge
+  must accept, and an unchanged fixture copy passed through the command.
+- 57 negative controls: deliberate mutations that the judge must reject.
 
 The negative controls include:
 
@@ -491,6 +542,19 @@ The negative controls include:
   F072. On F303 the fused version must pass.
 - **Layout:** one offset moved by 4 bytes.
 - **Device:** one bit flipped in slot 0; `_sweep_points` read 2 bytes early.
+- **The judge as a command** (review R12), run as `python -I -B verify.py`, must
+  exit 1 with a message, and never with a pass or a traceback, for:
+  - format line `# nanovna-fixture 999`;
+  - wrong subject, target, columns or rows header;
+  - `rule zero` outputs `0`, `0x0` and `-0x0`;
+  - a bounded output without `0x`, with 6 digits, with `0X` and uppercase
+    digits, with 9 digits, or `not_a_hex`;
+  - a `nan_any` NaN without `0x`;
+  - an empty candidate;
+  - a whitespace-only line among the rows.
+
+  It must exit 2 with no arguments, with `--fixture` or `--candidate` alone,
+  and with `--self-check` without `--fixtures`.
 
 ## 6. Audit of the supplied gamma probe
 
@@ -548,18 +612,23 @@ The negative controls include:
 
 - **Inputs:** `rust/fixtures/dsp/gamma-{F072,F303}.vec`. They cover:
   - zero and one-axis references, |R| ≤ 1024;
-  - |Γ| stratified from 2⁻⁴⁰ to 2⁷;
+  - |Γ| stratified from about 2⁻⁴³ to 2¹⁰;
   - cancellation and conversion edges;
   - the reachable range, the 2⁶⁰ domain edge and `int64` extremes;
   - F072 out-of-domain values.
 - **Boundary:** the port's real boundary. On F303 the candidate receives the
   `int64` accumulators, so its own conversion is tested.
-- **Harness** (the checks `arm/armexec.py` implements):
-  - verify the image hash and set FPSCR to 0;
+- **Harness.** `arm/armexec.py` implements these checks for the C images,
+  and the Rust-image probe needs the same:
+  - the emulated flash equals the pinned `.bin` (`gen.py` `Arm`), and FPSCR
+    is 0 on F303;
   - canaries in r4–r11, and s16–s31 on F303, checked after the call;
-  - a write allow-list: the stack and the 8 output bytes;
-  - a different poison value per call;
-  - a hook that proves the candidate's entry point executed;
+  - a write allow-list: the stack and the output bytes;
+  - outputs pre-filled with a poison that differs on every call
+    (`ArmImage.poison`), and the call must store to every output byte
+    (`must_write`);
+  - a code hook on the function's entry point, which must execute exactly
+    once; named callees can be counted the same way (`entries`);
   - explicit checks instead of `assert`.
 - **Criteria:** `verify.judge`.
   - F072: bit-exact against the F072 image (out of domain, a NaN matches any

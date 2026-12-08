@@ -23,6 +23,16 @@
 /* x86-64 evaluates float in SSE registers: no x87 excess precision. */
 _Static_assert(FLT_EVAL_METHOD == 0, "float expressions must be evaluated in float");
 _Static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(double) == 8, "ILP32-compatible scalar sizes");
+/* ARM's plain char is unsigned (arm-none-eabi-gcc defines __CHAR_UNSIGNED__);
+ * the host build must match it (run.sh passes -funsigned-char). */
+#if !defined(__CHAR_UNSIGNED__)
+#error "build the host oracle with -funsigned-char: plain char is unsigned on ARM"
+#endif
+/* No fused multiply-add on the host: no FMA instructions are enabled, and
+ * run.sh passes -ffp-contract=off as well. */
+#if defined(__FMA__) || defined(__FP_FAST_FMAF) || defined(__FP_FAST_FMA)
+#error "the host oracle must not be built with FMA (no -march/-mfma)"
+#endif
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"

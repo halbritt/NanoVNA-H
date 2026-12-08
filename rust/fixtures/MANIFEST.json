@@ -13,7 +13,7 @@
   "sincos": {
    "abs": "2^-149",
    "form": "margin*u*(|exact| + |frac*d|) + abs",
-   "margin": 1.001
+   "margin": "1001/1000"
   },
   "u": "2^-24"
  },
@@ -215,9 +215,9 @@
    "crosscheck": {
     "host_equal": 1435,
     "host_within_bound": true,
-    "host_worst_units": 3.077,
+    "host_worst_units": 2.892,
     "image_within_bound": true,
-    "image_worst_units": 3.077,
+    "image_worst_units": 2.892,
     "model_equal": 1435,
     "nan_rows": 11,
     "nan_rule": "NaN payloads not compared"
@@ -226,23 +226,23 @@
    "path": "dsp/gamma-F072.vec",
    "rows": 1435,
    "seed": "0xf82d498ad9a55fef",
-   "sha256": "74cdac0b46b3004a20d762cc29a2c814766723925a8f836a488d60c896ef2053",
+   "sha256": "c18adb02ac67fdd77e1975eec26d3327bc0f8246c09984e9c1eee9cfbec5552b",
    "subject": "dsp.gamma",
    "target": "F072"
   },
   {
-   "bytes": 162550,
+   "bytes": 166090,
    "crosscheck": {
     "host_within_bound": 1244,
-    "host_worst_units": 3.2,
+    "host_worst_units": 3.24,
     "image_within_bound": 1244,
-    "image_worst_units": 3.152
+    "image_worst_units": 3.0
    },
    "oracle": "exact",
    "path": "dsp/gamma-F303.vec",
    "rows": 1244,
    "seed": "0x86f84e4b935aa508",
-   "sha256": "d2a118abcb7ba9e6ddefe4c3679a7c89758a77186dd68be7f8373d502cab2673",
+   "sha256": "f39bcee817a0f4aba5aa3603381ad046ba7b2a0a57b087f02f4dda54609ff2f8",
    "subject": "dsp.gamma",
    "target": "F303"
   },
@@ -291,7 +291,7 @@
    "path": "math/sincos-F072.vec",
    "rows": 544,
    "seed": "0x9d4431e3220107e9",
-   "sha256": "b9a2ab20b3e50fcbcfb95db59e6879364f0322fe73ec4bdb95fd798134db7111",
+   "sha256": "2d6372ad7230e361a16aef25de5ae3d14b4001ba43629daf77a56f4b5c03fa5b",
    "subject": "math.sincos",
    "target": "F072"
   },
@@ -308,7 +308,7 @@
    "path": "math/sincos-F303.vec",
    "rows": 544,
    "seed": "0x72dd17464cfab89c",
-   "sha256": "bb7f2d6c86764c242db646d45e59e1952d7628c29f4a40a2448212634489bb8e",
+   "sha256": "42283797706bbd540adf879f88c276aca5fe9802fbc061135511657f354e8bee",
    "subject": "math.sincos",
    "target": "F303"
   },
@@ -407,9 +407,9 @@
  "format": "nanovna-fixture 1",
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=16fce6f8c99b7c08d196a8be12a84814561e8cbf -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=8514a0b0f6879cfecaa84a1ed996f3b423008eda -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "16fce6f8c99b7c08d196a8be12a84814561e8cbf"
+  "tree": "8514a0b0f6879cfecaa84a1ed996f3b423008eda"
  },
  "images": {
   "F072": {
@@ -435,7 +435,7 @@
   "arm_gcc": "arm-none-eabi-gcc (GNU Tools for Arm Embedded Processors 8-2018-q4-major) 8.2.1 20181213 (release) [gcc-8-branch revision 267074]",
   "chibios_7z_sha256": "11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21cb",
   "host_cc": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
-  "host_cflags": "-std=c11 -O2 -fno-inline-small-functions -ffast-math -fsingle-precision-constant -fno-reorder-blocks -fwrapv -fno-strict-aliasing -fPIC -shared -Wl,-z,defs -Wall -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable",
+  "host_cflags": "-std=c11 -O2 -fno-inline-small-functions -ffast-math -fsingle-precision-constant -ffp-contract=off -funsigned-char -fno-reorder-blocks -fwrapv -fno-strict-aliasing -fPIC -shared -Wl,-z,defs -Wall -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable",
   "python": "Python 3.14.4",
   "requirements_sha256": "a38376f5663c8e84b4e1d058ac5a2e0f4c5486658adf82bf3f6546fa7270ceb3",
   "source_date_epoch": "1796754994"

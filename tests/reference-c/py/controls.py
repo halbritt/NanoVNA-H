@@ -14,7 +14,9 @@ import argparse
 import copy
 import functools
 import os
+import shutil
 import struct
+import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -466,6 +468,100 @@ def device_controls(c):
           decode("_sweep_points", -2))
 
 
+def judge_cli_controls(c):
+    """verify.py as a command (R12 R1).  A correct candidate passes; every
+    malformed candidate and every incomplete command ends with a message and
+    a non-zero status (1, or 2 for usage errors), never with a pass or a
+    Python traceback."""
+    work = os.path.join(c.build, "judge-cli")
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    verify_py = os.path.join(HERE, "verify.py")
+
+    def run(name, args, expect):
+        p = subprocess.run([sys.executable, "-I", "-B", verify_py] + args, capture_output=True, text=True,
+                           timeout=300, check=False)
+        out = p.stdout + p.stderr
+        clean = "Traceback" not in out and "verify.py:" in out
+        ok = p.returncode == expect and clean
+        got = f"exit {p.returncode}" + ("" if clean else " (traceback or no message)")
+        c.results.append((ok, name, f"exit {expect}", got))
+
+    def candidate(rel, tag, mutate):
+        with open(os.path.join(c.root, rel), encoding="utf-8") as fh:
+            lines = fh.read().split("\n")
+        text = mutate(lines)
+        path = os.path.join(work, f"{tag}.vec")
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        return ["--fixture", os.path.join(c.root, rel), "--candidate", path]
+
+    def set_line(n, text):
+        def mut(lines):
+            lines = list(lines)
+            lines[n] = text
+            return "\n".join(lines)
+        return mut
+
+    def first_row(rel, pred):
+        header, columns, rows = c.load(rel)
+        for k, row in enumerate(rows):
+            vals = fx.split_row(columns, row)
+            if pred(vals):
+                return columns, k, row
+        raise RuntimeError(f"{rel}: no row for this control")
+
+    def set_output(rel, pred, tok):
+        columns, k, row = first_row(rel, pred)
+        vals = fx.split_row(columns, row)
+        new = " ".join(c.replace(columns, row, "gamma", [tok, vals["gamma"][1]]))
+        header_lines = 7 + len(c.load(rel)[0].get("note", []))
+        return set_line(header_lines + k, new)
+
+    g303, g072 = "dsp/gamma-F303.vec", "dsp/gamma-F072.vec"
+    run("judge cli: unchanged copy of gamma-F303 passes", candidate(g303, "same", "\n".join), 0)
+    run("judge cli: format line # nanovna-fixture 999", candidate(g303, "fmt", set_line(0, "# nanovna-fixture 999")), 1)
+    run("judge cli: subject completely.wrong", candidate(g303, "subj", set_line(1, "# subject: completely.wrong")), 1)
+    run("judge cli: target F072 in an F303 candidate", candidate(g303, "tgt", set_line(2, "# target: F072")), 1)
+    run("judge cli: columns bogus:str", candidate(g303, "cols", set_line(5, "# columns: bogus:str")), 1)
+    run("judge cli: rows header 1", candidate(g303, "rows", set_line(6, "# rows: 1")), 1)
+
+    zero = lambda v: v["rule"] == "zero"                                   # noqa: E731
+    zrel = g072 if any(zero(fx.split_row(c.load(g072)[1], r)) for r in c.load(g072)[2]) else g303
+    for tag, tok in (("zero_bare", "0"), ("zero_0x0", "0x0"), ("zero_neg", "-0x0")):
+        run(f"judge cli: rule zero output {tok!r}", candidate(zrel, tag, set_output(zrel, zero, tok)), 1)
+
+    # a bounded row with a normal, non-zero expected value: the lenient judge
+    # of 67baf7f accepted these token forms for it
+    bound = lambda v: v["rule"] == "bound" and 0x00800000 <= int(v["gamma"][0], 16) & 0x7FFFFFFF < 0x7F800000  # noqa: E731
+    _cols, _k, brow = first_row(g303, bound)
+    want = fx.split_row(_cols, brow)["gamma"][0]
+    for tag, tok in (("bound_noprefix", want[2:]), ("bound_short", want[:8]),
+                     ("bound_upper", "0X" + want[2:].upper()), ("bound_9digits", "0x1" + want[2:]),
+                     ("bound_nothex", "not_a_hex")):
+        run(f"judge cli: rule bound output {tok!r}", candidate(g303, tag, set_output(g303, bound, tok)), 1)
+
+    nan = lambda v: v["rule"] == "nan_any" and verify._is_nan32(int(v["gamma"][0], 16))   # noqa: E731
+    _cols, _k, nrow = first_row(g072, nan)
+    ntok = fx.split_row(_cols, nrow)["gamma"][0]
+    run(f"judge cli: rule nan_any output {ntok[2:]!r} without 0x",
+        candidate(g072, "nan_noprefix", set_output(g072, nan, ntok[2:])), 1)
+
+    run("judge cli: empty candidate file", candidate(g303, "empty", lambda lines: ""), 1)
+
+    def blank_row(lines):
+        lines = list(lines)
+        lines.insert(10, "   ")
+        return "\n".join(lines)
+    run("judge cli: whitespace-only line among the rows", candidate(g303, "blank", blank_row), 1)
+
+    fixture = os.path.join(c.root, g303)
+    run("judge cli: no arguments", [], 2)
+    run("judge cli: --fixture without --candidate", ["--fixture", fixture], 2)
+    run("judge cli: --candidate without --fixture", ["--candidate", fixture], 2)
+    run("judge cli: --self-check without --fixtures", ["--self-check"], 2)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build", required=True)
@@ -480,6 +576,7 @@ def main():
     sincos_controls(c)
     layout_controls(c)
     device_controls(c)
+    judge_cli_controls(c)
     bad = 0
     for ok, name, expect, got in c.results:
         print(f"{'ok ' if ok else 'BAD'}  expect {expect:<4}  got {got:<22} {name}")

@@ -22,4 +22,7 @@ The acceptance criterion for each subject (exact, bit-exact against the F072
 image, or a derived error bound for F303 floats) and the reason each oracle
 governs are in `docs/rust-port/VERIFICATION.md`. `tests/reference-c/py/verify.py --fixture F
 --candidate C` judges a candidate file: a copy of a fixture whose output
-columns hold an implementation's results.
+columns hold an implementation's results. The candidate keeps the fixture's
+header lines and the exact token forms of every column. The exit status is 0
+when the candidate passes, 1 when a row fails or a file is malformed, and 2
+when the command is incomplete.

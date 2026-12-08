@@ -1,7 +1,9 @@
 """Fixture text format (nanovna-fixture 1), deterministic generator, helpers.
 
-A fixture file is UTF-8 text.  Lines starting with '#' are header or comment
-lines; every other line is one row of whitespace-separated tokens.  The header
+A fixture file is UTF-8 text with LF line ends.  It starts with the format
+line and six header lines in this order, then optional note lines, then one
+row per line: tokens separated by single spaces, no blank lines, a final LF.
+parse() rejects anything else (FormatError, with the line number).  The header
 names the subject, target, governing oracle, seed and the typed columns:
 
     # nanovna-fixture 1
@@ -12,12 +14,12 @@ names the subject, target, governing oracle, seed and the typed columns:
     # columns: class:str acc_samp_s:f32 ... gamma0:f32 gamma1:f32
     # rows: 1234
 
-Column types:
-    str      token without whitespace
-    u32 i32 i64 u64 i16   decimal integer
-    x32 x64  unsigned integer in hexadecimal with 0x prefix
-    f32      IEEE-754 binary32, the bit pattern as 0x + 8 hex digits
-    f64      IEEE-754 binary64, the bit pattern as 0x + 16 hex digits
+Column types (token grammar enforced by verify.check_type):
+    str      printable ASCII without whitespace
+    u32 i32 i64 u64 i16   decimal integer, no sign on zero, no leading zeros
+    x32 x64  unsigned integer: 0x + exactly 8 (x64: 16) lowercase hex digits
+    f32      IEEE-754 binary32, the bit pattern as 0x + 8 lowercase hex digits
+    f64      IEEE-754 binary64, the bit pattern as 0x + 16 lowercase hex digits
     bytes    raw bytes as lowercase hex without prefix ("-" when empty)
     T[N]     N tokens of type T; N is a number or the name of an earlier
              column, optionally multiplied by a number (i16[96*nblocks])
@@ -25,9 +27,17 @@ Column types:
 
 import hashlib
 import os
+import re
 import struct
 
 FORMAT = "nanovna-fixture 1"
+HEADER_KEYS = ("subject", "target", "oracle", "seed", "columns", "rows")
+_COLUMN = re.compile(r"[a-z_][a-z0-9_]*:[a-z][a-z0-9]*(?:\[[a-z0-9_*]+\])?")
+_COUNT = re.compile(r"0|[1-9][0-9]{0,6}")
+
+
+class FormatError(ValueError):
+    """A fixture or candidate file that does not follow the format."""
 MASK64 = (1 << 64) - 1
 
 
@@ -153,41 +163,98 @@ def write_binary(root, relpath, data, subject, target, oracle, source):
             "subject": subject, "target": target, "oracle": oracle, "seed": None, "source": source}
 
 
-def parse(path):
-    """Read a fixture file: returns (header dict, column specs, rows of tokens)."""
-    header, rows = {}, []
-    with open(path, encoding="utf-8") as fh:
-        for line in fh:
-            line = line.rstrip("\n")
-            if line.startswith("#"):
-                body = line[1:].strip()
-                if ":" in body:
-                    k, v = body.split(":", 1)
-                    if k.strip() == "note":
-                        header.setdefault("note", []).append(v.strip())
-                    else:
-                        header[k.strip()] = v.strip()
-                continue
-            if line:
-                rows.append(line.split())
-    columns = [c.split(":", 1) for c in header["columns"].split()]
+def parse(path, what="fixture"):
+    """Read a fixture file strictly: returns (header dict, column specs, rows of tokens).
+
+    The layout must be exactly the one Fixture.text() writes.  Header values
+    are kept as text; notes are collected under header["note"]."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError as exc:
+        raise FormatError(f"{what} {path}: cannot read ({exc.strerror})") from None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise FormatError(f"{what} {path}: not UTF-8 text") from None
+    return parse_text(text, f"{what} {path}")
+
+
+def parse_text(text, where="fixture"):
+    if not text:
+        raise FormatError(f"{where}: empty file")
+    if not text.endswith("\n"):
+        raise FormatError(f"{where}: the last line does not end with a newline")
+    lines = text[:-1].split("\n")
+    if lines[0] != f"# {FORMAT}":
+        raise FormatError(f"{where}: line 1 is {lines[0][:60]!r}, expected '# {FORMAT}'")
+    header, n = {}, 1
+    for key in HEADER_KEYS:
+        prefix = f"# {key}: "
+        if n >= len(lines) or not lines[n].startswith(prefix):
+            got = repr(lines[n][:60]) if n < len(lines) else "the end of the file"
+            raise FormatError(f"{where}: line {n + 1} is {got}, expected '{prefix}...'")
+        header[key] = lines[n][len(prefix):]
+        n += 1
+    notes = []
+    while n < len(lines) and lines[n].startswith("# note: "):
+        notes.append(lines[n][len("# note: "):])
+        n += 1
+    if notes:
+        header["note"] = notes
+    columns = parse_columns(header["columns"], where)
+    rows = []
+    for k in range(n, len(lines)):
+        line = lines[k]
+        if not line.strip():
+            raise FormatError(f"{where}: line {k + 1} is blank")
+        if line.startswith("#"):
+            raise FormatError(f"{where}: line {k + 1}: header or comment line among the rows")
+        if line != " ".join(line.split()):
+            raise FormatError(f"{where}: line {k + 1}: tokens must be separated by single spaces")
+        rows.append(line.split(" "))
+    if not _COUNT.fullmatch(header["rows"]):
+        raise FormatError(f"{where}: the rows header {header['rows']!r} is not a count")
+    if int(header["rows"]) != len(rows):
+        raise FormatError(f"{where}: the rows header says {header['rows']}, the file has {len(rows)} rows")
     return header, columns, rows
 
 
+def parse_columns(spec, where="fixture"):
+    columns = []
+    for tok in spec.split(" "):
+        if not _COLUMN.fullmatch(tok):
+            raise FormatError(f"{where}: bad column specification {tok!r}")
+        name, typ = tok.split(":", 1)
+        if any(name == c[0] for c in columns):
+            raise FormatError(f"{where}: column {name} appears twice")
+        columns.append([name, typ])
+    return columns
+
+
 def split_row(columns, tokens):
-    """Map one row onto its columns; array columns become lists of tokens."""
+    """Map one row onto its columns; array columns become lists of tokens.
+    Raises FormatError when the row has the wrong number of tokens or an
+    array count refers to a value that is not a small count."""
     out, i = {}, 0
     for name, typ in columns:
         if "[" in typ:
-            _base, count = typ[:-1].split("[")
+            count = typ[:-1].split("[", 1)[1]
             n = 1
             for part in count.split("*"):
-                n *= int(part) if part.isdigit() else int(out[part])
+                ref = part if _COUNT.fullmatch(part) else out.get(part)
+                if not isinstance(ref, str) or not _COUNT.fullmatch(ref):
+                    raise FormatError(f"column {name}: count {part} = {ref!r} is not a count")
+                n *= int(ref)
+            if i + n > len(tokens):
+                raise FormatError(f"row has {len(tokens)} tokens, column {name} needs {i + n}")
             out[name] = tokens[i:i + n]
             i += n
         else:
+            if i >= len(tokens):
+                raise FormatError(f"row has {len(tokens)} tokens, column {name} is missing")
             out[name] = tokens[i]
             i += 1
     if i != len(tokens):
-        raise ValueError(f"row has {len(tokens)} tokens, columns consume {i}")
+        raise FormatError(f"row has {len(tokens)} tokens, the columns take {i}")
     return out

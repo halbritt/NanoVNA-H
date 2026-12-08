@@ -172,14 +172,18 @@ class Arm:
         return im.call("properties_checksum_step", iargs=(init, p, length), result="u32", writable=[])
 
     def table(self, offset):
-        self.im.call("generate_DSP_Table", iargs=(offset,), writable=[(self.tbl, 192)])
+        self.im.write(self.tbl, self.im.poison(192))
+        self.im.call("generate_DSP_Table", iargs=(offset,), writable=[(self.tbl, 192)],
+                     must_write=[(self.tbl, 192)])
         return list(struct.unpack("<96h", self.im.read(self.tbl, 192)))
 
     def accumulate(self, offset, blocks, repeat):
         im = self.im
         self.table(offset)
         acc_ranges = [(a, self.acc_size) for a in self.acc]
-        im.call("reset_dsp_accumerator", writable=acc_ranges)
+        for a in self.acc:
+            im.write(a, im.poison(self.acc_size))
+        im.call("reset_dsp_accumerator", writable=acc_ranges, must_write=acc_ranges)
         im.scratch_reset()
         ptrs = [im.alloc(struct.pack(f"<{len(b)}h", *b), align=4) for b in blocks]
         for _ in range(repeat):
@@ -193,19 +197,19 @@ class Arm:
         for i, a in enumerate(self.acc):
             im.write(a, acc_raw[i * s:(i + 1) * s])
         im.scratch_reset()
-        out = im.alloc(b"\xa5" * 8, align=4)       # poisoned before every call
-        im.call("calculate_gamma", iargs=(out,), writable=[(out, 8)])
+        out = im.alloc(im.poison(8), align=4)      # a different poison on every call
+        im.call("calculate_gamma", iargs=(out,), writable=[(out, 8)], must_write=[(out, 8)])
         return struct.unpack("<2I", im.read(out, 8))
 
     def sincos(self, angle_bits):
         im = self.im
         im.scratch_reset()
-        ps, pc = im.alloc(b"\xa5" * 4, align=4), im.alloc(b"\x5a" * 4, align=4)
+        ps, pc = im.alloc(im.poison(4), align=4), im.alloc(im.poison(4), align=4)
         w = [(ps, 4), (pc, 4)]
         if self.target == "F072":
-            im.call("vna_sincosf", iargs=(angle_bits, ps, pc), writable=w)
+            im.call("vna_sincosf", iargs=(angle_bits, ps, pc), writable=w, must_write=w)
         else:
-            im.call("vna_sincosf", iargs=(ps, pc), fargs=(angle_bits,), writable=w)
+            im.call("vna_sincosf", iargs=(ps, pc), fargs=(angle_bits,), writable=w, must_write=w)
         return struct.unpack("<I", im.read(ps, 4))[0], struct.unpack("<I", im.read(pc, 4))[0]
 
 
@@ -501,13 +505,15 @@ def gamma_inputs(rng, maxbits):
     for _ in range(80):
         rows.append(("small", rng.between(-1024, 1024), rng.between(-1024, 1024),
                      rng.between(-1024, 1024), rng.between(-1024, 1024)))
-    # |Gamma| stratified over 2^-40 .. 2^7 (about -240 dB .. +42 dB) with |R| up to 2^44
+    # |Gamma| stratified over 2^-40 .. 2^7 (about -240 dB .. +42 dB) with |R| up to 2^44.
+    # rb >= 1 - g keeps sb = rb + g >= 1, and each sample component gets at least
+    # one bit, so no row collapses to S = 0 (R12 M2; S = 0 is class zero_samp).
     for _ in range(600):
-        rb = rng.between(8, 44)
         g = rng.between(-40, 7)
-        sb = max(0, rb + g)
-        rows.append(("stratified", rand_int_bits(rng, rng.between(max(0, sb - 3), sb)),
-                     rand_int_bits(rng, rng.between(max(0, sb - 3), sb)),
+        rb = rng.between(max(8, 1 - g), 44)
+        sb = rb + g
+        rows.append(("stratified", rand_int_bits(rng, rng.between(max(1, sb - 3), sb)),
+                     rand_int_bits(rng, rng.between(max(1, sb - 3), sb)),
                      rand_int_bits(rng, rng.between(rb - 3, rb)), rand_int_bits(rng, rng.between(rb - 3, rb))))
     # cancellation: S = k*R (real Gamma) or S = j*k*R (imaginary), perturbed
     for _ in range(120):
@@ -972,7 +978,7 @@ def main():
                    "gamma_F303": {"B": refmath.GAMMA_BOUND_UNITS, "B_extended": refmath.GAMMA_BOUND_UNITS_EXTENDED,
                                   "domain_max": "2^60", "extended_abs": "2^-149"},
                    "gamma_F072": {"B": refmath.GAMMA_BOUND_UNITS_F072, "domain": "integer-valued, |acc| <= 2^60"},
-                   "sincos": {"margin": refmath.SINCOS_MARGIN, "abs": "2^-149",
+                   "sincos": {"margin": str(refmath.SINCOS_MARGIN), "abs": "2^-149",
                               "form": "margin*u*(|exact| + |frac*d|) + abs"}},
         "evidence": {"device/F072": prov},
         "files": files,

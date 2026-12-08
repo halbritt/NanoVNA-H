@@ -34,7 +34,10 @@ req_hash=$(sha256sum "$here/requirements.txt" | cut -c1-12)
 venv=${REFC_VENV:-$HOME/.cache/nanovna-rust-port/reference-c/venv-$req_hash}
 jobs=${REFC_JOBS:-6}
 host_cc=cc
+# -ffp-contract=off comes after -ffast-math, which would set it to fast; -funsigned-char
+# matches ARM's unsigned plain char (oracle_core.c fails to compile without either).
 host_cflags=(-std=c11 -O2 -fno-inline-small-functions -ffast-math -fsingle-precision-constant
+             -ffp-contract=off -funsigned-char
              -fno-reorder-blocks -fwrapv -fno-strict-aliasing -fPIC -shared -Wl,-z,defs
              -Wall -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable)
 
