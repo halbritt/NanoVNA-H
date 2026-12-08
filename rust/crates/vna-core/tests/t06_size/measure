@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Thumb code and read-only data of the T06 probe for each board, next to the C
+# functions it replaces in the baseline images. Usage: measure [--symbols]
+set -euo pipefail
+
+cd "$(dirname "$0")"
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$cache/t06-size}
+c_h=${C_ELF_H:-$cache/t03-cb6427c/f072/H.elf}
+c_h4=${C_ELF_H4:-$cache/t03-cb6427c/f303/H4.elf}
+
+# main.c and plot.c at the C baseline. `config` is its 116-byte flash initializer.
+c_symbols='getFrequencyStep get_smooth_factor get_bandwidth_frequency end_measurement_io
+pause_sweep request_to_redraw sweep_capture_is_frozen invalidate_sweep_capture
+get_marker_frequency set_bandwidth mark_imported_sweep set_active_trace set_smooth_factor
+toggle_sweep needInterpolate set_electrical_delay set_s21_offset get_electrical_delay
+reset_sweep_frequency set_trace_channel set_trace_refpos set_trace_scale
+try_begin_measurement_io def_trace restore_sweep_grid set_sweep_points set_power
+getFrequency set_marker_index def_markers set_frequencies set_trace_enable set_trace_type
+load_default_properties update_frequencies set_sweep_frequency config'
+
+probe() { # board target [feature]
+    cargo build --locked --release --target "$2" ${3:+--features "$3"} >&2
+    archive=$CARGO_TARGET_DIR/$2/release/libt06_size.a
+    work=$(mktemp -d "$CARGO_TARGET_DIR/probe.XXXXXXXX")
+    object=$("$arm_bin/arm-none-eabi-ar" t "$archive" | grep '^t06_size')
+    (cd "$work" && "$arm_bin/arm-none-eabi-ar" x "$archive" "$object")
+    "$arm_bin/arm-none-eabi-size" -A "$work/$object" | awk -v board="$1" '
+        $1 ~ /^\.text/ { text += $2 } $1 ~ /^\.rodata/ { rodata += $2 }
+        $1 ~ /^\.(data|bss)/ { ram += $2 }
+        END { printf "%s Rust probe: text %d, rodata %d, total %d, static RAM %d\n", board, text, rodata, text + rodata, ram }'
+    if [ "${symbols:-}" ]; then
+        "$arm_bin/arm-none-eabi-nm" --size-sort --print-size -C "$work/$object" |
+            awk '{ printf "  %5d %s\n", strtonum("0x" $2), $4 }'
+    fi
+    rm -r "$work"
+}
+
+baseline() { # board elf
+    "$arm_bin/arm-none-eabi-nm" --print-size "$2" | awk -v board="$1" -v wanted="$c_symbols" -v show="${symbols:-}" '
+        BEGIN { count = split(wanted, names, /[ \n]+/); for (i = 1; i <= count; i++) want[names[i]] = 1 }
+        NF == 4 && ($4 in want) { size = strtonum("0x" $2); total += size; found++; delete want[$4]
+            if (show) printf "  %5d %s\n", size, $4 }
+        END { for (name in want) missing = missing " " name
+            printf "%s C baseline: total %d in %d symbols%s\n", board, total, found, missing ? "; not in image:" missing : "" }'
+}
+
+[ "${1:-}" = --symbols ] && symbols=1
+probe H thumbv6m-none-eabi
+baseline H "$c_h"
+probe H4 thumbv7em-none-eabihf h4
+baseline H4 "$c_h4"

@@ -1,0 +1,28 @@
+# Size probe for the T06 modules: one exported wrapper per public operation, so
+# the linked thumb code can be compared with the C functions it replaces.
+# Not a workspace member; build it with ./measure.
+[package]
+name = "t06-size"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+vna-core = { path = "../.." }
+
+[workspace]
+
+# The release profile of rust/Cargo.toml.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+[features]
+h4 = []

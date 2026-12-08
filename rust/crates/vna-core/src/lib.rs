@@ -3,6 +3,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod app;
+
 pub mod cal;
 
 pub mod dsp;
