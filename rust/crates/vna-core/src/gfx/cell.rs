@@ -51,17 +51,23 @@ impl<'a> CellSurface<'a> {
         self.buf.fill(color.to_wire_bytes());
     }
 
+    /// Write a pixel without bounds panics after clamping/checking `(x, y) < (32, 32)`.
+    #[inline]
+    fn write_cell_px(&mut self, x: usize, y: usize, px: [u8; 2]) {
+        self.buf[((y & 31) << 5) | (x & 31)] = px;
+    }
+
     #[inline]
     pub fn put_pixel(&mut self, x: usize, y: usize, color: Pixel) {
         if x < CELL_WIDTH && y < CELL_HEIGHT {
-            self.buf[(y << 5) | x] = color.to_wire_bytes();
+            self.write_cell_px(x, y, color.to_wire_bytes());
         }
     }
 
     #[inline]
     pub fn get_pixel(&self, x: usize, y: usize) -> Option<Pixel> {
         if x < CELL_WIDTH && y < CELL_HEIGHT {
-            Some(Pixel::from_wire_bytes(self.buf[(y << 5) | x]))
+            Some(Pixel::from_wire_bytes(self.buf[((y & 31) << 5) | (x & 31)]))
         } else {
             None
         }
@@ -85,29 +91,12 @@ impl<'a> CellSurface<'a> {
             sx = -1;
         }
         let dy = y1 - y0;
-        let mut err = (if dy + dx < 0 { -dx } else { -dy }) / 2;
-
-        if y0 < 0 {
-            loop {
-                let e2 = err;
-                if e2 > dx {
-                    err -= dy;
-                    x0 += sx;
-                }
-                if e2 < dy {
-                    err -= dx;
-                    y0 += 1;
-                    if y0 == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-
+        let err = (if dy + dx < 0 { -dx } else { -dy }) / 2;
         let px = color.to_wire_bytes();
+        let mut err = err;
         loop {
             if (x0 as u32) < (CELL_WIDTH as u32) && (y0 as u32) < (CELL_HEIGHT as u32) {
-                self.buf[((y0 as usize) << 5) | (x0 as usize)] = px;
+                self.write_cell_px(x0 as usize, y0 as usize, px);
             }
             if x0 == x1 && y0 == y1 {
                 return;
@@ -134,14 +123,14 @@ impl<'a> CellSurface<'a> {
         }
         let x1 = x + w as i32;
         let mut y1 = y + h as i32;
-        if x1 <= 0 || y1 <= 0 || x >= CELL_WIDTH as i32 || y >= CELL_HEIGHT as i32 {
+        if x1 <= 0 || y1 <= 0 || x >= CELL_WIDTH as i32 {
             return;
         }
         let ch = CELL_HEIGHT as i32;
         if y1 > ch {
             y1 = ch;
         }
-        let row_bytes = (w as usize).div_ceil(8);
+        let row_bytes = ((w as usize) + 7) >> 3;
         let mut bmp_offset = 0usize;
         if y < 0 {
             bmp_offset = (-y as usize) * row_bytes;
@@ -150,7 +139,7 @@ impl<'a> CellSurface<'a> {
         let fg_bytes = fg.to_wire_bytes();
         let mut bits = 0u8;
         while y < y1 {
-            let row_base = (y as usize) << 5;
+            let row_base = (y as usize & 31) << 5;
             for r in 0..w {
                 if (r & 7) == 0 {
                     bits = bmp.get(bmp_offset).copied().unwrap_or(0);
@@ -158,7 +147,7 @@ impl<'a> CellSurface<'a> {
                 }
                 let px_x = x + r as i32;
                 if (bits & 0x80) != 0 && (px_x as u32) < (CELL_WIDTH as u32) {
-                    self.buf[row_base | (px_x as usize)] = fg_bytes;
+                    self.buf[row_base | (px_x as usize & 31)] = fg_bytes;
                 }
                 bits <<= 1;
             }
@@ -177,15 +166,15 @@ impl<'a> CellSurface<'a> {
         fg: Pixel,
         shadow: Pixel,
     ) {
-        if w == 0 || w > 30 || h == 0 {
+        if w.wrapping_sub(1) >= 30 || h == 0 {
             return;
         }
         let x1 = x + w as i32 + 2;
         let y1 = y + h as i32 + 2;
-        if x1 < 0 || y1 < 0 || x >= CELL_WIDTH as i32 || y >= CELL_HEIGHT as i32 {
+        if x1 < 0 || y1 < 0 {
             return;
         }
-        let bmp_w = (w as usize).div_ceil(8);
+        let bmp_w = ((w as usize) + 7) >> 3;
         let mask = 0xFFFF_FFFFu32 << (32 - w);
         let mut sh1 = 0u32;
         let mut sh2 = 0u32;
@@ -225,13 +214,14 @@ impl<'a> CellSurface<'a> {
                 b <<= bmp_off;
                 sh0 <<= bmp_off;
             }
-            let row_base = (y as usize) << 5;
+            let row_base = (y as usize & 31) << 5;
             let mut px_x = x as usize;
             while px_x < CELL_WIDTH && sh0 != 0 {
+                let dst = &mut self.buf[row_base | (px_x & 31)];
                 if (b & (1 << 31)) != 0 {
-                    self.buf[row_base | px_x] = fg_bytes;
+                    *dst = fg_bytes;
                 } else if (sh0 & (1 << 31)) != 0 {
-                    self.buf[row_base | px_x] = sh_bytes;
+                    *dst = sh_bytes;
                 }
                 px_x += 1;
                 sh0 <<= 1;
@@ -242,6 +232,7 @@ impl<'a> CellSurface<'a> {
     }
 
     /// Draw a single character into the cell, optionally with shadow (`_USE_SHADOW_TEXT_`).
+    #[inline]
     pub fn draw_char(
         &mut self,
         font: &FontSpec,
@@ -251,33 +242,24 @@ impl<'a> CellSurface<'a> {
         fg: Pixel,
         shadow: Option<Pixel>,
     ) -> i32 {
-        let Some(glyph) = font.glyph(ch) else {
+        let Some(rows) = font.glyph_rows(ch) else {
             return 0;
         };
+        let Some((width, step)) = font.glyph_metrics(rows) else {
+            return 0;
+        };
+        let step32 = u32::from(step);
+        let fh = u32::from(font.height);
         if let Some(sh) = shadow {
-            self.blit_bitmap_shadow(
-                x - 1,
-                y - 1,
-                u32::from(glyph.step),
-                u32::from(font.height),
-                glyph.rows,
-                fg,
-                sh,
-            );
+            self.blit_bitmap_shadow(x - 1, y - 1, step32, fh, rows, fg, sh);
         } else {
-            self.blit_bitmap(
-                x,
-                y,
-                u32::from(glyph.step),
-                u32::from(font.height),
-                glyph.rows,
-                fg,
-            );
+            self.blit_bitmap(x, y, step32, fh, rows, fg);
         }
-        i32::from(glyph.width)
+        i32::from(width)
     }
 
     /// Draw a byte string into the cell matching `cell_printf` clipping (`plot.c:351-375`).
+    #[inline(never)]
     pub fn draw_text(
         &mut self,
         font: &FontSpec,

@@ -87,22 +87,35 @@ pub struct Glyph<'a> {
 }
 
 impl FontSpec {
-    /// Look up `ch` in `[0x16, 0x7f)`. Returns `None` if outside the font range.
-    #[inline]
-    pub fn glyph(&self, ch: u8) -> Option<Glyph<'static>> {
+    /// Look up `ch` in `[0x16, 0x7f)`, returning its row-major bitmap slice.
+    #[inline(never)]
+    pub fn glyph_rows(&self, ch: u8) -> Option<&'static [u8]> {
         if ch < FONT_START_CHAR || ch >= FONT_END_CHAR {
             return None;
         }
         let stride = usize::from(self.height);
         let offset = usize::from(ch - FONT_START_CHAR) * stride;
-        let rows = self.data.get(offset..offset + stride)?;
-        let first = *rows.first()?;
+        self.data.get(offset..offset + stride)
+    }
+
+    /// Decode `(width, step)` from a glyph row slice returned by [`Self::glyph_rows`].
+    #[inline]
+    pub fn glyph_metrics(&self, rows: &[u8]) -> Option<(u8, u8)> {
+        let &first = rows.first()?;
         let width = 8 - (first & 0x07);
         let step = if self.nominal_width > 8 && width <= 8 {
             9
         } else {
             width
         };
+        Some((width, step))
+    }
+
+    /// Look up `ch` in `[0x16, 0x7f)`. Returns `None` if outside the font range.
+    #[inline]
+    pub fn glyph(&self, ch: u8) -> Option<Glyph<'static>> {
+        let rows = self.glyph_rows(ch)?;
+        let (width, step) = self.glyph_metrics(rows)?;
         Some(Glyph { width, step, rows })
     }
 }

@@ -7,9 +7,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::gfx::{
-    BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR, CTRL_FG_COLOR,
-    CellSurface, ColorId, ColorState, DEFAULT_PALETTE, DisplayTarget, FONT_5X7, FONT_6X10,
-    FONT_7X11B, FontKind, FontSet, Gfx, GfxError, HLineSpan, MarkerSet, Pixel, REFERENCE_BITMAP,
+    BUTTON_ICONS, BoundedText, BresenhamSpans, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR,
+    CTRL_FG_COLOR, CellSurface, ColorId, ColorState, DEFAULT_PALETTE, DisplayTarget, FONT_5X7,
+    FONT_6X10, FONT_7X11B, FontKind, FontSet, Gfx, GfxError, MarkerSet, Pixel, REFERENCE_BITMAP,
     REFERENCE_HEIGHT, REFERENCE_WIDTH, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink,
     VectorSegment, button_icon,
 };
@@ -109,8 +109,6 @@ impl FramebufferTarget {
 }
 
 impl DisplayTarget for FramebufferTarget {
-    type Error = ();
-
     fn width(&self) -> u16 {
         self.width
     }
@@ -142,10 +140,7 @@ impl DisplayTarget for FramebufferTarget {
         Ok(())
     }
 
-    fn fill_hline_spans<I>(&mut self, color: Pixel, spans: I) -> Result<(), ()>
-    where
-        I: IntoIterator<Item = HLineSpan>,
-    {
+    fn fill_hline_spans(&mut self, color: Pixel, spans: &mut BresenhamSpans) -> Result<(), ()> {
         for span in spans {
             if span.window_w == 0 || span.count == 0 {
                 continue;
@@ -608,7 +603,7 @@ fn run_c_gfx_oracle(target: &str) -> COracleOutput {
 
 fn run_rust_primitives(
     caps: &board::Capabilities,
-    fonts: FontSet,
+    fonts: &'static FontSet,
     board_name: &[u8],
     marker_set: MarkerSet,
     corrupt_pixel: bool,
@@ -672,7 +667,7 @@ fn run_rust_primitives(
         }
 
         gfx.set_font(FontKind::Normal);
-        gfx.draw_printf::<128, _, _>(&mut target, scratch, 8, 160, |sink| {
+        gfx.draw_printf(&mut target, scratch, 8, 160, |sink| {
             sink.push_bytes(b"Hello VNA -42\n");
             sink.push_byte(CTRL_FG_COLOR);
             sink.push_byte(6);
@@ -684,14 +679,14 @@ fn run_rust_primitives(
 
         if fonts.normal != fonts.small {
             gfx.set_font(FontKind::Small);
-            gfx.draw_printf::<64, _, _>(&mut target, scratch, 8, 190, |sink| {
+            gfx.draw_printf(&mut target, scratch, 8, 190, |sink| {
                 sink.push_bytes(b"Small 0123456789~");
             })
             .unwrap();
             gfx.set_font(FontKind::Normal);
         }
 
-        gfx.draw_printf_vertical::<32, _, _>(&mut target, scratch, 1, 1, |sink| {
+        gfx.draw_printf_vertical(&mut target, scratch, 1, 1, |sink| {
             sink.push_bytes(b"T:00012345");
         })
         .unwrap();
@@ -738,7 +733,7 @@ fn run_rust_primitives(
 fn h_gfx_primitives_and_cells_match_c_oracle() {
     let c = run_c_gfx_oracle("F072");
     let (r_trace, r_gram, r_cell) =
-        run_rust_primitives(&board::H, FontSet::H, b"NanoVNA-H", MarkerSet::H, false);
+        run_rust_primitives(&board::H, &FontSet::H, b"NanoVNA-H", MarkerSet::H, false);
     assert_eq!(r_trace.len(), c.trace.len(), "H SPI trace length mismatch");
     assert_eq!(r_trace, c.trace, "H SPI byte trace mismatch");
     assert_eq!(r_gram, c.gram, "H framebuffer mismatch");
@@ -749,7 +744,7 @@ fn h_gfx_primitives_and_cells_match_c_oracle() {
 fn h4_gfx_primitives_and_cells_match_c_oracle() {
     let c = run_c_gfx_oracle("F303");
     let (r_trace, r_gram, r_cell) =
-        run_rust_primitives(&board::H4, FontSet::H4, b"NanoVNA-H 4", MarkerSet::H4, false);
+        run_rust_primitives(&board::H4, &FontSet::H4, b"NanoVNA-H 4", MarkerSet::H4, false);
     assert_eq!(r_trace.len(), c.trace.len(), "H4 SPI trace length mismatch");
     assert_eq!(r_trace, c.trace, "H4 SPI byte trace mismatch");
     assert_eq!(r_gram, c.gram, "H4 framebuffer mismatch");
@@ -760,12 +755,12 @@ fn h4_gfx_primitives_and_cells_match_c_oracle() {
 fn negative_control_detects_framebuffer_and_glyph_mutations() {
     let c = run_c_gfx_oracle("F072");
     let (_, r_gram, _) =
-        run_rust_primitives(&board::H, FontSet::H, b"NanoVNA-H", MarkerSet::H, true);
+        run_rust_primitives(&board::H, &FontSet::H, b"NanoVNA-H", MarkerSet::H, true);
     assert_ne!(r_gram, c.gram, "negative control must fail on pixel corruption");
 
     // Verify out-of-range glyphs fail cleanly without panicking and BoundedText truncates cleanly.
     let mut target = FramebufferTarget::new(320, 240, false);
-    let gfx = Gfx::new(ColorState::default(), FontSet::H);
+    let gfx = Gfx::new(ColorState::default(), &FontSet::H);
     let mut scratch = [0u8; 256];
     assert_eq!(
         gfx.draw_char(&mut target, &mut scratch, 0x05, 0, 0),

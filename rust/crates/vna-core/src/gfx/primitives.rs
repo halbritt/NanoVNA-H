@@ -25,6 +25,7 @@ pub struct VectorSegment {
 /// Matches `lcd_blitBitmap` (`lcd.c:769-781`). Returns the byte count written
 /// (`width * height * 2`), or `None` if `out` is smaller than required or
 /// `bitmap` is truncated.
+#[inline]
 pub fn expand_bitmap_1bpp(
     width: u16,
     height: u16,
@@ -78,9 +79,75 @@ pub fn expand_char_scaled(
     )
 }
 
+/// Expand a scaled 1bpp bitmap into wire-order RGB565 bytes, returning `byte_count` (or `0` on invalid input / small `out`).
+pub fn expand_bitmap_scaled_bytes(
+    width: u16,
+    height: u16,
+    scale: u16,
+    bitmap: &[u8],
+    fg: Pixel,
+    bg: Pixel,
+    out: &mut [u8],
+) -> usize {
+    if scale == 0 || width == 0 || height == 0 {
+        return 0;
+    }
+    let out_w = usize::from(width) * usize::from(scale);
+    let out_h = usize::from(height) * usize::from(scale);
+    if ((out_w | out_h) >> 16) != 0 {
+        return 0;
+    }
+    let Some(px_count) = out_w.checked_mul(out_h) else {
+        return 0;
+    };
+    if px_count > (out.len() >> 1) {
+        return 0;
+    }
+    let byte_count = px_count << 1;
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let s = usize::from(scale);
+    let row_bytes = (w + 7) >> 3;
+    let Some(bmp_rows) = bitmap.get(..row_bytes * h) else {
+        return 0;
+    };
+    let Some(dst) = out.get_mut(..byte_count) else {
+        return 0;
+    };
+
+    let fg_bytes = fg.to_wire_bytes();
+    let bg_bytes = bg.to_wire_bytes();
+    let (dst_pairs, _) = dst.as_chunks_mut::<2>();
+    let mut dst_it = dst_pairs.iter_mut();
+    let mut row_start = 0usize;
+
+    for _ in 0..h {
+        for _ in 0..s {
+            let mut ptr = row_start;
+            let mut bits = 0u8;
+            for col in 0..w {
+                if (col & 7) == 0 {
+                    bits = bmp_rows.get(ptr).copied().unwrap_or(0);
+                    ptr += 1;
+                }
+                let px = if (bits & 0x80) != 0 { fg_bytes } else { bg_bytes };
+                for _ in 0..s {
+                    if let Some(pair) = dst_it.next() {
+                        *pair = px;
+                    }
+                }
+                bits <<= 1;
+            }
+        }
+        row_start += row_bytes;
+    }
+    byte_count
+}
+
 /// Expand a scaled 1bpp arbitrary-width bitmap into wire-order RGB565 bytes.
 ///
 /// Matches `lcd_blitBitmapScale` (`lcd.c:904-920`). Returns `(out_w, out_h, byte_count)`.
+#[inline]
 pub fn expand_bitmap_scaled(
     width: u16,
     height: u16,
@@ -90,54 +157,24 @@ pub fn expand_bitmap_scaled(
     bg: Pixel,
     out: &mut [u8],
 ) -> Option<(u16, u16, usize)> {
-    if scale == 0 || width == 0 || height == 0 {
-        return None;
+    let byte_count = expand_bitmap_scaled_bytes(width, height, scale, bitmap, fg, bg, out);
+    if byte_count == 0 {
+        None
+    } else {
+        Some((width * scale, height * scale, byte_count))
     }
-    let out_w = width.checked_mul(scale)?;
-    let out_h = height.checked_mul(scale)?;
-    let row_bytes = usize::from(width).div_ceil(8);
-    let byte_count = usize::from(out_w).checked_mul(usize::from(out_h))?.checked_mul(2)?;
-    let bmp_rows = bitmap.get(..row_bytes * usize::from(height))?;
-    let (dst_pixels, _) = out.get_mut(..byte_count)?.as_chunks_mut::<2>();
-
-    let fg_bytes = fg.to_wire_bytes();
-    let bg_bytes = bg.to_wire_bytes();
-    let mut dst_iter = dst_pixels.iter_mut();
-    let mut row_start = 0usize;
-
-    for _ in 0..height {
-        for _ in 0..scale {
-            let mut ptr = row_start;
-            let mut bits = 0u8;
-            for col in 0..width {
-                if (col & 7) == 0 {
-                    bits = bmp_rows.get(ptr).copied().unwrap_or(0);
-                    ptr += 1;
-                }
-                let px = if (bits & 0x80) != 0 { fg_bytes } else { bg_bytes };
-                for _ in 0..scale {
-                    if let Some(dst) = dst_iter.next() {
-                        *dst = px;
-                    }
-                }
-                bits <<= 1;
-            }
-        }
-        row_start += row_bytes;
-    }
-    Some((out_w, out_h, byte_count))
 }
 
 /// Iterator producing the exact horizontal runs emitted by C `lcd_line`.
 pub struct BresenhamSpans {
-    x0: i16,
-    y0: i16,
-    x1: i16,
-    y1: i16,
-    dx: i16,
-    dy: i16,
-    sy: i16,
-    err: i16,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    dx: i32,
+    dy: i32,
+    sy: i32,
+    err: i32,
     lcd_width: u16,
 }
 
@@ -148,8 +185,8 @@ impl BresenhamSpans {
             core::mem::swap(&mut x0, &mut x1);
             core::mem::swap(&mut y0, &mut y1);
         }
-        let abs_dx = (x1 - x0) as i16;
-        let raw_dy = (y1 - y0) as i16;
+        let abs_dx = x1 - x0;
+        let raw_dy = y1 - y0;
         let (sy, abs_dy) = if raw_dy < 0 {
             (-1, -raw_dy)
         } else {
@@ -161,10 +198,10 @@ impl BresenhamSpans {
             -(abs_dy >> 1)
         };
         Self {
-            x0: x0 as i16,
-            y0: y0 as i16,
-            x1: x1 as i16,
-            y1: y1 as i16,
+            x0,
+            y0,
+            x1,
+            y1,
             dx: -abs_dx,
             dy: abs_dy,
             sy,
@@ -178,7 +215,7 @@ impl Iterator for BresenhamSpans {
     type Item = HLineSpan;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.x0 == i16::MAX {
+        if self.x0 == i32::MAX {
             return None;
         }
         let start_x = self.x0 as u16;
@@ -193,7 +230,7 @@ impl Iterator for BresenhamSpans {
         loop {
             count += 1;
             if self.x0 == self.x1 && self.y0 == self.y1 {
-                self.x0 = i16::MAX;
+                self.x0 = i32::MAX;
                 break;
             }
             let e2 = self.err;

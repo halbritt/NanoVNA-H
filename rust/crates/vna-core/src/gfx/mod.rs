@@ -22,6 +22,6 @@ pub use generated::{
 };
 pub use primitives::{
     BresenhamSpans, HLineSpan, VectorSegment, expand_bitmap_1bpp, expand_bitmap_scaled,
-    expand_char_scaled,
+    expand_bitmap_scaled_bytes, expand_char_scaled,
 };
-pub use text::{BoundedText, DisplayTarget, Gfx, GfxError, TextSink};
+pub use text::{BoundedText, DisplayTarget, Gfx, GfxError, TextSink, TextStream};
