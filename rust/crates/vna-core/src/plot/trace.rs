@@ -3,7 +3,7 @@
 
 use core::num::NonZeroU64;
 
-use super::board::{Board, MARGIN};
+use super::board::{Board, MARGIN, Stored};
 use super::seam::{Overlay, Platform};
 use super::value::{is_round, kind, value};
 use super::{MEASURE_AFTER_SWEEP, Plot, TRACES};
@@ -18,6 +18,13 @@ pub(super) struct Point {
 
 impl Point {
     pub(super) const ZERO: Self = Self { x: 0, y: 0 };
+
+    pub(super) fn of<S: Stored>(stored: S) -> Self {
+        Self {
+            x: stored.x(),
+            y: stored.y(),
+        }
+    }
 }
 
 impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
@@ -60,7 +67,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         let Some(points) = self.index.get_mut(t) else {
             return;
         };
-        let Some(&old) = points.get(i) else {
+        let Some(old) = points.get(i).map(|&p| Point::of(p)) else {
             return;
         };
         if old != point {
@@ -69,13 +76,13 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         if self.changed & 3 != 0 && i > 0 {
             let erased = self.last_erased;
             self.map.line(erased.x, erased.y, old.x, old.y);
-            if let Some(&previous) = points.get(i - 1) {
+            if let Some(previous) = points.get(i - 1).map(|&p| Point::of(p)) {
                 self.map.line(previous.x, previous.y, point.x, point.y);
             }
         }
         self.last_erased = old;
         if let Some(slot) = points.get_mut(i) {
-            *slot = point;
+            *slot = Stored::new(point.x, point.y);
         }
     }
 
