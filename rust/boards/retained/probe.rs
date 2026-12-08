@@ -148,6 +148,9 @@ fn vna_e1_boundary(
         39 => {
             black_box(b.clock.now_us());
         }
+        40 => {
+            black_box(b.rtc.fat_timestamp());
+        }
         _ => b.clock.delay_us(u64::from(address)),
     }
 }

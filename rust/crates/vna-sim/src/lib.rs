@@ -34,6 +34,15 @@ mod tests {
     use vna_hal::workspace::HWorkspace;
 
     #[test]
+    fn paused_pass_wakes_without_external_events() {
+        let clock = VirtualClock::default();
+        vna_core::idle(&clock);
+        assert_eq!(clock.now_us(), 1_000);
+        vna_core::idle(&clock);
+        assert_eq!(clock.now_us(), 2_000);
+    }
+
+    #[test]
     fn blocking_wait_advances_time_with_file_workspace_borrowed() {
         let mut workspace = HWorkspace::new();
         let clock = VirtualClock::default();

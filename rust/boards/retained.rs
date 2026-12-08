@@ -57,7 +57,7 @@ impl Board {
             i2c: peripherals::I2cPort(()),
             pins: peripherals::Pins::new(),
             flash: peripherals::FlashPort(()),
-            cdc: peripherals::Usb(()),
+            cdc: peripherals::Usb::new(),
             uart: peripherals::Serial(()),
             adc: peripherals::Analog(()),
             dac: peripherals::DacPort(()),
@@ -77,10 +77,7 @@ impl Board {
 unsafe extern "C" {
     fn vna_ticks() -> u32;
     fn vna_thread_sleep(ticks: u32);
-    fn vna_arm_alarm(deadline: u32);
-    fn vna_timer_ready() -> bool;
     fn vna_stack_guards() -> bool;
-    fn vna_io_ready(mask: u32) -> bool;
     fn vna_audio_copy(flags: u32, dst: *mut i16) -> bool;
     fn vna_touch_mask();
 }
@@ -181,6 +178,10 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
         cortex_m::asm::wfi();
     }
 }
+
+#[cfg(feature = "stack-probe")]
+#[path = "retained/stack_probe.rs"]
+mod stack_probe;
 
 #[path = "retained/plain.rs"]
 mod plain;

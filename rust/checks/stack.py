@@ -4,7 +4,8 @@ import struct
 import sys
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ
 from unicorn import arm_const as reg
-from boot import FLASH, TIMER, run
+from boot import FLASH, TIMER, run, elapse_sleep
+from spi_model import SdCard, SpiDma
 
 
 def disk_image():
@@ -45,6 +46,17 @@ def experiment(path):
     measuring = None
     lows = {}
     nested = False
+    direct_disk_hooks = True
+    card = SdCard(media)
+    spi = SpiDma(uc, card.exchange)
+    calls = set()
+    stages = {
+        value: key
+        for key, value in syms.items()
+        if any(t in key for t in ("modal_wait", "console_service", "file_command"))
+        or key
+        in ("f_mount", "f_open", "f_read", "f_write", "f_unlink", "vna_spi_begin")
+    }
 
     def instruction(_, pc, size, arg):
         if measuring:
@@ -54,7 +66,23 @@ def experiment(path):
             # A higher-priority handler interrupted handler mode. Supply the
             # corresponding hardware EXC_RETURN to the real ChibiOS epilogue.
             uc.reg_write(registers[0], 0xFFFFFFF1)
-        if pc not in hooks:
+        if measuring == "modal/console/SD/FatFs":
+            if pc in stages:
+                calls.add(stages[pc])
+            if pc == syms["chThdSleep"]:
+                elapse_sleep(uc)
+                return
+            if pc == syms["vna_stream_read"]:
+                assert uc.reg_read(registers[0]) == 0
+                uc.mem_write(uc.reg_read(registers[1]), b"F")
+            if pc in (syms["vna_cdc_connected"], syms["vna_stream_read"]):
+                uc.reg_write(registers[0], 1)
+                uc.reg_write(reg.UC_ARM_REG_PC, uc.reg_read(reg.UC_ARM_REG_LR))
+                return
+            if rd(syms["E5_RESULT"]):
+                uc.emu_stop()
+                return
+        if not direct_disk_hooks or pc not in hooks:
             return
         name = hooks[pc]
         drive, buf, lba, n = (uc.reg_read(r) for r in registers)
@@ -74,11 +102,11 @@ def experiment(path):
     uc.hook_add(UC_HOOK_CODE, instruction)
     ptop = syms["__process_stack_end__"]
     mtop = syms["__main_stack_end__"]
-    at_scheduler = uc.context_save()
+    at_idle = uc.context_save()
 
     def call(name, *params, msp=None, irq=None):
         nonlocal measuring
-        uc.context_restore(at_scheduler)
+        uc.context_restore(at_idle)
         uc.reg_write(reg.UC_ARM_REG_PRIMASK, 0)
         if msp is not None:
             uc.reg_write(reg.UC_ARM_REG_CONTROL, 0)
@@ -122,6 +150,29 @@ def experiment(path):
     assert call("f_unlink", name) == 0
     assert call("f_open", fp, name, 1) == 4  # FR_NO_FILE
     assert call("f_mount", 0, empty, 0) == 0
+    direct_disk_hooks = False
+    uc.context_restore(at_idle)
+    wr(syms["E5_COMMAND"], 1)
+    measuring = "modal/console/SD/FatFs"
+    uc.emu_start(uc.reg_read(reg.UC_ARM_REG_PC) | 1, FLASH, count=1_000_000)
+    measuring = None
+    assert rd(syms["E5_RESULT"]) == 1, (card.commands, card.reads, card.writes, calls)
+    assert card.reads and card.writes and spi.submissions
+    for name in (
+        "modal_wait",
+        "console_service",
+        "file_command",
+        "f_mount",
+        "f_open",
+        "f_read",
+        "f_write",
+        "f_unlink",
+        "vna_spi_begin",
+    ):
+        assert any(name in call for call in calls), name
+    print(
+        f"Modal command completed through FatFs, Rust SD and board DMA: {card.reads} sector reads, {card.writes} writes"
+    )
     observed = {name: ptop - sp for name, sp in lows.items()}
     for name, n in sorted(observed.items()):
         print(f"PSP {name} {n} B")

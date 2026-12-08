@@ -1,7 +1,6 @@
 //! Bring-up loop for the retained ChibiOS main thread.
 use super::*;
-use vna_hal::Cdc;
-static AUDIO_READY: AtomicBool = AtomicBool::new(false);
+use vna_hal::{Cdc, SystemControl};
 struct Echo {
     byte: u8,
     pending: bool,
@@ -25,7 +24,6 @@ fn audio(seq: u32, gap: bool, block: &AudioBlock) {
         (seq & 0x7fff) << 16 | u32::from(gap) << 31 | u32::from(block[0][0] as u16),
         Ordering::Relaxed,
     );
-    AUDIO_READY.store(true, Ordering::Release);
 }
 #[unsafe(no_mangle)]
 extern "C" fn vna_rust_main() -> ! {
@@ -38,31 +36,12 @@ extern "C" fn vna_rust_main() -> ! {
     let mut seq = 0u32;
     loop {
         assert!(unsafe { vna_stack_guards() });
-        board.clock.delay_us(100);
-        let start = unsafe { vna_ticks() };
-        unsafe { vna_arm_alarm(start.wrapping_add(90)) };
-        loop {
-            echo.service(&mut board.cdc);
-            let stop = critical_section::with(|_| {
-                let audio = AUDIO_READY.load(Ordering::Acquire);
-                if audio {
-                    AUDIO_READY.store(false, Ordering::Relaxed);
-                }
-                if audio || unsafe { vna_timer_ready() || vna_ticks().wrapping_sub(start) >= 90 } {
-                    return true;
-                }
-                if !(board.cdc.connected()
-                    && unsafe { vna_io_ready(if echo.pending { 2 } else { 1 }) })
-                {
-                    cortex_m::asm::dsb();
-                    cortex_m::asm::wfi();
-                }
-                false
-            });
-            if stop {
-                break;
-            }
+        #[cfg(feature = "stack-probe")]
+        if super::stack_probe::requested() {
+            super::stack_probe::modal_wait(&mut board);
         }
+        echo.service(&mut board.cdc);
+        board.system.idle();
         seq = seq.wrapping_add(1);
         BOOT_HEARTBEAT.store(seq, Ordering::Relaxed);
     }

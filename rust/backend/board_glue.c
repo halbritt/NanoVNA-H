@@ -12,30 +12,9 @@ _Static_assert(sizeof(config_t) == 116 && _Alignof(config_t) == 4, "Rust config 
 _Static_assert(offsetof(config_t, _vna_mode) == 20 && offsetof(config_t, _vbat_offset) == 24, "retained config readers");
 _Static_assert(sizeof(systime_t) == 4 && CH_CFG_ST_FREQUENCY == 100000, "TIM2 10 us clock");
 
-static virtual_timer_t alarm_timer;
-static volatile bool timer_due;
 static volatile int16_t audio_dma[2][48 * 2] __attribute__((aligned(4)));
 
 uint32_t vna_ticks(void) { return chVTGetSystemTimeX(); }
-
-static void alarm_callback(void *arg) {
-  (void)arg;
-  timer_due = true;
-}
-
-void vna_arm_alarm(uint32_t deadline) {
-  vna_require_unlocked();
-  chSysLock();
-  chVTResetI(&alarm_timer);
-  int32_t remaining = (int32_t)(deadline - chVTGetSystemTimeX());
-  timer_due = remaining <= 0;
-  if (!timer_due)
-    chVTSetI(&alarm_timer, (systime_t)remaining, alarm_callback, NULL);
-  chSysUnlock();
-}
-
-/* Read under the saved interrupt mask before entering WFI. */
-bool vna_timer_ready(void) { return timer_due; }
 
 extern uint32_t __main_stack_base__, __process_stack_base__;
 bool vna_stack_guards(void) {
@@ -83,7 +62,6 @@ int main(void) {
   ext_channel_enable(3, EXT_CH_MODE_RISING_EDGE | EXT_MODE_GPIOA);
   adc_init();
   startTimer(TIM3, 10);
-  chVTObjectInit(&alarm_timer);
   sduObjectInit(&SDU1);
   sduStart(&SDU1, &serusbcfg);
   sdStart(&SD1, NULL);
@@ -108,13 +86,10 @@ size_t vna_stream_write(bool uart, const uint8_t *bytes, size_t len, uint32_t ti
   if (uart) return chnWriteTimeout(&SD1, bytes, len, ticks);
   return chnWriteTimeout(&SDU1, bytes, len, ticks);
 }
-bool vna_io_ready(uint32_t mask) {
-  /* Read under PRIMASK in the main thread's final readiness check. */
-  if ((mask & 3U) && !vna_cdc_connected()) return true;
-  if ((mask & 1U) && (SDU1.ibqueue.ptr || !bqIsEmptyI(&SDU1.ibqueue))) return true;
-  if ((mask & 2U) && (SDU1.obqueue.ptr || !bqIsFullI(&SDU1.obqueue))) return true;
-  if ((mask & 4U) && !qIsEmptyI(&SD1.iqueue)) return true;
-  return (mask & 8U) && !qIsFullI(&SD1.oqueue);
+/* Snapshot under PRIMASK. USB_EVENT_CONFIGURED resets both queues, making a
+   fresh output buffer available even if the previous endpoint was stalled. */
+bool vna_cdc_write_ready(void) {
+  return SDU1.obqueue.ptr || !bqIsFullI(&SDU1.obqueue);
 }
 uint32_t vna_uart_clock(void) { return SD1.clock; }
 void vna_uart_baud(uint32_t baud) {

@@ -30,8 +30,8 @@ case "${1:-}" in
     build-h4) build "$h4" nanovna-h4 ;;
     size) sizes ;;
     stack)
-        ./run e1
-        "${BOOT_PYTHON:-python3}" -B checks/stack.py "$CARGO_TARGET_DIR/e1-retained/$h/release/nanovna-h"
+        cargo build --locked --release --target "$h" -p nanovna-h --features stack-probe --target-dir "$CARGO_TARGET_DIR/stack"
+        "${BOOT_PYTHON:-python3}" -B checks/stack.py "$CARGO_TARGET_DIR/stack/$h/release/nanovna-h"
         ;;
     e1|e1-h4|plain)
         chip=$h

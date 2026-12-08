@@ -61,6 +61,14 @@ def load_image(uc, path):
             uc.mem_write(addr, raw[pos : pos + size])
 
 
+def elapse_sleep(uc):
+    ticks = uc.reg_read(UC_ARM_REG_R0)
+    addr = TIMER + 0x24
+    value = int.from_bytes(uc.mem_read(addr, 4), "little")
+    uc.mem_write(addr, struct.pack("<I", (value + ticks) & 0xFFFF_FFFF))
+    uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+
 def run(path, h4):
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4 if h4 else UC_CPU_ARM_CORTEX_M0)
@@ -141,15 +149,15 @@ def run(path, h4):
         if a in markers:
             seen.add(markers[a])
         if a == syms["chThdSleep"]:
-            # No asynchronous NVIC in this CPU model. Elapse this requested
-            # delay and return at the normal ABI boundary; keep board init intact.
+            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
             delta = uc.reg_read(UC_ARM_REG_R0)
             sleeps.append(delta)
-            wr(TIMER + 0x24, rd(TIMER + 0x24) + delta)
-            uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
-        elif bytes(uc.mem_read(a, 2)) == b"\x30\xbf":
-            stopped.append(a)
-            uc.emu_stop()
+            if "vna_rust_main" in seen:
+                assert delta == 100  # one paused instrument pass, 1 ms on TIM2
+                stopped.append(a)
+                uc.emu_stop()
+            else:
+                elapse_sleep(uc)
 
     boot_hook = uc.hook_add(UC_HOOK_CODE, execute)
     magic = 0x20009FFC if h4 else 0x20003FF0
@@ -177,10 +185,8 @@ def run(path, h4):
         (0x071D040A, 0x2110, 0x30) if h4 else (0x0728000A, 0, 0x10)
     )
     assert rd(syms["BOOT_HEARTBEAT"]) == 0
-    # Wake the waiting processor with TIM2 advanced by 100 ticks. No exception
-    # entry/exit or physical timer interrupt is claimed by this reset smoke check.
-    wr(TIMER + 0x24, rd(TIMER + 0x24) + 100)
-    step((stopped[-1] + 2) | 1)
+    elapse_sleep(uc)
+    step(uc.reg_read(UC_ARM_REG_PC) | 1)
     assert rd(syms["BOOT_HEARTBEAT"]) == 1, (at(pc()), stopped, sleeps)
     assert "VNA_FUTURE_SIZES" not in syms
     print(
@@ -201,7 +207,7 @@ def run(path, h4):
         )
         uc.reg_write(UC_ARM_REG_PRIMASK, 1)
         uc.reg_write(UC_ARM_REG_LR, FLASH | 1)
-        step(syms["vna_arm_alarm"] | 1)
+        step(syms["vna_thread_sleep"] | 1)
         assert halted == [1], "nested ChibiOS call did not halt with PRIMASK set"
         uc.hook_del(guard_hook)
         uc.context_restore(state)
@@ -217,13 +223,15 @@ def plain_console(path, h4=False):
     incoming = bytearray(b"AB")
     attempted = []
     accepted = bytearray()
+    ready_samples = []
     ports = {
         syms[n]: n
         for n in (
             "vna_cdc_connected",
             "vna_stream_read",
             "vna_stream_write",
-            "vna_io_ready",
+            "vna_cdc_write_ready",
+            "chThdSleep",
         )
     }
 
@@ -232,7 +240,15 @@ def plain_console(path, h4=False):
         if name is None:
             return
         ret = 1
-        if name == "vna_stream_read":
+        if name == "chThdSleep":
+            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
+            elapse_sleep(uc)
+            return
+        if name == "vna_cdc_write_ready":
+            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 1
+            ret = int(len(ready_samples) >= 2)
+            ready_samples.append(ret)
+        elif name == "vna_stream_read":
             assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
             assert uc.reg_read(UC_ARM_REG_R0) == 0 and uc.reg_read(UC_ARM_REG_R2) == 1
             assert incoming, "unexpected read before the two echoes completed"
@@ -253,12 +269,11 @@ def plain_console(path, h4=False):
             uc.emu_stop()
 
     machine.hook_add(UC_HOOK_CODE, stream)
-    pc = machine.reg_read(UC_ARM_REG_PC)
-    assert bytes(machine.mem_read(pc, 2)) == b"\x30\xbf"
-    machine.emu_start((pc + 2) | 1, FLASH, count=25_000)
+    machine.emu_start(machine.reg_read(UC_ARM_REG_PC) | 1, FLASH, count=25_000)
     assert not incoming and attempted == [b"A", b"A", b"B"] and accepted == b"AB"
+    assert ready_samples == [0, 0, 1]
     print(
-        "blocking loop: scripted CDC timeout then recovery echoed both bytes in order"
+        "blocking loop: CDC timeout, two immediate stalled passes, recovery in byte order"
     )
 
 

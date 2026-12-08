@@ -14,6 +14,7 @@ bench = false
 
 [features]
 size-probe = []
+stack-probe = ["size-probe"]
 
 [dependencies]
 vna-core.workspace = true

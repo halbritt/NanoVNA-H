@@ -16,6 +16,7 @@ unsafe extern "C" {
     fn vna_uart_reset();
     fn adc_vbat_read() -> i16;
     fn vna_cdc_connected() -> bool;
+    fn vna_cdc_write_ready() -> bool;
     fn vna_stream_read(uart: bool, dst: *mut u8, len: usize) -> usize;
     fn vna_stream_write(uart: bool, src: *const u8, len: usize, timeout_ticks: u32) -> usize;
     fn vna_uart_baud(baud: u32);
@@ -150,7 +151,14 @@ impl Dac for DacPort {
     }
 }
 
-pub struct Usb(pub(super) ());
+pub struct Usb {
+    stalled: bool,
+}
+impl Usb {
+    pub(super) const fn new() -> Self {
+        Self { stalled: false }
+    }
+}
 pub struct Serial(pub(super) ());
 fn read(uart: bool, b: &mut [u8]) -> Result<usize, Error> {
     if b.is_empty() {
@@ -177,6 +185,7 @@ fn write(uart: bool, b: &[u8]) -> Result<usize, Error> {
 }
 impl Cdc for Usb {
     fn reset(&mut self, enabled: bool) {
+        self.stalled = false;
         unsafe { vna_usb_reset(enabled) };
     }
     type Error = Error;
@@ -187,7 +196,18 @@ impl Cdc for Usb {
         read(false, b)
     }
     fn write(&mut self, b: &[u8]) -> Result<usize, Error> {
-        write(false, b)
+        if self.stalled && !b.is_empty() {
+            if !self.connected() {
+                self.stalled = false;
+                return Err(Error::Disconnected);
+            }
+            if !critical_section::with(|_| unsafe { vna_cdc_write_ready() }) {
+                return Ok(0);
+            }
+        }
+        let n = write(false, b)?;
+        self.stalled = n < b.len().min(64);
+        Ok(n)
     }
 }
 impl Uart for Serial {
@@ -267,6 +287,15 @@ impl Flash for FlashPort {
 }
 
 pub struct RtcPort(pub(super) ());
+impl RtcPort {
+    /// Date/time in the representation required by FatFs get_fattime.
+    pub fn fat_timestamp(&self) -> u32 {
+        unsafe extern "C" {
+            fn rtc_get_FAT() -> u32;
+        }
+        unsafe { rtc_get_FAT() }
+    }
+}
 fn valid(c: Calendar) -> bool {
     let days = match c.month {
         2 => {
@@ -418,6 +447,6 @@ impl SystemControl for System {
         unsafe { vna_dfu() }
     }
     fn idle(&mut self) {
-        cortex_m::asm::wfi()
+        vna_core::idle(&BoardClock)
     }
 }
