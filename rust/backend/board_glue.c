@@ -313,6 +313,10 @@ void vna_thread_sleep(uint32_t ticks) {
   if (ticks == TIME_INFINITE) { chThdSleep(ticks - 1U); ticks = 1; }
   if (ticks) chThdSleep(ticks);
 }
+void vna_wait_for_interrupt(void) {
+  vna_require_unlocked();
+  __WFI();
+}
 /* Ordinary ChibiOS APIs may unconditionally re-enable interrupts on F072.
    Check before entering any such API from the Rust boundary. */
 static void vna_require_unlocked(void) {
