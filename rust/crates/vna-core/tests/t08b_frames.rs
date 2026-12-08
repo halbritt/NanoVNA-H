@@ -33,7 +33,7 @@ use vna_core::plot::{
     Arg, Board, CELL_BYTES, Decimal, H, H4, Math, NoOverlay, Platform, Plot, Rect, Screen, Sink,
     System, kind, smith_format_name, type_name, value,
 };
-use vna_core::storage::{CONFIG_SIZE, Properties};
+use vna_core::storage::Properties;
 
 // ---------------------------------------------------------------- Oracle --
 
@@ -758,7 +758,7 @@ fn default_case<const N: usize>(board: usize, rng: &mut Rng) -> Case<N> {
     let touch = [H_TOUCH_CALIBRATION, H4_TOUCH_CALIBRATION][board];
     state.init(&default_config(touch));
     state.load_default_properties();
-    state.props.sweep.points = N as u16;
+    state.props.sweep_points = N as u16;
     state.measured = data(rng, 0);
     Case {
         state,
@@ -800,18 +800,18 @@ fn random_case<const N: usize>(board: usize, rng: &mut Rng) -> Case<N> {
         start = rng.below(2_700_000_000);
         stop = start.saturating_add(rng.pick(&[1, 101, 4000, 1_000_000, 900_000_000]));
     }
-    (props.sweep.start, props.sweep.stop) = (start.min(stop), start.max(stop));
-    props.sweep.points = match rng.below(5) {
+    (props.sweep_start, props.sweep_stop) = (start.min(stop), start.max(stop));
+    props.sweep_points = match rng.below(5) {
         0 => rng.pick(&[11, 21, 51]),
         1 => 11 + rng.below(N as u32 - 10) as u16,
         _ => N as u16,
     };
     props.frequency_step = rng.below(1_000_000);
-    props.calibration.grid = props.sweep;
+    props.set_calibration_grid(props.sweep());
     if rng.chance(30) {
-        props.calibration.grid.stop = props.calibration.grid.stop.saturating_add(1000);
+        props.calibration_stop = props.calibration_stop.saturating_add(1000);
     }
-    props.calibration.status = if rng.chance(50) {
+    props.calibration_status = if rng.chance(50) {
         rng.next() as u16 & 0x1FFF
     } else {
         0
@@ -861,7 +861,7 @@ fn random_case<const N: usize>(board: usize, rng: &mut Rng) -> Case<N> {
     }
     for marker in &mut props.markers {
         marker.enabled = u8::from(rng.chance(40));
-        marker.index = rng.below(u32::from(props.sweep.points)) as u16;
+        marker.index = rng.below(u32::from(props.sweep_points)) as u16;
         marker.frequency = 0;
     }
     let enabled: Vec<i8> = (0..8)
@@ -969,12 +969,10 @@ struct Rig<Bd: Board, const B: usize, const N: usize> {
 }
 
 impl<Bd: Board, const B: usize, const N: usize> Rig<Bd, B, N> {
-    fn new(case: Case<N>) -> Self {
+    fn new(mut case: Case<N>) -> Self {
         let c = oracle(B);
-        let mut image = vec![0u8; Properties::<N>::SIZE];
-        case.state.props.encode(&mut image).unwrap();
-        let mut config = [0u8; CONFIG_SIZE];
-        case.state.config.encode(&mut config).unwrap();
+        let image = case.state.props.encode().to_vec();
+        let config = case.state.config.encode().to_vec();
         // SAFETY: the buffers have the sizes of the C objects, checked here.
         unsafe {
             assert_eq!((c.config_size)(), config.len());
@@ -1130,8 +1128,7 @@ impl<Bd: Board, const B: usize, const N: usize> Rig<Bd, B, N> {
                 self.case.state.redraw_requests()
             ));
         }
-        let mut mine = vec![0u8; Properties::<N>::SIZE];
-        self.case.state.props.encode(&mut mine).unwrap();
+        let mine = self.case.state.props.encode();
         let end = Properties::<N>::CHECKSUM_OFFSET;
         if let Some(at) = props[..end]
             .iter()
@@ -1150,7 +1147,7 @@ impl<Bd: Board, const B: usize, const N: usize> Rig<Bd, B, N> {
     fn compare_functions(&mut self, rng: &mut Rng) -> Result<(), String> {
         let c = oracle(B);
         let state = &*self.case.state;
-        let points = state.props.sweep.points;
+        let points = state.props.sweep_points;
         for _ in 0..40 {
             let k = rng.below(u32::from(kind::COUNT)) as u8;
             let channel = rng.below(2) as u8;
@@ -1223,7 +1220,7 @@ fn describe_state<const N: usize>(case: &Case<N>) -> String {
     let p = &case.state.props;
     format!(
         "sweep {:?} mode {:04x} vna {:04x} traces {:?} markers {:?} active {} previous {} current {}",
-        p.sweep,
+        p.sweep(),
         p.mode,
         case.state.config.mode,
         p.traces,
@@ -1333,8 +1330,10 @@ fn small_sweeps<Bd: Board, const B: usize, const N: usize>() -> usize {
             (kind::SMITH, 0),
         ] {
             let mut case = typed_case::<N>(B, &mut rng, kind, VARIANTS[0]);
-            case.state.props.sweep.points = points;
-            case.state.props.calibration.grid = case.state.props.sweep;
+            case.state.props.sweep_points = points;
+            case.state
+                .props
+                .set_calibration_grid(case.state.props.sweep());
             for marker in &mut case.state.props.markers {
                 marker.index = marker.index.min(points - 1);
             }
@@ -1366,7 +1365,7 @@ fn random_states<Bd: Board, const B: usize, const N: usize>() -> usize {
     for number in 0..count {
         let mut rng = random_seed(number);
         let case = random_case::<N>(B, &mut rng);
-        let steps = random_steps::<Bd>(&mut rng, case.state.props.sweep.points, 8);
+        let steps = random_steps::<Bd>(&mut rng, case.state.props.sweep_points, 8);
         let state = describe_state(&case);
         if let Err(e) = run_case::<Bd, B, N>(case, &steps, &mut rng) {
             failures.push(format!("random case {number}: {e}\n  {state}"));
@@ -1468,7 +1467,7 @@ fn defaults_match() {
 #[test]
 fn only_a_live_trace_is_stored_or_searched() {
     let mut state = Box::new(AppState::<101>::zeroed());
-    state.props.sweep.points = 101;
+    state.props.sweep_points = 101;
     state.props.active_marker = 0;
     state.props.markers[0].index = 7;
     state.props.current_trace = 4;
@@ -1590,8 +1589,8 @@ fn dump_values() {
             let start = rng.pick(&FREQUENCIES[..8]);
             let stop = start + rng.pick(&[0, 1, 1000, 2_000_000, 900_000_000]);
             state.set_frequencies(start, stop, points);
-            (state.props.sweep.start, state.props.sweep.stop) = (start, stop);
-            state.props.sweep.points = points;
+            (state.props.sweep_start, state.props.sweep_stop) = (start, stop);
+            state.props.sweep_points = points;
             state.props.port_impedance = rng.pick(&[1.0, 25.0, 49.9, 50.0, 75.0, 300.0]);
             let style = rng.pick(&[0, 1, 1, 2]);
             state.measured = data(&mut rng, style);
@@ -1628,7 +1627,7 @@ fn dump_values() {
 /// return finite values that depend on it), so the comparison with the image
 /// cannot cover NaN. Returns whether data changed.
 fn without_nan<const N: usize>(case: &mut Case<N>, rng: &mut Rng) -> bool {
-    let sweep = case.state.props.sweep;
+    let sweep = case.state.props.sweep();
     case.state
         .set_frequencies(sweep.start, sweep.stop, sweep.points);
     let clean = data::<N>(rng, 0);
@@ -1724,16 +1723,12 @@ fn dump_frames() {
         rig.apply(Step::Boot);
         // SAFETY: clears the C log, which this test does not use.
         unsafe { (oracle(H_BOARD).log_clear)() };
-        let case = &rig.case;
+        let case = &mut rig.case;
         out.extend((u16::from(case.smooth)).to_le_bytes());
         out.extend(case.slot.to_le_bytes());
         out.extend(case.battery.to_le_bytes());
-        let mut config = [0u8; CONFIG_SIZE];
-        case.state.config.encode(&mut config).unwrap();
-        out.extend(config);
-        let mut props = vec![0u8; Properties::<101>::SIZE];
-        case.state.props.encode(&mut props).unwrap();
-        out.extend(props);
+        out.extend(case.state.config.encode());
+        out.extend(case.state.props.encode());
         for value in case.state.measured.iter().flatten().flatten() {
             out.extend(value.to_le_bytes());
         }

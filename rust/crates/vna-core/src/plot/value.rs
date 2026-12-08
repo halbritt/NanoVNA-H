@@ -428,7 +428,7 @@ pub fn value<M: Math, const N: usize>(kind: u8, state: &AppState<N>, channel: u8
     let v = sample(measured, i);
     let [re, im] = v;
     match kind {
-        kind::DELAY => group_delay::<M>(measured, i, &state.props.sweep),
+        kind::DELAY => group_delay::<M>(measured, i, &state.props.sweep()),
         kind::CS => {
             let x = sample_value::<M>(kind::X, v);
             let w = omega(state, i);
