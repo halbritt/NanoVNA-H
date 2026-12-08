@@ -255,7 +255,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         for t in (0..SLOTS).rev() {
             let live = state.props.traces.get(t);
             let points = match live {
-                Some(trace) if trace.enabled != 0 => state.props.sweep.points,
+                Some(trace) if trace.enabled != 0 => state.props.sweep_points,
                 None if self.stored => self.stored_points,
                 _ => 0,
             };
@@ -456,7 +456,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         index: i32,
         from: Option<i32>,
     ) {
-        let sweep = &state.props.sweep;
+        let sweep = &state.props.sweep();
         let velocity = state.props.velocity_factor;
         let mut time = time_of_index::<Bd>(index, sweep);
         let mut distance = distance_of_index::<Bd>(index, sweep, velocity);

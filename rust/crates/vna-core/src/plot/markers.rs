@@ -83,7 +83,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         let beats = |best: u16, y: u16| if lower { best < y } else { best > y };
         let mut found = 0;
         let mut best = points.first().map_or(0, |p| p.y);
-        let count = usize::from(state.props.sweep.points);
+        let count = usize::from(state.props.sweep_points);
         for (i, point) in points.iter().enumerate().take(count).skip(1) {
             if beats(best, point.y) {
                 best = point.y;
@@ -101,7 +101,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         };
         let lower = state.vna_mode(vna_mode::SEARCH);
         let beats = |best: u16, y: u16| if lower { best < y } else { best > y };
-        let count = usize::from(state.props.sweep.points);
+        let count = usize::from(state.props.sweep_points);
         let at = |i: i32| {
             let i = usize::try_from(i).ok().filter(|&i| i < count)?;
             points.get(i).map(|p| p.y)
