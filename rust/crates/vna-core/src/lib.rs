@@ -24,6 +24,7 @@ pub mod storage;
 pub mod sweep;
 pub mod fmt;
 
+pub mod console;
 pub mod ui;
 
 /// Yield one millisecond between paused instrument passes.
