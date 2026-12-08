@@ -73,3 +73,8 @@ void vna_spi_copy(uint8_t *dst, size_t count) {
   __DMB();
   for (size_t i = 0; i < count; ++i) dst[i] = rx_stage[i];
 }
+
+void vna_spi_dc(bool data) {
+  if (data) { palSetPad(GPIOB, GPIOB_LCD_CD); }
+  else { palClearPad(GPIOB, GPIOB_LCD_CD); }
+}

@@ -114,7 +114,7 @@ const fn initial_config() -> ConfigImage {
 static mut config: ConfigImage = initial_config();
 
 static CLOCK: Timebase = Timebase::new();
-static LAST_TICK: Mutex<Cell<u32>> = Mutex::new(Cell::new(0));
+static CLOCK_EPOCH: Mutex<Cell<(u32, u64)>> = Mutex::new(Cell::new((0, 0)));
 static READY: AtomicBool = AtomicBool::new(false);
 #[unsafe(no_mangle)]
 static BOOT_HEARTBEAT: AtomicU32 = AtomicU32::new(0);
@@ -123,20 +123,26 @@ static VNA_FUTURE_SIZES: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 
 pub struct BoardClock;
 impl BoardClock {
-    fn sample(&self) -> u32 {
+    fn live(&self) -> (u32, u64) {
         critical_section::with(|cs| {
-            // Both boards use the retained 32-bit, 100 kHz ChibiOS timer.
-            let ticks = unsafe { vna_ticks() };
-            let elapsed = ticks.wrapping_sub(LAST_TICK.borrow(cs).replace(ticks));
-            CLOCK.advance(u64::from(elapsed) * 10);
-            ticks
+            let tick = unsafe { vna_ticks() };
+            let (last, us) = CLOCK_EPOCH.borrow(cs).get();
+            let us = us + u64::from(tick.wrapping_sub(last)) * 10;
+            CLOCK_EPOCH.borrow(cs).set((tick, us));
+            (tick, us)
         })
+    }
+
+    // Register or wake Rust task wakers only on the main thread.
+    fn sample(&self) -> u32 {
+        let (tick, us) = self.live();
+        CLOCK.advance(us - CLOCK.now_us());
+        tick
     }
 }
 impl Monotonic for BoardClock {
     fn now_us(&self) -> u64 {
-        self.sample();
-        CLOCK.now_us()
+        self.live().1
     }
     async fn wait_until(&self, deadline: u64) {
         poll_fn(|cx| {
@@ -157,6 +163,7 @@ fn raw_waker() -> RawWaker {
     RawWaker::new(core::ptr::null(), &WAKER_VTABLE)
 }
 
+#[cfg(not(feature = "blocking-boot"))]
 #[unsafe(no_mangle)]
 extern "C" fn vna_rust_main() -> ! {
     let mut board = Board::take().unwrap();
@@ -232,6 +239,7 @@ extern "C" fn i2s_lld_serve_rx_interrupt(flags: u32) {
     AUDIO_LOST.store(false, Ordering::Relaxed);
 }
 
+#[cfg(not(feature = "blocking-boot"))]
 #[unsafe(no_mangle)]
 extern "C" fn handle_button_interrupt(channel: u16) {
     use peripherals::Input;
@@ -243,6 +251,7 @@ extern "C" fn handle_button_interrupt(channel: u16) {
     };
     peripherals::post(input);
 }
+#[cfg(not(feature = "blocking-boot"))]
 #[unsafe(no_mangle)]
 extern "C" fn handle_touch_interrupt() {
     unsafe { vna_touch_mask() };
@@ -255,3 +264,7 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
         cortex_m::asm::wfi();
     }
 }
+
+#[cfg(feature = "blocking-boot")]
+#[path = "retained/plain.rs"]
+mod plain;

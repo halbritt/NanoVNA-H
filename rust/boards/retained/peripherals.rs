@@ -19,6 +19,9 @@ unsafe extern "C" {
     fn vna_adc_sample(channel: u8) -> i32;
     fn vna_watchdog(enabled: bool);
     fn vna_dac(channel: u8, value: u16);
+    fn vna_usb_reset(enabled: bool);
+    fn vna_uart_reset();
+    fn adc_vbat_read() -> i16;
     fn vna_cdc_connected() -> bool;
     fn vna_stream_read(uart: bool, dst: *mut u8, len: usize) -> usize;
     fn vna_stream_write(uart: bool, src: *const u8, len: usize) -> usize;
@@ -193,6 +196,10 @@ pub enum AdcChannel {
     BatteryMillivolts,
 }
 impl Adc for Analog {
+    fn vbat(&mut self) -> Option<i16> {
+        let mv = unsafe { adc_vbat_read() };
+        (mv != -1).then_some(mv)
+    }
     type Channel = AdcChannel;
     type Error = Error;
     fn sample(&mut self, channel: AdcChannel) -> Result<u16, Error> {
@@ -260,6 +267,9 @@ async fn write(uart: bool, b: &[u8]) -> Result<usize, Error> {
     .await
 }
 impl Cdc for Usb {
+    fn reset(&mut self, enabled: bool) {
+        unsafe { vna_usb_reset(enabled) };
+    }
     type Error = Error;
     fn connected(&self) -> bool {
         unsafe { vna_cdc_connected() }
@@ -272,6 +282,9 @@ impl Cdc for Usb {
     }
 }
 impl Uart for Serial {
+    fn reset(&mut self) {
+        unsafe { vna_uart_reset() };
+    }
     type Error = Error;
     fn set_baud(&mut self, baud: u32) -> Result<(), Error> {
         if baud == 0 || !(16..=65535).contains(&(unsafe { vna_uart_clock() } / baud)) {
@@ -303,7 +316,6 @@ impl FlashPort {
     }
 }
 impl ProgramFlash for FlashPort {
-    type Error = Error;
     fn program_view(&self, address: u32, len: usize) -> Result<&[u8], Error> {
         self.bytes(0x08000000..capabilities().storage.flash_end, address, len)
     }
@@ -332,7 +344,8 @@ impl Flash for FlashPort {
         }
         let before = self.view(addr, core::mem::size_of_val(words))?;
         for (old, new) in before.chunks_exact(2).zip(words) {
-            if new & !u16::from_le_bytes([old[0], old[1]]) != 0 {
+            let old = u16::from_le_bytes([old[0], old[1]]);
+            if old != 0xffff && old != *new {
                 return Err(Error::NotErased);
             }
         }

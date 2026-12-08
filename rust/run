@@ -2,7 +2,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")"
-workspace=$(basename "$(git rev-parse --show-toplevel)")
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || repo=$(cd .. && pwd -P)
+workspace=$(basename "$repo")
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/$workspace}
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 h=thumbv6m-none-eabi
@@ -28,9 +29,30 @@ case "${1:-}" in
     build-h) build "$h" nanovna-h ;;
     build-h4) build "$h4" nanovna-h4 ;;
     size) sizes ;;
-    e1)
-        cargo build --locked --release --target "$h" --package nanovna-h --features size-probe --target-dir "$CARGO_TARGET_DIR/e1-retained"
-        checks/size-report "$CARGO_TARGET_DIR/e1-retained/$h/release/nanovna-h" "$arm_bin"
+    stack)
+        ./run e1
+        "${BOOT_PYTHON:-python3}" -B checks/stack.py "$CARGO_TARGET_DIR/e1-retained/$h/release/nanovna-h"
+        ;;
+    e1|plain)
+        if [[ $1 == e1 ]]; then feature=size-probe; label=e1-retained; else feature=blocking-boot; label=plain-retained; fi
+        target="$CARGO_TARGET_DIR/$label"
+        mkdir -p "$target"
+        cargo build --message-format=json-render-diagnostics --locked --release --target "$h" --package nanovna-h \
+            --features "$feature" --target-dir "$target" > "$target/outputs.jsonl"
+        map_path=$(python3 - "$target/outputs.jsonl" <<'PYMAP'
+import json
+from pathlib import Path
+import sys
+with open(sys.argv[1]) as source:
+    messages = (json.loads(line) for line in source)
+    paths = [Path(m["out_dir"])/"firmware.map" for m in messages if m.get("reason")=="build-script-executed"]
+maps = [p for p in paths if p.is_file()]
+if len(maps) != 1:
+    raise SystemExit(f"expected the firmware map from one board build, got {maps}")
+print(maps[0])
+PYMAP
+)
+        checks/size-report "$target/$h/release/nanovna-h" "$arm_bin" --map "$map_path"
         ;;
     negative) checks/storage-boundary ;;
     boot)
@@ -39,5 +61,5 @@ case "${1:-}" in
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
     check) host_test; sizes ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|negative|boot|check}" >&2; exit 2 ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|plain|stack|negative|boot|check}" >&2; exit 2 ;;
 esac

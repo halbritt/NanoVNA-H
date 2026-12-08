@@ -5,6 +5,7 @@ use vna_hal::board::DisplayController;
 use vna_hal::{BlockingSpiBus, BlockingSpiTransaction, Monotonic, SpiBus, SpiMode, SpiTransaction};
 
 unsafe extern "C" {
+    fn vna_spi_dc(data: bool);
     fn vna_spi_poll() -> i32;
     fn vna_spi_select(chip: u8, divider: u8);
     fn vna_spi_release();
@@ -16,7 +17,7 @@ unsafe extern "C" {
 pub struct Spi {
     selected: bool,
 }
-pub struct Selection<'a>(&'a mut Spi);
+pub struct Selection<'a>(&'a mut Spi, bool);
 enum Payload<'a> {
     Write(&'a [u8]),
     Read(&'a mut [u8]),
@@ -115,7 +116,7 @@ impl Spi {
         }
         self.selected = true;
         unsafe { vna_spi_select(config.0, config.1) };
-        Ok(Selection(self))
+        Ok(Selection(self, config.0 == 1))
     }
     fn idle_config(max_hz: u32) -> Result<(u8, u8), Error> {
         let clock = super::capabilities().core_hz;
@@ -132,6 +133,19 @@ impl Drop for Selection<'_> {
     }
 }
 impl Selection<'_> {
+    fn display_data(&mut self, data: bool) -> Result<(), Error> {
+        if !self.1 {
+            return Err(Error::Range);
+        }
+        match unsafe { vna_spi_poll() } {
+            1 => {
+                unsafe { vna_spi_dc(data) };
+                Ok(())
+            }
+            0 => Err(Error::Busy),
+            _ => Err(Error::Peripheral),
+        }
+    }
     async fn drive(&mut self, mut payload: Payload<'_>) -> Result<(), Error> {
         for offset in (0..payload.len()).step_by(32) {
             let len = (payload.len() - offset).min(32);
@@ -186,6 +200,9 @@ impl BlockingSpiBus for Spi {
     }
 }
 impl SpiTransaction for Selection<'_> {
+    fn set_display_data(&mut self, data: bool) -> Result<(), Error> {
+        self.display_data(data)
+    }
     type Error = Error;
     async fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.drive(Payload::Write(bytes)).await
@@ -205,6 +222,9 @@ impl SpiTransaction for Selection<'_> {
     }
 }
 impl BlockingSpiTransaction for Selection<'_> {
+    fn set_display_data(&mut self, data: bool) -> Result<(), Error> {
+        self.display_data(data)
+    }
     type Error = Error;
     fn write(&mut self, b: &[u8]) -> Result<(), Error> {
         self.drive_blocking(Payload::Write(b))

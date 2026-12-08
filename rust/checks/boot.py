@@ -22,6 +22,7 @@ from unicorn.arm_const import (
     UC_ARM_REG_PC,
     UC_ARM_REG_SP,
     UC_ARM_REG_XPSR,
+    UC_ARM_REG_PRIMASK,
     UC_CPU_ARM_CORTEX_M0,
     UC_CPU_ARM_CORTEX_M4,
 )
@@ -147,7 +148,7 @@ def run(path, h4):
             stopped.append(a)
             uc.emu_stop()
 
-    uc.hook_add(UC_HOOK_CODE, execute)
+    boot_hook = uc.hook_add(UC_HOOK_CODE, execute)
     magic = 0x20009FFC if h4 else 0x20003FF0
     assert (
         rd(FLASH) == syms["__main_stack_end__"]
@@ -178,11 +179,37 @@ def run(path, h4):
     wr(TIMER + 0x24, rd(TIMER + 0x24) + 100)
     step((stopped[-1] + 2) | 1)
     assert rd(syms["BOOT_HEARTBEAT"]) == 1, (at(pc()), stopped, sleeps)
-    sizes = (rd(syms["VNA_FUTURE_SIZES"]), rd(syms["VNA_FUTURE_SIZES"] + 4))
+    if "VNA_FUTURE_SIZES" in syms:
+        sizes = (rd(syms["VNA_FUTURE_SIZES"]), rd(syms["VNA_FUTURE_SIZES"] + 4))
+        mode = f"Rust scheduler, futures {sizes} B"
+    else:
+        mode = "blocking Rust main loop"
     print(
-        f"{Path(path).name}: retained reset and C board init -> Rust scheduler -> 1 ms pulse; "
-        f"futures {sizes} B; boot sleeps {sleeps} ticks; DFU word preserved"
+        f"{Path(path).name}: retained reset and C board init -> {mode} -> 1 ms pulse; "
+        f"boot sleeps {sleeps} ticks; DFU word preserved"
     )
+    uc.hook_del(boot_hook)
+    if "vna_require_unlocked" in syms:
+        state = uc.context_save()
+        halted = []
+
+        def halt_guard(machine, address, size, arg):
+            halted.append(machine.reg_read(UC_ARM_REG_PRIMASK))
+            machine.emu_stop()
+
+        guard_hook = uc.hook_add(
+            UC_HOOK_CODE, halt_guard, begin=syms["chSysHalt"], end=syms["chSysHalt"]
+        )
+        uc.reg_write(UC_ARM_REG_PRIMASK, 1)
+        uc.reg_write(UC_ARM_REG_LR, FLASH | 1)
+        step(syms["vna_arm_alarm"] | 1)
+        assert halted == [1], "nested ChibiOS call did not halt with PRIMASK set"
+        uc.hook_del(guard_hook)
+        uc.context_restore(state)
+        print(
+            f"{Path(path).name}: nested ChibiOS lock control halted before unmasking IRQs"
+        )
+    return uc, syms
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ bench = false
 
 [features]
 size-probe = []
+blocking-boot = []
 pure-rust-prototype = ["dep:cortex-m-rt", "dep:stm32-metapac"]
 
 [dependencies]

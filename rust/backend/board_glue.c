@@ -5,6 +5,7 @@
 #include "usbcfg.h"
 #include <stddef.h>
 
+static void vna_require_unlocked(void);
 extern void vna_rust_main(void) __attribute__((noreturn));
 extern void vna_spi_init(void);
 _Static_assert(sizeof(config_t) == 116 && _Alignof(config_t) == 4, "Rust config image ABI");
@@ -23,6 +24,7 @@ static void alarm_callback(void *arg) {
 }
 
 void vna_arm_alarm(uint32_t deadline) {
+  vna_require_unlocked();
   chSysLock();
   chVTResetI(&alarm_timer);
   int32_t remaining = (int32_t)(deadline - chVTGetSystemTimeX());
@@ -97,10 +99,12 @@ bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
 
 /* A ChibiOS stream method receives caller memory only for this immediate call. */
 size_t vna_stream_read(bool uart, uint8_t *bytes, size_t len) {
+  vna_require_unlocked();
   if (uart) return chnReadTimeout(&SD1, bytes, len, TIME_IMMEDIATE);
   return chnReadTimeout(&SDU1, bytes, len, TIME_IMMEDIATE);
 }
 size_t vna_stream_write(bool uart, const uint8_t *bytes, size_t len) {
+  vna_require_unlocked();
   if (uart) return chnWriteTimeout(&SD1, bytes, len, TIME_IMMEDIATE);
   return chnWriteTimeout(&SDU1, bytes, len, TIME_IMMEDIATE);
 }
@@ -114,6 +118,7 @@ bool vna_io_ready(uint32_t mask) {
 }
 uint32_t vna_uart_clock(void) { return SD1.clock; }
 void vna_uart_baud(uint32_t baud) {
+  vna_require_unlocked();
   SerialConfig settings = {baud, 0, USART_CR2_STOP1_BITS, 0};
   sdStart(&SD1, &settings);
 }
@@ -204,6 +209,7 @@ bool vna_flash_program(uint32_t address, const uint16_t *data, size_t count) {
 
 void vna_reset(void) { NVIC_SystemReset(); }
 void vna_dfu(void) {
+  vna_require_unlocked();
 #ifdef NANOVNA_F303
   /* The H4 routine jumps directly into ROM. Stop active bus masters, IRQs
      and USB before replacing the application vector table and stack. */
@@ -244,3 +250,37 @@ bool vna_in_thread(void) { return __get_IPSR() == 0; }
 #include "FatFs/diskio.h"
 _Static_assert(sizeof(FRESULT) == 1 && sizeof(DRESULT) == 1 && sizeof(LBA_t) == 4 && sizeof(UINT) == 4, "FatFs disk ABI");
 _Static_assert(FF_MAX_SS == 512 && FF_MIN_SS == 512 && !FF_USE_MKFS && !FF_USE_TRIM, "disk ioctl contract");
+
+void vna_thread_sleep(uint32_t ticks) { vna_require_unlocked(); chThdSleep(ticks); }
+size_t vna_console_write_bounded(const uint8_t *src, size_t len, uint32_t ticks) {
+  vna_require_unlocked();
+  return chnWriteTimeout(&SDU1, src, len, ticks);
+}
+
+/* Ordinary ChibiOS APIs may unconditionally re-enable interrupts on F072.
+   Check before entering any such API from the Rust boundary. */
+static void vna_require_unlocked(void) {
+  if (__get_PRIMASK()
+#ifdef NANOVNA_F303
+      || __get_BASEPRI()
+#endif
+  ) chSysHalt("nested ChibiOS lock");
+}
+void vna_usb_reset(bool enable) {
+  vna_require_unlocked();
+  osalSysLock();
+  if (USBD1.state == USB_ACTIVE) {
+    if (enable) sduConfigureHookI(&SDU1);
+    else sduDisconnectI(&SDU1);
+  }
+  osalOsRescheduleS();
+  osalSysUnlock();
+}
+void vna_uart_reset(void) {
+  vna_require_unlocked();
+  osalSysLock();
+  qResetI(&SD1.oqueue);
+  qResetI(&SD1.iqueue);
+  osalOsRescheduleS();
+  osalSysUnlock();
+}

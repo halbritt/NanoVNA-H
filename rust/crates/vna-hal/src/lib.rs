@@ -59,6 +59,9 @@ pub enum SpiMode {
 /// and the controller has released the buffer.
 pub trait SpiTransaction {
     type Error;
+    /// Change LCD D/C while chip select stays asserted. Require the last bit
+    /// to have left the wire and RX to be drained. A card selection returns an error.
+    fn set_display_data(&mut self, data: bool) -> Result<(), Self::Error>;
     async fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
     /// Read while transmitting ones.
     async fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error>;
@@ -101,6 +104,7 @@ pub trait SpiBus {
 /// Dropping the selection cancels its DMA and releases the chip select.
 pub trait BlockingSpiTransaction {
     type Error;
+    fn set_display_data(&mut self, data: bool) -> Result<(), Self::Error>;
     fn write(&mut self, data: &[u8]) -> Result<(), Self::Error>;
     fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error>;
     fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error>;
@@ -117,7 +121,8 @@ pub trait BlockingSpiBus: SpiBus {
     /// Wait a bounded time for any trailing display DMA and wire activity.
     /// Return Timeout on expiry. Reject an open selection immediately (possible
     /// after a forgotten guard, unreachable with normal workspace ownership).
-    fn select_blocking(&mut self, mode: SpiMode) -> Result<Self::BlockingSelected<'_>, Self::Error>;
+    fn select_blocking(&mut self, mode: SpiMode)
+    -> Result<Self::BlockingSelected<'_>, Self::Error>;
     fn idle_clocks_blocking(&mut self, bytes: usize, max_hz: u32) -> Result<(), Self::Error>;
 }
 
@@ -154,13 +159,16 @@ pub trait AudioBlockSink {
 pub trait Flash {
     type Error;
     /// Absolute byte addresses in the board's saved-data region. Reject bad bounds,
-    /// misalignment, and attempts to program a zero back to one without erase.
+    /// misalignment, and changes to a previously programmed halfword. The F0/F3
+    /// programmer accepts an erased (0xffff) halfword. Identical data may be skipped.
     /// Lend exactly len bytes from saved data. Reject range overflow and addresses
     /// outside storage. A word-aligned address yields a word-aligned slice, including
     /// in the simulator. A live view excludes erase/program through their mutable borrow.
     fn view(&self, address: u32, len: usize) -> Result<&[u8], Self::Error>;
     fn read(&self, address: u32, dst: &mut [u8]) -> Result<(), Self::Error> {
-        dst.copy_from_slice(self.view(address, dst.len())?);
+        let src = self.view(address, dst.len())?;
+        assert!(src.len() == dst.len());
+        dst.copy_from_slice(src);
         Ok(())
     }
     fn erase_page(&mut self, page_address: u32) -> Result<(), Self::Error>;
@@ -171,12 +179,16 @@ pub trait Flash {
 /// disconnect). Partial writes preserve the unsent suffix with the caller.
 pub trait Cdc {
     type Error;
+    /// Reconfigure or disconnect the CDC queues on a console-mode change.
+    fn reset(&mut self, enabled: bool);
     fn connected(&self) -> bool;
     async fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
     async fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
 }
 
 pub trait Adc {
+    /// Cached battery reading in millivolts with the board offset, or absent.
+    fn vbat(&mut self) -> Option<i16>;
     type Channel: Copy;
     type Error;
     fn sample(&mut self, channel: Self::Channel) -> Result<u16, Self::Error>;
@@ -226,7 +238,8 @@ pub trait Rtc {
     fn set(&mut self, time: Calendar) -> Result<(), Self::Error>;
 }
 
-/// Microseconds since boot, with at least 10 us resolution. An expired deadline completes on its first poll.
+/// Microseconds since boot from the live counter, with at least 10 us resolution.
+/// Reading now_us is safe in a task or interrupt. An expired deadline completes on its first poll.
 pub trait Monotonic {
     fn now_us(&self) -> u64;
     async fn wait_until(&self, deadline_us: u64);
@@ -239,6 +252,8 @@ pub trait Monotonic {
 /// USART console transport. Nonempty reads and writes follow the CDC partial-byte contract.
 pub trait Uart {
     type Error;
+    /// Flush both queues on a console-mode change.
+    fn reset(&mut self);
     fn set_baud(&mut self, baud: u32) -> Result<(), Self::Error>;
     async fn read(&mut self, dst: &mut [u8]) -> Result<usize, Self::Error>;
     async fn write(&mut self, src: &[u8]) -> Result<usize, Self::Error>;
@@ -260,8 +275,10 @@ pub trait AdcWatchdog: Adc {
 }
 
 /// Read-only memory view for the firmware dump. Writing saved data uses Flash instead.
-pub trait ProgramFlash {
-    type Error;
+/// A single flash owner implements both views. The firmware export spans
+/// the complete physical device including saved data. The slice retains its
+/// physical address alignment and excludes mutation through this same owner.
+pub trait ProgramFlash: Flash {
     fn program_view(&self, address: u32, len: usize) -> Result<&[u8], Self::Error>;
 }
 
@@ -282,14 +299,23 @@ mod tests {
                 let n = polls.get();
                 polls.set(n + 1);
                 assert_eq!(rendered.get(), n != 0);
-                if n == 0 && !immediate { Poll::Pending } else { Poll::Ready(7) }
+                if n == 0 && !immediate {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(7)
+                }
             }));
             let mut joined = pin!(transfer_while(transfer, || {
                 assert_eq!(polls.get(), 1);
                 rendered.set(true);
                 9
             }));
-            assert_eq!(joined.as_mut().poll(&mut Context::from_waker(Waker::noop())), Poll::Ready((7, 9)));
+            assert_eq!(
+                joined
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready((7, 9))
+            );
             assert_eq!(polls.get(), if immediate { 1 } else { 2 });
         }
     }
