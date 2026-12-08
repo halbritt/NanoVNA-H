@@ -87,7 +87,10 @@ pub(super) fn decode_bytes(
     if image.len() != record.len() {
         return Err(ImageError::Size);
     }
-    let (words, _) = image.as_chunks::<4>();
+    let (words, remainder) = image.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return Err(ImageError::Size);
+    }
     let [header, payload @ .., checksum] = words else {
         return Err(ImageError::Size);
     };
@@ -99,7 +102,11 @@ pub(super) fn decode_bytes(
     }
     if max_sweep_points != 0 {
         const SWEEP_POINTS: usize = mem::offset_of!(Properties<H_POINTS>, sweep_points);
-        let points = u16::from_le_bytes([image[SWEEP_POINTS], image[SWEEP_POINTS + 1]]);
+        let bytes = image
+            .get(SWEEP_POINTS..SWEEP_POINTS + 2)
+            .and_then(<[u8]>::first_chunk)
+            .ok_or(ImageError::Size)?;
+        let points = u16::from_le_bytes(*bytes);
         if points < MIN_SWEEP_POINTS || points > max_sweep_points {
             return Err(ImageError::SweepPoints);
         }
@@ -115,4 +122,27 @@ pub(super) fn bytes(words: &[u16]) -> &[u8] {
     // padding. All byte values are valid and require only alignment one.
     // The length covers exactly the initialized slice under its shared borrow.
     unsafe { slice::from_raw_parts(words.as_ptr().cast(), mem::size_of_val(words)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::PROPERTIES_MAGIC;
+
+    #[test]
+    fn decode_rejects_partial_words_and_a_missing_point_count() {
+        let mut image = [0; 9];
+        image[..4].copy_from_slice(&PROPERTIES_MAGIC.to_le_bytes());
+        image[4..8].copy_from_slice(&PROPERTIES_MAGIC.to_le_bytes());
+        let mut record = [0xff; 9];
+        assert_eq!(
+            decode_bytes(&image, &mut record, PROPERTIES_MAGIC, 0),
+            Err(ImageError::Size)
+        );
+        assert_eq!(
+            decode_bytes(&image[..8], &mut record[..8], PROPERTIES_MAGIC, 101),
+            Err(ImageError::Size)
+        );
+        assert_eq!(record, [0xff; 9]);
+    }
 }
