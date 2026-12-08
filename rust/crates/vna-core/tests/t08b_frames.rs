@@ -180,6 +180,7 @@ fn oracle(board: usize) -> &'static Oracle {
             // firmware's reading of unsuffixed constants as float.
             "-ffp-contract=off",
             "-funsigned-char",
+            "-fshort-enums",
             "-fwrapv",
             "-fsingle-precision-constant",
             "-fPIC",
