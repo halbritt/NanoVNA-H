@@ -1,0 +1,297 @@
+//! `vna_core::measure` against the C firmware.
+//!
+//! The expected lines in `t08d_vectors.txt` come from the unchanged firmware
+//! images run under emulation (`t08d_oracle/run vectors`), never from the Rust.
+//! Cases with NaN or infinite samples are not among them: host and target make
+//! different NaN bits, which the firmware's sqrt and log read.
+//!
+//! `t08d_oracle/run check` is the wider comparison: those cases and thousands of
+//! random ones, with the Rust built for the thumb targets.
+
+#[path = "t08d_oracle/world.rs"]
+mod world;
+
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use vna_core::measure::{Arg, linear_interpolation, linear_regression};
+use world::{Bench, Log, Op, Setup, Word};
+
+const VECTORS: &str = include_str!("t08d_vectors.txt");
+
+fn float(x: f32) -> String {
+    if x.is_nan() {
+        "nan".to_string()
+    } else {
+        format!("{:08x}", x.to_bits())
+    }
+}
+
+fn quoted(bytes: &[u8]) -> String {
+    let mut out = String::from('"');
+    for &b in bytes {
+        if (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\' {
+            out.push(char::from(b));
+        } else {
+            write!(out, "\\x{b:02x}").unwrap();
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[derive(Default)]
+struct Lines(Vec<String>);
+
+impl Log for Lines {
+    fn accepted(&mut self, accepted: bool) {
+        self.0.push(format!("accepted {}", u8::from(accepted)));
+    }
+    fn moved(&mut self, marker: i8, index: u16) {
+        self.0.push(format!("move {marker} {index}"));
+    }
+    fn rect(&mut self, [x0, y0, x1, y1]: [i32; 4]) {
+        self.0.push(format!("rect {x0} {y0} {x1} {y1}"));
+    }
+    fn markmap(&mut self) {
+        self.0.push("markmap".to_string());
+    }
+    fn memory(&mut self, mode: u8, header: Option<&[u8]>, words: &[Word]) {
+        let mut line = format!("memory {mode}");
+        if let Some(header) = header {
+            write!(line, " {}", quoted(header)).unwrap();
+        }
+        for word in words {
+            match *word {
+                Word::Int(v) => write!(line, " {v:08x}").unwrap(),
+                Word::Float(v) => write!(line, " f{}", float(v)).unwrap(),
+            }
+        }
+        self.0.push(line);
+    }
+    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]) {
+        let mut line = format!("print {x} {y} {}", quoted(pattern));
+        for arg in args {
+            match *arg {
+                Arg::Float(v) => write!(line, " f{}", float(v)).unwrap(),
+                Arg::Signed(v) => write!(line, " d{:08x}", v as u32).unwrap(),
+                Arg::Unsigned(v) => write!(line, " u{v:08x}").unwrap(),
+                Arg::Char(v) => write!(line, " c{v:02x}").unwrap(),
+            }
+        }
+        self.0.push(line);
+    }
+}
+
+type Samples = Vec<[u32; 2]>;
+type DataSets = HashMap<String, [Samples; 2]>;
+
+fn hex(s: &str) -> u32 {
+    u32::from_str_radix(s, 16).unwrap()
+}
+
+fn data_sets(text: &str) -> DataSets {
+    let mut sets = DataSets::new();
+    for line in text.lines().filter(|l| l.starts_with("data ")) {
+        let mut words = line.split(' ').skip(1);
+        let name = words.next().unwrap().to_string();
+        let points: usize = words.next().unwrap().parse().unwrap();
+        let values: Vec<u32> = words.map(hex).collect();
+        assert_eq!(values.len(), 4 * points, "{name}");
+        let channel = |c: usize| {
+            values[2 * points * c..2 * points * (c + 1)]
+                .chunks(2)
+                .map(|p| [p[0], p[1]])
+                .collect()
+        };
+        sets.insert(name, [channel(0), channel(1)]);
+    }
+    sets
+}
+
+fn setup(fields: &HashMap<&str, &str>, points: u16) -> Setup {
+    let number = |key: &str| fields[key].parse::<i64>().unwrap();
+    let mut markers = [(0, 0); 8];
+    for (slot, marker) in markers.iter_mut().zip(fields["markers"].split(',')) {
+        let (index, frequency) = marker.split_once(':').unwrap();
+        *slot = (index.parse().unwrap(), hex(frequency));
+    }
+    Setup {
+        h4: number("h4") != 0,
+        points,
+        f0: number("f0") as u32,
+        f1: number("f1") as u32,
+        time: number("time") != 0,
+        active: number("active") as i8,
+        vf: number("vf") as u8,
+        r: f32::from_bits(hex(fields["r"])),
+        length: f32::from_bits(hex(fields["length"])),
+        markers,
+    }
+}
+
+fn operation<'a>(words: &[&str], sets: &'a DataSets) -> Op<'a> {
+    let number = |i: usize| words[i].parse::<i64>().unwrap();
+    match words[0] {
+        "mode" => Op::Mode(number(1) as u8),
+        "flag" => Op::Flag(number(1) as u8),
+        "prepare" => Op::Prepare,
+        "draw" => Op::Draw(number(1) as i32, number(2) as i32),
+        "marker" => Op::Marker(number(1) as u16, number(2) as u32),
+        "data" => {
+            let [s11, s21] = &sets[words[1]];
+            Op::Data([s11, s21])
+        }
+        "time" => Op::Time(number(1) != 0),
+        other => panic!("unknown operation {other}"),
+    }
+}
+
+/// What one operation of one case produced, against what C produced.
+struct Step {
+    at: String,
+    expected: Vec<String>,
+    actual: Vec<String>,
+}
+
+/// Replay every case of a vector file against the given data sets.
+fn replay(text: &str, sets: &DataSets) -> Vec<Step> {
+    let mut steps = Vec::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(case) = line.strip_prefix("case ") else {
+            continue;
+        };
+        let mut words = case.split(' ');
+        let (name, data) = (words.next().unwrap(), words.next().unwrap());
+        let fields: HashMap<_, _> = words.map(|w| w.split_once('=').unwrap()).collect();
+        let [s11, s21] = &sets[data];
+        let mut bench = Bench::new(setup(&fields, s11.len() as u16), [s11, s21]);
+        let mut count = 0;
+        while let Some(line) = lines.next() {
+            if line == "end" {
+                break;
+            }
+            let op = line.strip_prefix("op ").unwrap_or_else(|| panic!("{line}"));
+            let mut log = Lines::default();
+            bench.step(
+                operation(&op.split(' ').collect::<Vec<_>>(), sets),
+                &mut log,
+            );
+            let mut expected = Vec::new();
+            while let Some(event) = lines.peek().and_then(|l| l.strip_prefix("  ")) {
+                expected.push(event.to_string());
+                lines.next();
+            }
+            count += 1;
+            steps.push(Step {
+                at: format!("case {name}, operation {count} ({op})"),
+                expected,
+                actual: log.0,
+            });
+        }
+    }
+    steps
+}
+
+#[test]
+fn matches_the_c_firmware() {
+    let steps = replay(VECTORS, &data_sets(VECTORS));
+    let events: usize = steps.iter().map(|s| s.expected.len()).sum();
+    assert!(events > 800, "only {events} events in the vector file");
+    let wrong: Vec<_> = steps.iter().filter(|s| s.actual != s.expected).collect();
+    for step in wrong.iter().skip(1) {
+        eprintln!("also differs: {}", step.at);
+    }
+    if let Some(step) = wrong.first() {
+        assert_eq!(step.actual, step.expected, "{}", step.at);
+    }
+}
+
+/// Negative control: data one ulp away must not match, in every module.
+#[test]
+fn one_ulp_of_data_changes_the_results_of_every_module() {
+    let mut sets = data_sets(VECTORS);
+    for channels in sets.values_mut() {
+        for sample in channels.iter_mut().flatten() {
+            *sample = sample.map(|word| word ^ 1);
+        }
+    }
+    let steps = replay(VECTORS, &sets);
+    for mode in 1..=7 {
+        let prefix = format!("memory {mode} ");
+        let differs = steps.iter().any(|step| {
+            let results = |lines: &[String]| {
+                lines
+                    .iter()
+                    .filter(|l| l.starts_with(&prefix))
+                    .cloned()
+                    .collect::<Vec<_>>()
+            };
+            results(&step.actual) != results(&step.expected)
+        });
+        assert!(differs, "mode {mode}: no result changed");
+    }
+}
+
+/// `linear_regression` and `linear_interpolation`, which the firmware link
+/// removes; the expected values come from plot.o.
+#[test]
+fn unused_helpers_match_c() {
+    let (mut fits, mut interpolations) = (0, 0);
+    for line in VECTORS.lines() {
+        let words: Vec<_> = line.split(' ').collect();
+        match words[0] {
+            "linear_regression" => {
+                let list = |s: &str| s.split(',').map(|w| f32::from_bits(hex(w))).collect();
+                let (x, y): (Vec<f32>, Vec<f32>) = (list(words[1]), list(words[2]));
+                let [a, b] =
+                    linear_regression(x.len() as u16, |i| x[usize::from(i)], |i| y[usize::from(i)]);
+                assert_eq!([float(a), float(b)], [words[3], words[4]], "{line}");
+                fits += 1;
+            }
+            "linear_interpolation" => {
+                let v: Vec<f32> = words[1..4].iter().map(|w| f32::from_bits(hex(w))).collect();
+                assert_eq!(
+                    float(linear_interpolation(v[0], v[1], v[2])),
+                    words[4],
+                    "{line}"
+                );
+                interpolations += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(fits >= 8 && interpolations >= 8);
+}
+
+/// Where C would read through a null pointer or the previous module's bytes,
+/// the port prints an empty header and zeros.
+#[test]
+fn series_annotation_before_its_first_result() {
+    let empty = vec![[0, 0]; 101];
+    let setup = Setup {
+        h4: false,
+        points: 101,
+        f0: 1_000_000,
+        f1: 2_000_000,
+        time: false,
+        active: 0,
+        vf: 70,
+        r: 50.0,
+        length: 0.0,
+        markers: [(0, 1_000_000); 8],
+    };
+    let mut bench = Bench::new(setup, [&empty, &empty]);
+    let mut log = Lines::default();
+    bench.step(Op::Mode(2), &mut log);
+    bench.step(Op::Draw(0, 64), &mut log);
+    assert_eq!(
+        log.0,
+        [
+            "accepted 1",
+            r#"print 10 16 """#,
+            r#"print 10 28 "Not found""#
+        ]
+    );
+}

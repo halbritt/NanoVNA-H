@@ -12,6 +12,8 @@ pub mod dsp;
 
 pub mod math;
 
+pub mod measure;
+
 pub mod storage;
 
 pub mod sweep;
