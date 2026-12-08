@@ -1,9 +1,6 @@
 //! Author differential tests comparing `vna_drivers::lcd` against `lcd.c`
 //! compiled on the host with an SPI byte-trace and framebuffer oracle.
 
-use core::future::Future;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,10 +8,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_drivers::lcd::commands::{BGR_ROTATIONS, ST7789_ROTATIONS};
-use vna_drivers::lcd::{CellRect, Error, Lcd, PanelFamily, Rotation, brightness_dac_code, set_brightness};
+use vna_drivers::lcd::{
+    CellRect, Error, Lcd, PanelFamily, Rotation, SyncDelay, SyncSpiBus, SyncSpiTransaction,
+    brightness_dac_code, set_brightness,
+};
 use vna_hal::board::{self, DisplayController};
 use vna_hal::workspace::{H4Workspace, HWorkspace};
-use vna_hal::{Dac, GpioPin, Monotonic, PinMode, SpiBus, SpiMode, SpiTransaction};
+use vna_hal::{Dac, GpioPin, PinMode, SpiMode};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TraceByte {
@@ -210,33 +210,19 @@ impl DisplayModel {
 
 struct MockSpi<'a> {
     model: &'a RefCell<DisplayModel>,
-    yield_first_write: bool,
+    defer_start_write: bool,
 }
 
 struct MockTx<'a> {
     model: &'a RefCell<DisplayModel>,
-    yield_next_write: bool,
+    defer_start_write: bool,
+    pending_tx: Vec<u8>,
 }
 
-impl SpiTransaction for MockTx<'_> {
+impl SyncSpiTransaction for MockTx<'_> {
     type Error = ();
 
-    async fn write(&mut self, data: &[u8]) -> Result<(), Self::Error> {
-        if self.yield_next_write && data.len() > 8 {
-            self.yield_next_write = false;
-            self.model.borrow_mut().in_flight = true;
-            let mut yielded = false;
-            core::future::poll_fn(|_| {
-                if !yielded {
-                    yielded = true;
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
-            })
-            .await;
-            self.model.borrow_mut().in_flight = false;
-        }
+    fn write(&mut self, data: &[u8]) -> Result<(), Self::Error> {
         let mut m = self.model.borrow_mut();
         for &b in data {
             m.write_byte(b);
@@ -244,7 +230,7 @@ impl SpiTransaction for MockTx<'_> {
         Ok(())
     }
 
-    async fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+    fn read(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
         let mut m = self.model.borrow_mut();
         for b in dst.iter_mut() {
             m.write_byte(0xff);
@@ -253,7 +239,7 @@ impl SpiTransaction for MockTx<'_> {
         Ok(())
     }
 
-    async fn fill(&mut self, word: u16, count: usize) -> Result<(), Self::Error> {
+    fn fill(&mut self, word: u16, count: usize) -> Result<(), Self::Error> {
         let [hi, lo] = word.to_be_bytes();
         let mut m = self.model.borrow_mut();
         for _ in 0..count {
@@ -263,7 +249,7 @@ impl SpiTransaction for MockTx<'_> {
         Ok(())
     }
 
-    async fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error> {
+    fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), Self::Error> {
         let mut m = self.model.borrow_mut();
         for b in data.iter_mut() {
             m.write_byte(*b);
@@ -271,9 +257,29 @@ impl SpiTransaction for MockTx<'_> {
         }
         Ok(())
     }
+
+    fn start_write(&mut self, data: &[u8]) -> Result<(), Self::Error> {
+        if self.defer_start_write {
+            self.pending_tx.extend_from_slice(data);
+            self.model.borrow_mut().in_flight = true;
+            return Ok(());
+        }
+        self.write(data)
+    }
+
+    fn finish(&mut self) -> Result<(), Self::Error> {
+        if !self.pending_tx.is_empty() {
+            let mut m = self.model.borrow_mut();
+            for b in self.pending_tx.drain(..) {
+                m.write_byte(b);
+            }
+        }
+        self.model.borrow_mut().in_flight = false;
+        Ok(())
+    }
 }
 
-impl SpiBus for MockSpi<'_> {
+impl SyncSpiBus for MockSpi<'_> {
     type Error = ();
     type Selected<'a>
         = MockTx<'a>
@@ -284,12 +290,9 @@ impl SpiBus for MockSpi<'_> {
         self.model.borrow_mut().modes.push(mode);
         Ok(MockTx {
             model: self.model,
-            yield_next_write: self.yield_first_write,
+            defer_start_write: self.defer_start_write,
+            pending_tx: Vec::new(),
         })
-    }
-
-    async fn idle_clocks(&mut self, _bytes: usize, _max_hz: u32) -> Result<(), Self::Error> {
-        Ok(())
     }
 }
 
@@ -324,14 +327,11 @@ impl GpioPin for RstPin<'_> {
     }
 }
 
-struct MockClock(RefCell<u64>);
+struct MockClock(u64);
 
-impl Monotonic for MockClock {
-    fn now_us(&self) -> u64 {
-        *self.0.borrow()
-    }
-    async fn wait_until(&self, deadline_us: u64) {
-        *self.0.borrow_mut() = deadline_us;
+impl SyncDelay for MockClock {
+    fn delay_us(&mut self, us: u32) {
+        self.0 += u64::from(us);
     }
 }
 
@@ -344,16 +344,6 @@ impl Dac for MockDac {
         assert!(code <= 4095);
         self.0.borrow_mut().push((channel, code));
         Ok(())
-    }
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = pin!(fut);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return out;
-        }
     }
 }
 
@@ -865,21 +855,21 @@ fn verify_controller_with<Panel: PanelFamily>(
     ));
     let mut spi = MockSpi {
         model: &model,
-        yield_first_write: true,
+        defer_start_write: true,
     };
-    let clock = MockClock(RefCell::new(0));
+    let mut clock = MockClock(0);
     let mut lcd = make_lcd(DcPin(&model), RstPin(&model));
 
-    let detected = block_on(lcd.init(&mut spi, &clock)).unwrap();
+    let detected = lcd.init(&mut spi, &mut clock).unwrap();
     assert_eq!(detected, expected_ctrl);
     model.borrow_mut().controller = detected;
 
     // Verify reset pulse (low then high) and 5ms+5ms+per-cmd 2ms delays
     assert_eq!(model.borrow().rst_log, vec![false, true]);
-    assert!(*clock.0.borrow() > 10_000);
+    assert!(clock.0 > 10_000);
 
-    block_on(lcd.fill(&mut spi, 10, 20, 40, 30, 0xE007)).unwrap();
-    block_on(lcd.fill(&mut spi, 0, 0, caps.lcd_size.0, caps.lcd_size.1, 0x00F8)).unwrap();
+    lcd.fill(&mut spi, 10, 20, 40, 30, 0xE007).unwrap();
+    lcd.fill(&mut spi, 0, 0, caps.lcd_size.0, caps.lcd_size.1, 0x00F8).unwrap();
 
     let mut bulk_bytes = [0u8; 16 * 8 * 2];
     for i in 0..(16 * 8) {
@@ -887,15 +877,15 @@ fn verify_controller_with<Panel: PanelFamily>(
         bulk_bytes[i * 2] = px[0];
         bulk_bytes[i * 2 + 1] = px[1];
     }
-    block_on(lcd.bulk(&mut spi, 5, 6, 16, 8, &bulk_bytes)).unwrap();
+    lcd.bulk(&mut spi, 5, 6, 16, 8, &bulk_bytes).unwrap();
 
-    // Double-buffered Workspace cell streaming: verify next cell renders while previous is Pending.
+    // Double-buffered Workspace cell streaming: verify next cell renders while previous DMA is active.
     let cells = [(0u16, 0u16, 32u16, 32u16), (32, 0, 32, 32), (64, 0, 16, 24), (0, 32, 32, 32)];
     let mut ws = HWorkspace::new();
     let mut idx = 0usize;
     let mut ptrs: Vec<usize> = Vec::new();
     let mut overlap_observed = false;
-    block_on(lcd.stream_cells(&mut spi, &mut ws, |buf| {
+    lcd.stream_cells(&mut spi, &mut ws, |buf| {
         if idx == 1 {
             overlap_observed = model.borrow().in_flight;
         }
@@ -911,7 +901,7 @@ fn verify_controller_with<Panel: PanelFamily>(
         }
         idx += 1;
         Some(CellRect { x, y, w, h })
-    }))
+    })
     .unwrap();
     assert!(overlap_observed, "cell 1 must render while cell 0 DMA is in flight");
     assert_eq!(ptrs.len(), 4);
@@ -921,12 +911,12 @@ fn verify_controller_with<Panel: PanelFamily>(
 
     let mut readback = [0u16; 72];
     let mut scratch_buf = H4Workspace::new();
-    block_on(lcd.read_memory(&mut spi, 10, 0, 12, 6, scratch_buf.display(), &mut readback)).unwrap();
+    lcd.read_memory(&mut spi, 10, 0, 12, 6, scratch_buf.display(), &mut readback).unwrap();
 
-    block_on(lcd.set_rotation(&mut spi, Rotation::Deg90)).unwrap();
-    block_on(lcd.set_flip(&mut spi, true)).unwrap();
-    block_on(lcd.fill(&mut spi, 2, 3, 10, 4, 0xFFFF)).unwrap();
-    block_on(lcd.set_flip(&mut spi, false)).unwrap();
+    lcd.set_rotation(&mut spi, Rotation::Deg90).unwrap();
+    lcd.set_flip(&mut spi, true).unwrap();
+    lcd.fill(&mut spi, 2, 3, 10, 4, 0xFFFF).unwrap();
+    lcd.set_flip(&mut spi, false).unwrap();
 
     let mut r_trace = model.borrow().trace.clone();
     if corrupt_trace_for_neg_control {
@@ -978,16 +968,16 @@ fn sleep_inversion_brightness_and_error_guards() {
     let model = RefCell::new(DisplayModel::new(DisplayController::St7796s, 480, 320, 0));
     let mut spi = MockSpi {
         model: &model,
-        yield_first_write: false,
+        defer_start_write: false,
     };
     let mut lcd = Lcd::for_board(&board::H4, DcPin(&model), RstPin(&model));
 
-    block_on(lcd.set_inversion(&mut spi, true)).unwrap();
-    block_on(lcd.set_inversion(&mut spi, false)).unwrap();
-    block_on(lcd.set_sleep(&mut spi, true)).unwrap();
-    block_on(lcd.set_sleep(&mut spi, false)).unwrap();
-    block_on(lcd.set_display_on(&mut spi, false)).unwrap();
-    block_on(lcd.set_display_on(&mut spi, true)).unwrap();
+    lcd.set_inversion(&mut spi, true).unwrap();
+    lcd.set_inversion(&mut spi, false).unwrap();
+    lcd.set_sleep(&mut spi, true).unwrap();
+    lcd.set_sleep(&mut spi, false).unwrap();
+    lcd.set_display_on(&mut spi, false).unwrap();
+    lcd.set_display_on(&mut spi, true).unwrap();
 
     let cmds: Vec<u8> = model
         .borrow()
@@ -1011,30 +1001,30 @@ fn sleep_inversion_brightness_and_error_guards() {
     // Guard against oversized cell and undersized readback buffers
     let mut ws = HWorkspace::new();
     let mut first = true;
-    let err = block_on(lcd.stream_cells(&mut spi, &mut ws, |_| {
+    let err = lcd.stream_cells(&mut spi, &mut ws, |_| {
         if first {
             first = false;
             Some(CellRect { x: 0, y: 0, w: 64, h: 32 })
         } else {
             None
         }
-    }));
+    });
     assert_eq!(err, Err(Error::BufferTooSmall));
 
     let mut small_out = [0u16; 2];
     let mut scratch = [0u8; 16];
-    let err = block_on(lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch, &mut small_out));
+    let err = lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch, &mut small_out);
     assert_eq!(err, Err(Error::BufferTooSmall));
 }
 
 #[test]
 fn stream_cells_overlap_and_mounted_scratch_rules() {
-    // Verify BOTH Pending (DMA in flight) and immediate Ready (simulator) overlap paths.
-    for yield_first in [true, false] {
+    // Verify BOTH deferred DMA (`start_write` + `finish`) and immediate write overlap paths.
+    for defer_dma in [true, false] {
         let model = RefCell::new(DisplayModel::new(DisplayController::Ili9341, 320, 240, 0));
         let mut spi = MockSpi {
             model: &model,
-            yield_first_write: yield_first,
+            defer_start_write: defer_dma,
         };
         let mut lcd = Lcd::for_board(&board::H, DcPin(&model), RstPin(&model));
         let mut ws = HWorkspace::new();
@@ -1044,7 +1034,7 @@ fn stream_cells_overlap_and_mounted_scratch_rules() {
             CellRect { x: 0, y: 0, w: 32, h: 32 },
             CellRect { x: 32, y: 0, w: 32, h: 32 },
         ];
-        block_on(lcd.stream_cells(&mut spi, &mut ws, |buf| {
+        lcd.stream_cells(&mut spi, &mut ws, |buf| {
             observed_in_flight.push(model.borrow().in_flight);
             if idx >= cells.len() {
                 return None;
@@ -1058,11 +1048,11 @@ fn stream_cells_overlap_and_mounted_scratch_rules() {
             }
             idx += 1;
             Some(r)
-        }))
+        })
         .unwrap();
         assert!(!model.borrow().in_flight, "DMA must not remain in flight after stream_cells");
-        if yield_first {
-            assert_eq!(observed_in_flight, vec![false, true, false]);
+        if defer_dma {
+            assert_eq!(observed_in_flight, vec![false, true, true]);
         } else {
             assert_eq!(observed_in_flight, vec![false, false, false]);
         }
@@ -1072,7 +1062,7 @@ fn stream_cells_overlap_and_mounted_scratch_rules() {
         let (scratch_half, _objects_half) = storage.parts();
         assert_eq!(scratch_half.len(), 2048);
         let mut line_out = [0u16; 320];
-        block_on(lcd.read_memory(&mut spi, 0, 0, 320, 1, scratch_half, &mut line_out)).unwrap();
+        lcd.read_memory(&mut spi, 0, 0, 320, 1, scratch_half, &mut line_out).unwrap();
         assert_eq!(line_out[0], 0x3412);
         assert_eq!(line_out[32], 0x3512);
     }

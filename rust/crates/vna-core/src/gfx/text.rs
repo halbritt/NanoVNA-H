@@ -1,7 +1,5 @@
 //! Text streaming, bounded printf sink, and display-target drawing primitives.
 
-use core::future::Future;
-
 use super::color::{CTRL_BG_COLOR, CTRL_FG_COLOR, ColorId, ColorState, Pixel};
 use super::font::{FontKind, FontSet, num_font_glyph};
 use super::generated::{NUM_FONT_HEIGHT, NUM_FONT_WIDTH};
@@ -81,14 +79,13 @@ impl<const N: usize> TextSink for BoundedText<N> {
 }
 
 /// Abstract display backend implemented by LCD drivers and host test mocks.
-#[allow(async_fn_in_trait)]
 pub trait DisplayTarget {
     type Error;
 
     fn width(&self) -> u16;
     fn height(&self) -> u16;
 
-    async fn fill(
+    fn fill(
         &mut self,
         x: u16,
         y: u16,
@@ -97,7 +94,7 @@ pub trait DisplayTarget {
         color: Pixel,
     ) -> Result<(), Self::Error>;
 
-    async fn bulk(
+    fn bulk(
         &mut self,
         x: u16,
         y: u16,
@@ -106,11 +103,11 @@ pub trait DisplayTarget {
         pixels: &[u8],
     ) -> Result<(), Self::Error>;
 
-    async fn fill_hline_spans<I>(&mut self, color: Pixel, spans: I) -> Result<(), Self::Error>
+    fn fill_hline_spans<I>(&mut self, color: Pixel, spans: I) -> Result<(), Self::Error>
     where
         I: IntoIterator<Item = HLineSpan>;
 
-    async fn set_rotation(&mut self, rotation: u8) -> Result<(), Self::Error>;
+    fn set_rotation(&mut self, rotation: u8) -> Result<(), Self::Error>;
 }
 
 /// Errors returned by `Gfx` drawing helpers.
@@ -163,21 +160,18 @@ impl Gfx {
         self.colors.set_colors(fg_idx, bg_idx);
     }
 
-    pub fn clear_screen<'a, D: DisplayTarget>(
-        &self,
-        target: &'a mut D,
-    ) -> impl Future<Output = Result<(), D::Error>> + 'a {
+    pub fn clear_screen<D: DisplayTarget>(&self, target: &mut D) -> Result<(), D::Error> {
         target.fill(0, 0, target.width(), target.height(), self.colors.background)
     }
 
-    pub fn fill<'a, D: DisplayTarget>(
+    pub fn fill<D: DisplayTarget>(
         &self,
-        target: &'a mut D,
+        target: &mut D,
         x: u16,
         y: u16,
         w: u16,
         h: u16,
-    ) -> impl Future<Output = Result<(), D::Error>> + 'a {
+    ) -> Result<(), D::Error> {
         target.fill(x, y, w, h, self.colors.background)
     }
 
@@ -187,7 +181,7 @@ impl Gfx {
     /// fit well inside the 2,048 B H scratch half (`BUTTON_ICONS` 11x11 = 242 B;
     /// `TOUCH_BITMAP` 9x9 = 162 B; `NUMFONT16X22` 16x22 = 704 B).
     #[inline(never)]
-    pub async fn blit_bitmap<D: DisplayTarget>(
+    pub fn blit_bitmap<D: DisplayTarget>(
         &self,
         target: &mut D,
         scratch: &mut [u8],
@@ -207,7 +201,7 @@ impl Gfx {
         )
         .ok_or(GfxError::ScratchTooSmall)?;
         if let Some(buf) = scratch.get(..byte_count) {
-            target.bulk(x, y, width, height, buf).await?;
+            target.bulk(x, y, width, height, buf)?;
         }
         Ok(())
     }
@@ -216,7 +210,7 @@ impl Gfx {
     ///
     /// Minimum `scratch.len()`: `(width * scale) * (height * scale) * 2` bytes.
     /// Fits the 2,048 B H scratch half whenever `(width * height * scale^2) <= 1024`.
-    pub async fn blit_bitmap_scale<D: DisplayTarget>(
+    pub fn blit_bitmap_scale<D: DisplayTarget>(
         &self,
         target: &mut D,
         scratch: &mut [u8],
@@ -238,7 +232,7 @@ impl Gfx {
         )
         .ok_or(GfxError::ScratchTooSmall)?;
         if let Some(buf) = scratch.get(..byte_count) {
-            target.bulk(x, y, out_w, out_h, buf).await?;
+            target.bulk(x, y, out_w, out_h, buf)?;
         }
         Ok(())
     }
@@ -248,7 +242,7 @@ impl Gfx {
     /// Minimum `scratch.len()`: `glyph.step * font.height * 2` bytes (max 112 B for
     /// 5x7, 160 B for 6x10, 198 B for 7x11b; well within the 2,048 B H scratch half).
     #[inline(never)]
-    pub async fn draw_char_with<D: DisplayTarget>(
+    pub fn draw_char_with<D: DisplayTarget>(
         &self,
         target: &mut D,
         scratch: &mut [u8],
@@ -268,8 +262,7 @@ impl Gfx {
             step,
             u16::from(font.height),
             glyph.rows,
-        )
-        .await?;
+        )?;
         Ok(u16::from(glyph.width))
     }
 
@@ -277,14 +270,14 @@ impl Gfx {
     ///
     /// Minimum `scratch.len()`: `glyph.step * font.height * 2` bytes (at most 198 B;
     /// fits within the 2,048 B H scratch half).
-    pub fn draw_char<'a, D: DisplayTarget>(
-        &'a self,
-        target: &'a mut D,
-        scratch: &'a mut [u8],
+    pub fn draw_char<D: DisplayTarget>(
+        &self,
+        target: &mut D,
+        scratch: &mut [u8],
         ch: u8,
         x: u16,
         y: u16,
-    ) -> impl Future<Output = Result<u16, GfxError<D::Error>>> + 'a {
+    ) -> Result<u16, GfxError<D::Error>> {
         self.draw_char_with(target, scratch, self.active_font, ch, x, y)
     }
 
@@ -295,7 +288,7 @@ impl Gfx {
     /// H/H4 glyph (max `8*3 * 11*3 * 2 = 1,584 B`), whereas `scale >= 4` on wide
     /// glyphs can exceed 2,048 B and requires the full workspace or smaller scale.
     /// Draw a single normal-font scaled character directly or via `draw_string_size`.
-    pub async fn draw_char_size<D: DisplayTarget>(
+    pub fn draw_char_size<D: DisplayTarget>(
         &self,
         target: &mut D,
         scratch: &mut [u8],
@@ -314,7 +307,7 @@ impl Gfx {
         )
         .ok_or(GfxError::ScratchTooSmall)?;
         if let Some(buf) = scratch.get(..byte_count) {
-            target.bulk(x, y, out_w, out_h, buf).await?;
+            target.bulk(x, y, out_w, out_h, buf)?;
         }
         Ok(out_w)
     }
@@ -322,7 +315,7 @@ impl Gfx {
     /// Draw a string using `draw_char_size`.
     ///
     /// Minimum `scratch.len()`: same per-glyph requirement as [`Self::draw_char_size`].
-    pub async fn draw_string_size<D: DisplayTarget>(
+    pub fn draw_string_size<D: DisplayTarget>(
         &self,
         target: &mut D,
         scratch: &mut [u8],
@@ -342,7 +335,7 @@ impl Gfx {
             )
             .ok_or(GfxError::ScratchTooSmall)?;
             if let Some(buf) = scratch.get(..byte_count) {
-                target.bulk(x, y, out_w, out_h, buf).await?;
+                target.bulk(x, y, out_w, out_h, buf)?;
             }
             x = x.saturating_add(out_w);
         }
@@ -353,7 +346,7 @@ impl Gfx {
     ///
     /// Minimum `scratch.len()`: `16 * 22 * 2 = 704` bytes (fits in the 2,048 B H
     /// scratch half).
-    pub async fn draw_num_font<D: DisplayTarget>(
+    pub fn draw_num_font<D: DisplayTarget>(
         &self,
         target: &mut D,
         scratch: &mut [u8],
@@ -371,7 +364,6 @@ impl Gfx {
             NUM_FONT_HEIGHT,
             bitmap,
         )
-        .await
     }
 
     /// Stream pre-formatted bytes with `lcd_put` semantics (`R_BGCOLOR`, `R_FGCOLOR`, `\n`).
@@ -379,7 +371,7 @@ impl Gfx {
     /// Minimum `scratch.len()`: one glyph (`glyph.step * font.height * 2`, at most
     /// 198 B across 5x7/6x10/7x11b; fits within the 2,048 B H scratch half).
     #[inline(never)]
-    pub async fn draw_text_bytes<D: DisplayTarget>(
+    pub fn draw_text_bytes<D: DisplayTarget>(
         &mut self,
         target: &mut D,
         scratch: &mut [u8],
@@ -406,7 +398,7 @@ impl Gfx {
                 x = start_x;
                 y = y.saturating_add(str_height);
             } else {
-                let adv = self.draw_char(target, scratch, ch, x, y).await?;
+                let adv = self.draw_char(target, scratch, ch, x, y)?;
                 x = x.saturating_add(adv);
             }
         }
@@ -414,7 +406,7 @@ impl Gfx {
     }
 
     #[inline(never)]
-    async fn draw_printf_inner<D: DisplayTarget>(
+    fn draw_printf_inner<D: DisplayTarget>(
         &mut self,
         target: &mut D,
         scratch: &mut [u8],
@@ -426,11 +418,11 @@ impl Gfx {
     ) -> Result<usize, GfxError<D::Error>> {
         if vertical {
             self.colors.set_color_ids(ColorId::Fg, ColorId::Bg);
-            target.set_rotation(3).await?;
+            target.set_rotation(3)?;
         }
-        let res = self.draw_text_bytes(target, scratch, x, y, bytes).await;
+        let res = self.draw_text_bytes(target, scratch, x, y, bytes);
         if vertical {
-            target.set_rotation(0).await?;
+            target.set_rotation(0)?;
         }
         res?;
         Ok(total)
@@ -440,7 +432,7 @@ impl Gfx {
     ///
     /// Minimum `scratch.len()`: same single-glyph requirement as [`Self::draw_text_bytes`]
     /// (at most 198 B across 5x7/6x10/7x11b; fits within the 2,048 B H scratch half).
-    pub async fn draw_printf<const N: usize, D: DisplayTarget, F>(
+    pub fn draw_printf<const N: usize, D: DisplayTarget, F>(
         &mut self,
         target: &mut D,
         scratch: &mut [u8],
@@ -462,14 +454,13 @@ impl Gfx {
             sink.total_written(),
             false,
         )
-        .await
     }
 
     /// Vertical bounded printf-style text call matching `lcd_printfV` (`lcd.c:871-888`).
     ///
     /// Minimum `scratch.len()`: same single-glyph requirement as [`Self::draw_text_bytes`]
     /// (at most 198 B across 5x7/6x10/7x11b; fits within the 2,048 B H scratch half).
-    pub async fn draw_printf_vertical<const N: usize, D: DisplayTarget, F>(
+    pub fn draw_printf_vertical<const N: usize, D: DisplayTarget, F>(
         &mut self,
         target: &mut D,
         scratch: &mut [u8],
@@ -491,22 +482,21 @@ impl Gfx {
             sink.total_written(),
             true,
         )
-        .await
     }
 
-    pub fn draw_line<'a, D: DisplayTarget>(
+    pub fn draw_line<D: DisplayTarget>(
         &self,
-        target: &'a mut D,
+        target: &mut D,
         x0: i32,
         y0: i32,
         x1: i32,
         y1: i32,
-    ) -> impl Future<Output = Result<(), D::Error>> + 'a {
+    ) -> Result<(), D::Error> {
         let spans = BresenhamSpans::new(x0, y0, x1, y1, target.width());
         target.fill_hline_spans(self.colors.foreground, spans)
     }
 
-    pub async fn vector_draw<D: DisplayTarget>(
+    pub fn vector_draw<D: DisplayTarget>(
         &self,
         target: &mut D,
         mut x: i32,
@@ -520,7 +510,7 @@ impl Gfx {
             let x1 = x + i32::from(seg.shift_x);
             let y1 = y + i32::from(seg.shift_y);
             if !seg.transparent {
-                self.draw_line(target, x, y, x1, y1).await?;
+                self.draw_line(target, x, y, x1, y1)?;
             }
             x = x1;
             y = y1;

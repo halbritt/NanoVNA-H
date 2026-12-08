@@ -1,9 +1,6 @@
 //! Author differential tests comparing `vna_core::gfx` against `lcd.c`, `plot.c`,
 //! and the C font/icon tables compiled on the host with an SPI trace + framebuffer oracle.
 
-use core::future::Future;
-use core::pin::pin;
-use core::task::{Context, Poll, Waker};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -122,7 +119,7 @@ impl DisplayTarget for FramebufferTarget {
         self.height
     }
 
-    async fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, color: Pixel) -> Result<(), ()> {
+    fn fill(&mut self, x: u16, y: u16, w: u16, h: u16, color: Pixel) -> Result<(), ()> {
         if w == 0 || h == 0 {
             return Ok(());
         }
@@ -133,7 +130,7 @@ impl DisplayTarget for FramebufferTarget {
         Ok(())
     }
 
-    async fn bulk(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) -> Result<(), ()> {
+    fn bulk(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) -> Result<(), ()> {
         if w == 0 || h == 0 {
             return Ok(());
         }
@@ -145,7 +142,7 @@ impl DisplayTarget for FramebufferTarget {
         Ok(())
     }
 
-    async fn fill_hline_spans<I>(&mut self, color: Pixel, spans: I) -> Result<(), ()>
+    fn fill_hline_spans<I>(&mut self, color: Pixel, spans: I) -> Result<(), ()>
     where
         I: IntoIterator<Item = HLineSpan>,
     {
@@ -161,7 +158,7 @@ impl DisplayTarget for FramebufferTarget {
         Ok(())
     }
 
-    async fn set_rotation(&mut self, rotation: u8) -> Result<(), ()> {
+    fn set_rotation(&mut self, rotation: u8) -> Result<(), ()> {
         let madctl = if self.is_st7789 {
             [0x60, 0x00, 0xA0, 0xC0][(rotation & 3) as usize]
         } else {
@@ -170,16 +167,6 @@ impl DisplayTarget for FramebufferTarget {
         self.madctl = madctl;
         self.emit_cmd(0x36, &[madctl]);
         Ok(())
-    }
-}
-
-fn block_on<F: Future>(fut: F) -> F::Output {
-    let mut fut = pin!(fut);
-    let mut cx = Context::from_waker(Waker::noop());
-    loop {
-        if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
-            return out;
-        }
     }
 }
 
@@ -632,21 +619,21 @@ fn run_rust_primitives(
     let scratch = ws.display();
 
     for flip in [false, true] {
-        block_on(target.set_rotation(if flip { 2 } else { 0 })).unwrap();
+        target.set_rotation(if flip { 2 } else { 0 }).unwrap();
         gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
-        block_on(gfx.clear_screen(&mut target)).unwrap();
+        gfx.clear_screen(&mut target).unwrap();
 
         gfx.set_colors(ColorId::Trace2 as u8, ColorId::Bg as u8);
-        block_on(gfx.draw_string_size(&mut target, scratch, board_name, 5, 5, 3)).unwrap();
+        gfx.draw_string_size(&mut target, scratch, board_name, 5, 5, 3).unwrap();
 
         gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
         let start_y = u16::from(fonts.small.height) * 4 + 10;
-        block_on(gfx.draw_text_bytes(&mut target, scratch, 5, start_y, b"Starting...")).unwrap();
+        gfx.draw_text_bytes(&mut target, scratch, 5, start_y, b"Starting...").unwrap();
 
         gfx.set_colors(ColorId::MenuText as u8, ColorId::Menu as u8);
-        block_on(gfx.blit_bitmap(&mut target, scratch, 20, 40, TOUCH_MARK_W, TOUCH_MARK_H, &TOUCH_BITMAP)).unwrap();
-        block_on(gfx.blit_bitmap(&mut target, scratch, 40, 40, 11, 11, button_icon(3).unwrap())).unwrap();
-        block_on(gfx.blit_bitmap(
+        gfx.blit_bitmap(&mut target, scratch, 20, 40, TOUCH_MARK_W, TOUCH_MARK_H, &TOUCH_BITMAP).unwrap();
+        gfx.blit_bitmap(&mut target, scratch, 40, 40, 11, 11, button_icon(3).unwrap()).unwrap();
+        gfx.blit_bitmap(
             &mut target,
             scratch,
             60,
@@ -654,9 +641,9 @@ fn run_rust_primitives(
             REFERENCE_WIDTH,
             REFERENCE_HEIGHT,
             &REFERENCE_BITMAP,
-        ))
+        )
         .unwrap();
-        block_on(gfx.blit_bitmap(
+        gfx.blit_bitmap(
             &mut target,
             scratch,
             80,
@@ -664,9 +651,9 @@ fn run_rust_primitives(
             marker_set.width,
             marker_set.height,
             marker_set.bitmap(1).unwrap(),
-        ))
+        )
         .unwrap();
-        block_on(gfx.blit_bitmap_scale(
+        gfx.blit_bitmap_scale(
             &mut target,
             scratch,
             100,
@@ -675,54 +662,54 @@ fn run_rust_primitives(
             TOUCH_MARK_H,
             2,
             &TOUCH_BITMAP,
-        ))
+        )
         .unwrap();
 
         for k in 0..23u8 {
             let x = u16::from(k % 8) * 20;
             let y = 80 + u16::from(k / 8) * 24;
-            block_on(gfx.draw_num_font(&mut target, scratch, k, x, y)).unwrap();
+            gfx.draw_num_font(&mut target, scratch, k, x, y).unwrap();
         }
 
         gfx.set_font(FontKind::Normal);
-        block_on(gfx.draw_printf::<128, _, _>(&mut target, scratch, 8, 160, |sink| {
+        gfx.draw_printf::<128, _, _>(&mut target, scratch, 8, 160, |sink| {
             sink.push_bytes(b"Hello VNA -42\n");
             sink.push_byte(CTRL_FG_COLOR);
             sink.push_byte(6);
             sink.push_byte(CTRL_BG_COLOR);
             sink.push_byte(2);
             sink.push_bytes(b"Trace1 \x16\x1c\x1e");
-        }))
+        })
         .unwrap();
 
         if fonts.normal != fonts.small {
             gfx.set_font(FontKind::Small);
-            block_on(gfx.draw_printf::<64, _, _>(&mut target, scratch, 8, 190, |sink| {
+            gfx.draw_printf::<64, _, _>(&mut target, scratch, 8, 190, |sink| {
                 sink.push_bytes(b"Small 0123456789~");
-            }))
+            })
             .unwrap();
             gfx.set_font(FontKind::Normal);
         }
 
-        block_on(gfx.draw_printf_vertical::<32, _, _>(&mut target, scratch, 1, 1, |sink| {
+        gfx.draw_printf_vertical::<32, _, _>(&mut target, scratch, 1, 1, |sink| {
             sink.push_bytes(b"T:00012345");
-        }))
+        })
         .unwrap();
 
         gfx.colors.set_foreground_id(ColorId::Trace1);
-        block_on(gfx.draw_line(&mut target, 10, 10, 80, 10)).unwrap();
-        block_on(gfx.draw_line(&mut target, 10, 10, 10, 60)).unwrap();
-        block_on(gfx.draw_line(&mut target, 10, 10, 65, 35)).unwrap();
-        block_on(gfx.draw_line(&mut target, 65, 35, 10, 10)).unwrap();
-        block_on(gfx.draw_line(&mut target, 15, 70, 35, 15)).unwrap();
-        block_on(gfx.draw_line(&mut target, 50, 50, 50, 50)).unwrap();
+        gfx.draw_line(&mut target, 10, 10, 80, 10).unwrap();
+        gfx.draw_line(&mut target, 10, 10, 10, 60).unwrap();
+        gfx.draw_line(&mut target, 10, 10, 65, 35).unwrap();
+        gfx.draw_line(&mut target, 65, 35, 10, 10).unwrap();
+        gfx.draw_line(&mut target, 15, 70, 35, 15).unwrap();
+        gfx.draw_line(&mut target, 50, 50, 50, 50).unwrap();
         let vec = [
             VectorSegment { transparent: true, shift_x: 12, shift_y: 14 },
             VectorSegment { transparent: false, shift_x: 10, shift_y: -5 },
             VectorSegment { transparent: false, shift_x: -6, shift_y: 12 },
             VectorSegment { transparent: false, shift_x: 0, shift_y: 0 },
         ];
-        block_on(gfx.vector_draw(&mut target, 120, 100, &vec)).unwrap();
+        gfx.vector_draw(&mut target, 120, 100, &vec).unwrap();
     }
 
     let mut cell_buf = [0u8; CELL_BYTES];
@@ -781,11 +768,11 @@ fn negative_control_detects_framebuffer_and_glyph_mutations() {
     let gfx = Gfx::new(ColorState::default(), FontSet::H);
     let mut scratch = [0u8; 256];
     assert_eq!(
-        block_on(gfx.draw_char(&mut target, &mut scratch, 0x05, 0, 0)),
+        gfx.draw_char(&mut target, &mut scratch, 0x05, 0, 0),
         Err(GfxError::InvalidGlyph)
     );
     assert_eq!(
-        block_on(gfx.draw_char(&mut target, &mut scratch, 0x7f, 0, 0)),
+        gfx.draw_char(&mut target, &mut scratch, 0x7f, 0, 0),
         Err(GfxError::InvalidGlyph)
     );
     let mut sink = BoundedText::<4>::new();
