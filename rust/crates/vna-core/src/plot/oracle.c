@@ -18,9 +18,11 @@
 #include "tests/host/stubs/hal.h"
 
 // The frame comparison needs single precision arithmetic as written, and the
-// unsigned char of ARM.
+// unsigned char and one-byte enums of the ARM compiler.
 _Static_assert(FLT_EVAL_METHOD == 0, "float expressions evaluate in float");
 _Static_assert((char)-1 > 0, "build with -funsigned-char");
+enum t08b_short_enum { T08B_SHORT_ENUM };
+_Static_assert(sizeof(enum t08b_short_enum) == 1, "build with -fshort-enums");
 
 #define _base_sequential_stream_methods \
   size_t (*write)(void *, const uint8_t *, size_t); \
