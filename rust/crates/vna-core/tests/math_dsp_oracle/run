@@ -70,6 +70,8 @@ EOF
     python3 -I "$here/compare.py" "$out/F303-extra.elf" "$out/F303/H4.elf"
     python3 -I "$here/compare.py" "$out/F303-unfused-extra.elf" "$out/F303-unfused/H4.elf"
 
+    # The probe is outside the workspace: give it the workspace's locked versions.
+    cp "$repo/rust/Cargo.lock" "$here/probe/Cargo.lock"
     for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
         (cd "$here/probe" && CARGO_TARGET_DIR="$out/probe" cargo build --quiet --release --target $target)
     done
