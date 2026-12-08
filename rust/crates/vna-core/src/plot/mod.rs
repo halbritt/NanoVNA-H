@@ -18,7 +18,7 @@ mod value;
 
 use core::marker::PhantomData;
 
-pub use board::{Board, CELL, CELL_BYTES, H, H4};
+pub use board::{Board, CELL, CELL_BYTES, H, H4, Stored};
 pub use map::DirtyMap;
 pub use seam::{
     Arg, CellText, Decimal, Error, Invalidation, Math, NoOverlay, Overlay, Platform, Rect, Screen,
@@ -82,9 +82,9 @@ fn decimal<const N: usize>(state: &AppState<N>) -> Decimal {
 
 /// The state of plot.c, for a board and its point capacity
 /// (`SWEEP_POINTS_MAX`).
-pub struct Plot<Bd, P, const N: usize> {
+pub struct Plot<Bd: Board, P, const N: usize> {
     /// `trace_index`: the screen position of every point of every slot.
-    index: [[Point; N]; SLOTS],
+    index: [[Bd::Point; N]; SLOTS],
     map: DirtyMap,
     area_width: u16,
     area_height: u16,
@@ -107,7 +107,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     /// [`Self::init`] before use.
     pub const fn zeroed() -> Self {
         Self {
-            index: [[Point::ZERO; N]; SLOTS],
+            index: [[Stored::ZERO; N]; SLOTS],
             map: DirtyMap::new(),
             area_width: 0,
             area_height: 0,
