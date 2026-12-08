@@ -101,7 +101,7 @@ The table contains 47 linked commands on each target and 13 conditional entries 
 | UI-MARKERS | Eight markers, select/disable, active and previous marker, delta, min/max, directional search and tracking. Marker-to-start/stop/center/span/e-delay operations. | Both | `nanovna.h:1030–1037`, `ui.c:2594–2629,2741–2749` |
 | UI-SMITH | S11 marker display linear/log, RI, RX, RLC, GB, GLC, parallel RX and parallel RLC. S21 marker display linear/log, RI, and shunt or series RX/RLC. | Both | `ui.c:2631–2653`, `main.c:2475–2490` |
 | UI-STIMULUS | Start/stop, center/span, CW, frequency/jog step, keyboard point count and presets. Normal UI minimum 21. Console scan permits one-point use. | H presets 51/101. H4 presets 51/101/201/301/401 | `ui.c:2564–2592`, `nanovna.h:143–172,280–297`, `main.c:1584–1604` |
-| UI-BW | IF bandwidth presets chosen from 8,000/4,000/2,000/1,000/333/100/30/10 Hz as compiled, sweep averaging/smoothing and up to 511 blocks of extra bandwidth count. | Both. The list checks block-count fit at compile time | `ui.c:2506–2545`, `main.c:1430–1461`, `nanovna.h:304–330` |
+| UI-BW | IF bandwidth presets with nominal labels 4,000/2,000/1,000/333/100/30 Hz, plus sweep averaging and smoothing. The block count setting is 0–511, and a label can round the selected ratio (4,000 / 132 is approximately 30 Hz). | Both | `ui.c:2506–2545`, `main.c:1430–1461`, `nanovna.h:469–508` |
 | UI-TIME | Transform on/off, low-pass impulse/step, bandpass, three window widths, velocity factor and time/distance display. | Both. FFT length H 256, H4 512 | `ui.c:2496–2504`, `main.c:2612–2663`, `nanovna.h:334–359`, `main.c:409–583` |
 | UI-CAL | Open/short/load/isolation/thru with collection order and check marks. Done directs to Save, and Done in RAM returns without a flash write. Range recall, reset, apply, enhanced response and calibration power selection. | Both | `ui.c:753–825,2324–2334,2380–2401`, `main.c:2072–2258` |
 | UI-SLOTS | Save and recall numbered flash slots showing state/range, plus CAL to/from SD. | H 0–4. H4 0–6 | `ui.c:829–846,899–931,2336–2378`, `hardware.h:178,191` |
@@ -118,7 +118,7 @@ The table contains 47 linked commands on each target and 13 conditional entries 
 | UI-BRIGHT | Percent brightness control with DAC-backed H4 screen adjustment. | H4 only, `__LCD_BRIGHTNESS__` | `nanovna.h:42–49`, `ui.c:2873–2875`, `hardware.c:59–65` |
 | UI-RENORM | Port-Z menu and calibration standard load R. | Neither (disabled `__VNA_Z_RENORMALIZATION__`) | `nanovna.h:92–94`, `ui.c:2397–2399,2558–2560` |
 | ACQ-SWEEP | Synthesizer tune, channel-select, settle, DMA sample accumulation, optional calibration/interpolation/delay/offset and publication of acquisition grid/channels. | Both | `main.c:1255–1383,1483–1574,2080–2258`, `si5351.c:542–636`, `dsp.c:134–251` |
-| ACQ-RANGE | Default ZEETK tables, nominal input range 600 Hz–2 GHz and provisional harmonic threshold clamp 260,000,000–300,000,110 Hz. | Both | `nanovna.h:26–28,176–200`, `ui.c:3406–3420`, `main.c:823–833` |
+| ACQ-RANGE | Default ZEETK tables, nominal input range 600 Hz–2 GHz and provisional harmonic threshold clamp 260,000,000–300,000,110 Hz. | Both | `nanovna.h:26–28,176–200`, `ui.c:3422–3426`, `main.c:823–833` |
 | ACQ-DSP | Scheduled codec I2S acquisition with 48 frames per processing block and integer DSP. H4 has M4 DSP instructions. | Both. 192 kHz processing setting, H4 reports 384 kHz in the info string for host compatibility | `nanovna.h:125–173`, `main.c:1165–1249,3678–3696`, `main.c:166–170`, `dsp.c:134–251` |
 
 ## SD and shared workspace
