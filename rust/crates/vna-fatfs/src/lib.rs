@@ -15,6 +15,12 @@ mod sys;
 pub use error::{FatError, OpenMode, attr, pack_fattime};
 pub use hook::{DiskBackend, SdDisk};
 
+#[cfg(target_os = "none")]
+#[doc(hidden)]
+pub mod abi {
+    pub use crate::sys::arm_layout_table;
+}
+
 #[cfg(any(fatfs_target = "f072", fatfs_target = "host"))]
 pub mod f072 {
     //! FatFs configured for NanoVNA-H (`ffconf_072.h`: FAT12/16/32, 8.3 names).
