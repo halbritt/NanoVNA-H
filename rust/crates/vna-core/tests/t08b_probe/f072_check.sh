@@ -28,7 +28,7 @@ unicorn() {
 }
 
 # The math of the frame comparison: the host library the port also calls.
-cc -std=c11 -O2 -ffp-contract=off -funsigned-char -fwrapv -fsingle-precision-constant \
+cc -std=c11 -O2 -ffp-contract=off -funsigned-char -fshort-enums -fwrapv -fsingle-precision-constant \
     -fPIC -shared -fvisibility=hidden -Wl,-Bsymbolic -ffunction-sections -fdata-sections \
     -Wl,--gc-sections -Wno-int-to-pointer-cast -I"$repo/tests/host/stubs" -I"$repo" \
     -I"$repo/NANOVNA_STM32_F072" "$rust/crates/vna-core/src/plot/oracle.c" -o "$out/oracle.so" -lm
