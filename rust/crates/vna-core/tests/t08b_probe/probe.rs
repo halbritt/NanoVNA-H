@@ -12,9 +12,9 @@ use vna_core::app::AppState;
 use vna_core::app::PlotHooks;
 use vna_core::plot::*;
 
-#[cfg(not(target_has_atomic = "32"))]
+#[cfg(all(feature = "plot", not(target_has_atomic = "32")))]
 type Geometry = H;
-#[cfg(target_has_atomic = "32")]
+#[cfg(all(feature = "plot", target_has_atomic = "32"))]
 type Geometry = H4;
 #[cfg(not(target_has_atomic = "32"))]
 const POINTS: usize = 101;
