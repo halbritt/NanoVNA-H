@@ -1,14 +1,6 @@
-use core::{
-    future::{Future, poll_fn},
-    pin::pin,
-    task::Poll,
-};
-
-use vna_hal::Cdc;
-
 use crate::fmt::{self, Arg, Decimal, Sink};
 
-use super::backend::{Connection, DisplayRead, Region, Uart};
+use super::backend::{Connection, Region, Uart, Usb};
 
 pub const PROMPT: &[u8] = b"ch> ";
 pub const NEWLINE: &[u8] = b"\r\n";
@@ -26,20 +18,15 @@ pub enum Error {
     Storage,
 }
 
-pub enum Event<'a> {
-    Byte(u8),
-    Region(Region<'a>),
-}
-
-pub struct Wire<'a, C, U> {
-    usb: &'a mut C,
-    uart: &'a mut U,
+pub struct Wire<'a> {
+    usb: &'a mut dyn Usb,
+    uart: &'a mut dyn Uart,
     connection: Connection,
     quiet: bool,
 }
 
-impl<'a, C: Cdc, U: Uart> Wire<'a, C, U> {
-    pub fn new(usb: &'a mut C, uart: &'a mut U, connection: Connection) -> Self {
+impl<'a> Wire<'a> {
+    pub fn new(usb: &'a mut dyn Usb, uart: &'a mut dyn Uart, connection: Connection) -> Self {
         Self {
             usb,
             uart,
@@ -48,7 +35,20 @@ impl<'a, C: Cdc, U: Uart> Wire<'a, C, U> {
         }
     }
 
-    pub(super) fn quiet(&mut self) -> Wire<'_, C, U> {
+    pub(super) fn select(&mut self, connection: Connection) {
+        self.connection = connection;
+    }
+
+    pub(super) fn connected(&self) -> bool {
+        self.connection == Connection::Serial || self.usb.connected()
+    }
+
+    pub(super) fn reset_queues(&mut self) {
+        self.usb.reset_queues();
+        self.uart.reset_queues();
+    }
+
+    pub(super) fn quiet(&mut self) -> Wire<'_> {
         Wire {
             usb: self.usb,
             uart: self.uart,
@@ -65,79 +65,52 @@ impl<'a, C: Cdc, U: Uart> Wire<'a, C, U> {
         self.uart.set_baud(baud).map_err(|_| Error::Serial)
     }
 
-    pub fn reset_uart_queues(&mut self) {
-        self.uart.reset_queues();
-    }
-
-    pub async fn write(&mut self, src: &[u8]) -> Result<(), Error> {
+    pub fn write(&mut self, src: &[u8]) -> Result<(), Error> {
         if self.quiet {
             return Ok(());
         }
-        self.write_raw(src).await
+        self.write_raw(src)
     }
 
-    async fn write_raw(&mut self, mut src: &[u8]) -> Result<(), Error> {
+    fn write_raw(&mut self, mut src: &[u8]) -> Result<(), Error> {
         while !src.is_empty() {
             let sent = match self.connection {
-                Connection::Usb => self.usb.write(src).await.map_err(|_| Error::Usb)?,
-                Connection::Serial => self
-                    .uart
-                    .write(src, None)
-                    .await
-                    .map_err(|_| Error::Serial)?,
+                Connection::Usb => self.usb.write(src).map_err(|_| Error::Usb)?,
+                Connection::Serial => self.uart.write(src, None).map_err(|_| Error::Serial)?,
             };
             src = after_write(src, sent)?;
         }
         Ok(())
     }
 
-    pub async fn print(&mut self, pattern: &[u8], args: &[Arg<'_>]) -> Result<(), Error> {
+    #[inline(never)]
+    pub(super) fn write_word(&mut self, word: u32) -> Result<(), Error> {
+        #[repr(align(4))]
+        struct AlignedWord([u8; 4]);
+        self.write(&AlignedWord(word.to_le_bytes()).0)
+    }
+
+    pub fn print(&mut self, pattern: &[u8], args: &[Arg<'_>]) -> Result<(), Error> {
         if self.quiet {
             return Ok(());
         }
-        let mut field = PrintBuffer {
-            bytes: [0; 128],
-            used: 0,
+        let mut sink = FormatWriter {
+            wire: self,
+            error: None,
         };
-        fmt::format(&mut field, pattern, args, Decimal::Dot).map_err(Error::Format)?;
-        self.write(&field.bytes[..field.used]).await
+        fmt::format(&mut sink, pattern, args, Decimal::Dot)
+            .map(|_| ())
+            .map_err(|error| sink.error.unwrap_or(Error::Format(error)))
     }
 
-    async fn read(&mut self) -> Result<u8, Error> {
-        let mut byte = [0];
-        let count = match self.connection {
-            Connection::Usb => self.usb.read(&mut byte).await.map_err(|_| Error::Usb)?,
-            Connection::Serial => self
-                .uart
-                .read(&mut byte, None)
-                .await
-                .map_err(|_| Error::Serial)?,
-        };
-        if count != 1 {
-            return Err(Error::InvalidTransfer);
+    pub(super) fn try_read(&mut self) -> Result<Option<u8>, Error> {
+        match self.connection {
+            Connection::Usb => self.usb.try_read().map_err(|_| Error::Usb),
+            Connection::Serial => self.uart.try_read().map_err(|_| Error::Serial),
         }
-        Ok(byte[0])
     }
 
-    /// Cdc reads and display notification waits must leave pending input
-    /// untouched if cancelled before returning Ready.
-    pub async fn next<'b>(&mut self, display: &'b impl DisplayRead) -> Result<Event<'b>, Error> {
-        if self.connection == Connection::Serial {
-            return self.read().await.map(Event::Byte);
-        }
-        let mut read = pin!(self.read());
-        let mut region = pin!(display.next_region());
-        poll_fn(|cx| match read.as_mut().poll(cx) {
-            Poll::Ready(byte) => Poll::Ready(byte.map(Event::Byte)),
-            Poll::Pending => region
-                .as_mut()
-                .poll(cx)
-                .map(|region| Ok(Event::Region(region))),
-        })
-        .await
-    }
-
-    pub(super) async fn bridge(&mut self, bytes: &[u8], timeout_ms: u32) -> Result<(), Error> {
+    pub(super) fn bridge(&mut self, bytes: &[u8], timeout_ms: u32) -> Result<(), Error> {
         if self.connection != Connection::Usb {
             return Ok(());
         }
@@ -146,7 +119,6 @@ impl<'a, C: Cdc, U: Uart> Wire<'a, C, U> {
                 let sent = self
                     .uart
                     .write(part, Some(timeout_ms))
-                    .await
                     .map_err(|_| Error::Serial)?;
                 if sent == 0 {
                     // Timed serial I/O may complete with a short write; C
@@ -160,14 +132,12 @@ impl<'a, C: Cdc, U: Uart> Wire<'a, C, U> {
         loop {
             let count = self
                 .uart
-                .read(&mut response, Some(timeout_ms))
-                .await
+                .read(&mut response, timeout_ms)
                 .map_err(|_| Error::Serial)?;
             if count == 0 {
                 return Ok(());
             }
-            self.write_raw(response.get(..count).ok_or(Error::InvalidTransfer)?)
-                .await?;
+            self.write_raw(response.get(..count).ok_or(Error::InvalidTransfer)?)?;
         }
     }
 }
@@ -179,41 +149,38 @@ fn after_write(src: &[u8], count: usize) -> Result<&[u8], Error> {
     src.get(count..).ok_or(Error::InvalidTransfer)
 }
 
-struct PrintBuffer {
-    bytes: [u8; 128],
-    used: usize,
+struct FormatWriter<'a, 'io> {
+    wire: &'a mut Wire<'io>,
+    error: Option<Error>,
 }
-impl Sink for PrintBuffer {
+
+impl Sink for FormatWriter<'_, '_> {
     fn write(&mut self, bytes: &[u8]) -> Result<(), fmt::Error> {
-        let end = self.used.checked_add(bytes.len()).ok_or(fmt::Error::Sink)?;
-        self.bytes
-            .get_mut(self.used..end)
-            .ok_or(fmt::Error::Sink)?
-            .copy_from_slice(bytes);
-        self.used = end;
-        Ok(())
+        match self.wire.write_raw(bytes) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.error = Some(error);
+                Err(fmt::Error::Sink)
+            }
+        }
     }
 }
 
-pub async fn send_region<C: Cdc, U: Uart>(
-    wire: &mut Wire<'_, C, U>,
-    region: Region<'_>,
-) -> Result<(), Error> {
-    let opcode = if region.fill {
+pub fn send_region(wire: &mut Wire<'_>, region: Region<'_>) -> Result<(), Error> {
+    if wire.connection() != Connection::Usb {
+        return Ok(());
+    }
+    let [a, b, c, d, end, lf] = *if region.fill {
         b"fill\r\n"
     } else {
         b"bulk\r\n"
     };
-    let mut header = [0u8; 14];
-    header[..6].copy_from_slice(opcode);
-    for (bytes, value) in
-        header[6..]
-            .chunks_exact_mut(2)
-            .zip([region.x, region.y, region.width, region.height])
-    {
-        bytes.copy_from_slice(&value.to_le_bytes());
-    }
-    wire.write(&header).await?;
-    wire.write(region.pixels).await?;
-    wire.write(b"ch> \r\n").await
+    let [x0, x1] = region.x.to_le_bytes();
+    let [y0, y1] = region.y.to_le_bytes();
+    let [w0, w1] = region.width.to_le_bytes();
+    let [h0, h1] = region.height.to_le_bytes();
+    let header = [a, b, c, d, end, lf, x0, x1, y0, y1, w0, w1, h0, h1];
+    wire.write(&header)?;
+    wire.write(region.pixels)?;
+    wire.write(b"ch> \r\n")
 }

@@ -7,164 +7,102 @@ pub const SCRIPT: u8 = 8;
 pub const UI_ANYTIME: u8 = 16;
 pub const WORKSPACE: u8 = 32;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum Command {
-    Scan,
-    ScanBin,
-    Data,
-    Frequencies,
-    Freq,
-    Sweep,
-    Power,
-    Offset,
-    Bandwidth,
-    Time,
-    SdList,
-    SdRead,
-    SdDelete,
-    Dac,
-    Saveconfig,
-    Clearconfig,
-    Dump,
-    Port,
-    Stat,
-    Gain,
-    Sample,
-    Test,
-    Touchcal,
-    Touchtest,
-    Pause,
-    Resume,
-    Msg,
-    Cal,
-    Save,
-    Recall,
-    Trace,
-    Marker,
-    Edelay,
-    S21offset,
-    Capture,
-    Measure,
-    Refresh,
-    Touch,
-    Release,
-    Vbat,
-    Tcxo,
-    Reset,
-    Smooth,
-    Config,
-    UsartCfg,
-    Usart,
-    VbatOffset,
-    Transform,
-    Threshold,
-    Help,
-    Info,
-    Version,
-    Color,
-    I2c,
-    Si5351reg,
-    Lcd,
-    Threads,
-    Si5351time,
-    I2ctime,
-    Band,
-}
+use super::{
+    handlers::{self, Context},
+    wire::Error,
+};
+
+type Handler = fn(&mut Context<'_, '_>, Command, &[&[u8]]) -> Result<(), Error>;
 
 #[derive(Clone, Copy)]
 pub struct CommandSpec {
-    pub name: &'static [u8],
-    pub command: Command,
+    handler: Handler,
+    name_range: u16,
     pub flags: u8,
-    pub enabled: bool,
+    pub command: Command,
 }
 
-macro_rules! entry {
-    ($name:literal, $id:ident, $flags:expr, $enabled:literal) => {
-        CommandSpec {
-            name: $name,
-            command: Command::$id,
-            flags: $flags,
-            enabled: $enabled,
-        }
+macro_rules! commands {
+    ($($name:literal, $command:ident, $flags:expr, $handler:path;)*) => {
+        #[derive(Clone, Copy, Eq, PartialEq)]
+        #[repr(u8)]
+        pub enum Command { $($command,)* }
+
+        const NAMES: &[u8] = concat!($($name, "\0",)*).as_bytes();
+
+        pub static COMMANDS: &[CommandSpec] = &{
+            let mut offset = 0;
+            let table = [$({
+                let spec = CommandSpec {
+                    handler: $handler,
+                    name_range: offset | (($name.len() as u16) << 9),
+                    flags: $flags,
+                    command: Command::$command,
+                };
+                offset += $name.len() as u16 + 1;
+                spec
+            },)*];
+            assert!(offset as usize == NAMES.len() && offset < 512);
+            table
+        };
     };
 }
 
-/// Both pinned board configurations enable the same 47 entries.
-pub const COMMANDS: &[CommandSpec] = &[
-    entry!(b"scan", Scan, WAIT | BREAK, true),
-    entry!(b"scan_bin", ScanBin, WAIT | BREAK, true),
-    entry!(b"data", Data, WAIT, true),
-    entry!(b"frequencies", Frequencies, 0, true),
-    entry!(b"freq", Freq, WAIT | BREAK | UI | SCRIPT, true),
-    entry!(b"sweep", Sweep, WAIT | BREAK | UI | SCRIPT, true),
-    entry!(b"power", Power, SCRIPT, true),
-    entry!(b"offset", Offset, WAIT | UI | SCRIPT, true),
-    entry!(b"bandwidth", Bandwidth, SCRIPT, true),
-    entry!(b"time", Time, UI | UI_ANYTIME, true),
-    entry!(b"sd_list", SdList, WAIT | BREAK | WORKSPACE, true),
-    entry!(b"sd_read", SdRead, WAIT | BREAK | WORKSPACE, true),
-    entry!(b"sd_delete", SdDelete, WAIT | BREAK | WORKSPACE, true),
-    entry!(b"dac", Dac, SCRIPT, false),
-    entry!(b"saveconfig", Saveconfig, SCRIPT, true),
-    entry!(b"clearconfig", Clearconfig, SCRIPT, true),
-    entry!(b"dump", Dump, WAIT | BREAK, true),
-    entry!(b"port", Port, SCRIPT, false),
-    entry!(b"stat", Stat, WAIT, false),
-    entry!(b"gain", Gain, WAIT, false),
-    entry!(b"sample", Sample, 0, false),
-    entry!(b"test", Test, 0, false),
-    entry!(b"touchcal", Touchcal, WAIT | BREAK, true),
-    entry!(b"touchtest", Touchtest, WAIT | BREAK, true),
-    entry!(b"pause", Pause, BREAK | UI | UI_ANYTIME | SCRIPT, true),
-    entry!(
-        b"resume",
-        Resume,
-        WAIT | BREAK | UI | UI_ANYTIME | SCRIPT,
-        true
-    ),
-    entry!(b"msg", Msg, WAIT | BREAK | SCRIPT, true),
-    entry!(b"cal", Cal, WAIT, true),
-    entry!(b"save", Save, SCRIPT, true),
-    entry!(b"recall", Recall, WAIT | BREAK | UI | SCRIPT, true),
-    entry!(b"trace", Trace, SCRIPT, true),
-    entry!(b"marker", Marker, SCRIPT, true),
-    entry!(b"edelay", Edelay, SCRIPT, true),
-    entry!(b"s21offset", S21offset, SCRIPT, true),
-    entry!(b"capture", Capture, WAIT | BREAK | WORKSPACE, true),
-    entry!(b"measure", Measure, WAIT | BREAK | UI | SCRIPT, true),
-    entry!(b"refresh", Refresh, WAIT | BREAK | UI, true),
-    entry!(b"touch", Touch, WAIT | BREAK | UI | UI_ANYTIME, true),
-    entry!(b"release", Release, WAIT | BREAK | UI | UI_ANYTIME, true),
-    entry!(b"vbat", Vbat, SCRIPT, true),
-    entry!(b"tcxo", Tcxo, SCRIPT, true),
-    entry!(b"reset", Reset, WAIT | BREAK | SCRIPT, true),
-    entry!(b"smooth", Smooth, WAIT | BREAK | UI | SCRIPT, true),
-    entry!(b"config", Config, WAIT | BREAK | SCRIPT, true),
-    entry!(b"usart_cfg", UsartCfg, WAIT | BREAK | UI | SCRIPT, true),
-    entry!(b"usart", Usart, WAIT | BREAK | UI | SCRIPT, true),
-    entry!(b"vbat_offset", VbatOffset, SCRIPT, true),
-    entry!(b"transform", Transform, SCRIPT, true),
-    entry!(b"threshold", Threshold, SCRIPT, true),
-    entry!(b"help", Help, 0, true),
-    entry!(b"info", Info, 0, true),
-    entry!(b"version", Version, 0, true),
-    entry!(b"color", Color, SCRIPT, true),
-    entry!(b"i2c", I2c, WAIT, false),
-    entry!(b"si", Si5351reg, WAIT, false),
-    entry!(b"lcd", Lcd, WAIT, false),
-    entry!(b"threads", Threads, 0, false),
-    entry!(b"t", Si5351time, WAIT, false),
-    entry!(b"i", I2ctime, WAIT, false),
-    entry!(b"b", Band, WAIT, false),
-];
+// The 13 conditionally disabled C entries are absent on both pinned targets.
+commands! {
+    "scan", Scan, WAIT | BREAK, handlers::scan_command;
+    "scan_bin", ScanBin, WAIT | BREAK, handlers::scan_command;
+    "data", Data, WAIT, handlers::data;
+    "frequencies", Frequencies, 0, handlers::frequencies;
+    "freq", Freq, WAIT | BREAK | UI | SCRIPT, handlers::freq;
+    "sweep", Sweep, WAIT | BREAK | UI | SCRIPT, handlers::sweep_command;
+    "power", Power, SCRIPT, handlers::power;
+    "offset", Offset, WAIT | UI | SCRIPT, handlers::offset;
+    "bandwidth", Bandwidth, SCRIPT, handlers::bandwidth;
+    "time", Time, UI | UI_ANYTIME, handlers::time_command;
+    "sd_list", SdList, WAIT | BREAK | WORKSPACE, handlers::sd_list;
+    "sd_read", SdRead, WAIT | BREAK | WORKSPACE, handlers::sd_read;
+    "sd_delete", SdDelete, WAIT | BREAK | WORKSPACE, handlers::sd_delete;
+    "saveconfig", Saveconfig, SCRIPT, handlers::saveconfig;
+    "clearconfig", Clearconfig, SCRIPT, handlers::clearconfig;
+    "dump", Dump, WAIT | BREAK, handlers::dump;
+    "touchcal", Touchcal, WAIT | BREAK, handlers::touchcal;
+    "touchtest", Touchtest, WAIT | BREAK, handlers::touchtest;
+    "pause", Pause, BREAK | UI | UI_ANYTIME | SCRIPT, handlers::pause;
+    "resume", Resume, WAIT | BREAK | UI | UI_ANYTIME | SCRIPT, handlers::resume;
+    "msg", Msg, WAIT | BREAK | SCRIPT, handlers::msg;
+    "cal", Cal, WAIT, handlers::cal;
+    "save", Save, SCRIPT, handlers::slot;
+    "recall", Recall, WAIT | BREAK | UI | SCRIPT, handlers::slot;
+    "trace", Trace, SCRIPT, handlers::trace_command;
+    "marker", Marker, SCRIPT, handlers::marker_command;
+    "edelay", Edelay, SCRIPT, handlers::edelay;
+    "s21offset", S21offset, SCRIPT, handlers::s21offset;
+    "capture", Capture, WAIT | BREAK | WORKSPACE, handlers::capture;
+    "measure", Measure, WAIT | BREAK | UI | SCRIPT, handlers::measure;
+    "refresh", Refresh, WAIT | BREAK | UI, handlers::refresh;
+    "touch", Touch, WAIT | BREAK | UI | UI_ANYTIME, handlers::remote_input;
+    "release", Release, WAIT | BREAK | UI | UI_ANYTIME, handlers::remote_input;
+    "vbat", Vbat, SCRIPT, handlers::vbat;
+    "tcxo", Tcxo, SCRIPT, handlers::tcxo;
+    "reset", Reset, WAIT | BREAK | SCRIPT, handlers::reset;
+    "smooth", Smooth, WAIT | BREAK | UI | SCRIPT, handlers::smooth;
+    "config", Config, WAIT | BREAK | SCRIPT, handlers::config;
+    "usart_cfg", UsartCfg, WAIT | BREAK | UI | SCRIPT, handlers::usart_cfg;
+    "usart", Usart, WAIT | BREAK | UI | SCRIPT, handlers::usart;
+    "vbat_offset", VbatOffset, SCRIPT, handlers::vbat_offset;
+    "transform", Transform, SCRIPT, handlers::transform;
+    "threshold", Threshold, SCRIPT, handlers::threshold;
+    "help", Help, 0, handlers::help;
+    "info", Info, 0, handlers::info;
+    "version", Version, 0, handlers::version;
+    "color", Color, SCRIPT, handlers::color;
+}
 
 pub fn lookup(name: &[u8]) -> Option<&'static CommandSpec> {
-    // C's list matcher accepts the first pipe-delimited field in this position.
+    // C accepts the first pipe-delimited field in this position.
     let name = name.split(|&b| b == b'|').next()?;
-    COMMANDS
-        .iter()
-        .find(|entry| entry.enabled && entry.name == name)
+    COMMANDS.iter().find(|entry| entry.name() == name)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -183,6 +121,16 @@ pub enum Admission {
 }
 
 impl CommandSpec {
+    pub fn name(&self) -> &'static [u8] {
+        let start = usize::from(self.name_range & 511);
+        let len = usize::from(self.name_range >> 9);
+        NAMES.get(start..start + len).unwrap_or_default()
+    }
+
+    pub(super) fn run(&self, context: &mut Context<'_, '_>, args: &[&[u8]]) -> Result<(), Error> {
+        (self.handler)(context, self.command, args)
+    }
+
     pub fn admission(&self, activity: Activity) -> Admission {
         let f = self.flags;
         let bypass =
