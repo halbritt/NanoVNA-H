@@ -89,16 +89,14 @@ pub struct Rect {
     pub h: u16,
 }
 
-/// The display (`lcd.c`). Cells are sent while the next one is drawn.
+/// The display (`lcd.c`).
 pub trait Screen {
-    /// `lcd_get_cell_buffer`: the buffer for the next cell, after waiting for
-    /// the transfer that uses it.
-    fn cell_buffer(&mut self) -> &mut [u8; CELL_BYTES];
-    /// `lcd_bulk_continue`: starts sending the cell buffer, its rows packed to
-    /// the width of `rect`.
-    fn send_cell(&mut self, rect: Rect);
-    /// `lcd_bulk_finish`: waits for the last transfer.
-    fn finish_cells(&mut self);
+    /// Sends the cells that `next` draws until it returns `None`. `next`
+    /// renders into the buffer it is given and returns that cell's screen
+    /// rectangle, its rows packed to the rectangle's width. The driver calls it
+    /// while the previous cell is on the wire (`lcd_bulk_continue`), may stop
+    /// calling after a bus fault, and returns when the display is idle.
+    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>);
     /// `lcd_fill`.
     fn fill(&mut self, rect: Rect, color: u16);
     /// `lcd_drawstring` in the small font.
