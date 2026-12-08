@@ -10,6 +10,8 @@ pub mod cal;
 
 pub mod dsp;
 
+pub mod files;
+
 pub mod gfx;
 
 pub mod math;
