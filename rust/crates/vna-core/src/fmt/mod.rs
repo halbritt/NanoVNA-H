@@ -40,16 +40,6 @@ const ZERO: u8 = 4;
 const COMPLEX: u8 = 8;
 const SPACE: u8 = 16;
 
-const FLAGS: [(u8, u8); 6] = [
-    (b'-', LEFT),
-    (b'+', PLUS),
-    (b'0', ZERO),
-    (b'j', COMPLEX),
-    (b' ', SPACE),
-    // C's b selects a raw f32 instead of a promoted double. Both use Arg::Float.
-    (b'b', 0),
-];
-
 const POW10: [u32; 10] = [
     1,
     10,
@@ -71,6 +61,7 @@ struct Format<'a, 'b> {
 }
 
 impl<'a, 'b> Format<'a, 'b> {
+    #[inline(always)]
     fn byte(&mut self) -> Option<u8> {
         let (&byte, rest) = self.input.split_first()?;
         self.input = rest;
@@ -95,9 +86,12 @@ impl<'a, 'b> Format<'a, 'b> {
                 },
                 _ => return Ok((value, byte)),
             };
-            value = value
-                .checked_mul(10)
-                .and_then(|n| n.checked_add(digit))
+            const MAX_BEFORE_DIGIT: i32 = i32::MAX / 10;
+            if !(-MAX_BEFORE_DIGIT..=MAX_BEFORE_DIGIT).contains(&value) {
+                return Err(Error::InvalidFormat);
+            }
+            value = (value * 10)
+                .checked_add(digit)
                 .ok_or(Error::InvalidFormat)?;
             byte = self.byte().ok_or(Error::InvalidFormat)?;
         }
@@ -106,7 +100,7 @@ impl<'a, 'b> Format<'a, 'b> {
 
 struct Field {
     bytes: [u8; 23],
-    len: u8,
+    len: usize,
     overflow: bool,
 }
 
@@ -121,7 +115,7 @@ impl Field {
 
     #[inline(never)]
     fn push(&mut self, byte: u8) {
-        if let Some(slot) = self.bytes.get_mut(usize::from(self.len)) {
+        if let Some(slot) = self.bytes.get_mut(self.len) {
             *slot = byte;
             self.len += 1;
         } else {
@@ -130,14 +124,15 @@ impl Field {
     }
 
     fn bytes(&self) -> &[u8] {
-        &self.bytes[..usize::from(self.len)]
+        self.bytes.get(..self.len).unwrap_or_default()
     }
 
     fn trim_fraction(&mut self, sep: u8) {
-        while self.bytes().last() == Some(&b'0') {
-            self.len -= 1;
-        }
-        if self.bytes().last() == Some(&sep) {
+        while let Some(&last) = self.bytes().last() {
+            if last != b'0' {
+                self.len -= usize::from(last == sep);
+                break;
+            }
             self.len -= 1;
         }
     }
@@ -162,15 +157,22 @@ impl Field {
         }
     }
 
+    #[inline(never)]
     fn frequency(&mut self, value: u32, precision: i32) {
         let mut storage = [0; 11];
         let digits = integer_digits(&mut storage, value, 10, 0);
-        let groups = (digits.len().saturating_sub(1)) / 3;
+        let mut left = digits.len();
+        let mut groups = 0;
+        while left > 3 {
+            left -= 3;
+            groups += 1;
+        }
         let grouped = precision == 0;
         let mut limit = precision.clamp(0, 14) as usize;
         let mut fraction = false;
-        for (i, &digit) in digits.iter().enumerate() {
-            if i > 0 && (digits.len() - i) % 3 == 0 {
+        for &digit in digits {
+            if left == 0 {
+                left = 3;
                 if !fraction {
                     if precision < 0 {
                         break;
@@ -188,11 +190,12 @@ impl Field {
                 limit -= 1;
             }
             self.push(digit);
+            left -= 1;
         }
         if grouped && groups > 0 {
             self.push(b' ');
         }
-        self.push(LARGE_PREFIX[groups])
+        self.push(*LARGE_PREFIX.get(groups).unwrap_or(&b' '))
     }
 
     fn fixed(&mut self, value: f32, precision: usize, sep: u8) -> Result<(), Error> {
@@ -201,7 +204,7 @@ impl Field {
             return Err(Error::NumberOutOfRange);
         }
         let precision = precision.min(9);
-        let scale = POW10[precision];
+        let scale = *POW10.get(precision).ok_or(Error::InvalidFormat)?;
         let mut whole = truncate(value);
         let mut fraction = truncate(((value - whole as f32) * scale as f32) + 0.5);
         if fraction >= scale {
@@ -274,27 +277,27 @@ fn truncate(value: f32) -> u32 {
 fn integer_digits(storage: &mut [u8; 11], mut value: u32, radix: u32, precision: usize) -> &[u8] {
     let mut count = 0;
     for slot in storage.iter_mut().rev() {
-        let digit = (value % radix) as u8;
+        let quotient = value / radix;
+        let digit = (value - quotient * radix) as u8;
         *slot = if digit < 10 {
             b'0' + digit
         } else {
             b'A' - 10 + digit
         };
-        value /= radix;
+        value = quotient;
         count += 1;
         if value == 0 && count >= precision {
             break;
         }
     }
-    &storage[storage.len() - count..]
+    storage.get(storage.len() - count..).unwrap_or_default()
 }
 
-fn pad(sink: &mut dyn Sink, byte: u8, mut count: usize) -> Result<(), Error> {
-    let chunk = [byte; 16];
-    while count != 0 {
-        let size = count.min(chunk.len());
-        sink.write(&chunk[..size])?;
-        count -= size;
+#[inline(always)]
+fn pad(sink: &mut dyn Sink, byte: u8, count: usize) -> Result<(), Error> {
+    let filler = [byte];
+    for _ in 0..count {
+        sink.write(&filler)?;
     }
     Ok(())
 }
@@ -316,27 +319,29 @@ pub fn format(
         args,
     };
     let mut count = 0usize;
-    while let Some(&byte) = format.input.first() {
+    while let Some((&byte, remaining)) = format.input.split_first() {
+        format.input = remaining;
         if byte == 0 {
             break;
         }
         if byte != b'%' {
-            let size = format
-                .input
-                .iter()
-                .position(|&b| b == b'%' || b == 0)
-                .unwrap_or(format.input.len());
-            let (text, remaining) = format.input.split_at(size);
-            sink.write(text)?;
-            count = count.saturating_add(size);
-            format.input = remaining;
+            sink.write(&[byte])?;
+            count = count.saturating_add(1);
             continue;
         }
-        format.byte();
         let mut kind = format.byte().ok_or(Error::InvalidFormat)?;
         let mut flags = 0;
-        while let Some(&(_, flag)) = FLAGS.iter().find(|&&(byte, _)| byte == kind) {
-            flags |= flag;
+        loop {
+            flags |= match kind {
+                b'-' => LEFT,
+                b'+' => PLUS,
+                b'0' => ZERO,
+                b'j' => COMPLEX,
+                b' ' => SPACE,
+                // C's b selects f32 instead of a promoted double.
+                b'b' => 0,
+                _ => break,
+            };
             kind = format.byte().ok_or(Error::InvalidFormat)?;
         }
         let (width, kind) = format.parameter(kind)?;
@@ -358,7 +363,8 @@ pub fn format(
                     _ => return Err(Error::ArgumentType),
                 };
                 let limit = s.len().min(precision.unwrap_or(32767).max(0) as usize);
-                &s[..s[..limit].iter().position(|&b| b == 0).unwrap_or(limit)]
+                let prefix = s.get(..limit).ok_or(Error::InvalidFormat)?;
+                prefix.split(|&b| b == 0).next().unwrap_or_default()
             }
             _ => {
                 match kind {
@@ -462,9 +468,16 @@ struct Buffer<'a> {
 
 impl Sink for Buffer<'_> {
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        let count = bytes.len().min(self.storage.len() - self.used);
-        self.storage[self.used..self.used + count].copy_from_slice(&bytes[..count]);
-        self.used += count;
+        let rest = self.storage.get_mut(self.used..).ok_or(Error::Sink)?;
+        let mut source = bytes;
+        for slot in rest.iter_mut() {
+            let Some((&byte, remaining)) = source.split_first() else {
+                break;
+            };
+            *slot = byte;
+            source = remaining;
+        }
+        self.used += bytes.len() - source.len();
         Ok(())
     }
 }
