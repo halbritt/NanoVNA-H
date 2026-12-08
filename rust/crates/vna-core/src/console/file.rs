@@ -28,7 +28,7 @@ pub(super) fn list(
             b"%s %u\r\n",
             &[Arg::Str(&entry.name), Arg::Unsigned(entry.size)],
         );
-        if result.is_err() {
+        if result.is_err() || wire.reply_discarded() {
             break;
         }
     }
@@ -52,7 +52,7 @@ pub(super) fn read(files: &mut dyn SdFiles, wire: &mut Wire<'_>, name: &[u8]) ->
 fn file_bytes(files: &mut dyn SdFiles, wire: &mut Wire<'_>, mut left: u32) -> Result<(), Error> {
     wire.write_word(left)?;
     let mut buffer = [0; 128];
-    while left != 0 {
+    while left != 0 && !wire.reply_discarded() {
         let size = (left as usize).min(buffer.len());
         let got = files
             .read_file(buffer.get_mut(..size).ok_or(Error::Storage)?)
@@ -85,11 +85,14 @@ pub(super) fn capture(
     compressed: bool,
 ) -> Result<(), Error> {
     let view = display.capture().map_err(|_| Error::Display)?;
-    let (width, height) = view.dimensions();
     if compressed {
         return compressed_capture(view, wire);
     }
+    let (width, height) = view.dimensions();
     for y in 0..height {
+        if wire.reply_discarded() {
+            break;
+        }
         let row = view.row(y).map_err(|_| Error::Display)?;
         if row.len() != usize::from(width) * 2 {
             return Err(Error::Display);
@@ -132,6 +135,9 @@ fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<
     let mut indices = [0u8; 480];
     let mut packed = [0u8; 484];
     for y in 0..height {
+        if wire.reply_discarded() {
+            break;
+        }
         let row = view.row(y).map_err(|_| Error::Display)?;
         let width = usize::from(width);
         if row.len() != width * 2 {
