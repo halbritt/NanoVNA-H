@@ -170,12 +170,15 @@ impl<const POINTS: usize> Calibration<POINTS> {
 
         if self.status & THRU != 0 {
             for i in 0..points {
-                let [real, imag] = subtract(self.data[TRANSMISSION][i], self.data[LEAKAGE][i]);
+                let thru = self.data[TRANSMISSION][i];
+                let isolation = self.data[LEAKAGE][i];
+                let [real, imag] = subtract(thru, isolation);
                 let squared = real * real + imag * imag;
                 self.data[TRANSMISSION][i] = if invalid_denominator(squared) {
                     ONE
                 } else {
-                    [real / squared, -imag / squared]
+                    let inverse = 1.0 / squared;
+                    [real * inverse, (isolation[1] - thru[1]) * inverse]
                 };
             }
             self.status = (self.status & !THRU) | TRANSMISSION_TRACKING;
@@ -191,17 +194,21 @@ impl<const POINTS: usize> Calibration<POINTS> {
 
     fn solve_reflection(&mut self, points: usize, open_only: bool) {
         for i in 0..points {
-            let [short_re, short_im] =
-                subtract(self.data[REFLECTION][i], self.data[DIRECTIVITY][i]);
-            let [mut es_re, mut es_im] = self.data[SOURCE][i];
-            if open_only {
-                es_re = -es_re;
-                es_im = -es_im;
-            }
-            es_re = 1.0 + es_re;
-            let re = es_re * short_re - es_im * short_im;
-            let im = es_re * short_im + es_im * short_re;
-            self.data[REFLECTION][i] = if open_only { [re, im] } else { [-re, -im] };
+            let reflection = self.data[REFLECTION][i];
+            let load = self.data[DIRECTIVITY][i];
+            let [re, im] = subtract(reflection, load);
+            let [es_re, es_im] = self.data[SOURCE][i];
+            self.data[REFLECTION][i] = if open_only {
+                let [reverse_re, reverse_im] = subtract(load, reflection);
+                let factor = 1.0 - es_re;
+                [
+                    re * factor - reverse_im * es_im,
+                    reverse_re * es_im + im * factor,
+                ]
+            } else {
+                let factor = es_re + 1.0;
+                [im * es_im - re * factor, -(im * factor + re * es_im)]
+            };
         }
         self.status = (self.status & !SHORT) | REFLECTION_TRACKING;
     }
@@ -283,20 +290,19 @@ fn invalid_denominator(squared: f32) -> bool {
 }
 
 fn solve_source_match(open: Sample, short: Sample, load: Sample) -> Sample {
-    let [open_re, open_im] = subtract(open, load);
-    let [short_re, short_im] = subtract(short, load);
-    // The C implementation uses an ideal Open standard.
-    let num_re = short_re + open_re * 1.0 - open_im * 0.0;
-    let num_im = short_im + open_im * 1.0 + open_re * 0.0;
-    let denom_re = open_re - short_re;
-    let denom_im = open_im - short_im;
+    // The pinned F072 GCC build cancels the common Load in the difference,
+    // subtracts it twice in the sum, and uses one rounded reciprocal.
+    let [denom_re, denom_im] = subtract(open, short);
     let squared = denom_re * denom_re + denom_im * denom_im;
     if invalid_denominator(squared) {
         ZERO
     } else {
+        let num_re = (open[0] + short[0] - load[0]) - load[0];
+        let num_im = (open[1] + short[1] - load[1]) - load[1];
+        let inverse = 1.0 / squared;
         [
-            (num_re * denom_re + num_im * denom_im) / squared,
-            (num_im * denom_re - num_re * denom_im) / squared,
+            (num_re * denom_re + num_im * denom_im) * inverse,
+            (num_im * denom_re - num_re * denom_im) * inverse,
         ]
     }
 }
@@ -306,12 +312,14 @@ pub fn correct_reflection(measured: Sample, terms: &ErrorTerms) -> Sample {
     let [re, im] = subtract(measured, terms[DIRECTIVITY]);
     let [es_re, es_im] = terms[SOURCE];
     let [er_re, er_im] = terms[REFLECTION];
-    let denom_re = er_re + re * es_re - im * es_im;
-    let denom_im = er_im + re * es_im + im * es_re;
+    // Preserve the operation order emitted by the pinned F072 compiler.
+    let denom_re = (re * es_re + er_re) - im * es_im;
+    let denom_im = (re * es_im + im * es_re) + er_im;
     let squared = denom_re * denom_re + denom_im * denom_im;
+    let inverse = 1.0 / squared;
     [
-        (re * denom_re + im * denom_im) / squared,
-        (im * denom_re - re * denom_im) / squared,
+        (re * denom_re + im * denom_im) * inverse,
+        (im * denom_re - re * denom_im) * inverse,
     ]
 }
 
@@ -324,15 +332,17 @@ pub fn correct_transmission(
 ) -> Sample {
     let [re, im] = subtract(measured, terms[LEAKAGE]);
     let [et_re, et_im] = terms[TRANSMISSION];
-    let corrected = [re * et_re - im * et_im, im * et_re + re * et_im];
+    let re_product = re * et_re;
+    let im_product = im * et_im;
+    let corrected = [re_product - im_product, im * et_re + re * et_im];
     if let Some([s11_re, s11_im]) = enhanced_reflection {
         let [es_re, es_im] = terms[SOURCE];
-        let factor_re = 1.0 - (es_re * s11_re - es_im * s11_im);
-        let factor_im = 0.0 - (es_im * s11_re + es_re * s11_im);
+        let factor_re = (es_im * s11_im + 1.0) - es_re * s11_re;
+        let cross = es_im * s11_re + es_re * s11_im;
         let [re, im] = corrected;
         [
-            factor_re * re - factor_im * im,
-            factor_im * re + factor_re * im,
+            re * factor_re + im * cross,
+            (im_product - re_product) * cross + im * factor_re,
         ]
     } else {
         corrected
