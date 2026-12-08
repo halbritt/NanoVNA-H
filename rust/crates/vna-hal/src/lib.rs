@@ -143,7 +143,8 @@ pub const AUDIO_FRAMES: usize = 48;
 pub type AudioBlock = [[i16; 2]; AUDIO_FRAMES];
 
 /// Allocation-free, lock-free callback at the retained board's audio priority.
-/// On F072, the system timer, UART and ADC interrupts can preempt it.
+/// On F072, TIM2 and USART1 (priority 2) can preempt audio (3). ADC shares
+/// priority 3 and can delay entry while its own handler is active.
 /// Called synchronously from the DMA interrupt with a completed half-buffer.
 /// The next sequence wraps at u32::MAX. The driver flags an overrun explicitly.
 pub trait AudioBlockSink {
