@@ -64,7 +64,7 @@ impl<const POINTS: usize> AppState<POINTS> {
 
     /// `get_sweep_frequency`, nanovna.h:1431. `Step` and `Var` have no case in C and return 0.
     pub fn sweep_frequency(&self, kind: Stimulus) -> u32 {
-        let Grid { start, stop, .. } = self.props.sweep;
+        let Grid { start, stop, .. } = self.props.sweep();
         match kind {
             Stimulus::Start | Stimulus::Cw => start,
             Stimulus::Stop => stop,
@@ -77,7 +77,7 @@ impl<const POINTS: usize> AppState<POINTS> {
     /// `set_marker_index`, main.c:1683. C accepts `MARKER_INVALID`; any other
     /// marker outside 0..8 is out of bounds in C and ignored here.
     pub fn set_marker_index(&mut self, plot: &mut impl PlotHooks, marker: i8, index: i32) {
-        if index < 0 || index >= i32::from(self.props.sweep.points) {
+        if index < 0 || index >= i32::from(self.props.sweep_points) {
             return;
         }
         let index = index as u16;
@@ -141,11 +141,11 @@ impl<const POINTS: usize> AppState<POINTS> {
 
     /// `update_frequencies`, main.c:1729.
     pub fn update_frequencies(&mut self, plot: &mut impl PlotHooks) {
-        let sweep = self.props.sweep;
+        let sweep = self.props.sweep();
         self.set_frequencies(sweep.start, sweep.stop, sweep.points);
         self.update_marker_index(plot, sweep.start, sweep.stop, sweep.points);
         plot.update_grid(sweep.start, sweep.stop);
-        self.props.calibration.update_interpolation_status(sweep);
+        self.props.update_interpolation_status(sweep);
         self.request_to_redraw(
             redraw::BACKUP | redraw::PLOT | redraw::CAL_STATUS | redraw::FREQUENCY | redraw::AREA,
         );
@@ -153,7 +153,7 @@ impl<const POINTS: usize> AppState<POINTS> {
 
     /// `needInterpolate`, main.c:1530.
     pub fn need_interpolate(&self, start: u32, stop: u32, points: u16) -> bool {
-        self.props.calibration.grid
+        self.props.calibration_grid()
             != Grid {
                 start,
                 stop,
@@ -180,7 +180,7 @@ impl<const POINTS: usize> AppState<POINTS> {
             start,
             stop,
             points,
-        } = self.props.sweep;
+        } = self.props.sweep();
         if kind == Stimulus::Step {
             let mut total = u64::from(freq) * u64::from(points.saturating_sub(1));
             kind = if center_span {
@@ -227,8 +227,8 @@ impl<const POINTS: usize> AppState<POINTS> {
             // Unreachable: the step input was converted to span or stop above.
             Stimulus::Step => (start, stop, center_span),
         };
-        self.props.sweep.start = start;
-        self.props.sweep.stop = stop;
+        self.props.sweep_start = start;
+        self.props.sweep_stop = stop;
         if as_center_span {
             self.props.mode |= props_mode::TD_CENTER_SPAN;
         } else {
@@ -240,7 +240,7 @@ impl<const POINTS: usize> AppState<POINTS> {
     /// `reset_sweep_frequency`, main.c:1815.
     pub fn reset_sweep_frequency(&mut self, plot: &mut impl PlotHooks) {
         self.sweep_mode &= !sweep_mode::SCAN_GRID;
-        self.props.sweep = self.props.calibration.grid;
+        self.props.set_sweep(self.props.calibration_grid());
         self.update_frequencies(plot);
     }
 
@@ -248,10 +248,10 @@ impl<const POINTS: usize> AppState<POINTS> {
     pub fn set_sweep_points(&mut self, plot: &mut impl PlotHooks, points: u16) {
         self.restore_sweep_grid(plot);
         let points = points.min(POINTS as u16).max(SWEEP_POINTS_MIN);
-        if points == self.props.sweep.points {
+        if points == self.props.sweep_points {
             return;
         }
-        self.props.sweep.points = points;
+        self.props.sweep_points = points;
         self.update_frequencies(plot);
     }
 
@@ -266,7 +266,7 @@ impl<const POINTS: usize> AppState<POINTS> {
         if self.sweep_mode & sweep_mode::SCAN_GRID == 0 {
             return false;
         }
-        self.props.sweep.points = self.pre_scan_points;
+        self.props.sweep_points = self.pre_scan_points;
         self.sweep_mode &= !sweep_mode::SCAN_GRID;
         self.update_frequencies(plot);
         true
@@ -290,10 +290,10 @@ impl<const POINTS: usize> AppState<POINTS> {
     /// point count once, then install the temporary grid.
     pub fn enter_scan_grid(&mut self, start: u32, stop: u32, points: u16) {
         if self.sweep_mode & sweep_mode::SCAN_GRID == 0 {
-            self.pre_scan_points = self.props.sweep.points;
+            self.pre_scan_points = self.props.sweep_points;
             self.sweep_mode |= sweep_mode::SCAN_GRID;
         }
-        self.props.sweep.points = points;
+        self.props.sweep_points = points;
         self.set_frequencies(start, stop, points);
     }
 
@@ -302,7 +302,7 @@ impl<const POINTS: usize> AppState<POINTS> {
         if self.sweep_mode & sweep_mode::SCAN_GRID != 0 {
             self.pre_scan_points
         } else {
-            self.props.sweep.points
+            self.props.sweep_points
         }
     }
 }
