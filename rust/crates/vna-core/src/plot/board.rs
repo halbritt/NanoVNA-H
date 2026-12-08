@@ -15,7 +15,48 @@ pub(super) const DIVISIONS: i32 = 8;
 pub(super) const MARKER_WIDTH: i32 = 11;
 pub(super) const MARKER_TIP_X: i32 = 5;
 
+/// A trace point as the plot keeps it.
+pub trait Stored: Copy {
+    const ZERO: Self;
+    fn new(x: u16, y: u16) -> Self;
+    fn x(self) -> u16;
+    fn y(self) -> u16;
+}
+
+/// Three bytes: the column and a byte row, for a plot under 256 rows high.
+impl Stored for [u8; 3] {
+    const ZERO: Self = [0; 3];
+    fn new(x: u16, y: u16) -> Self {
+        let [low, high] = x.to_le_bytes();
+        [low, high, y as u8]
+    }
+    fn x(self) -> u16 {
+        u16::from_le_bytes([self[0], self[1]])
+    }
+    fn y(self) -> u16 {
+        u16::from(self[2])
+    }
+}
+
+impl Stored for [u16; 2] {
+    const ZERO: Self = [0; 2];
+    fn new(x: u16, y: u16) -> Self {
+        [x, y]
+    }
+    fn x(self) -> u16 {
+        self[0]
+    }
+    fn y(self) -> u16 {
+        self[1]
+    }
+}
+
+// Every row the placement code produces is 0 to HEIGHT.
+const _: () = assert!(H::HEIGHT <= u8::MAX as i32);
+
 pub trait Board {
+    type Point: Stored;
+
     const LCD_WIDTH: i32;
     const LCD_HEIGHT: i32;
     /// Screen column of the plot area (`OFFSETX`; `OFFSETY` is zero).
@@ -63,6 +104,8 @@ pub trait Board {
 pub struct H;
 
 impl Board for H {
+    type Point = [u8; 3];
+
     const LCD_WIDTH: i32 = 320;
     const LCD_HEIGHT: i32 = 240;
     const OFFSET_X: i32 = 10;
@@ -91,6 +134,8 @@ impl Board for H {
 pub struct H4;
 
 impl Board for H4 {
+    type Point = [u16; 2];
+
     const LCD_WIDTH: i32 = 480;
     const LCD_HEIGHT: i32 = 320;
     const OFFSET_X: i32 = 15;

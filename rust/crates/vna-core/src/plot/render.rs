@@ -3,7 +3,9 @@
 
 use core::marker::PhantomData;
 
-use super::board::{Board, CELL, CELL_BYTES, DIVISIONS, MARGIN, MARKER_TIP_X, MARKER_WIDTH};
+use super::board::{
+    Board, CELL, CELL_BYTES, DIVISIONS, MARGIN, MARKER_TIP_X, MARKER_WIDTH, Stored,
+};
 use super::seam::{Arg, Overlay, Platform, Rect};
 use super::text::Painter;
 use super::trace::Point;
@@ -105,8 +107,8 @@ fn polar_line(r: i32, x: i32, y: i32) -> bool {
 
 /// `search_index_range_x`: narrows a rectangular trace to the points around the
 /// columns `x1..x2`.
-fn visible_range(points: &[Point], x1: i32, x2: i32, first: &mut usize, last: &mut usize) {
-    let x = |i: usize| points.get(i).map_or(0, |p| i32::from(p.x));
+fn visible_range<S: Stored>(points: &[S], x1: i32, x2: i32, first: &mut usize, last: &mut usize) {
+    let x = |i: usize| points.get(i).map_or(0, |p| i32::from(p.x()));
     let (mut low, mut high) = (*first, *last);
     loop {
         let middle = (low + high) >> 1;
@@ -272,9 +274,10 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             }
             let ink = color::trace(&state.config.palette, t);
             for i in first..last {
-                let (Some(a), Some(b)) = (index.get(i), index.get(i + 1)) else {
+                let (Some(&a), Some(&b)) = (index.get(i), index.get(i + 1)) else {
                     break;
                 };
+                let (a, b) = (Point::of(a), Point::of(b));
                 P::line(
                     cell,
                     i32::from(a.x) - x0,
@@ -338,7 +341,12 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
                     continue;
                 }
                 let at = usize::from(marker.index);
-                let Some(&point) = self.index.get(t).and_then(|points| points.get(at)) else {
+                let Some(point) = self
+                    .index
+                    .get(t)
+                    .and_then(|points| points.get(at))
+                    .map(|&p| Point::of(p))
+                else {
                     continue;
                 };
                 let x = i32::from(point.x) - x0 - MARKER_TIP_X;
