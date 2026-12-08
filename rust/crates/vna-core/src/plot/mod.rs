@@ -151,7 +151,10 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             state.request_to_redraw(redraw::AREA);
             return;
         }
-        let current = usize::try_from(state.props.current_trace).ok();
+        // Only a live trace: C trusts `current_trace` not to name a stored slot.
+        let current = usize::try_from(state.props.current_trace)
+            .ok()
+            .filter(|&t| t < TRACES);
         if let Some(&points) = current.and_then(|t| self.index.get(t)) {
             self.stored_points = state.props.sweep.points;
             self.index[TRACES] = points;
