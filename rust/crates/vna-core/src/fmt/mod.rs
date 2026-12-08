@@ -70,27 +70,30 @@ impl<'a, 'b> Format<'a, 'b> {
     }
 
     #[inline(never)]
-    fn arg(&mut self) -> Result<&Arg<'b>, Error> {
-        let (value, rest) = self.args.split_first().ok_or(Error::MissingArgument)?;
+    fn arg(&mut self) -> Option<&Arg<'b>> {
+        let (value, rest) = self.args.split_first()?;
         self.args = rest;
-        Ok(value)
+        Some(value)
     }
 
+    #[inline(always)]
     fn parameter(&mut self, mut byte: u8) -> Result<(i32, u8), Error> {
-        let mut value = 0i32;
+        let mut value = 0u32;
         loop {
-            let digit = match byte {
-                b'0'..=b'9' => i32::from(byte - b'0'),
-                b'*' => return Err(Error::InvalidFormat),
-                _ => return Ok((value, byte)),
-            };
-            const MAX_BEFORE_DIGIT: i32 = i32::MAX / 10;
-            if !(-MAX_BEFORE_DIGIT..=MAX_BEFORE_DIGIT).contains(&value) {
+            if byte == b'*' {
                 return Err(Error::InvalidFormat);
             }
-            value = (value * 10)
-                .checked_add(digit)
-                .ok_or(Error::InvalidFormat)?;
+            let digit = u32::from(byte.wrapping_sub(b'0'));
+            if digit > 9 {
+                return Ok((value as i32, byte));
+            }
+            if value > i32::MAX as u32 / 10 {
+                return Err(Error::InvalidFormat);
+            }
+            value = value * 10 + digit;
+            if value > i32::MAX as u32 {
+                return Err(Error::InvalidFormat);
+            }
             byte = self.byte().ok_or(Error::InvalidFormat)?;
         }
     }
@@ -99,7 +102,6 @@ impl<'a, 'b> Format<'a, 'b> {
 struct Field {
     bytes: [u8; 23],
     len: usize,
-    overflow: bool,
 }
 
 impl Field {
@@ -107,7 +109,6 @@ impl Field {
         Self {
             bytes: [0; 23],
             len: 0,
-            overflow: false,
         }
     }
 
@@ -117,7 +118,7 @@ impl Field {
             *slot = byte;
             self.len += 1;
         } else {
-            self.overflow = true;
+            self.len = self.bytes.len() + 1;
         }
     }
 
@@ -126,10 +127,7 @@ impl Field {
     }
 
     fn output(&self) -> Result<&[u8], Error> {
-        if self.overflow {
-            return Err(Error::NumberOutOfRange);
-        }
-        Ok(self.bytes())
+        self.bytes.get(..self.len).ok_or(Error::NumberOutOfRange)
     }
 
     fn trim_fraction(&mut self, sep: u8) {
@@ -155,52 +153,66 @@ impl Field {
         }
     }
 
+    #[inline(never)]
     fn unsigned(&mut self, value: u32, radix: u32, precision: usize) {
-        let mut digits = [0; 11];
-        for &byte in integer_digits(&mut digits, value, radix, precision) {
-            self.push(byte);
+        let end = self.len + digit_count(value, radix).max(precision);
+        if let Some(digits) = self.bytes.get_mut(self.len..end) {
+            write_digits(digits, value, radix);
+            self.len = end;
+        } else {
+            self.len = self.bytes.len() + 1;
         }
     }
 
     #[inline(never)]
-    fn frequency(&mut self, value: u32, precision: i32) {
-        let mut storage = [0; 11];
-        let digits = integer_digits(&mut storage, value, 10, 0);
-        let mut left = digits.len();
-        let mut groups = 0;
-        while left > 3 {
-            left -= 3;
-            groups += 1;
-        }
-        let grouped = precision == 0;
-        let mut limit = precision.clamp(0, 14) as usize;
-        let mut fraction = false;
-        for &digit in digits {
-            if left == 0 {
-                left = 3;
-                if !fraction {
-                    if precision < 0 {
-                        break;
+    fn frequency(&mut self, value: u32, precision: usize) {
+        // Generate at most ten digits in an empty field, then move them
+        // backward to make room for at most three separators.
+        self.unsigned(value, 10, 0);
+        let digits = self.len;
+        let groups = match digits {
+            0..=3 => 0,
+            4..=6 => 1,
+            7..=9 => 2,
+            _ => 3,
+        };
+        if groups != 0 {
+            let point = digits - groups * 3;
+            let grouped = precision == 0;
+            let mut read = if grouped {
+                digits
+            } else {
+                digits.min(point + precision)
+            };
+            self.len = read + if grouped { groups } else { 1 };
+            let mut write = self.len;
+            if let Some(bytes) = self.bytes.get_mut(..self.len) {
+                let mut left = 3;
+                while read > point {
+                    read -= 1;
+                    write -= 1;
+                    match (bytes.get(read).copied(), bytes.get_mut(write)) {
+                        (Some(digit), Some(out)) => *out = digit,
+                        _ => break,
                     }
-                    self.push(b'.');
-                    fraction = true;
-                } else if grouped {
-                    self.push(b' ');
+                    left -= 1;
+                    if grouped && left == 0 {
+                        write -= 1;
+                        if let Some(out) = bytes.get_mut(write) {
+                            *out = b' ';
+                        }
+                        left = 3;
+                    }
+                }
+                if let Some(out) = bytes.get_mut(point) {
+                    *out = b'.';
                 }
             }
-            if fraction && !grouped {
-                if limit == 0 {
-                    break;
-                }
-                limit -= 1;
+            if grouped {
+                self.push(b' ');
             }
-            self.push(digit);
-            left -= 1;
         }
-        if grouped && groups > 0 {
-            self.push(b' ');
-        }
-        self.push(*LARGE_PREFIX.get(groups).unwrap_or(&b' '))
+        self.push(*LARGE_PREFIX.get(groups).unwrap_or(&b' '));
     }
 
     fn fixed(&mut self, value: f32, precision: usize, sep: u8) -> Result<(), Error> {
@@ -226,6 +238,7 @@ impl Field {
         Ok(())
     }
 
+    #[inline(never)]
     fn engineering(&mut self, mut value: f32, precision: i32, sep: u8) -> Result<(), Error> {
         // F072 H.elf inlines ftoaS in chvprintf_sep at 0x08003780..0x08003850.
         let mut prefix = None;
@@ -282,23 +295,31 @@ fn truncate(value: f32) -> u32 {
     }
 }
 
-fn integer_digits(storage: &mut [u8; 11], mut value: u32, radix: u32, precision: usize) -> &[u8] {
-    let mut count = 0;
-    for slot in storage.iter_mut().rev() {
+#[inline(never)]
+fn digit_count(value: u32, radix: u32) -> usize {
+    let mut width = 1;
+    let max = match radix {
+        8 => 11,
+        16 => 8,
+        _ => 10,
+    };
+    let mut threshold = radix;
+    while width < max && value >= threshold {
+        width += 1;
+        // The next power after the maximum width need not fit in a u32.
+        threshold = threshold.wrapping_mul(radix);
+    }
+    width
+}
+
+#[inline(never)]
+fn write_digits(dst: &mut [u8], mut value: u32, radix: u32) {
+    for slot in dst.iter_mut().rev() {
         let quotient = value / radix;
         let digit = (value - quotient * radix) as u8;
-        *slot = if digit < 10 {
-            b'0' + digit
-        } else {
-            b'A' - 10 + digit
-        };
+        *slot = digit + if digit < 10 { b'0' } else { b'A' - 10 };
         value = quotient;
-        count += 1;
-        if value == 0 && count >= precision {
-            break;
-        }
     }
-    storage.get(storage.len() - count..).unwrap_or_default()
 }
 
 #[inline(always)]
@@ -363,84 +384,91 @@ pub fn format(
         };
         let mut field = Field::new();
         let mut negative = false;
-        let text = match kind {
-            b's' => {
-                flags &= !ZERO;
-                let s = match *format.arg()? {
-                    Arg::Str(s) => s,
-                    Arg::NullStr => b"(null)",
-                    _ => return Err(Error::ArgumentType),
-                };
-                let limit = s.len().min(precision.unwrap_or(32767).max(0) as usize);
-                let prefix = s.get(..limit).ok_or(Error::InvalidFormat)?;
-                prefix.split(|&b| b == 0).next().unwrap_or_default()
+        let radix = match kind {
+            b'q' | b'u' | b'U' => 10,
+            b'x' | b'X' => 16,
+            b'o' | b'O' => 8,
+            _ => 0,
+        };
+        let text = if radix != 0 {
+            let Arg::Unsigned(n) = *format.arg().ok_or(Error::MissingArgument)? else {
+                return Err(Error::ArgumentType);
+            };
+            if kind == b'q' {
+                field.frequency(n, precision.unwrap_or(0) as usize);
+            } else {
+                field.unsigned(n, radix, 0);
             }
-            _ => {
-                match kind {
-                    b'c' => {
-                        flags &= !ZERO;
-                        match *format.arg()? {
-                            Arg::Char(c) => field.push(c),
-                            _ => return Err(Error::ArgumentType),
-                        }
-                    }
-                    b'd' | b'D' | b'i' | b'I' => {
-                        let Arg::Signed(n) = *format.arg()? else {
-                            return Err(Error::ArgumentType);
-                        };
-                        negative = n < 0;
-                        field.sign(negative, flags);
-                        field.unsigned(n.unsigned_abs(), 10, 0);
-                    }
-                    b'u' | b'U' | b'x' | b'X' | b'o' | b'O' | b'q' => {
-                        let Arg::Unsigned(n) = *format.arg()? else {
-                            return Err(Error::ArgumentType);
-                        };
-                        match kind {
-                            b'q' => field.frequency(n, precision.unwrap_or(0)),
-                            b'x' | b'X' => field.unsigned(n, 16, 0),
-                            b'o' | b'O' => field.unsigned(n, 8, 0),
-                            _ => field.unsigned(n, 10, 0),
-                        }
-                    }
-                    b'f' | b'F' => {
-                        let Arg::Float(n) = *format.arg()? else {
-                            return Err(Error::ArgumentType);
-                        };
-                        let magnitude = n.to_bits() & 0x7fff_ffff;
-                        if magnitude > f32::INFINITY.to_bits() {
-                            flags &= !ZERO;
-                            for byte in b"NaN" {
-                                field.push(*byte);
-                            }
-                        } else {
-                            negative = n.to_bits() >> 31 != 0 && magnitude != 0;
-                            field.sign(negative, flags);
-                            let n = f32::from_bits(magnitude);
-                            if magnitude == f32::INFINITY.to_bits() {
-                                field.push(0x19);
-                                field.push(b' ');
-                            } else {
-                                let precision =
-                                    precision.unwrap_or(if kind == b'F' { 3 } else { 9 });
-                                if kind == b'F' {
-                                    field.engineering(n, precision, sep)?;
-                                } else if precision >= 0 {
-                                    field.fixed(n, precision as usize, sep)?;
-                                } else {
-                                    return Err(Error::InvalidFormat);
-                                }
-                                if flags & ZERO != 0 {
-                                    flags &= !ZERO;
-                                    field.trim_fraction(sep);
-                                }
-                            }
-                        }
-                    }
-                    0 => return Err(Error::InvalidFormat),
-                    literal => field.push(literal),
+            field.output()?
+        } else {
+            match kind {
+                b's' => {
+                    flags &= !ZERO;
+                    let s = match *format.arg().ok_or(Error::MissingArgument)? {
+                        Arg::Str(s) => s,
+                        Arg::NullStr => b"(null)",
+                        _ => return Err(Error::ArgumentType),
+                    };
+                    let limit = s.len().min(precision.unwrap_or(32767).max(0) as usize);
+                    let prefix = s.get(..limit).ok_or(Error::InvalidFormat)?;
+                    let end = prefix.iter().position(|&b| b == 0).unwrap_or(limit);
+                    prefix.get(..end).ok_or(Error::InvalidFormat)?
                 }
-                field.output()?
+                _ => {
+                    match kind {
+                        b'c' => {
+                            flags &= !ZERO;
+                            match *format.arg().ok_or(Error::MissingArgument)? {
+                                Arg::Char(c) => field.push(c),
+                                _ => return Err(Error::ArgumentType),
+                            }
+                        }
+                        b'd' | b'D' | b'i' | b'I' => {
+                            let Arg::Signed(n) = *format.arg().ok_or(Error::MissingArgument)?
+                            else {
+                                return Err(Error::ArgumentType);
+                            };
+                            negative = n < 0;
+                            field.sign(negative, flags);
+                            field.unsigned(n.unsigned_abs(), 10, 0);
+                        }
+                        b'f' | b'F' => {
+                            let Arg::Float(n) = *format.arg().ok_or(Error::MissingArgument)? else {
+                                return Err(Error::ArgumentType);
+                            };
+                            let magnitude = n.to_bits() & 0x7fff_ffff;
+                            if magnitude > f32::INFINITY.to_bits() {
+                                flags &= !ZERO;
+                                for byte in b"NaN" {
+                                    field.push(*byte);
+                                }
+                            } else {
+                                negative = n.to_bits() >> 31 != 0 && magnitude != 0;
+                                field.sign(negative, flags);
+                                let n = f32::from_bits(magnitude);
+                                if magnitude == f32::INFINITY.to_bits() {
+                                    field.push(0x19);
+                                    field.push(b' ');
+                                } else {
+                                    let precision =
+                                        precision.unwrap_or(if kind == b'F' { 3 } else { 9 });
+                                    if kind == b'F' {
+                                        field.engineering(n, precision, sep)?;
+                                    } else {
+                                        field.fixed(n, precision as usize, sep)?;
+                                    }
+                                    if flags & ZERO != 0 {
+                                        flags &= !ZERO;
+                                        field.trim_fraction(sep);
+                                    }
+                                }
+                            }
+                        }
+                        0 => return Err(Error::InvalidFormat),
+                        literal => field.push(literal),
+                    }
+                    field.output()?
+                }
             }
         };
         let width = width.max(0) as usize;
