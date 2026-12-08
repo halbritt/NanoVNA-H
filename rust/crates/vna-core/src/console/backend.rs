@@ -1,7 +1,5 @@
 //! Interfaces implemented by the sweep, storage, instrument and display owners.
-#![allow(async_fn_in_trait)]
-
-use super::dispatch::CommandSpec;
+use super::dispatch::Activity;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Connection {
@@ -9,29 +7,28 @@ pub enum Connection {
     Serial,
 }
 
-/// USART1 provides both the serial console and the USB-to-USART command.
-pub trait Uart {
-    type Error;
-    async fn read(&mut self, dst: &mut [u8], timeout_ms: Option<u32>)
-    -> Result<usize, Self::Error>;
-    async fn write(&mut self, src: &[u8], timeout_ms: Option<u32>) -> Result<usize, Self::Error>;
-    fn set_baud(&mut self, baud: u32) -> Result<(), Self::Error>;
+/// CDC input is polled without waiting. A nonempty output write blocks
+/// until it accepts at least one byte or the device disconnects.
+pub trait Usb {
+    fn connected(&self) -> bool;
+    fn try_read(&mut self) -> Result<Option<u8>, ()>;
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, ()>;
     fn reset_queues(&mut self);
 }
 
-/// A scheduler-side reservation. The guard remains live through the final
-/// write, and drop releases ownership on disconnect or cancellation.
-pub trait DispatchControl {
-    type Permit<'a>
-    where
-        Self: 'a;
+/// USART1 input is polled for the console. The USB-to-USART command also
+/// performs blocking reads and writes with a timeout.
+pub trait Uart {
+    fn try_read(&mut self) -> Result<Option<u8>, ()>;
+    fn read(&mut self, dst: &mut [u8], timeout_ms: u32) -> Result<usize, ()>;
+    fn write(&mut self, src: &[u8], timeout_ms: Option<u32>) -> Result<usize, ()>;
+    fn set_baud(&mut self, baud: u32) -> Result<(), ()>;
+    fn reset_queues(&mut self);
+}
 
-    /// Implementations evaluate CommandSpec::admission atomically with any
-    /// direct reservation or sweep/UI enqueue. Report None for a busy response
-    /// including when a queued callback is released by an ownership transition.
-    /// SweepUi grants exclusive access at the sweep/UI handoff. Script calls
-    /// already execute in that context and use their own admission path.
-    async fn admit(&self, command: &'static CommandSpec) -> Option<Self::Permit<'_>>;
+pub trait DispatchControl {
+    fn activity(&self) -> Activity;
+    fn break_sweep(&mut self);
 }
 
 #[derive(Clone, Copy)]
@@ -45,7 +42,7 @@ pub struct SweepGrid {
 pub enum SweepChange {
     Pause,
     Resume,
-    /// The enum indexes in the C sweep_cmd list.
+    /// Apply the named stimulus operation. Span and CW follow their names.
     Frequency {
         mode: u8,
         hz: u32,
@@ -82,21 +79,21 @@ pub trait SweepControl {
     fn smoothing(&self) -> u8;
     fn electrical_delay(&self, channel: u8) -> f32;
     fn s21_offset(&self) -> f32;
-    async fn change_sweep(&self, change: SweepChange);
+    fn change_sweep(&mut self, change: SweepChange);
     /// Acquire on the requested grid and leave it paused, using any internal
     /// S11 needed for enhanced response without changing the wire mask.
-    async fn scan(&self, scan: Scan);
-    async fn dump(&self, lane: Option<bool>, samples: &mut [i16; 192]);
+    fn scan(&mut self, scan: &Scan);
+    fn dump(&mut self, lane: Option<bool>, samples: &mut [i16; 192]);
 }
 
 pub trait StorageControl {
     fn cal_flags(&self) -> u16;
     /// List index in load/open/short/thru/isoln/done/on/off/reset.
-    async fn calibrate(&self, operation: u8);
-    async fn save_config(&self) -> bool;
-    async fn clear_config_and_slots(&self) -> bool;
-    async fn save_slot(&self, slot: u8) -> bool;
-    async fn recall_slot(&self, slot: u8) -> bool;
+    fn calibrate(&mut self, operation: u8);
+    fn save_config(&mut self) -> bool;
+    fn clear_config_and_slots(&mut self) -> bool;
+    fn save_slot(&mut self, slot: u8) -> bool;
+    fn recall_slot(&mut self, slot: u8) -> bool;
 }
 
 #[derive(Clone, Copy)]
@@ -136,44 +133,40 @@ pub trait UiControl {
     fn trace(&self, trace: u8) -> Trace;
     fn marker(&self, marker: u8) -> Marker;
     fn palette_rgb(&self, index: u8) -> u32;
-    async fn change_plot(&self, change: PlotChange);
-    async fn touch_calibration(&self) -> [i16; 4];
-    async fn touch_test(&self);
-    async fn message(&self, delay_ms: u32, text: Option<&[u8]>, header: Option<&[u8]>);
-    async fn refresh(&self, enabled: Option<bool>);
-    fn remote_touch(&self, pressed: bool, x: i16, y: i16);
+    fn change_plot(&mut self, change: PlotChange);
+    fn touch_calibration(&mut self) -> [i16; 4];
+    fn touch_test(&mut self);
+    fn message(&mut self, delay_ms: u32, text: Option<&[u8]>, header: Option<&[u8]>);
+    fn refresh(&mut self, enabled: Option<bool>);
+    fn remote_touch(&mut self, pressed: bool, x: i16, y: i16);
 }
 
 pub trait SynthControl {
     fn offset(&self) -> i32;
     fn tcxo(&self) -> u32;
     fn threshold(&self) -> u32;
-    async fn set_frequency(&self, hz: u32);
-    async fn set_offset(&self, hz: i32);
-    async fn set_tcxo(&self, hz: u32);
-    fn set_threshold(&self, hz: u32);
+    fn set_frequency(&mut self, hz: u32);
+    fn set_offset(&mut self, hz: i32);
+    fn set_tcxo(&mut self, hz: u32);
+    fn set_threshold(&mut self, hz: u32);
 }
 
 pub trait System {
     fn connection(&self) -> Connection;
     fn serial_speed(&self) -> u32;
-    fn update_serial_speed(&self, baud: u32);
+    fn update_serial_speed(&mut self, baud: u32);
     fn battery_mv(&self) -> i16;
     fn battery_offset(&self) -> i16;
-    fn set_battery_offset(&self, offset: i16);
+    fn set_battery_offset(&mut self, offset: i16);
     /// Return (date, time) BCD register images.
     fn rtc_bcd(&self) -> (u32, u32);
-    fn set_rtc_bcd(&self, date: u32, time: u32);
-    fn set_rtc_ppm(&self, ppm: f32);
-    async fn configure(&self, mode: u8, value: u32);
-    fn request_reset(&self, dfu: bool);
+    fn set_rtc_bcd(&mut self, date: u32, time: u32);
+    fn set_rtc_ppm(&mut self, ppm: f32);
+    fn configure(&mut self, mode: u8, value: u32);
+    fn request_reset(&mut self, dfu: bool);
     fn version(&self) -> &[u8];
-    fn info(&self) -> &[&[u8]];
-    /// Reset that port's buffering on a connection mode transition.
-    fn reset_usb_queues(&self);
-    /// Sleep until a connection or reconnect event. Must also wake when the
-    /// physical UI switches the connection to serial.
-    async fn wait_connection(&self);
+    /// Complete CRLF-terminated information reply in firmware wire order.
+    fn info(&self) -> &[u8];
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -188,29 +181,18 @@ pub struct DirectoryEntry {
     pub size: u32,
 }
 
-pub trait Directory {
-    async fn next(&mut self) -> Result<Option<DirectoryEntry>, SdError>;
-    async fn close(self) -> Result<(), SdError>;
-}
-
-pub trait SdReader {
-    fn len(&self) -> u32;
-    async fn read(&mut self, bytes: &mut [u8]) -> Result<usize, SdError>;
-    /// Detach on close failure before making the shared workspace available.
-    async fn close(self) -> Result<(), SdError>;
-}
-
+/// One owner for the active FatFs directory or file. A successful open
+/// requires a matching close, including on output failure.
 pub trait SdFiles {
-    async fn check_mount(&self) -> Result<(), SdError>;
-    type Directory<'a>: Directory
-    where
-        Self: 'a;
-    type Reader<'a>: SdReader
-    where
-        Self: 'a;
-    async fn list(&self, pattern: &[u8]) -> Result<Self::Directory<'_>, SdError>;
-    async fn open(&self, name: &[u8]) -> Result<Self::Reader<'_>, SdError>;
-    async fn remove(&self, name: &[u8]) -> Result<(), SdError>;
+    fn check_mount(&mut self) -> Result<(), SdError>;
+    fn open_directory(&mut self, pattern: &[u8]) -> Result<(), SdError>;
+    fn read_directory(&mut self, entry: &mut DirectoryEntry) -> Result<bool, SdError>;
+    fn close_directory(&mut self) -> Result<(), SdError>;
+    fn open_file(&mut self, name: &[u8]) -> Result<u32, SdError>;
+    fn read_file(&mut self, bytes: &mut [u8]) -> Result<usize, SdError>;
+    /// Detach on close failure before making the shared workspace available.
+    fn close_file(&mut self) -> Result<(), SdError>;
+    fn remove(&mut self, name: &[u8]) -> Result<(), SdError>;
 }
 
 pub struct FrameError;
@@ -219,7 +201,7 @@ pub trait ScreenRead {
     fn dimensions(&self) -> (u16, u16);
     fn palette(&self) -> [u16; 32];
     /// Borrow one complete row in the legacy raw wire pixel order (u16 LE).
-    async fn row(&mut self, y: u16) -> Result<&[u8], FrameError>;
+    fn row(&mut self, y: u16) -> Result<&[u8], FrameError>;
 }
 
 pub struct Region<'a> {
@@ -232,13 +214,7 @@ pub struct Region<'a> {
 }
 
 pub trait DisplayRead {
-    type Capture<'a>: ScreenRead
-    where
-        Self: 'a;
-    async fn capture(&self) -> Result<Self::Capture<'_>, FrameError>;
-    /// A frame enters the console's single-writer queue here. The wait must be
-    /// cancel-safe if the competing input branch completes first.
-    async fn next_region(&self) -> Region<'_>;
+    fn capture(&mut self) -> Result<&mut dyn ScreenRead, FrameError>;
 }
 
 pub trait Backend:

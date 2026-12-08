@@ -1,4 +1,4 @@
-//! Allocation-free console protocol and the single USB/USART console task.
+//! Console protocol for the instrument thread's input and sweep service points.
 
 pub mod backend;
 pub mod dispatch;
@@ -8,122 +8,252 @@ pub mod wire;
 mod file;
 mod handlers;
 
-use vna_hal::{Cdc, board::Capabilities};
+use vna_hal::board::Capabilities;
 
 use crate::fmt::Arg;
 
 use self::{
-    backend::{Backend, Connection, Uart},
-    dispatch::{SCRIPT, lookup},
-    input::{Echo, Line, Tokens},
-    wire::{BUSY, ERASE, Error, Event, GREETING, NEWLINE, PROMPT, Wire, send_region},
+    backend::{Backend, Connection},
+    dispatch::{Admission, CommandSpec, SCRIPT, lookup},
+    handlers::Context,
+    input::{Echo, LINE_BYTES, Line, Tokens},
+    wire::{BUSY, ERASE, Error, GREETING, NEWLINE, PROMPT, Wire},
 };
 
-/// Process a complete command line, excluding echo and prompt.
-pub async fn execute<B: Backend, C: Cdc, U: Uart>(
-    backend: &B,
-    wire: &mut Wire<'_, C, U>,
-    board: Capabilities,
-    input: &[u8],
-) -> Result<(), Error> {
-    let words = match Tokens::parse(input) {
-        Ok(Some(words)) => words,
-        Ok(None) => return Ok(()),
-        Err(_) => return wire.write(b"too many arguments, max 4\r\n").await,
-    };
-    let Some(command) = lookup(words.name) else {
-        if words.name.is_empty() {
+/// The caller owns the instrument state and both ports for each service point.
+/// One pending line is retained until the sweep loop runs it or an ownership
+/// change requires a busy reply. Reads never wait for input.
+#[derive(Default)]
+pub struct Console {
+    line: Line,
+    pending: Option<&'static CommandSpec>,
+    connected: Option<Connection>,
+}
+
+impl Console {
+    pub fn poll(
+        &mut self,
+        backend: &mut dyn Backend,
+        wire: &mut Wire<'_>,
+        board: &Capabilities,
+    ) -> Result<(), Error> {
+        let connection = backend.connection();
+        wire.select(connection);
+        if self.connected.is_some() && self.connected != Some(connection) {
+            wire.reset_queues();
+            self.clear_connection();
+        }
+        if !wire.connected() {
+            self.clear_connection();
             return Ok(());
         }
-        return wire.print(b"%s?\r\n", &[Arg::Str(words.name)]).await;
-    };
-    let Some(_permit) = backend.admit(command).await else {
-        return wire.write(BUSY).await;
-    };
-    handlers::command(backend, wire, board, command.command, words.args()).await
-}
-
-/// Use the same parser for SD script lines. The returned token bundle is
-/// borrowed from the script's line buffer. The UI owner runs it at a safe point.
-pub fn script_command(bytes: &[u8]) -> Option<(&'static dispatch::CommandSpec, Tokens<'_>)> {
-    let words = Tokens::parse(bytes).ok()??;
-    let command = lookup(words.name)?;
-    (command.flags & SCRIPT != 0).then_some((command, words))
-}
-
-/// Execute a script line from the UI owner with its workspace held. Quiet
-/// shell replies do not replace the interactive stream or its input.
-pub async fn execute_script<B: Backend, C: Cdc, U: Uart>(
-    backend: &B,
-    wire: &mut Wire<'_, C, U>,
-    board: Capabilities,
-    input: &[u8],
-) -> Result<(), Error> {
-    let Some((command, tokens)) = script_command(input) else {
-        return Ok(());
-    };
-    // The UI task owns the script window, including its deferred redraw.
-    handlers::command(
-        backend,
-        &mut wire.quiet(),
-        board,
-        command.command,
-        tokens.args(),
-    )
-    .await
-}
-
-pub async fn run<B: Backend, C: Cdc, U: Uart>(
-    backend: &B,
-    usb: &mut C,
-    uart: &mut U,
-    board: Capabilities,
-) -> Result<(), Error> {
-    loop {
-        let mode = backend.connection();
-        if mode == Connection::Usb && !usb.connected() {
-            backend.wait_connection().await;
-            continue;
+        if self.connected.is_none() {
+            wire.write(GREETING)?;
+            wire.write(PROMPT)?;
+            self.connected = Some(connection);
         }
-        let mut wire = Wire::new(usb, uart, mode);
-        let result = session(backend, &mut wire, board).await;
-        match result {
-            Ok(()) => {
-                wire.reset_uart_queues();
-                backend.reset_usb_queues();
+        if let Some(command) = self.pending {
+            if command.admission(backend.activity()) == Admission::Busy {
+                let result = wire.write(BUSY);
+                return self.finish(backend, wire, result);
             }
-            Err(Error::Usb) if !usb.connected() => continue,
-            Err(error) => return Err(error),
+            return Ok(());
         }
-    }
-}
-
-/// A connected interval. Mode changes are observed at command boundaries.
-pub async fn session<B: Backend, C: Cdc, U: Uart>(
-    backend: &B,
-    wire: &mut Wire<'_, C, U>,
-    board: Capabilities,
-) -> Result<(), Error> {
-    let mut line = Line::default();
-    wire.write(GREETING).await?;
-    wire.write(PROMPT).await?;
-    while wire.connection() == backend.connection() {
-        match wire.next(backend).await? {
-            Event::Byte(byte) => match line.push(byte) {
-                Echo::None => {}
-                Echo::Byte(byte) => wire.write(core::slice::from_ref(&byte)).await?,
-                Echo::Erase => wire.write(ERASE).await?,
+        for _ in 0..LINE_BYTES {
+            let Some(byte) = wire.try_read()? else {
+                break;
+            };
+            match self.line.push(byte) {
+                Echo::None => (),
+                Echo::Byte(byte) => wire.write(&[byte])?,
+                Echo::Erase => wire.write(ERASE)?,
                 Echo::Complete => {
-                    wire.write(NEWLINE).await?;
-                    execute(backend, wire, board, line.bytes()).await?;
-                    line.reset();
-                    if wire.connection() == backend.connection() {
-                        wire.write(PROMPT).await?;
+                    wire.write(NEWLINE)?;
+                    return self.admit(backend, wire, board);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a deferred command at the instrument loop's sweep service point.
+    pub fn dispatch(
+        &mut self,
+        backend: &mut dyn Backend,
+        wire: &mut Wire<'_>,
+        board: &Capabilities,
+    ) -> Result<(), Error> {
+        let Some(command) = self.pending else {
+            return Ok(());
+        };
+        if self.connected != Some(backend.connection()) {
+            return Ok(());
+        }
+        wire.select(backend.connection());
+        if !wire.connected() {
+            self.clear_connection();
+            return Ok(());
+        }
+        let activity = backend.activity();
+        let result = if command.admission(activity) == Admission::Busy {
+            wire.write(BUSY)
+        } else if activity.ui {
+            return Ok(());
+        } else {
+            let mut words = Tokens::default();
+            if words.parse(self.line.bytes()) == Ok(true) {
+                command.run(
+                    &mut Context {
+                        backend,
+                        wire,
+                        board,
+                    },
+                    words.args(),
+                )
+            } else {
+                Ok(())
+            }
+        };
+        self.finish(backend, wire, result)
+    }
+
+    fn admit(
+        &mut self,
+        backend: &mut dyn Backend,
+        wire: &mut Wire<'_>,
+        board: &Capabilities,
+    ) -> Result<(), Error> {
+        let mut words = Tokens::default();
+        let result = match parse(self.line.bytes(), &mut words, wire) {
+            Ok(Some(command)) => match command.admission(backend.activity()) {
+                Admission::Busy => wire.write(BUSY),
+                Admission::SweepUi { break_sweep } => {
+                    if break_sweep {
+                        backend.break_sweep();
                     }
+                    self.pending = Some(command);
+                    return Ok(());
+                }
+                Admission::Direct { break_sweep } => {
+                    if break_sweep {
+                        backend.break_sweep();
+                    }
+                    command.run(
+                        &mut Context {
+                            backend,
+                            wire,
+                            board,
+                        },
+                        words.args(),
+                    )
                 }
             },
-            Event::Region(frame) => send_region(wire, frame).await?,
-        }
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        self.finish(backend, wire, result)
     }
-    Ok(())
+
+    fn finish(
+        &mut self,
+        backend: &dyn Backend,
+        wire: &mut Wire<'_>,
+        result: Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.pending = None;
+        self.line.reset();
+        result?;
+        if self.connected == Some(backend.connection()) {
+            wire.write(PROMPT)?;
+        }
+        Ok(())
+    }
+
+    fn clear_connection(&mut self) {
+        self.pending = None;
+        self.line.reset();
+        self.connected = None;
+    }
+}
+
+fn parse<'a>(
+    input: &'a [u8],
+    words: &mut Tokens<'a>,
+    wire: &mut Wire<'_>,
+) -> Result<Option<&'static CommandSpec>, Error> {
+    match words.parse(input) {
+        Ok(true) => (),
+        Ok(false) => return Ok(None),
+        Err(_) => {
+            wire.write(b"too many arguments, max 4\r\n")?;
+            return Ok(None);
+        }
+    };
+    if let Some(command) = lookup(words.name) {
+        return Ok(Some(command));
+    }
+    if !words.name.is_empty() {
+        wire.print(b"%s?\r\n", &[Arg::Str(words.name)])?;
+    }
+    Ok(None)
+}
+
+/// Execute an already framed line at a sweep service point, without echo.
+pub fn execute(
+    backend: &mut dyn Backend,
+    wire: &mut Wire<'_>,
+    board: &Capabilities,
+    input: &[u8],
+) -> Result<(), Error> {
+    let mut words = Tokens::default();
+    let Some(command) = parse(input, &mut words, wire)? else {
+        return Ok(());
+    };
+    let break_sweep = match command.admission(backend.activity()) {
+        Admission::Busy => return wire.write(BUSY),
+        Admission::Direct { break_sweep } | Admission::SweepUi { break_sweep } => break_sweep,
+    };
+    if break_sweep {
+        backend.break_sweep();
+    }
+    command.run(
+        &mut Context {
+            backend,
+            wire,
+            board,
+        },
+        words.args(),
+    )
+}
+
+/// Parse an SD script line with the same command table as interactive input.
+pub fn script_command<'a>(bytes: &'a [u8], words: &mut Tokens<'a>) -> Option<&'static CommandSpec> {
+    if !words.parse(bytes).ok()? {
+        return None;
+    }
+    let command = lookup(words.name)?;
+    (command.flags & SCRIPT != 0).then_some(command)
+}
+
+/// The UI owner holds the workspace for the script. Only the script's shell
+/// replies are suppressed, so interactive transport state stays available.
+pub fn execute_script(
+    backend: &mut dyn Backend,
+    wire: &mut Wire<'_>,
+    board: &Capabilities,
+    input: &[u8],
+) -> Result<(), Error> {
+    let mut words = Tokens::default();
+    let Some(command) = script_command(input, &mut words) else {
+        return Ok(());
+    };
+    let mut wire = wire.quiet();
+    command.run(
+        &mut Context {
+            backend,
+            wire: &mut wire,
+            board,
+        },
+        words.args(),
+    )
 }

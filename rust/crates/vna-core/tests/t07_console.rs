@@ -2,51 +2,38 @@ use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     fs::{self, File},
-    future::{Future, pending, poll_fn},
     io::Write,
     path::{Path, PathBuf},
-    pin::pin,
     process::Command as Process,
-    task::{Context, Poll, Waker},
 };
 use vna_core::console::{
     self,
     backend::*,
-    dispatch::{Activity, Admission, COMMANDS, CommandSpec, lookup},
+    dispatch::{Activity, Admission, COMMANDS, lookup},
     input::{Echo, Line, Tokens},
-    wire::{Error, Wire, send_region},
+    wire::{Wire, send_region},
 };
-use vna_hal::{Cdc, board::H};
+use vna_hal::board::{H, H4};
 
 struct CdcPort<'a> {
     input: VecDeque<u8>,
     output: &'a RefCell<Vec<u8>>,
-    credit: &'a Cell<usize>,
     cap: usize,
 }
-impl Cdc for CdcPort<'_> {
-    type Error = ();
+impl Usb for CdcPort<'_> {
     fn connected(&self) -> bool {
         true
     }
-    async fn read(&mut self, dst: &mut [u8]) -> Result<usize, ()> {
-        let Some(byte) = self.input.pop_front() else {
-            return Err(());
-        };
-        dst[0] = byte;
-        Ok(1)
+    fn try_read(&mut self) -> Result<Option<u8>, ()> {
+        Ok(self.input.pop_front())
     }
-    async fn write(&mut self, src: &[u8]) -> Result<usize, ()> {
-        poll_fn(|_| {
-            let count = src.len().min(self.cap).min(self.credit.get());
-            if count == 0 {
-                return Poll::Pending;
-            }
-            self.credit.set(self.credit.get() - count);
-            self.output.borrow_mut().extend_from_slice(&src[..count]);
-            Poll::Ready(Ok(count))
-        })
-        .await
+    fn write(&mut self, src: &[u8]) -> Result<usize, ()> {
+        let count = src.len().min(self.cap);
+        self.output.borrow_mut().extend_from_slice(&src[..count]);
+        Ok(count)
+    }
+    fn reset_queues(&mut self) {
+        self.input.clear();
     }
 }
 
@@ -57,8 +44,10 @@ struct SerialPort {
     baud: u32,
 }
 impl Uart for SerialPort {
-    type Error = ();
-    async fn read(&mut self, dst: &mut [u8], _: Option<u32>) -> Result<usize, ()> {
+    fn try_read(&mut self) -> Result<Option<u8>, ()> {
+        Ok(self.input.pop_front())
+    }
+    fn read(&mut self, dst: &mut [u8], _: u32) -> Result<usize, ()> {
         if let Some(byte) = self.input.pop_front() {
             dst[0] = byte;
             Ok(1)
@@ -66,7 +55,7 @@ impl Uart for SerialPort {
             Ok(0)
         }
     }
-    async fn write(&mut self, src: &[u8], _: Option<u32>) -> Result<usize, ()> {
+    fn write(&mut self, src: &[u8], _: Option<u32>) -> Result<usize, ()> {
         self.output.push(src[0]);
         Ok(1)
     }
@@ -81,11 +70,13 @@ impl Uart for SerialPort {
 
 struct Fixture {
     activity: Activity,
-    gate: Cell<bool>,
+    breaks: u8,
+    file_offset: usize,
+    last_frequency_change: Option<(u8, u32)>,
     grid: Cell<SweepGrid>,
     mutations: Cell<u32>,
     baud: Cell<u32>,
-    compressed: bool,
+    capture: Capture,
 }
 impl Fixture {
     fn new(mode: u8, compressed: bool) -> Self {
@@ -108,7 +99,9 @@ impl Fixture {
         };
         Self {
             activity,
-            gate: Cell::new(false),
+            breaks: 0,
+            file_offset: 0,
+            last_frequency_change: None,
             grid: Cell::new(SweepGrid {
                 start: 1_000_000,
                 stop: 21_000_000,
@@ -116,27 +109,22 @@ impl Fixture {
             }),
             mutations: Cell::new(0),
             baud: Cell::new(115200),
-            compressed,
+            capture: Capture {
+                pixels: [0; 640],
+                compressed,
+            },
         }
     }
     fn change(&self) {
         self.mutations.set(self.mutations.get() + 1);
     }
 }
-struct Permit<'a>(&'a Cell<bool>);
-impl Drop for Permit<'_> {
-    fn drop(&mut self) {
-        self.0.set(false);
-    }
-}
 impl DispatchControl for Fixture {
-    type Permit<'a> = Permit<'a>;
-    async fn admit(&self, spec: &'static CommandSpec) -> Option<Permit<'_>> {
-        if spec.admission(self.activity) == Admission::Busy || self.gate.replace(true) {
-            None
-        } else {
-            Some(Permit(&self.gate))
-        }
+    fn activity(&self) -> Activity {
+        self.activity
+    }
+    fn break_sweep(&mut self) {
+        self.breaks += 1;
     }
 }
 impl SweepControl for Fixture {
@@ -177,10 +165,13 @@ impl SweepControl for Fixture {
     fn s21_offset(&self) -> f32 {
         0.0
     }
-    async fn change_sweep(&self, _: SweepChange) {
+    fn change_sweep(&mut self, change: SweepChange) {
+        if let SweepChange::Frequency { mode, hz } = change {
+            self.last_frequency_change = Some((mode, hz));
+        }
         self.change();
     }
-    async fn scan(&self, scan: Scan) {
+    fn scan(&mut self, scan: &Scan) {
         self.change();
         self.grid.set(SweepGrid {
             start: scan.start,
@@ -188,7 +179,7 @@ impl SweepControl for Fixture {
             points: scan.points,
         });
     }
-    async fn dump(&self, _: Option<bool>, samples: &mut [i16; 192]) {
+    fn dump(&mut self, _: Option<bool>, samples: &mut [i16; 192]) {
         samples.fill(0);
     }
 }
@@ -196,19 +187,19 @@ impl StorageControl for Fixture {
     fn cal_flags(&self) -> u16 {
         0
     }
-    async fn calibrate(&self, _: u8) {
+    fn calibrate(&mut self, _: u8) {
         self.change();
     }
-    async fn save_config(&self) -> bool {
+    fn save_config(&mut self) -> bool {
         true
     }
-    async fn clear_config_and_slots(&self) -> bool {
+    fn clear_config_and_slots(&mut self) -> bool {
         true
     }
-    async fn save_slot(&self, _: u8) -> bool {
+    fn save_slot(&mut self, _: u8) -> bool {
         true
     }
-    async fn recall_slot(&self, _: u8) -> bool {
+    fn recall_slot(&mut self, _: u8) -> bool {
         false
     }
 }
@@ -232,22 +223,22 @@ impl UiControl for Fixture {
     fn palette_rgb(&self, _: u8) -> u32 {
         0
     }
-    async fn change_plot(&self, _: PlotChange) {
+    fn change_plot(&mut self, _: PlotChange) {
         self.change();
     }
-    async fn touch_calibration(&self) -> [i16; 4] {
+    fn touch_calibration(&mut self) -> [i16; 4] {
         [0; 4]
     }
-    async fn touch_test(&self) {
+    fn touch_test(&mut self) {
         self.change();
     }
-    async fn message(&self, _: u32, _: Option<&[u8]>, _: Option<&[u8]>) {
+    fn message(&mut self, _: u32, _: Option<&[u8]>, _: Option<&[u8]>) {
         self.change();
     }
-    async fn refresh(&self, _: Option<bool>) {
+    fn refresh(&mut self, _: Option<bool>) {
         self.change();
     }
-    fn remote_touch(&self, _: bool, _: i16, _: i16) {
+    fn remote_touch(&mut self, _: bool, _: i16, _: i16) {
         self.change();
     }
 }
@@ -261,16 +252,16 @@ impl SynthControl for Fixture {
     fn threshold(&self) -> u32 {
         300_000_110
     }
-    async fn set_frequency(&self, _: u32) {
+    fn set_frequency(&mut self, _: u32) {
         self.change();
     }
-    async fn set_offset(&self, _: i32) {
+    fn set_offset(&mut self, _: i32) {
         self.change();
     }
-    async fn set_tcxo(&self, _: u32) {
+    fn set_tcxo(&mut self, _: u32) {
         self.change();
     }
-    fn set_threshold(&self, _: u32) {
+    fn set_threshold(&mut self, _: u32) {
         self.change();
     }
 }
@@ -281,7 +272,7 @@ impl System for Fixture {
     fn serial_speed(&self) -> u32 {
         self.baud.get()
     }
-    fn update_serial_speed(&self, baud: u32) {
+    fn update_serial_speed(&mut self, baud: u32) {
         self.baud.set(baud);
     }
     fn battery_mv(&self) -> i16 {
@@ -290,83 +281,65 @@ impl System for Fixture {
     fn battery_offset(&self) -> i16 {
         450
     }
-    fn set_battery_offset(&self, _: i16) {
+    fn set_battery_offset(&mut self, _: i16) {
         self.change();
     }
     fn rtc_bcd(&self) -> (u32, u32) {
         (0, 0)
     }
-    fn set_rtc_bcd(&self, _: u32, _: u32) {
+    fn set_rtc_bcd(&mut self, _: u32, _: u32) {
         self.change();
     }
-    fn set_rtc_ppm(&self, _: f32) {
+    fn set_rtc_ppm(&mut self, _: f32) {
         self.change();
     }
-    async fn configure(&self, _: u8, _: u32) {
+    fn configure(&mut self, _: u8, _: u32) {
         self.change();
     }
-    fn request_reset(&self, _: bool) {
+    fn request_reset(&mut self, _: bool) {
         self.change();
     }
     fn version(&self) -> &[u8] {
         b"1.2.50"
     }
-    fn info(&self) -> &[&[u8]] {
-        &[b"fixture"]
-    }
-    fn reset_usb_queues(&self) {}
-    async fn wait_connection(&self) {
-        pending().await
+    fn info(&self) -> &[u8] {
+        b"fixture\r\n"
     }
 }
 
-struct EmptyDirectory;
-impl Directory for EmptyDirectory {
-    async fn next(&mut self) -> Result<Option<DirectoryEntry>, SdError> {
-        Ok(None)
-    }
-    async fn close(self) -> Result<(), SdError> {
+impl SdFiles for Fixture {
+    fn check_mount(&mut self) -> Result<(), SdError> {
         Ok(())
     }
-}
-struct BytesFile<'a> {
-    fixture: &'a Fixture,
-    remaining: &'a [u8],
-}
-impl SdReader for BytesFile<'_> {
-    fn len(&self) -> u32 {
-        self.remaining.len() as u32
+    fn open_directory(&mut self, _: &[u8]) -> Result<(), SdError> {
+        Ok(())
     }
-    async fn read(&mut self, dst: &mut [u8]) -> Result<usize, SdError> {
-        let size = 2.min(dst.len()).min(self.remaining.len());
-        dst[..size].copy_from_slice(&self.remaining[..size]);
-        self.remaining = &self.remaining[size..];
+    fn read_directory(&mut self, _: &mut DirectoryEntry) -> Result<bool, SdError> {
+        Ok(false)
+    }
+    fn close_directory(&mut self) -> Result<(), SdError> {
+        Ok(())
+    }
+    fn open_file(&mut self, _: &[u8]) -> Result<u32, SdError> {
+        self.file_offset = 0;
+        Ok(6)
+    }
+    fn read_file(&mut self, dst: &mut [u8]) -> Result<usize, SdError> {
+        let remaining = &b"abc123"[self.file_offset..];
+        let size = 2.min(dst.len()).min(remaining.len());
+        dst[..size].copy_from_slice(&remaining[..size]);
+        self.file_offset += size;
         Ok(size)
     }
-    async fn close(self) -> Result<(), SdError> {
-        self.fixture.change();
+    fn close_file(&mut self) -> Result<(), SdError> {
+        self.change();
+        Ok(())
+    }
+    fn remove(&mut self, _: &[u8]) -> Result<(), SdError> {
         Ok(())
     }
 }
-impl SdFiles for Fixture {
-    type Directory<'a> = EmptyDirectory;
-    type Reader<'a> = BytesFile<'a>;
-    async fn check_mount(&self) -> Result<(), SdError> {
-        Ok(())
-    }
-    async fn list(&self, _: &[u8]) -> Result<EmptyDirectory, SdError> {
-        Ok(EmptyDirectory)
-    }
-    async fn open(&self, _: &[u8]) -> Result<BytesFile<'_>, SdError> {
-        Ok(BytesFile {
-            fixture: self,
-            remaining: b"abc123",
-        })
-    }
-    async fn remove(&self, _: &[u8]) -> Result<(), SdError> {
-        Ok(())
-    }
-}
+
 struct Capture {
     pixels: [u8; 640],
     compressed: bool,
@@ -378,7 +351,7 @@ impl ScreenRead for Capture {
     fn palette(&self) -> [u16; 32] {
         [0; 32]
     }
-    async fn row(&mut self, y: u16) -> Result<&[u8], FrameError> {
+    fn row(&mut self, y: u16) -> Result<&[u8], FrameError> {
         // The C fixture fills only the first row of a two-row raw read.
         if self.compressed || y % 2 == 0 {
             for (i, pixel) in self.pixels.chunks_exact_mut(2).enumerate() {
@@ -391,26 +364,8 @@ impl ScreenRead for Capture {
     }
 }
 impl DisplayRead for Fixture {
-    type Capture<'a> = Capture;
-    async fn capture(&self) -> Result<Capture, FrameError> {
-        Ok(Capture {
-            pixels: [0; 640],
-            compressed: self.compressed,
-        })
-    }
-    async fn next_region(&self) -> Region<'_> {
-        pending().await
-    }
-}
-
-fn poll<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
-    future.poll(&mut Context::from_waker(Waker::noop()))
-}
-fn ready<F: Future>(future: F) -> F::Output {
-    if let Poll::Ready(out) = poll(pin!(future)) {
-        out
-    } else {
-        panic!("unexpected pending I/O")
+    fn capture(&mut self) -> Result<&mut dyn ScreenRead, FrameError> {
+        Ok(&mut self.capture)
     }
 }
 
@@ -480,19 +435,21 @@ fn transcripts(cases: &[(u8, &[u8])]) -> Vec<u8> {
 }
 
 fn command_bytes(mode: u8, line: &[u8]) -> Vec<u8> {
-    let fixture = Fixture::new(mode, line == b"capture compressed");
+    command_bytes_for(&H, mode, line)
+}
+
+fn command_bytes_for(board: &vna_hal::board::Capabilities, mode: u8, line: &[u8]) -> Vec<u8> {
+    let mut fixture = Fixture::new(mode, line == b"capture compressed");
     let output = RefCell::new(Vec::new());
-    let credit = Cell::new(usize::MAX);
     let mut usb = CdcPort {
         input: VecDeque::new(),
         output: &output,
-        credit: &credit,
         cap: 7,
     };
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
     let result = if line == b"@region" {
-        ready(send_region(
+        send_region(
             &mut wire,
             Region {
                 x: -1,
@@ -502,16 +459,15 @@ fn command_bytes(mode: u8, line: &[u8]) -> Vec<u8> {
                 fill: true,
                 pixels: &[0x34, 0x12],
             },
-        ))
+        )
     } else {
-        ready(console::execute(&fixture, &mut wire, H, line))
+        console::execute(&mut fixture, &mut wire, board, line)
     };
     assert!(
         result.is_ok(),
         "command {:?}",
         String::from_utf8_lossy(line)
     );
-    assert!(!fixture.gate.get());
     output.into_inner()
 }
 
@@ -594,37 +550,27 @@ fn command_replies_match_c() {
 }
 
 #[test]
-fn stalled_host_keeps_measurement_reservation_and_writes_each_byte_once() {
-    let fixture = Fixture::new(0, false);
+fn scan_waits_for_the_sweep_point_and_writes_short_chunks_once() {
+    let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
-    let credit = Cell::new(0);
     let mut usb = CdcPort {
-        input: VecDeque::new(),
+        input: b"scan_bin 1 2 2 7\r".iter().copied().collect(),
         output: &output,
-        credit: &credit,
         cap: 2,
     };
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
-    let mut task = pin!(console::execute(
-        &fixture,
-        &mut wire,
-        H,
-        b"scan_bin 1 2 2 7"
-    ));
-    assert!(poll(task.as_mut()).is_pending());
-    assert!(fixture.gate.get());
-    assert_eq!(fixture.mutations.get(), 1);
-    assert!(output.borrow().is_empty());
-
-    credit.set(3);
-    assert!(poll(task.as_mut()).is_pending());
-    assert_eq!(*output.borrow(), [0x87, 0, 2]);
-    assert!(fixture.gate.get());
-
-    credit.set(100);
-    assert!(matches!(poll(task.as_mut()), Poll::Ready(Ok(()))));
-    assert!(!fixture.gate.get());
+    let mut console = console::Console::default();
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    assert_eq!(fixture.breaks, 1);
+    assert_eq!(fixture.mutations.get(), 0);
+    assert_eq!(
+        *output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> scan_bin 1 2 2 7\r\n"
+    );
+    output.borrow_mut().clear();
+    assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
+    assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
     assert_eq!(fixture.mutations.get(), 1);
     let mut packet = vec![0x87, 0, 2, 0];
     for hz in [1u32, 2] {
@@ -633,28 +579,51 @@ fn stalled_host_keeps_measurement_reservation_and_writes_each_byte_once() {
             packet.extend(value.to_le_bytes());
         }
     }
+    packet.extend(b"ch> ");
     assert_eq!(*output.borrow(), packet);
-    let short_write_control = &output.borrow()[..43];
-    assert_ne!(short_write_control, packet);
+}
+
+#[test]
+fn pending_config_waits_in_an_ordinary_modal_and_replies_busy_in_a_remote_modal() {
+    let mut fixture = Fixture::new(0, false);
+    fixture.activity.ui = true;
+    let output = RefCell::new(Vec::new());
+    let mut usb = CdcPort {
+        input: b"config flip 1\r".iter().copied().collect(),
+        output: &output,
+        cap: 1,
+    };
+    let mut uart = SerialPort::default();
+    let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
+    let mut console = console::Console::default();
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    output.borrow_mut().clear();
+    assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
+    assert!(output.borrow().is_empty());
+    fixture.activity.remote_modal = true;
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    assert_eq!(*output.borrow(), b"err: busy\r\nch> ");
+    fixture.activity = Activity::default();
+    assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
+    assert_eq!(fixture.mutations.get(), 0);
 }
 
 #[test]
 fn line_echo_limits_and_connection_transport() {
     let output = RefCell::new(Vec::new());
-    let credit = Cell::new(usize::MAX);
     let mut usb = CdcPort {
         input: b"vba\x7fat\r\n".iter().copied().collect(),
         output: &output,
-        credit: &credit,
         cap: 1,
     };
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
-    let fixture = Fixture::new(0, false);
-    assert!(matches!(
-        ready(console::session(&fixture, &mut wire, H)),
-        Err(Error::Usb)
-    ));
+    let mut fixture = Fixture::new(0, false);
+    assert!(
+        console::Console::default()
+            .poll(&mut fixture, &mut wire, &H)
+            .is_ok()
+    );
     assert_eq!(
         *output.borrow(),
         b"\r\nNanoVNA Shell\r\nch> vba\x08 \x08\0at\r\n4000 mV\r\nch> "
@@ -670,24 +639,24 @@ fn line_echo_limits_and_connection_transport() {
     assert!(matches!(line.push(0x08), Echo::Erase));
     assert_eq!(line.bytes().len(), 62);
 
-    let words = Tokens::parse(b"msg 0 \"hello world\" \"\"")
-        .ok()
-        .flatten()
-        .unwrap();
+    let mut words = Tokens::default();
+    assert!(matches!(
+        words.parse(b"msg 0 \"hello world\" \"\""),
+        Ok(true)
+    ));
     assert_eq!(words.args(), &[&b"0"[..], &b"hello world"[..], &b""[..]]);
 
     output.borrow_mut().clear();
     let mut wire = Wire::new(&mut usb, &mut uart, Connection::Serial);
-    assert!(ready(console::execute(&fixture, &mut wire, H, b"version")).is_ok());
+    assert!(console::execute(&mut fixture, &mut wire, &H, b"version").is_ok());
     assert_eq!(uart.output, b"1.2.50\r\n");
     assert!(output.borrow().is_empty());
 }
 
 #[test]
 fn dispatch_and_script_flags_are_applied() {
-    let enabled: Vec<_> = COMMANDS.iter().filter(|entry| entry.enabled).collect();
-    assert_eq!((COMMANDS.len(), enabled.len()), (60, 47));
-    for cmd in enabled {
+    assert_eq!(COMMANDS.len(), 47);
+    for cmd in COMMANDS {
         assert!(
             cmd.admission(Activity {
                 measurement_io: true,
@@ -719,8 +688,8 @@ fn dispatch_and_script_flags_are_applied() {
         }),
         Admission::Direct { .. }
     ));
-    assert!(console::script_command(b"pause").is_some());
-    assert!(console::script_command(b"capture").is_none());
+    assert!(console::script_command(b"pause", &mut Tokens::default()).is_some());
+    assert!(console::script_command(b"capture", &mut Tokens::default()).is_none());
 }
 
 #[test]
@@ -729,86 +698,91 @@ fn invalid_flash_slot_has_a_defined_usage_reply() {
     // pinned C branch cannot serve as a byte oracle for this usage reply.
     assert_eq!(command_bytes(0, b"save 5"), b"usage: save 0..4\r\n");
     assert_eq!(command_bytes(0, b"recall 5"), b"usage: recall 0..4\r\n");
+    assert_eq!(
+        command_bytes_for(&H4, 0, b"save 7"),
+        b"usage: save 0..6\r\n"
+    );
+    assert_eq!(
+        command_bytes_for(&H4, 0, b"recall 7"),
+        b"usage: recall 0..6\r\n"
+    );
+}
+
+#[test]
+fn sweep_keywords_use_the_named_stimulus_modes() {
+    let mut fixture = Fixture::new(0, false);
+    let output = RefCell::new(Vec::new());
+    let mut usb = CdcPort {
+        input: VecDeque::new(),
+        output: &output,
+        cap: 4,
+    };
+    let mut uart = SerialPort::default();
+    let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
+    assert!(console::execute(&mut fixture, &mut wire, &H, b"sweep span 16000").is_ok());
+    assert_eq!(fixture.last_frequency_change, Some((4, 16000)));
+    assert!(console::execute(&mut fixture, &mut wire, &H, b"sweep cw 19000").is_ok());
+    assert_eq!(fixture.last_frequency_change, Some((3, 19000)));
+}
+
+#[test]
+fn sd_read_closes_the_file_if_output_fails() {
+    let mut fixture = Fixture::new(0, false);
+    let output = RefCell::new(Vec::new());
+    let mut usb = CdcPort {
+        input: VecDeque::new(),
+        output: &output,
+        cap: 0,
+    };
+    let mut uart = SerialPort::default();
+    let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
+    assert!(matches!(
+        console::execute(&mut fixture, &mut wire, &H, b"sd_read file"),
+        Err(console::wire::Error::InvalidTransfer)
+    ));
+    assert_eq!(fixture.mutations.get(), 1, "file close was recorded");
 }
 
 #[test]
 fn sd_chunks_and_serial_bridge_do_not_drop_short_writes() {
-    let fixture = Fixture::new(0, false);
+    let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
-    let credit = Cell::new(usize::MAX);
     let mut usb = CdcPort {
         input: VecDeque::new(),
         output: &output,
-        credit: &credit,
         cap: 1,
     };
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
-    assert!(ready(console::execute(&fixture, &mut wire, H, b"sd_read file")).is_ok());
+    assert!(console::execute(&mut fixture, &mut wire, &H, b"sd_read file").is_ok());
     assert_eq!(*output.borrow(), b"\x06\0\0\0abc123");
     assert_eq!(fixture.mutations.get(), 1, "file close was recorded");
-    assert!(!fixture.gate.get());
 
     output.borrow_mut().clear();
     uart.input = b"uart\0".iter().copied().collect();
     let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
-    assert!(
-        ready(console::execute(
-            &fixture,
-            &mut wire,
-            H,
-            b"usart \"cmd line\" 17"
-        ))
-        .is_ok()
-    );
+    assert!(console::execute(&mut fixture, &mut wire, &H, b"usart \"cmd line\" 17").is_ok());
     assert_eq!(uart.output, b"cmd line\r\n");
     assert_eq!(*output.borrow(), b"uart\0");
 }
 
 #[test]
 fn script_uses_the_ui_reservation_and_suppresses_shell_text() {
-    let fixture = Fixture::new(1, false);
+    let mut fixture = Fixture::new(1, false);
     let output = RefCell::new(Vec::new());
-    let credit = Cell::new(usize::MAX);
     let mut usb = CdcPort {
         input: VecDeque::new(),
         output: &output,
-        credit: &credit,
         cap: 1,
     };
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, Connection::Usb);
-    assert!(
-        ready(console::execute_script(
-            &fixture,
-            &mut wire,
-            H,
-            b"config flip 1"
-        ))
-        .is_ok()
-    );
-    assert!(
-        ready(console::execute_script(
-            &fixture,
-            &mut wire,
-            H,
-            b"bandwidth"
-        ))
-        .is_ok()
-    );
-    assert!(
-        ready(console::execute_script(
-            &fixture,
-            &mut wire,
-            H,
-            b"scan 1 20"
-        ))
-        .is_ok()
-    );
+    assert!(console::execute_script(&mut fixture, &mut wire, &H, b"config flip 1").is_ok());
+    assert!(console::execute_script(&mut fixture, &mut wire, &H, b"bandwidth").is_ok());
+    assert!(console::execute_script(&mut fixture, &mut wire, &H, b"scan 1 20").is_ok());
     assert_eq!(fixture.mutations.get(), 1);
     assert!(output.borrow().is_empty());
-    assert!(!fixture.gate.get());
-    assert!(ready(console::execute(&fixture, &mut wire, H, b"config flip 1")).is_ok());
+    assert!(console::execute(&mut fixture, &mut wire, &H, b"config flip 1").is_ok());
     assert_eq!(*output.borrow(), b"err: busy\r\n");
     assert_eq!(fixture.mutations.get(), 1);
 }
