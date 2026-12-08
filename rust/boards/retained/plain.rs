@@ -23,7 +23,7 @@ impl Echo {
             let timeout = if self.stalled {
                 Ticks::ZERO
             } else {
-                Ticks::from_us(200)
+                Ticks::from_ms(100)
             };
             self.pending = cdc.write(core::slice::from_ref(&self.byte), timeout) == 0;
             self.stalled = self.pending;

@@ -303,7 +303,14 @@ def plain_console(path, h4=False):
     cycled = True
     machine.hook_add(UC_HOOK_CODE, stream)
     machine.emu_start(machine.reg_read(UC_ARM_REG_PC) | 1, FLASH, count=35_000)
-    assert attempted == [(b"A", 20), (b"A", 0), (b"A", 0), (b"B", 20), (b"C", 20)]
+    finite = 10_000  # 100 ms with the board's 100 kHz TIM2
+    assert attempted == [
+        (b"A", finite),
+        (b"A", 0),
+        (b"A", 0),
+        (b"B", finite),
+        (b"C", finite),
+    ]
     assert not incoming and accepted == b"AC"
     print(
         "CDC bounded write, immediate retries and stale-byte discard after USB reconfigure passed"
