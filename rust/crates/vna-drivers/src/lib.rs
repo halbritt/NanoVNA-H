@@ -4,3 +4,5 @@
 #![forbid(unsafe_code)]
 
 pub mod sd;
+pub mod si5351;
+pub mod tlv320aic3204;
