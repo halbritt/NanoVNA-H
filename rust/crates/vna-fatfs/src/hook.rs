@@ -199,6 +199,13 @@ impl Drop for MountGuard {
     }
 }
 
+/// RAII guard restoring the previous `HookSlot` pointer (`None`) on drop.
+///
+/// # Safety Invariant (No-Forget Rule)
+/// Callers must never pass this guard to `core::mem::forget` or store it inside a leaked
+/// container (`ManuallyDrop` without drop): forgetting `HookGuard` leaves an erased
+/// `DiskBackend` pointer installed in `HookSlot` past `&'a mut dyn DiskBackend`'s lifetime,
+/// turning any subsequent `disk_*` C callback into a dangling-pointer dereference.
 pub(crate) struct HookGuard<'a> {
     slot: &'a HookSlot,
     prev: Option<ErasedBackend>,
@@ -241,6 +248,11 @@ unsafe fn write_u32_le(buff: *mut c_void, value: u32) {
 }
 
 impl HookSlot {
+    /// Install `backend` into `self` for one synchronous FatFs call, returning a `HookGuard`
+    /// that restores the previous slot value on drop.
+    ///
+    /// No-forget rule: the returned `HookGuard` must always run `Drop` before `backend` goes
+    /// out of scope (`mem::forget` would leave a dangling backend pointer in `self`).
     pub(crate) fn enter<'a>(&'a self, backend: &'a mut dyn DiskBackend) -> HookGuard<'a> {
         let raw: *mut dyn DiskBackend = backend;
         // SAFETY: `ErasedBackend` erases only the borrow lifetime of `backend`, while

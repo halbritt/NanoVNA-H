@@ -658,3 +658,42 @@ impl<V: FatFsVariant> Drop for Dir<'_, '_, V> {
         }
     }
 }
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+
+    #[test]
+    fn n3_encode_c_path_and_copy_capped_exact_boundaries() {
+        let mut cbuf = [0 as c_char; PATH_CAP];
+        let p95 = [b'X'; PATH_CAP - 1];
+        assert_eq!(encode_c_path(&p95, &mut cbuf), Ok(()));
+        assert_eq!(cbuf[94], b'X' as c_char);
+        assert_eq!(cbuf[95], 0);
+
+        let p96 = [b'Y'; PATH_CAP];
+        assert_eq!(encode_c_path(&p96, &mut cbuf), Err(FatError::InvalidName));
+
+        let mut lfn33 = [0u8; 33];
+        let src32 = *b"012345678901234567890123456789AB";
+        assert_eq!(copy_capped(&mut lfn33, &src32), 32);
+        assert_eq!(&lfn33[..32], &src32);
+        assert_eq!(lfn33[31], b'B');
+
+        let mut lfn32 = [0u8; 32];
+        assert_eq!(copy_capped(&mut lfn32, &src32), 32);
+        assert_eq!(lfn32[31], b'B');
+        let src33 = *b"012345678901234567890123456789ABC";
+        assert_eq!(copy_capped(&mut lfn32, &src33), 32);
+        assert_eq!(lfn32[31], b'B');
+
+        let mut sfn13 = [0u8; 13];
+        let src12 = *b"ABCDEFGH.XYZ";
+        assert_eq!(copy_capped(&mut sfn13, &src12), 12);
+        assert_eq!(sfn13[11], b'Z');
+        let mut sfn12 = [0u8; 12];
+        let src13 = *b"ABCDEFGH.XYZW";
+        assert_eq!(copy_capped(&mut sfn12, &src13), 12);
+        assert_eq!(sfn12[11], b'Z');
+    }
+}
