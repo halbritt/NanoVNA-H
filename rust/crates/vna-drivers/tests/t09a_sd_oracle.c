@@ -153,6 +153,10 @@ int main(void) {
             bus.rx_script = NULL;
             bus.rx_len = 0;
             bus.rx_pos = 0;
+        } else if (strncmp(line, "START ", 6) == 0) {
+            unsigned long start = 0;
+            sscanf(line + 6, "%lu", &start);
+            sim_time_us = (uint32_t)start;
         } else if (strncmp(line, "RX ", 3) == 0) {
             const char *p = line + 3;
             size_t n = strlen(p) / 2;
