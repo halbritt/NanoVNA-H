@@ -170,19 +170,16 @@ pub trait FatFsVariant: Sized {
     type Fil;
     type Dir;
     type FilInfo;
-    type FSize: Copy + Into<u64> + TryFrom<u64>;
+    type FSize: Copy + Default + Into<u64>;
+    type Info;
 
     fn zeroed_dir() -> Self::Dir;
     fn zeroed_filinfo() -> Self::FilInfo;
     fn set_dir_pat(dir: &mut Self::Dir, pat: *const c_char);
-    fn fil_size(fil: &Self::Fil) -> u64;
-    fn fil_tell(fil: &Self::Fil) -> u64;
-    fn filinfo_size(info: &Self::FilInfo) -> u64;
-    fn filinfo_date(info: &Self::FilInfo) -> u16;
-    fn filinfo_time(info: &Self::FilInfo) -> u16;
-    fn filinfo_attrib(info: &Self::FilInfo) -> u8;
-    fn filinfo_name(info: &Self::FilInfo) -> &[u8];
-    fn filinfo_altname(info: &Self::FilInfo) -> Option<&[u8]>;
+    fn fil_size(fil: &Self::Fil) -> Self::FSize;
+    fn fil_tell(fil: &Self::Fil) -> Self::FSize;
+    fn filinfo_has_entry(info: &Self::FilInfo) -> bool;
+    fn fill_filinfo(raw: &Self::FilInfo, dst: &mut Self::Info);
 
     fn hook_slot() -> &'static crate::hook::HookSlot;
 

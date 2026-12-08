@@ -160,6 +160,7 @@ pub(crate) mod v072 {
         type Dir = Dir072;
         type FilInfo = FilInfo072;
         type FSize = u32;
+        type Info = crate::fs::FileInfo<13, 0, u32>;
 
         fn zeroed_dir() -> Self::Dir {
             // SAFETY: `Dir072` is a C POD struct whose zero representation is valid.
@@ -172,29 +173,24 @@ pub(crate) mod v072 {
         fn set_dir_pat(dir: &mut Self::Dir, pat: *const c_char) {
             dir.pat = pat;
         }
-        fn fil_size(fil: &Self::Fil) -> u64 {
-            u64::from(fil.obj.objsize)
+        fn fil_size(fil: &Self::Fil) -> Self::FSize {
+            fil.obj.objsize
         }
-        fn fil_tell(fil: &Self::Fil) -> u64 {
-            u64::from(fil.fptr)
+        fn fil_tell(fil: &Self::Fil) -> Self::FSize {
+            fil.fptr
         }
-        fn filinfo_size(info: &Self::FilInfo) -> u64 {
-            u64::from(info.fsize)
+        fn filinfo_has_entry(info: &Self::FilInfo) -> bool {
+            info.fname[0] != 0
         }
-        fn filinfo_date(info: &Self::FilInfo) -> u16 {
-            info.fdate
-        }
-        fn filinfo_time(info: &Self::FilInfo) -> u16 {
-            info.ftime
-        }
-        fn filinfo_attrib(info: &Self::FilInfo) -> u8 {
-            info.fattrib
-        }
-        fn filinfo_name(info: &Self::FilInfo) -> &[u8] {
-            c_bytes_until_nul(&info.fname)
-        }
-        fn filinfo_altname(_info: &Self::FilInfo) -> Option<&[u8]> {
-            None
+        fn fill_filinfo(raw: &Self::FilInfo, dst: &mut Self::Info) {
+            dst.fill_from(
+                raw.fsize,
+                raw.fdate,
+                raw.ftime,
+                raw.fattrib,
+                c_bytes_until_nul(&raw.fname),
+                &[],
+            );
         }
         fn hook_slot() -> &'static HookSlot {
             let _ = disk_initialize as extern "C" fn(u8) -> u8;
@@ -435,6 +431,7 @@ pub(crate) mod v303 {
         type Dir = Dir303;
         type FilInfo = FilInfo303;
         type FSize = u64;
+        type Info = crate::fs::FileInfo<33, 13, u64>;
 
         fn zeroed_dir() -> Self::Dir {
             // SAFETY: `Dir303` is a C POD struct whose zero representation is valid.
@@ -447,29 +444,24 @@ pub(crate) mod v303 {
         fn set_dir_pat(dir: &mut Self::Dir, pat: *const c_char) {
             dir.pat = pat;
         }
-        fn fil_size(fil: &Self::Fil) -> u64 {
+        fn fil_size(fil: &Self::Fil) -> Self::FSize {
             fil.obj.objsize
         }
-        fn fil_tell(fil: &Self::Fil) -> u64 {
+        fn fil_tell(fil: &Self::Fil) -> Self::FSize {
             fil.fptr
         }
-        fn filinfo_size(info: &Self::FilInfo) -> u64 {
-            info.fsize
+        fn filinfo_has_entry(info: &Self::FilInfo) -> bool {
+            info.fname[0] != 0
         }
-        fn filinfo_date(info: &Self::FilInfo) -> u16 {
-            info.fdate
-        }
-        fn filinfo_time(info: &Self::FilInfo) -> u16 {
-            info.ftime
-        }
-        fn filinfo_attrib(info: &Self::FilInfo) -> u8 {
-            info.fattrib
-        }
-        fn filinfo_name(info: &Self::FilInfo) -> &[u8] {
-            c_bytes_until_nul(&info.fname)
-        }
-        fn filinfo_altname(info: &Self::FilInfo) -> Option<&[u8]> {
-            Some(c_bytes_until_nul(&info.altname))
+        fn fill_filinfo(raw: &Self::FilInfo, dst: &mut Self::Info) {
+            dst.fill_from(
+                raw.fsize,
+                raw.fdate,
+                raw.ftime,
+                raw.fattrib,
+                c_bytes_until_nul(&raw.fname),
+                c_bytes_until_nul(&raw.altname),
+            );
         }
         fn hook_slot() -> &'static HookSlot {
             let _ = disk_initialize as extern "C" fn(u8) -> u8;
