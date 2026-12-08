@@ -1,5 +1,69 @@
 # F072 fixed-cost and stack measurements
 
+## First synchronous A10 implementation
+
+At `af7fd267b478d7f473e6c71672401f88159ca2b4`, the F072 fixed boundary **F is 28,546 bytes**, 4,546 above the 24,000-byte gate and 2,582 below the earlier scheduler boundary. The committed A10 signatures are `212adf9353a7cbf00014cd6269c875eb995240eb`. T09a's provisional `635b5fdcc791e7b496aa204990b6b32f1785f750` supplies the sole FatFs archive and disk-hook implementation. R11 requires a change to those signatures. These numbers record the implementation before that change.
+
+| Linked image | Flash, bytes | Fixed static main SRAM, bytes | Free main SRAM after both reserved stacks and DFU, bytes |
+|---|---:|---:|---:|
+| F072 blocking boot | 22,956 | 5,716 | 8,220 |
+| F072 with all board methods | 29,264 | 5,732 | 8,204 |
+| F072 with all methods and retained C `-Os` | 28,704 | 5,732 | 8,204 |
+| F303 blocking boot | 23,380 | 6,020 | 32,504 |
+| F303 with all board methods | 30,104 | 6,044 | 32,480 |
+
+The F072 full link keeps a 2,264-byte synthetic caller. DWARF attributes 718 of those bytes to `probe.rs`, 1,008 to `peripherals.rs`, 388 to `spi.rs`, 110 to the storage wrappers, 8 to `Flash::read` and 32 to unknown locations. F subtracts the 718 caller bytes. Both normal and line-table builds yield SHA-256 `de719b1235e75240ad470015075992adaac8201865c2e2d95a430ff88420ea0c` for the load binary. Retaining the same GNU arithmetic but compiling the retained C with `-Os` saves 560 bytes. The caller still accounts for 718, giving **F = 27,986** under that selection. The gate stays at 24,000.
+
+The retained C FatFs members contribute **5,894 bytes on F072**, all from `ff.o`. F303 links 10,029 bytes from `ff.o` and 1,186 from `ffunicode.o`. These are included once in the flash totals and in F. Each final ELF defines all six disk hooks exactly once and has zero undefined symbols. `libretained.a` contains neither FatFs object. The final map places them in the `vna-fatfs` rlib. The older `size-report` classifier groups those members under “Other Rust.” Read the `ff.o` and `ffunicode.o` input sections to recover their individual contributions. The F072 full link also contains 5,900 bytes of GNU arithmetic, 3,926 of USB, 2,332 of HAL/USART and 2,006 of `hardware.o`.
+
+### Cost of the F072 adapters
+
+The first two numeric columns count linked input sections, including identifiable initializers. The third counts attributed instructions in the synthetic caller. Common read/write code appears once. The measurements exclude original C peripheral drivers and FatFs code in the table above. Compiler folding prevents an exact division of every byte by method.
+
+| Operation | New C | Named Rust | In caller | Work charged here |
+|---|---:|---:|---:|---|
+| SPI and display D/C | 796 | 144 | 388 | DMA setup 196 B, bounded join 200 B, cancellation 80 B. Selection and initialization are 72 B each. The 72-byte transfer loop splits large buffers. Full cells use one DMA submission. |
+| I²C | 408 | 24 | 14 | The 184-byte phase loop selects read/write, repeated START, STOP and 255-byte reloads. The 80-byte flag wait detects NACK, timeout and bus errors. The 144-byte coordinator recovers the controller. |
+| USB CDC | 112 | 140 | 30 | Connected and queue capacity checks, reset, and a 140-byte partial-write/stall path. R11 moves the stall policy to the console. |
+| USART | 80 | 0 | 58 | Baud divisor validation, reset and timed queue operations. |
+| Shared stream reads/writes | 100 | 164 | 0 | Both transports share the 62-byte reader and 102-byte writer. The writer limits packet size and preserves the accepted prefix on disconnect or timeout. |
+| RTC and backup registers | 188 | 116 | 332 | Calendar validation uses 116 B. Date and time encoding, trim/output control and both backup register switches account for most of the rest. |
+| Flash and firmware view | 148 | 0 | 234 | Halfword programming checks erase state, clears errors and verifies each write. The inlined range, alignment and original-halfword tests protect both views. |
+| Input edges | 0 | 238 | 114 | Timestamped queue with overflow detection, 88 B of initial data, and the queue borrow and interrupt entry code. |
+| FatFs hooks and Rust mount | 0 | 518 | 110 | The 144-byte ioctl checks command-specific buffer formats. Sector read/write are 84 B each and install the active backend while validating the sector slice. Includes the Rust `strchr`, mount/drop and workspace access. |
+| Audio | 108 | 132 | 0 | The DMA copy and IRQ together check the completed half, sequence and errors before calling the sink. The 48-pair snapshot has interrupt-stack cost. |
+| GPIO | 164 | 0 | 28 | The 68-byte mode setter drives the level before changing mode. Its 24-byte mode table is included. |
+| ADC and touch watchdog | 68 | 0 | 32 | Signed battery result, channel dispatch, watchdog control and interrupt masking. |
+| Monotonic and sleep | 24 | 116 | 0 | The 52-byte tick extension and 64-byte bounded delay implement the initial `u64` signature. |
+| DAC | 22 | 0 | 20 | Channel and 12-bit range checks. |
+| System control | 40 | 0 | 22 | F072 UID, reset, DFU and idle. |
+| Stack and interrupt-mask checks | 68 | 0 | 0 | Two sentinel reads and the ChibiOS mask check. |
+
+A further 132 in-caller bytes have `peripherals.rs` as their source without a line number. They remain in F, along with the 32 bytes for which DWARF provides no project source. The C board entry has 200 bytes and the Rust bring-up loop has 212. Linked library inputs, other support and alignment remain in the measured binary.
+
+### E5 on the blocking entry
+
+`rust/run stack` boots the linked F072 measurement image, enters the fixture's modal wait from the instrument loop, and supplies `F` through the CDC read. The command mounts a FAT12 volume, creates a 953-byte file, syncs and closes it, reopens it, seeks to byte 101, verifies the remaining 852 bytes, checks its directory entry and deletes it. The instruction path includes the Rust volume and SD driver, all retained FatFs code reached by the command and the board SPI/DMA adapter. Only the card on the wire, USB input and peripheral timing are modeled. The fixture counted nine physical-sector commands in each direction on the modeled card.
+
+| F072 stack observation | Bytes |
+|---|---:|
+| PSP, direct FatFs calls with scripted disk hooks, largest (`f_unlink`) | 320 |
+| PSP, nested modal/console/file/SD path from the board loop | 1,296 |
+| PSP including up to 36 bytes for initial exception entry | 1,332 of 1,792 |
+| MSP, bring-up audio handler | 244 |
+| MSP, audio plus nested exception frame and TIM2 / USART1 | 320 / 328 of 640 |
+
+The modeled nested command leaves **460 PSP bytes** and the nested IRQ fixture leaves **312 MSP bytes**. The stack-only image uses 5,740 static bytes including the shared workspace, audio DMA, idle thread and instrumentation. After reserving both complete stacks and the 16-byte DFU window it has 8,196 unallocated bytes for later application integration. The production UI, console, DSP sink and application storage are still needed for whole-device E5 acceptance. Physical stack high-water, USB traffic and IRQ preemption await bench verification.
+
+### Reproducing A10
+
+At `af7fd26`, run `rust/run check`, `rust/run negative`, `rust/run boot`, `rust/run e1`, `rust/run e1-h4` and `rust/run stack`. `BOOT_PYTHON` selects the Unicorn 2 environment. Run `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only rust/run e1` with its own `CARGO_TARGET_DIR`. Pass the resulting ELF and `firmware.map` to `rust/checks/size-report ELF ARM_BIN --map MAP --glue --probe-lines`. Rebuild under another target directory with `VNA_C_SIZE=1` to measure the size-optimized retained C selection.
+
+## Earlier revision 3 and blocking control at df98c14
+
+The measurements and commands below describe the historical `df98c14` checkout. Its original runtime and comparison build features are available at that revision.
+
+
 The revision 3 board image at `f58d57c38ed36a05bf613794615c29027aa04067` uses **24,500 flash bytes at boot**. E1 allows 24,000 for all fixed code. A link that also keeps the board methods uses 32,320 bytes. Removing the instructions attributed to its synthetic caller gives an estimated **31,128 bytes**, 7,128 over the allowance. The blocking-loop experiment uses **23,072 bytes at boot**. Its 928 remaining bytes must cover the fixed methods still discarded by the linker. E1 therefore remains open. The C firmware at `cb6427c9c20002ebe26efd55808e50daee837bce` occupies 96,404 of 98,304 bytes. [C baseline](BASELINE.md)
 
 Keep the original ChibiOS startup, HAL, USB implementation, FatFs configuration and GNU arithmetic for the next integrated measurement. The one-thread blocking loop has the smallest retained-C boot image measured with stable Rust and GNU arithmetic. A board-wide change needs the campaign concurrency decision. The compiler comparison below does not establish a need to change the workspace toolchain.
