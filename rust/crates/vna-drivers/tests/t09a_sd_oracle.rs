@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use vna_drivers::sd::{
     CT_BLOCK, CT_MMC, CT_POWER_ON, CT_SD1, CT_SD2, DiskResult, Monotonic, STA_NOINIT, SdCard,
-    SdConfig, SdError, SpiBus, SpiMode, SpiTransaction, crc7, crc16, parse_csd_sectors,
+    SdConfig, SdError, SpiBus, SpiMode, SpiTransaction, Ticks, crc7, crc16, parse_csd_sectors,
 };
 
 struct TraceState {
@@ -58,78 +58,70 @@ impl Drop for StubTx<'_> {
 }
 
 impl SpiTransaction for StubTx<'_> {
-    type Error = ();
-    fn set_display_data(&mut self, _data: bool) -> Result<(), ()> {
-        Ok(())
-    }
-    fn write(&mut self, data: &[u8]) -> Result<(), ()> {
+    fn set_display_data(&mut self, _data: bool) {}
+    fn write(&mut self, data: &[u8]) {
         let mut s = self.0.borrow_mut();
         for &b in data {
             let _ = s.xfer_byte(b);
         }
-        Ok(())
     }
-    fn read(&mut self, dst: &mut [u8]) -> Result<(), ()> {
+    fn read(&mut self, dst: &mut [u8]) {
         let mut s = self.0.borrow_mut();
         for slot in dst.iter_mut() {
             *slot = s.xfer_byte(0xFF);
         }
-        Ok(())
     }
-    fn fill(&mut self, _word: u16, _count: usize) -> Result<(), ()> {
-        Ok(())
-    }
-    fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), ()> {
+    fn fill(&mut self, _word: u16, _count: usize) {}
+    fn transfer_in_place(&mut self, data: &mut [u8]) {
         let mut s = self.0.borrow_mut();
         for b in data.iter_mut() {
             *b = s.xfer_byte(*b);
         }
-        Ok(())
     }
-    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) -> Result<(), ()> {
+    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) {
         render();
-        self.write(data)
-    }
-    fn finish(&mut self) -> Result<(), ()> {
-        Ok(())
+        self.write(data);
     }
 }
 
 impl SpiBus for StubBus<'_> {
-    type Error = ();
     type Selected<'a>
         = StubTx<'a>
     where
         Self: 'a;
 
-    fn select(&mut self, _mode: SpiMode) -> Result<Self::Selected<'_>, ()> {
+    fn select(&mut self, _mode: SpiMode) -> Self::Selected<'_> {
         let mut s = self.0.borrow_mut();
         if !s.cs_low {
             s.cs_low = true;
             s.log.push("CS 0".to_string());
         }
-        Ok(StubTx(self.0))
+        StubTx(self.0)
     }
 
-    fn idle_clocks(&mut self, bytes: usize, _max_hz: u32) -> Result<(), ()> {
+    fn idle_clocks(&mut self, bytes: usize, _max_hz: u32) {
         let mut s = self.0.borrow_mut();
         for _ in 0..bytes {
             let _ = s.xfer_byte(0xFF);
         }
-        Ok(())
+    }
+
+    fn take_fault(&mut self) -> bool {
+        false
     }
 }
 
 struct StubClock<'a>(&'a RefCell<TraceState>);
 
 impl Monotonic for StubClock<'_> {
-    fn now_us(&self) -> u64 {
-        self.0.borrow().time_us
+    fn now(&self) -> Ticks {
+        Ticks((self.0.borrow().time_us / 10) as u32)
     }
-    fn delay_us(&self, us: u64) {
+    fn delay(&self, duration: Ticks) {
+        let ms = duration.0 / 100;
         let mut s = self.0.borrow_mut();
-        s.time_us += us;
-        s.log.push(format!("SLEEP {}", us / 1000));
+        s.time_us += u64::from(duration.0) * 10;
+        s.log.push(format!("SLEEP {ms}"));
     }
 }
 
@@ -268,7 +260,7 @@ fn assert_rust_matches_c(use_crc: bool, rx_script: &[u8], tick_us: u64, ops: &[O
                 let r = match card.read_sectors(&mut bus, &clock, *sec, &mut buf) {
                     Ok(()) => DiskResult::Ok as u8,
                     Err(SdError::Disk(e)) => e as u8,
-                    Err(SdError::Bus(())) => unreachable!(),
+                    Err(SdError::Bus) => unreachable!(),
                 };
                 state
                     .borrow_mut()
@@ -280,7 +272,7 @@ fn assert_rust_matches_c(use_crc: bool, rx_script: &[u8], tick_us: u64, ops: &[O
                 let r = match card.write_sectors(&mut bus, &clock, *sec, data) {
                     Ok(()) => DiskResult::Ok as u8,
                     Err(SdError::Disk(e)) => e as u8,
-                    Err(SdError::Bus(())) => unreachable!(),
+                    Err(SdError::Bus) => unreachable!(),
                 };
                 state.borrow_mut().log.push(format!("RES WRITE {r}"));
             }
@@ -289,7 +281,7 @@ fn assert_rust_matches_c(use_crc: bool, rx_script: &[u8], tick_us: u64, ops: &[O
                 let r = match card.sync(&mut bus, &clock) {
                     Ok(()) => DiskResult::Ok as u8,
                     Err(SdError::Disk(e)) => e as u8,
-                    Err(SdError::Bus(())) => unreachable!(),
+                    Err(SdError::Bus) => unreachable!(),
                 };
                 state.borrow_mut().log.push(format!("RES SYNC {r}"));
             }

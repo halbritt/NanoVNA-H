@@ -7,13 +7,13 @@ mod wire;
 pub use crc::{crc7, crc16, parse_csd_sectors};
 use traits::{
     ACMD41, CMD0, CMD1, CMD6, CMD8, CMD9, CMD12, CMD16, CMD17, CMD18, CMD24, CMD25, CMD58, CMD59,
-    INIT_RETRIES, INIT_RETRY_MS, MULTI_WRITE_BUSY_TIMEOUT_US, SD_CMD8_CHECK_PATTERN,
+    INIT_RETRIES, INIT_RETRY_DELAY, MULTI_WRITE_BUSY_TIMEOUT, SD_CMD8_CHECK_PATTERN,
     SD_INIT_MAX_HZ, SD_OCR_CAPACITY, SD_R1_IDLE, SD_TOKEN_START_BLOCK, SD_TOKEN_START_M_BLOCK,
-    SD_TOKEN_STOP_M_BLOCK, SD_WORK_MAX_HZ, SYNC_BUSY_TIMEOUT_US,
+    SD_TOKEN_STOP_M_BLOCK, SD_WORK_MAX_HZ, SYNC_BUSY_TIMEOUT,
 };
 pub use traits::{
     CT_BLOCK, CT_CARD_IN, CT_HS50, CT_MMC, CT_POWER_ON, CT_SD1, CT_SD2, CT_WRPROTECT, Monotonic,
-    SECTOR_SIZE, STA_NODISK, STA_NOINIT, STA_PROTECT, SpiBus, SpiMode, SpiTransaction,
+    SECTOR_SIZE, STA_NODISK, STA_NOINIT, STA_PROTECT, SpiBus, SpiMode, SpiTransaction, Ticks,
 };
 use wire::{rx_be32, rx_data_block, send_cmd, tx_data_block, wait_not_busy};
 
@@ -51,16 +51,20 @@ pub enum DiskResult {
     InvalidParameter = 4,
 }
 
+/// Latched SPI hardware fault detected via [`SpiBus::take_fault`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BusFault;
+
 /// Errors returned by SD card protocol operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SdError<E> {
-    Bus(E),
+pub enum SdError {
+    Bus,
     Disk(DiskResult),
 }
 
-impl<E> From<E> for SdError<E> {
-    fn from(err: E) -> Self {
-        Self::Bus(err)
+impl From<BusFault> for SdError {
+    fn from(_: BusFault) -> Self {
+        Self::Bus
     }
 }
 
@@ -70,16 +74,16 @@ fn wait_ready_cmd<T: SpiTransaction, C: Monotonic>(
     cmd_crc: bool,
     cmd: u8,
     arg: u32,
-) -> Result<bool, T::Error> {
+) -> bool {
     let mut cnt = INIT_RETRIES;
-    while send_cmd(tx, clock, cmd_crc, cmd, arg)? != 0 {
+    while send_cmd(tx, clock, cmd_crc, cmd, arg) != 0 {
         cnt -= 1;
         if cnt == 0 {
-            return Ok(false);
+            return false;
         }
-        clock.delay_us(u64::from(INIT_RETRY_MS) * 1_000);
+        clock.delay(INIT_RETRY_DELAY);
     }
-    Ok(true)
+    true
 }
 
 /// Persistent SD card protocol state across shared SPI bus transactions.
@@ -137,47 +141,51 @@ impl SdCard {
         &mut self,
         bus: &mut B,
         clock: &C,
-    ) -> Result<u8, B::Error> {
+    ) -> Result<u8, BusFault> {
         self.status = 0;
         self.sectors = None;
-        bus.idle_clocks(10, SD_INIT_MAX_HZ)?;
+        let _ = bus.take_fault();
+        bus.idle_clocks(10, SD_INIT_MAX_HZ);
 
         let mut card_type = 0u8;
         let cmd_crc = self.config.command_crc;
         let data_crc = self.config.data_crc;
 
         {
-            let mut tx = bus.select(SpiMode::SdInit)?;
-            if send_cmd(&mut tx, clock, cmd_crc, CMD0, 0)? == SD_R1_IDLE {
-                if send_cmd(&mut tx, clock, cmd_crc, CMD8, SD_CMD8_CHECK_PATTERN)? == SD_R1_IDLE {
-                    if rx_be32(&mut tx)? == SD_CMD8_CHECK_PATTERN
-                        && wait_ready_cmd(&mut tx, clock, cmd_crc, ACMD41, SD_OCR_CAPACITY)?
-                        && send_cmd(&mut tx, clock, cmd_crc, CMD58, 0)? == 0
+            let mut tx = bus.select(SpiMode::SdInit);
+            if send_cmd(&mut tx, clock, cmd_crc, CMD0, 0) == SD_R1_IDLE {
+                if send_cmd(&mut tx, clock, cmd_crc, CMD8, SD_CMD8_CHECK_PATTERN) == SD_R1_IDLE {
+                    if rx_be32(&mut tx) == SD_CMD8_CHECK_PATTERN
+                        && wait_ready_cmd(&mut tx, clock, cmd_crc, ACMD41, SD_OCR_CAPACITY)
+                        && send_cmd(&mut tx, clock, cmd_crc, CMD58, 0) == 0
                     {
-                        card_type = if (rx_be32(&mut tx)? & SD_OCR_CAPACITY) != 0 {
+                        card_type = if (rx_be32(&mut tx) & SD_OCR_CAPACITY) != 0 {
                             CT_SD2 | CT_BLOCK
                         } else {
                             CT_SD2
                         };
                     }
                     if cmd_crc && data_crc {
-                        let _ = send_cmd(&mut tx, clock, cmd_crc, CMD59, 1)?;
+                        let _ = send_cmd(&mut tx, clock, cmd_crc, CMD59, 1);
                     }
                 } else {
-                    let cmd = if send_cmd(&mut tx, clock, cmd_crc, ACMD41, 0)? <= 1 {
+                    let cmd = if send_cmd(&mut tx, clock, cmd_crc, ACMD41, 0) <= 1 {
                         ACMD41
                     } else {
                         CMD1
                     };
-                    if wait_ready_cmd(&mut tx, clock, cmd_crc, cmd, 0)?
-                        && send_cmd(&mut tx, clock, cmd_crc, CMD16, SECTOR_SIZE as u32)? == 0
+                    if wait_ready_cmd(&mut tx, clock, cmd_crc, cmd, 0)
+                        && send_cmd(&mut tx, clock, cmd_crc, CMD16, SECTOR_SIZE as u32) == 0
                     {
                         card_type = if cmd == ACMD41 { CT_SD1 } else { CT_MMC };
                     }
                 }
             }
         }
-        bus.idle_clocks(1, SD_INIT_MAX_HZ)?;
+        bus.idle_clocks(1, SD_INIT_MAX_HZ);
+        if bus.take_fault() {
+            return Err(BusFault);
+        }
 
         if card_type != 0 {
             self.status = CT_POWER_ON | card_type;
@@ -190,24 +198,28 @@ impl SdCard {
         &mut self,
         bus: &mut B,
         clock: &C,
-    ) -> Result<bool, SdError<B::Error>> {
+    ) -> Result<bool, SdError> {
         if !self.is_initialized() {
             return Err(SdError::Disk(DiskResult::NotReady));
         }
+        let _ = bus.take_fault();
         let mut switch_status = [0u8; 64];
         let hs = {
-            let mut tx = bus.select(SpiMode::SdInit)?;
-            send_cmd(&mut tx, clock, self.config.command_crc, CMD6, 0x80FF_FFF1)? == 0
+            let mut tx = bus.select(SpiMode::SdInit);
+            send_cmd(&mut tx, clock, self.config.command_crc, CMD6, 0x80FF_FFF1) == 0
                 && rx_data_block(
                     &mut tx,
                     clock,
                     self.config.data_crc,
                     &mut switch_status,
                     SD_TOKEN_START_BLOCK,
-                )?
+                )
                 && (switch_status[16] & 0x0F) == 1
         };
-        bus.idle_clocks(1, SD_INIT_MAX_HZ)?;
+        bus.idle_clocks(1, SD_INIT_MAX_HZ);
+        if bus.take_fault() {
+            return Err(SdError::Bus);
+        }
         if hs {
             self.status |= CT_HS50;
         }
@@ -219,23 +231,27 @@ impl SdCard {
         &mut self,
         bus: &mut B,
         clock: &C,
-    ) -> Result<Option<u32>, SdError<B::Error>> {
+    ) -> Result<Option<u32>, SdError> {
         if !self.is_initialized() {
             return Err(SdError::Disk(DiskResult::NotReady));
         }
+        let _ = bus.take_fault();
         let mut csd = [0u8; 16];
         let ok = {
-            let mut tx = bus.select(SpiMode::SdRead)?;
-            send_cmd(&mut tx, clock, self.config.command_crc, CMD9, 0)? == 0
+            let mut tx = bus.select(SpiMode::SdRead);
+            send_cmd(&mut tx, clock, self.config.command_crc, CMD9, 0) == 0
                 && rx_data_block(
                     &mut tx,
                     clock,
                     self.config.data_crc,
                     &mut csd,
                     SD_TOKEN_START_BLOCK,
-                )?
+                )
         };
-        bus.idle_clocks(1, SD_WORK_MAX_HZ)?;
+        bus.idle_clocks(1, SD_WORK_MAX_HZ);
+        if bus.take_fault() {
+            return Err(SdError::Bus);
+        }
         if ok {
             self.sectors = parse_csd_sectors(&csd);
             Ok(self.sectors)
@@ -251,8 +267,9 @@ impl SdCard {
         clock: &C,
         sector: u32,
         dst: &mut [u8],
-    ) -> Result<(), SdError<B::Error>> {
+    ) -> Result<(), SdError> {
         self.preflight(false, dst.len())?;
+        let _ = bus.take_fault();
         let single = dst.len() == SECTOR_SIZE;
         let addr = self.sector_address(sector);
         let cmd_crc = self.config.command_crc;
@@ -260,18 +277,18 @@ impl SdCard {
         let mut ok = false;
 
         {
-            let mut tx = bus.select(SpiMode::SdRead)?;
+            let mut tx = bus.select(SpiMode::SdRead);
             let cmd = if single { CMD17 } else { CMD18 };
-            if send_cmd(&mut tx, clock, cmd_crc, cmd, addr)? == 0 {
+            if send_cmd(&mut tx, clock, cmd_crc, cmd, addr) == 0 {
                 ok = true;
                 for block in dst.as_chunks_mut::<SECTOR_SIZE>().0 {
-                    if !rx_data_block(&mut tx, clock, data_crc, block, SD_TOKEN_START_BLOCK)? {
+                    if !rx_data_block(&mut tx, clock, data_crc, block, SD_TOKEN_START_BLOCK) {
                         ok = false;
                         break;
                     }
                 }
                 if !single {
-                    let _ = send_cmd(&mut tx, clock, cmd_crc, CMD12, 0)?;
+                    let _ = send_cmd(&mut tx, clock, cmd_crc, CMD12, 0);
                 }
             }
         }
@@ -285,8 +302,9 @@ impl SdCard {
         clock: &C,
         sector: u32,
         src: &[u8],
-    ) -> Result<(), SdError<B::Error>> {
+    ) -> Result<(), SdError> {
         self.preflight(true, src.len())?;
+        let _ = bus.take_fault();
         let single = src.len() == SECTOR_SIZE;
         let addr = self.sector_address(sector);
         let cmd_crc = self.config.command_crc;
@@ -294,19 +312,18 @@ impl SdCard {
         let mut ok = false;
 
         {
-            let mut tx = bus.select(SpiMode::SdWrite)?;
+            let mut tx = bus.select(SpiMode::SdWrite);
             let cmd = if single { CMD24 } else { CMD25 };
             let token = if single {
                 SD_TOKEN_START_BLOCK
             } else {
                 SD_TOKEN_START_M_BLOCK
             };
-            if send_cmd(&mut tx, clock, cmd_crc, cmd, addr)? == 0 {
+            if send_cmd(&mut tx, clock, cmd_crc, cmd, addr) == 0 {
                 ok = true;
                 for block in src.as_chunks::<SECTOR_SIZE>().0 {
-                    if !tx_data_block(&mut tx, data_crc, block, token)?
-                        || (!single
-                            && !wait_not_busy(&mut tx, clock, MULTI_WRITE_BUSY_TIMEOUT_US as u32)?)
+                    if !tx_data_block(&mut tx, data_crc, block, token)
+                        || (!single && !wait_not_busy(&mut tx, clock, MULTI_WRITE_BUSY_TIMEOUT))
                     {
                         ok = false;
                         break;
@@ -314,7 +331,7 @@ impl SdCard {
                 }
                 if !single {
                     let stop = [SD_TOKEN_STOP_M_BLOCK];
-                    tx.write(&stop)?;
+                    tx.write(&stop);
                 }
             }
         }
@@ -322,23 +339,19 @@ impl SdCard {
     }
 
     /// Wait until pending card writes complete (`CTRL_SYNC`).
-    pub fn sync<B: SpiBus, C: Monotonic>(
-        &self,
-        bus: &mut B,
-        clock: &C,
-    ) -> Result<(), SdError<B::Error>> {
+    pub fn sync<B: SpiBus, C: Monotonic>(&self, bus: &mut B, clock: &C) -> Result<(), SdError> {
         if !self.is_initialized() {
             return Err(SdError::Disk(DiskResult::NotReady));
         }
-
+        let _ = bus.take_fault();
         let ready = {
-            let mut tx = bus.select(SpiMode::SdRead)?;
-            wait_not_busy(&mut tx, clock, SYNC_BUSY_TIMEOUT_US as u32)?
+            let mut tx = bus.select(SpiMode::SdRead);
+            wait_not_busy(&mut tx, clock, SYNC_BUSY_TIMEOUT)
         };
         Self::finish_transfer(bus, ready, DiskResult::InvalidParameter)
     }
 
-    fn preflight<E>(&self, check_wp: bool, len: usize) -> Result<(), SdError<E>> {
+    fn preflight(&self, check_wp: bool, len: usize) -> Result<(), SdError> {
         if !self.is_initialized() {
             return Err(SdError::Disk(DiskResult::NotReady));
         }
@@ -351,13 +364,15 @@ impl SdCard {
         Ok(())
     }
 
-    fn finish_transfer<B: SpiBus>(
-        bus: &mut B,
-        ok: bool,
-        err: DiskResult,
-    ) -> Result<(), SdError<B::Error>> {
-        bus.idle_clocks(1, SD_WORK_MAX_HZ)?;
-        if ok { Ok(()) } else { Err(SdError::Disk(err)) }
+    fn finish_transfer<B: SpiBus>(bus: &mut B, ok: bool, err: DiskResult) -> Result<(), SdError> {
+        bus.idle_clocks(1, SD_WORK_MAX_HZ);
+        if bus.take_fault() {
+            Err(SdError::Bus)
+        } else if ok {
+            Ok(())
+        } else {
+            Err(SdError::Disk(err))
+        }
     }
 
     const fn sector_address(&self, sector: u32) -> u32 {

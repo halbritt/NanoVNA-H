@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use vna_drivers::sd::{
     DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SdConfig, SpiBus, SpiMode,
-    SpiTransaction,
+    SpiTransaction, Ticks,
 };
 use vna_fatfs::{DiskBackend, FatError, OpenMode, SdDisk, attr, pack_fattime};
 use vna_fatfs::{f072, f303};
@@ -670,64 +670,53 @@ struct SpiImgBus<'a, 'b>(&'a RefCell<ImageSpiCard<'b>>);
 struct SpiImgTx<'a, 'b>(&'a RefCell<ImageSpiCard<'b>>);
 
 impl SpiTransaction for SpiImgTx<'_, '_> {
-    type Error = ();
-    fn set_display_data(&mut self, _data: bool) -> Result<(), ()> {
-        Ok(())
-    }
-    fn write(&mut self, data: &[u8]) -> Result<(), ()> {
+    fn set_display_data(&mut self, _data: bool) {}
+    fn write(&mut self, data: &[u8]) {
         let mut c = self.0.borrow_mut();
         for &b in data {
             let _ = c.xfer(b);
         }
-        Ok(())
     }
-    fn read(&mut self, dst: &mut [u8]) -> Result<(), ()> {
+    fn read(&mut self, dst: &mut [u8]) {
         let mut c = self.0.borrow_mut();
         for slot in dst {
             *slot = c.xfer(0xFF);
         }
-        Ok(())
     }
-    fn fill(&mut self, _: u16, _: usize) -> Result<(), ()> {
-        Ok(())
-    }
-    fn transfer_in_place(&mut self, data: &mut [u8]) -> Result<(), ()> {
+    fn fill(&mut self, _: u16, _: usize) {}
+    fn transfer_in_place(&mut self, data: &mut [u8]) {
         let mut c = self.0.borrow_mut();
         for b in data {
             *b = c.xfer(*b);
         }
-        Ok(())
     }
-    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) -> Result<(), ()> {
+    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) {
         render();
-        self.write(data)
-    }
-    fn finish(&mut self) -> Result<(), ()> {
-        Ok(())
+        self.write(data);
     }
 }
 
 impl<'b> SpiBus for SpiImgBus<'_, 'b> {
-    type Error = ();
     type Selected<'a>
         = SpiImgTx<'a, 'b>
     where
         Self: 'a;
-    fn select(&mut self, _: SpiMode) -> Result<Self::Selected<'_>, ()> {
-        Ok(SpiImgTx(self.0))
+    fn select(&mut self, _: SpiMode) -> Self::Selected<'_> {
+        SpiImgTx(self.0)
     }
-    fn idle_clocks(&mut self, _: usize, _: u32) -> Result<(), ()> {
-        Ok(())
+    fn idle_clocks(&mut self, _: usize, _: u32) {}
+    fn take_fault(&mut self) -> bool {
+        false
     }
 }
 
-struct ImgClock(Cell<u64>);
+struct ImgClock(Cell<u32>);
 impl Monotonic for ImgClock {
-    fn now_us(&self) -> u64 {
-        self.0.get()
+    fn now(&self) -> Ticks {
+        Ticks(self.0.get())
     }
-    fn delay_us(&self, us: u64) {
-        self.0.set(self.0.get() + us);
+    fn delay(&self, duration: Ticks) {
+        self.0.set(self.0.get().wrapping_add(duration.0));
     }
 }
 
