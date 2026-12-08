@@ -52,7 +52,7 @@ DSTATUS disk_status(BYTE pdrv);
 // Trace capture and scripted SD card state
 static FILE *trace_out = NULL;
 static bool sd_cs_low = false;
-static uint32_t cur_speed = SPI_BR_DIV256;
+static uint32_t cur_speed = LCD_SPI_SPEED;
 static uint32_t sim_time_us = 0;
 
 typedef struct {
@@ -107,7 +107,7 @@ static uint8_t spi_xfer_byte(uint8_t tx) {
         rx = bus.rx_script[bus.rx_pos++];
     }
     sim_time_us += bus.tick_per_rx_us;
-    if (trace_out) fprintf(trace_out, "X %02x %02x\n", tx, rx);
+    if (trace_out) fprintf(trace_out, "X %02x %02x @%u\n", tx, rx, cur_speed);
     return rx;
 }
 
@@ -146,13 +146,17 @@ int main(void) {
             sscanf(line + 6, "%u", &tick);
             sim_time_us = 0;
             sd_cs_low = false;
-            cur_speed = SPI_BR_DIV256;
+            cur_speed = LCD_SPI_SPEED;
             CardStatus = 0;
             bus.tick_per_rx_us = tick;
             free(bus.rx_script);
             bus.rx_script = NULL;
             bus.rx_len = 0;
             bus.rx_pos = 0;
+        } else if (strncmp(line, "START ", 6) == 0) {
+            unsigned long start = 0;
+            sscanf(line + 6, "%lu", &start);
+            sim_time_us = (uint32_t)start;
         } else if (strncmp(line, "RX ", 3) == 0) {
             const char *p = line + 3;
             size_t n = strlen(p) / 2;

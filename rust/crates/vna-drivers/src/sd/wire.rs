@@ -44,15 +44,14 @@ fn wait_byte<T: SpiTransaction, C: Monotonic>(
     }
 }
 
-pub(crate) fn send_cmd<T: SpiTransaction, C: Monotonic>(
+pub(crate) fn send_cmd<T: SpiTransaction, C: Monotonic, const CRC: bool>(
     tx: &mut T,
     clock: &C,
-    command_crc: bool,
     cmd: u8,
     arg: u32,
 ) -> u8 {
     if (cmd & 0x80) != 0 {
-        let r1 = send_cmd(tx, clock, command_crc, CMD55, 0);
+        let r1 = send_cmd::<T, C, CRC>(tx, clock, CMD55, 0);
         if r1 > 1 {
             return r1;
         }
@@ -63,7 +62,7 @@ pub(crate) fn send_cmd<T: SpiTransaction, C: Monotonic>(
     let wire_cmd = cmd & 0x7F;
     let ab = arg.to_be_bytes();
     let mut frame = [wire_cmd, ab[0], ab[1], ab[2], ab[3], 0x01];
-    if command_crc {
+    if CRC {
         frame[5] = crc7(&frame[..5]) | 0x01;
     } else if wire_cmd == CMD0 {
         frame[5] = 0x95;
@@ -84,10 +83,9 @@ pub(crate) fn send_cmd<T: SpiTransaction, C: Monotonic>(
     r1
 }
 
-pub(crate) fn rx_data_block<T: SpiTransaction, C: Monotonic>(
+pub(crate) fn rx_data_block<T: SpiTransaction, C: Monotonic, const CRC: bool>(
     tx: &mut T,
     clock: &C,
-    data_crc: bool,
     dst: &mut [u8],
     token: u8,
 ) -> bool {
@@ -97,22 +95,17 @@ pub(crate) fn rx_data_block<T: SpiTransaction, C: Monotonic>(
     tx.read(dst);
     let mut rx_crc = [0u8; 2];
     tx.read(&mut rx_crc);
-    !data_crc || rx_crc == crc16_wire(dst)
+    !CRC || rx_crc == crc16_wire(dst)
 }
 
-pub(crate) fn tx_data_block<T: SpiTransaction>(
+pub(crate) fn tx_data_block<T: SpiTransaction, const CRC: bool>(
     tx: &mut T,
-    data_crc: bool,
     src: &[u8],
     token: u8,
 ) -> bool {
     tx.write(&[token]);
     tx.write(src);
-    let crc_bytes = if data_crc {
-        crc16_wire(src)
-    } else {
-        [0xFF, 0xFF]
-    };
+    let crc_bytes = if CRC { crc16_wire(src) } else { [0xFF, 0xFF] };
     tx.write(&crc_bytes);
     let mut res = 0xFF;
     for _ in 0..DATA_ACCEPT_POLLS {

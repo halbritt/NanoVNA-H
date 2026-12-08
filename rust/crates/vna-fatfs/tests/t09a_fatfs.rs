@@ -3,8 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use vna_drivers::sd::{
-    DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SdConfig, SpiBus, SpiMode,
-    SpiTransaction, Ticks,
+    DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SpiBus, SpiMode, SpiTransaction, Ticks,
 };
 use vna_fatfs::{DiskBackend, FatError, OpenMode, SdDisk, attr, pack_fattime};
 use vna_fatfs::{f072, f303};
@@ -199,34 +198,40 @@ fn unmounted_hooks_return_not_ready() {
 
     assert_eq!(f072::unmounted_hooks::disk_status(0), STA_NOINIT);
     assert_eq!(f072::unmounted_hooks::disk_initialize(0), STA_NOINIT);
-    assert_eq!(
-        f072::unmounted_hooks::disk_read(0, sector.as_mut_ptr(), 0, 1),
-        DiskResult::NotReady as u32
-    );
-    assert_eq!(
-        f072::unmounted_hooks::disk_write(0, sector.as_ptr(), 0, 1),
-        DiskResult::NotReady as u32
-    );
-    assert_eq!(
-        f072::unmounted_hooks::disk_ioctl(0, 0, (&raw mut word).cast()),
-        DiskResult::NotReady as u32
-    );
+    // SAFETY: `sector` holds 512 bytes for 1 sector, and `word` is valid for ioctl test.
+    unsafe {
+        assert_eq!(
+            f072::unmounted_hooks::disk_read(0, sector.as_mut_ptr(), 0, 1),
+            DiskResult::NotReady as u32
+        );
+        assert_eq!(
+            f072::unmounted_hooks::disk_write(0, sector.as_ptr(), 0, 1),
+            DiskResult::NotReady as u32
+        );
+        assert_eq!(
+            f072::unmounted_hooks::disk_ioctl(0, 0, (&raw mut word).cast()),
+            DiskResult::NotReady as u32
+        );
+    }
     assert_eq!(f072::unmounted_hooks::get_fattime(), 0);
 
     assert_eq!(f303::unmounted_hooks::disk_status(0), STA_NOINIT);
     assert_eq!(f303::unmounted_hooks::disk_initialize(0), STA_NOINIT);
-    assert_eq!(
-        f303::unmounted_hooks::disk_read(0, sector.as_mut_ptr(), 0, 1),
-        DiskResult::NotReady as u32
-    );
-    assert_eq!(
-        f303::unmounted_hooks::disk_write(0, sector.as_ptr(), 0, 1),
-        DiskResult::NotReady as u32
-    );
-    assert_eq!(
-        f303::unmounted_hooks::disk_ioctl(0, 0, (&raw mut word).cast()),
-        DiskResult::NotReady as u32
-    );
+    // SAFETY: `sector` holds 512 bytes for 1 sector, and `word` is valid for ioctl test.
+    unsafe {
+        assert_eq!(
+            f303::unmounted_hooks::disk_read(0, sector.as_mut_ptr(), 0, 1),
+            DiskResult::NotReady as u32
+        );
+        assert_eq!(
+            f303::unmounted_hooks::disk_write(0, sector.as_ptr(), 0, 1),
+            DiskResult::NotReady as u32
+        );
+        assert_eq!(
+            f303::unmounted_hooks::disk_ioctl(0, 0, (&raw mut word).cast()),
+            DiskResult::NotReady as u32
+        );
+    }
     assert_eq!(f303::unmounted_hooks::get_fattime(), 0);
 }
 
@@ -239,74 +244,105 @@ fn exercise_fat_072(name: &str, kind: &str, size_mib: usize) {
         let mut storage = ws.storage();
         let mut vol = f072::MountedVolume::mount(&mut storage, &mut disk).expect("mount");
 
-        vol.mkdir(&mut disk, "SWEEPS").expect("mkdir");
+        vol.mkdir(&mut disk, b"SWEEPS").expect("mkdir");
         {
             let (fs, scratch) = vol.split();
             scratch[..12].copy_from_slice(b"S11 CALIB 01");
-            let mut file = fs
-                .open(
-                    &mut disk,
-                    "SWEEPS/CAL.S1P",
-                    OpenMode::READ_WRITE_CREATE_ALWAYS,
-                )
-                .expect("create");
-            assert_eq!(file.write(&mut disk, &scratch[..12]).unwrap(), 12);
-            file.sync(&mut disk).expect("sync");
-            file.seek(&mut disk, 4).expect("seek");
-            assert_eq!(file.write(&mut disk, b"TRACE").unwrap(), 5);
-            assert_eq!(file.size(), 12);
-            assert_eq!(file.tell(), 9);
-            file.close(&mut disk).expect("close");
+            fs.with_file(
+                &mut disk,
+                b"SWEEPS/CAL.S1P",
+                OpenMode::READ_WRITE_CREATE_ALWAYS,
+                &mut |file| {
+                    assert_eq!(file.write(&scratch[..12]).unwrap(), 12);
+                    file.sync().expect("sync");
+                    file.seek(4).expect("seek");
+                    assert_eq!(file.write(b"TRACE").unwrap(), 5);
+                    assert_eq!(file.size(), 12);
+                    assert_eq!(file.tell(), 9);
+                },
+            )
+            .expect("create")
+            .expect("close");
         }
 
         // Duplicate + rename + unlink + append + stat
-        {
-            let mut f2 = vol
-                .open(&mut disk, "TEMP.TXT", OpenMode::READ_WRITE_CREATE_ALWAYS)
-                .unwrap();
-            assert_eq!(f2.write(&mut disk, b"ABC").unwrap(), 3);
-            f2.close(&mut disk).unwrap();
-        }
-        {
-            let mut f2 = vol
-                .open(
-                    &mut disk,
-                    "TEMP.TXT",
-                    OpenMode::WRITE.union(OpenMode::OPEN_APPEND),
-                )
-                .unwrap();
-            assert_eq!(f2.write(&mut disk, b"DEF").unwrap(), 3);
-            f2.close(&mut disk).unwrap();
-        }
-        vol.rename(&mut disk, "TEMP.TXT", "SWEEPS/KEEP.TXT")
+        vol.with_file(
+            &mut disk,
+            b"TEMP.TXT",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |f2| {
+                assert_eq!(f2.write(b"ABC").unwrap(), 3);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        vol.with_file(
+            &mut disk,
+            b"TEMP.TXT",
+            OpenMode::WRITE.union(OpenMode::OPEN_APPEND),
+            &mut |f2| {
+                assert_eq!(f2.write(b"DEF").unwrap(), 3);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        vol.rename(&mut disk, b"TEMP.TXT", b"SWEEPS/KEEP.TXT")
             .unwrap();
-        let mut f_junk = vol
-            .open(&mut disk, "JUNK.BIN", OpenMode::READ_WRITE_CREATE_ALWAYS)
-            .unwrap();
-        f_junk.write(&mut disk, b"DEL").unwrap();
-        f_junk.close(&mut disk).unwrap();
-        vol.unlink(&mut disk, "JUNK.BIN").unwrap();
-        assert_eq!(vol.stat(&mut disk, "JUNK.BIN"), Err(FatError::NoFile));
+        vol.with_file(
+            &mut disk,
+            b"JUNK.BIN",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |f_junk| {
+                assert_eq!(f_junk.write(b"DEL").unwrap(), 3);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        vol.unlink(&mut disk, b"JUNK.BIN").unwrap();
+        let mut st = f072::FileInfo::empty();
+        assert_eq!(
+            vol.stat(&mut disk, b"JUNK.BIN", &mut st),
+            Err(FatError::NoFile)
+        );
 
-        let st = vol.stat(&mut disk, "SWEEPS/KEEP.TXT").unwrap();
+        // CP866 non-UTF-8 short filename round-trip through &[u8] paths and FileInfo::name_bytes()
+        let cp866_name = b"CP866\x80.TXT";
+        vol.with_file(
+            &mut disk,
+            cp866_name,
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |f| {
+                assert_eq!(f.write(b"CP").unwrap(), 2);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        vol.stat(&mut disk, cp866_name, &mut st).unwrap();
+        assert_eq!(st.name_bytes(), cp866_name);
+        assert_eq!(st.size, 2);
+
+        vol.stat(&mut disk, b"SWEEPS/KEEP.TXT", &mut st).unwrap();
+        let _: u32 = st.size;
         assert_eq!(st.size, 6);
         assert_ne!(st.attrib & attr::ARCHIVE, 0);
         assert!(st.date != 0);
 
         // Read dir and find pattern
-        let mut dir = vol.opendir(&mut disk, "SWEEPS").unwrap();
+        let mut dir = vol.opendir(&mut disk, b"SWEEPS").unwrap();
         let mut names = Vec::new();
-        while let Some(entry) = dir.read_next(&mut disk).unwrap() {
-            names.push(entry.name_str().unwrap().to_string());
+        while dir.read_next(&mut disk, &mut st).unwrap() {
+            names.push(st.name_str().unwrap().to_string());
         }
         dir.close(&mut disk).unwrap();
         assert!(names.contains(&"CAL.S1P".to_string()));
         assert!(names.contains(&"KEEP.TXT".to_string()));
 
-        let (mut fdir, first) = vol.find_first(&mut disk, "SWEEPS", "*.S1P").unwrap();
-        let first = first.expect("findfirst match");
-        assert_eq!(first.name_str(), Some("CAL.S1P"));
-        assert!(fdir.find_next(&mut disk).unwrap().is_none());
+        let (mut fdir, found) = vol
+            .find_first(&mut disk, b"SWEEPS", b"*.S1P", &mut st)
+            .unwrap();
+        assert!(found);
+        assert_eq!(st.name_str(), Some("CAL.S1P"));
+        assert!(!fdir.find_next(&mut disk, &mut st).unwrap());
         fdir.close(&mut disk).unwrap();
 
         assert!(vol.free_clusters(&mut disk).unwrap() > 0);
@@ -318,13 +354,13 @@ fn exercise_fat_072(name: &str, kind: &str, size_mib: usize) {
     let mut disk2 = RamDisk::from_image(disk.sectors);
     let mut storage2 = ws.storage();
     let mut vol2 = f072::MountedVolume::mount(&mut storage2, &mut disk2).unwrap();
-    let mut f = vol2
-        .open(&mut disk2, "SWEEPS/CAL.S1P", OpenMode::READ)
-        .unwrap();
-    let mut out = [0u8; 32];
-    let n = f.read(&mut disk2, &mut out).unwrap();
-    assert_eq!(&out[..n], b"S11 TRACE 01");
-    f.close(&mut disk2).unwrap();
+    vol2.with_file(&mut disk2, b"SWEEPS/CAL.S1P", OpenMode::READ, &mut |f| {
+        let mut out = [0u8; 32];
+        let n = f.read(&mut out).unwrap();
+        assert_eq!(&out[..n], b"S11 TRACE 01");
+    })
+    .unwrap()
+    .unwrap();
 }
 
 #[test]
@@ -343,15 +379,16 @@ fn fat32_f303_roundtrip_and_fsck() {
         let mut storage = ws.storage();
         let mut vol =
             f303::MountedVolume::mount(&mut storage, &mut disk).expect("mount fat32 f303");
-        let mut f = vol
-            .open(
-                &mut disk,
-                "TRACE_01.S1P",
-                OpenMode::READ_WRITE_CREATE_ALWAYS,
-            )
-            .unwrap();
-        assert_eq!(f.write(&mut disk, b"F303_FAT32_OK").unwrap(), 13);
-        f.close(&mut disk).unwrap();
+        vol.with_file(
+            &mut disk,
+            b"TRACE_01.S1P",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |f| {
+                assert_eq!(f.write(b"F303_FAT32_OK").unwrap(), 13);
+            },
+        )
+        .unwrap()
+        .unwrap();
     }
     assert_fsck_clean(&img_path, &disk.sectors, false);
 }
@@ -365,51 +402,58 @@ fn exfat_and_lfn_f303_roundtrip_and_fsck() {
     {
         let mut storage = ws.storage();
         let mut vol = f303::MountedVolume::mount(&mut storage, &mut disk).expect("mount exfat");
-        vol.mkdir(&mut disk, "captures").unwrap();
+        vol.mkdir(&mut disk, b"captures").unwrap();
 
-        let lfn_name = "captures/sweep_band_01.s2p";
-        {
-            let mut f = vol
-                .open(&mut disk, lfn_name, OpenMode::READ_WRITE_CREATE_ALWAYS)
-                .unwrap();
-            let payload = vec![0x5Au8; 4096];
-            assert_eq!(f.write(&mut disk, &payload).unwrap(), 4096);
-            f.seek(&mut disk, 2048).unwrap();
-            f.truncate(&mut disk).unwrap();
-            assert_eq!(f.size(), 2048);
-            f.close(&mut disk).unwrap();
-        }
+        let lfn_name = b"captures/sweep_band_01.s2p";
+        vol.with_file(
+            &mut disk,
+            lfn_name,
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |f| {
+                let payload = vec![0x5Au8; 4096];
+                assert_eq!(f.write(&payload).unwrap(), 4096);
+                f.seek(2048).unwrap();
+                f.truncate().unwrap();
+                let _: u64 = f.size();
+                assert_eq!(f.size(), 2048);
+            },
+        )
+        .unwrap()
+        .unwrap();
 
         // Second file + rename + find
-        {
-            let mut f2 = vol
-                .open(
-                    &mut disk,
-                    "captures/temp_item.bmp",
-                    OpenMode::READ_WRITE_CREATE_ALWAYS,
-                )
-                .unwrap();
-            f2.write(&mut disk, b"BM1234").unwrap();
-            f2.close(&mut disk).unwrap();
-        }
+        vol.with_file(
+            &mut disk,
+            b"captures/temp_item.bmp",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |f2| {
+                assert_eq!(f2.write(b"BM1234").unwrap(), 6);
+            },
+        )
+        .unwrap()
+        .unwrap();
         vol.rename(
             &mut disk,
-            "captures/temp_item.bmp",
-            "captures/screen_shot_1.bmp",
+            b"captures/temp_item.bmp",
+            b"captures/screen_shot_1.bmp",
         )
         .unwrap();
 
-        let (mut fdir, first) = vol.find_first(&mut disk, "captures", "*.s2p").unwrap();
-        let info = first.expect("exfat findfirst");
+        let mut info = f303::FileInfo::empty();
+        let (mut fdir, found) = vol
+            .find_first(&mut disk, b"captures", b"*.s2p", &mut info)
+            .unwrap();
+        assert!(found);
         assert_eq!(info.name_str(), Some("sweep_band_01.s2p"));
+        let _: u64 = info.size;
         assert_eq!(info.size, 2048);
-        assert!(fdir.find_next(&mut disk).unwrap().is_none());
+        assert!(!fdir.find_next(&mut disk, &mut info).unwrap());
         fdir.close(&mut disk).unwrap();
 
-        let mut dir = vol.opendir(&mut disk, "captures").unwrap();
+        let mut dir = vol.opendir(&mut disk, b"captures").unwrap();
         let mut seen = Vec::new();
-        while let Some(e) = dir.read_next(&mut disk).unwrap() {
-            seen.push(e.name_str().unwrap().to_string());
+        while dir.read_next(&mut disk, &mut info).unwrap() {
+            seen.push(info.name_str().unwrap().to_string());
         }
         dir.close(&mut disk).unwrap();
         assert!(seen.contains(&"sweep_band_01.s2p".to_string()));
@@ -422,13 +466,18 @@ fn exfat_and_lfn_f303_roundtrip_and_fsck() {
     let mut disk2 = RamDisk::from_image(disk.sectors);
     let mut storage2 = ws.storage();
     let mut vol2 = f303::MountedVolume::mount(&mut storage2, &mut disk2).unwrap();
-    let mut f = vol2
-        .open(&mut disk2, "captures/sweep_band_01.s2p", OpenMode::READ)
-        .unwrap();
-    let mut buf = vec![0u8; 2048];
-    assert_eq!(f.read(&mut disk2, &mut buf).unwrap(), 2048);
-    assert!(buf.iter().all(|&b| b == 0x5A));
-    f.close(&mut disk2).unwrap();
+    vol2.with_file(
+        &mut disk2,
+        b"captures/sweep_band_01.s2p",
+        OpenMode::READ,
+        &mut |f| {
+            let mut buf = vec![0u8; 2048];
+            assert_eq!(f.read(&mut buf).unwrap(), 2048);
+            assert!(buf.iter().all(|&b| b == 0x5A));
+        },
+    )
+    .unwrap()
+    .unwrap();
 }
 
 #[test]
@@ -440,89 +489,125 @@ fn failure_modes_full_disk_power_cut_card_removed_and_negatives() {
     {
         let mut storage = ws.storage();
         let mut vol = f072::MountedVolume::mount(&mut storage, &mut full_disk).unwrap();
-        {
-            let mut keep = vol
-                .open(
-                    &mut full_disk,
-                    "GOOD.DAT",
-                    OpenMode::READ_WRITE_CREATE_ALWAYS,
-                )
-                .unwrap();
-            keep.write(&mut full_disk, b"INTACT").unwrap();
-            keep.close(&mut full_disk).unwrap();
-        }
-        {
-            let mut filler = vol
-                .open(
-                    &mut full_disk,
-                    "FILL.BIN",
-                    OpenMode::READ_WRITE_CREATE_ALWAYS,
-                )
-                .unwrap();
-            let chunk = [0xAAu8; 4096];
-            let mut hit_full = false;
-            for i in 0..1000 {
-                match filler.write(&mut full_disk, &chunk) {
-                    Ok(n) if n < chunk.len() => {
-                        hit_full = true;
-                        break;
+        vol.with_file(
+            &mut full_disk,
+            b"GOOD.DAT",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |keep| {
+                assert_eq!(keep.write(b"INTACT").unwrap(), 6);
+            },
+        )
+        .unwrap()
+        .unwrap();
+        vol.with_file(
+            &mut full_disk,
+            b"FILL.BIN",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |filler| {
+                let chunk = [0xAAu8; 4096];
+                let mut hit_full = false;
+                for i in 0..1000 {
+                    match filler.write(&chunk) {
+                        Ok(n) if n < chunk.len() => {
+                            hit_full = true;
+                            break;
+                        }
+                        Err(FatError::Denied | FatError::DiskErr) => {
+                            hit_full = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(other) => panic!(
+                            "unexpected full-disk err at i={i} size={}: {other:?}",
+                            filler.size()
+                        ),
                     }
-                    Err(FatError::Denied | FatError::DiskErr) => {
-                        hit_full = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(other) => panic!(
-                        "unexpected full-disk err at i={i} size={}: {other:?}",
-                        filler.size()
-                    ),
                 }
-            }
-            assert!(hit_full, "expected FAT12 2 MiB disk to reach full capacity");
-            filler.close(&mut full_disk).unwrap();
-        }
+                assert!(hit_full, "expected FAT12 2 MiB disk to reach full capacity");
+            },
+        )
+        .unwrap()
+        .unwrap();
     }
     assert_fsck_clean(&full_path, &full_disk.sectors, false);
 
     // 2. Power-cut mid-write: limit allowed sector writes after baseline commit
+    struct SharedRam<'a>(&'a RefCell<RamDisk>);
+    impl DiskBackend for SharedRam<'_> {
+        fn initialize(&mut self) -> u8 {
+            self.0.borrow_mut().initialize()
+        }
+        fn status(&self) -> u8 {
+            self.0.borrow().status()
+        }
+        fn read(&mut self, sector: u32, dst: &mut [u8]) -> DiskResult {
+            self.0.borrow_mut().read(sector, dst)
+        }
+        fn write(&mut self, sector: u32, src: &[u8]) -> DiskResult {
+            self.0.borrow_mut().write(sector, src)
+        }
+        fn sector_count(&self) -> Option<u32> {
+            DiskBackend::sector_count(&*self.0.borrow())
+        }
+        fn sync(&mut self) -> DiskResult {
+            self.0.borrow_mut().sync()
+        }
+        fn fattime(&mut self) -> u32 {
+            self.0.borrow_mut().fattime()
+        }
+    }
+
     let (_, pwr_img) = create_mkfs_image("power_cut", 2, "fat12");
-    let mut pwr_disk = RamDisk::from_image(pwr_img);
+    let pwr_cell = RefCell::new(RamDisk::from_image(pwr_img));
+    let mut pwr_disk = SharedRam(&pwr_cell);
     {
         let mut storage = ws.storage();
         let mut vol = f072::MountedVolume::mount(&mut storage, &mut pwr_disk).unwrap();
-        let mut base = vol
-            .open(
+        vol.with_file(
+            &mut pwr_disk,
+            b"BASE.TXT",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |base| {
+                assert_eq!(base.write(b"SAFE_DATA").unwrap(), 9);
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let mut victim_io = Ok(());
+        let close_res = vol
+            .with_file(
                 &mut pwr_disk,
-                "BASE.TXT",
+                b"CUT.BIN",
                 OpenMode::READ_WRITE_CREATE_ALWAYS,
+                &mut |victim| {
+                    pwr_cell.borrow_mut().writes_remaining = Some(1);
+                    let big = [0x77u8; 8192];
+                    victim_io = victim.write(&big).map(|_| ());
+                },
             )
             .unwrap();
-        base.write(&mut pwr_disk, b"SAFE_DATA").unwrap();
-        base.close(&mut pwr_disk).unwrap();
-
-        let mut victim = vol
-            .open(&mut pwr_disk, "CUT.BIN", OpenMode::READ_WRITE_CREATE_ALWAYS)
-            .unwrap();
-        pwr_disk.writes_remaining = Some(1);
-        let big = [0x77u8; 8192];
-        assert_eq!(victim.write(&mut pwr_disk, &big), Err(FatError::DiskErr));
+        assert_eq!(victim_io, Err(FatError::DiskErr));
         // Close must also return error AND invalidate/unmount the volume (`MountInvalidated`).
-        assert!(victim.close(&mut pwr_disk).is_err());
+        assert!(close_res.is_err());
+        let mut st = f072::FileInfo::empty();
         assert_eq!(
-            vol.stat(&mut pwr_disk, "BASE.TXT"),
+            vol.stat(&mut pwr_disk, b"BASE.TXT", &mut st),
             Err(FatError::MountInvalidated)
         );
     }
     // Remount after power cycle (restore write ability) still reads BASE.TXT safely
-    pwr_disk.writes_remaining = None;
+    pwr_cell.borrow_mut().writes_remaining = None;
     {
         let mut storage = ws.storage();
         let mut vol = f072::MountedVolume::mount(&mut storage, &mut pwr_disk).unwrap();
-        let mut base = vol.open(&mut pwr_disk, "BASE.TXT", OpenMode::READ).unwrap();
-        let mut buf = [0u8; 16];
-        let n = base.read(&mut pwr_disk, &mut buf).unwrap();
-        assert_eq!(&buf[..n], b"SAFE_DATA");
-        base.close(&mut pwr_disk).unwrap();
+        vol.with_file(&mut pwr_disk, b"BASE.TXT", OpenMode::READ, &mut |base| {
+            let mut buf = [0u8; 16];
+            let n = base.read(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"SAFE_DATA");
+        })
+        .unwrap()
+        .unwrap();
     }
 
     // 3. Card removed mid-session + negative open/unlink/bad-image controls
@@ -530,24 +615,34 @@ fn failure_modes_full_disk_power_cut_card_removed_and_negatives() {
         let mut storage = ws.storage();
         let mut vol = f072::MountedVolume::mount(&mut storage, &mut pwr_disk).unwrap();
         assert_eq!(
-            vol.open(&mut pwr_disk, "MISSING.TXT", OpenMode::READ).err(),
+            vol.with_file(&mut pwr_disk, b"MISSING.TXT", OpenMode::READ, &mut |_| {})
+                .err(),
             Some(FatError::NoFile)
         );
         assert_eq!(
-            vol.open(&mut pwr_disk, "BASE.TXT", OpenMode::CREATE_NEW)
-                .err(),
+            vol.with_file(
+                &mut pwr_disk,
+                b"BASE.TXT",
+                OpenMode::CREATE_NEW,
+                &mut |_| {}
+            )
+            .err(),
             Some(FatError::Exist)
         );
         assert_eq!(
-            vol.open(&mut pwr_disk, "BAD\0NAME", OpenMode::READ).err(),
+            vol.with_file(&mut pwr_disk, b"BAD\0NAME", OpenMode::READ, &mut |_| {})
+                .err(),
             Some(FatError::InvalidName)
         );
-        let mut f = vol.open(&mut pwr_disk, "BASE.TXT", OpenMode::READ).unwrap();
-        assert_eq!(f.write(&mut pwr_disk, b"NO"), Err(FatError::Denied));
-        pwr_disk.present = false;
-        let mut tmp = [0u8; 8];
-        let _ = f.read(&mut pwr_disk, &mut tmp);
-        assert!(f.close(&mut pwr_disk).is_err());
+        let close_res = vol
+            .with_file(&mut pwr_disk, b"BASE.TXT", OpenMode::READ, &mut |f| {
+                assert_eq!(f.write(b"NO"), Err(FatError::Denied));
+                pwr_cell.borrow_mut().present = false;
+                let mut tmp = [0u8; 8];
+                let _ = f.read(&mut tmp);
+            })
+            .unwrap();
+        assert!(close_res.is_err());
     }
 
     // Negative controls:
@@ -572,6 +667,7 @@ fn failure_modes_full_disk_power_cut_card_removed_and_negatives() {
 
 struct ImageSpiCard<'a> {
     sectors: &'a mut [u8],
+    present: bool,
     rx_queue: Vec<u8>,
     rx_pos: usize,
     cmd_buf: [u8; 6],
@@ -588,6 +684,7 @@ impl<'a> ImageSpiCard<'a> {
     fn new(sectors: &'a mut [u8]) -> Self {
         Self {
             sectors,
+            present: true,
             rx_queue: Vec::new(),
             rx_pos: 0,
             cmd_buf: [0; 6],
@@ -597,6 +694,13 @@ impl<'a> ImageSpiCard<'a> {
     }
 
     fn xfer(&mut self, tx: u8) -> u8 {
+        if !self.present {
+            self.rx_queue.clear();
+            self.rx_pos = 0;
+            self.cmd_idx = 0;
+            self.pending_write = None;
+            return 0xFF;
+        }
         if self.rx_pos < self.rx_queue.len() {
             let b = self.rx_queue[self.rx_pos];
             self.rx_pos += 1;
@@ -727,18 +831,334 @@ fn end_to_end_fatfs_hooks_through_sd_spi_driver() {
         let card_model = RefCell::new(ImageSpiCard::new(&mut sectors));
         let mut bus = SpiImgBus(&card_model);
         let clock = ImgClock(Cell::new(0));
-        let mut sd = SdCard::new(SdConfig::c_compat());
+        let mut sd = SdCard::c_compat();
         let mut time_fn = || pack_fattime(2026, 12, 8, 13, 45, 0);
         let mut disk = SdDisk::new(&mut sd, &mut bus, &clock, &mut time_fn);
 
         let mut ws = HWorkspace::new();
         let mut storage = ws.storage();
         let mut vol = f072::MountedVolume::mount(&mut storage, &mut disk).unwrap();
-        let mut f = vol
-            .open(&mut disk, "SPI.TXT", OpenMode::READ_WRITE_CREATE_ALWAYS)
+        vol.with_file(
+            &mut disk,
+            b"SPI.TXT",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |f| {
+                assert_eq!(f.write(b"VIA_SD_SPI").unwrap(), 10);
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        // L4: card removal fails active sector I/O and fresh mounts; per-op re-mount recovers after reinsertion.
+        card_model.borrow_mut().present = false;
+        assert!(vol.free_clusters(&mut disk).is_err());
+        drop(vol);
+        {
+            let mut ws2 = HWorkspace::new();
+            let mut st2 = ws2.storage();
+            assert!(f072::MountedVolume::mount(&mut st2, &mut disk).is_err());
+        }
+
+        // Reinsert card and verify per-operation re-mount reads back the file cleanly.
+        card_model.borrow_mut().present = true;
+        {
+            let mut ws3 = HWorkspace::new();
+            let mut st3 = ws3.storage();
+            let mut vol3 = f072::MountedVolume::mount(&mut st3, &mut disk).unwrap();
+            vol3.with_file(&mut disk, b"SPI.TXT", OpenMode::READ, &mut |f3| {
+                let mut buf = [0u8; 10];
+                assert_eq!(f3.read(&mut buf).unwrap(), 10);
+                assert_eq!(&buf, b"VIA_SD_SPI");
+            })
+            .unwrap()
             .unwrap();
-        assert_eq!(f.write(&mut disk, b"VIA_SD_SPI").unwrap(), 10);
-        f.close(&mut disk).unwrap();
+        }
     }
     assert_fsck_clean(&img_path, &sectors, false);
+}
+
+#[test]
+fn second_concurrent_mount_returns_error_without_deadlock_or_dangling_pointer() {
+    let (_p0, img_a) = create_mkfs_image("m1_a", 2, "fat12");
+    let (_p1, img_b) = create_mkfs_image("m1_b", 2, "fat12");
+
+    // F072: second mount in a separate workspace must fail immediately with AlreadyMounted
+    // rather than deadlocking or overwriting `FatFs[0]` while a file handle is live on A.
+    let mut disk_a = RamDisk::from_image(img_a);
+    let mut disk_b = RamDisk::from_image(img_b);
+    let mut ws_a = HWorkspace::new();
+    let mut ws_b = HWorkspace::new();
+    let mut st_a = ws_a.storage();
+    let vol_a = f072::MountedVolume::mount(&mut st_a, &mut disk_a).unwrap();
+    {
+        let mut st_b = ws_b.storage();
+        assert!(matches!(
+            f072::MountedVolume::mount(&mut st_b, &mut disk_b),
+            Err(FatError::AlreadyMounted)
+        ));
+    }
+    // Mount A's C `FatFs[0]` slot remained intact and usable after failed second mount + ws_b drop.
+    let mut vol_a = vol_a;
+    vol_a
+        .with_file(
+            &mut disk_a,
+            b"KEEP.TXT",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |file_a| {
+                assert_eq!(file_a.write(b"SAFE").unwrap(), 4);
+            },
+        )
+        .unwrap()
+        .unwrap();
+    drop(vol_a);
+
+    // After unmount, mounting B in a fresh workspace succeeds.
+    let mut st_b = ws_b.storage();
+    let vol_b = f072::MountedVolume::mount(&mut st_b, &mut disk_b).unwrap();
+    drop(vol_b);
+
+    // F303 enforces the same single-mount invariant independently of F072.
+    let (_p2, img_f303_a) = create_mkfs_image("m1_303_a", 34, "fat32");
+    let (_p3, img_f303_b) = create_mkfs_image("m1_303_b", 34, "fat32");
+    let mut d3a = RamDisk::from_image(img_f303_a);
+    let mut d3b = RamDisk::from_image(img_f303_b);
+    let mut w3a = H4Workspace::new();
+    let mut w3b = H4Workspace::new();
+    let mut s3a = w3a.storage();
+    let v3a = f303::MountedVolume::mount(&mut s3a, &mut d3a).unwrap();
+    {
+        let mut s3b = w3b.storage();
+        assert!(matches!(
+            f303::MountedVolume::mount(&mut s3b, &mut d3b),
+            Err(FatError::AlreadyMounted)
+        ));
+    }
+    drop(v3a);
+    let mut s3b = w3b.storage();
+    let _v3b = f303::MountedVolume::mount(&mut s3b, &mut d3b).unwrap();
+}
+
+#[test]
+fn abandoning_1mib_written_file_closes_cleanly_on_fat12() {
+    // M2 reviewer test: write 1 MiB to a new file on a 2 MiB FAT12 image, abandon/abort the
+    // operation without manually calling close, unmount, and verify `fsck.fat -n` is clean.
+    let (img_path, img_bytes) = create_mkfs_image("m2_1mib_abandon", 2, "fat12");
+    let mut disk = RamDisk::from_image(img_bytes);
+    let mut ws = HWorkspace::new();
+
+    {
+        let mut storage = ws.storage();
+        let mut vol = f072::MountedVolume::mount(&mut storage, &mut disk).unwrap();
+        let write_result: Result<(), FatError> = vol
+            .with_file(
+                &mut disk,
+                b"ONE_MIB.BIN",
+                OpenMode::READ_WRITE_CREATE_ALWAYS,
+                &mut |file| {
+                    let block = [0x5Cu8; 4096];
+                    for _ in 0..256 {
+                        assert_eq!(file.write(&block).unwrap(), block.len());
+                    }
+                    // Simulate caller returning early after writing 1 MiB (never calling close).
+                },
+            )
+            .and_then(|close_res| close_res);
+        assert_eq!(write_result, Ok(()));
+
+        let mut info = f072::FileInfo::empty();
+        vol.stat(&mut disk, b"ONE_MIB.BIN", &mut info).unwrap();
+        assert_eq!(info.size, 1024 * 1024);
+    }
+    assert_fsck_clean(&img_path, &disk.sectors, false);
+
+    // Also verify CloseGuard closes cleanly even across a panic unwind on host.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut storage = ws.storage();
+        let mut vol = f072::MountedVolume::mount(&mut storage, &mut disk).unwrap();
+        let _ = vol.with_file(
+            &mut disk,
+            b"UNWIND.BIN",
+            OpenMode::READ_WRITE_CREATE_ALWAYS,
+            &mut |file| {
+                let block = [0xA3u8; 4096];
+                for _ in 0..64 {
+                    assert_eq!(file.write(&block).unwrap(), block.len());
+                }
+                panic!("simulated early unwind while file is written");
+            },
+        );
+    }));
+    assert!(res.is_err());
+    assert_fsck_clean(&img_path, &disk.sectors, false);
+}
+
+#[test]
+fn arm_fatfs_objects_match_firmware_flags() {
+    fn find_arm_tool(name: &str) -> PathBuf {
+        if let Some(dir) = std::env::var_os("ARM_GCC_BIN") {
+            let p = PathBuf::from(dir).join(name);
+            if p.exists() {
+                return p;
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let p = PathBuf::from(home)
+                .join(".cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin")
+                .join(name);
+            if p.exists() {
+                return p;
+            }
+        }
+        PathBuf::from(name)
+    }
+
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let workspace_dir = manifest_dir.join("../../");
+    let fatfs_dir = manifest_dir.join("../../../FatFs");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| workspace_dir.join("target"));
+    let gcc = find_arm_tool("arm-none-eabi-gcc");
+    let ar = find_arm_tool("arm-none-eabi-ar");
+    let objdump = find_arm_tool("arm-none-eabi-objdump");
+
+    let ver_out = Command::new(&gcc).arg("-dumpfullversion").output().unwrap();
+    assert!(ver_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver_out.stdout).trim(), "8.2.1");
+
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        (
+            "thumbv6m-none-eabi",
+            &["-mcpu=cortex-m0", "-mthumb"],
+            &["ff.o"],
+        ),
+        (
+            "thumbv7em-none-eabihf",
+            &[
+                "-mcpu=cortex-m4",
+                "-mthumb",
+                "-mfloat-abi=hard",
+                "-mfpu=fpv4-sp-d16",
+                "-DNANOVNA_F303",
+            ],
+            &["ff.o", "ffunicode.o"],
+        ),
+    ];
+
+    let tmp_root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fatfs_obj_identity");
+    let _ = fs::remove_dir_all(&tmp_root);
+    fs::create_dir_all(&tmp_root).unwrap();
+
+    for (rust_target, mcu_flags, expected_objs) in cases {
+        let build_out = Command::new("cargo")
+            .current_dir(&workspace_dir)
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--target",
+                rust_target,
+                "-p",
+                "vna-fatfs",
+                "--message-format=json",
+            ])
+            .output()
+            .unwrap();
+        assert!(build_out.status.success());
+        let stdout = String::from_utf8(build_out.stdout).unwrap();
+        let out_dir = stdout
+            .lines()
+            .filter_map(|line| {
+                if !line.contains("\"reason\":\"build-script-executed\"")
+                    || !line.contains("vna-fatfs")
+                {
+                    return None;
+                }
+                let marker = "\"out_dir\":\"";
+                let start = line.find(marker)? + marker.len();
+                let rest = &line[start..];
+                let end = rest.find('"')?;
+                Some(PathBuf::from(&rest[..end]))
+            })
+            .next_back()
+            .expect("vna-fatfs build-script out_dir");
+
+        let archive = out_dir.join("libfatfs.a");
+        let work = tmp_root.join(rust_target);
+        fs::create_dir_all(&work).unwrap();
+
+        for obj in *expected_objs {
+            assert!(
+                Command::new(&ar)
+                    .current_dir(&work)
+                    .args(["x"])
+                    .arg(&archive)
+                    .arg(obj)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let built_obj = work.join(obj);
+            let ref_obj = work.join(format!("ref_{obj}"));
+            let src_c = if *obj == "ff.o" {
+                "ff.c"
+            } else {
+                "ffunicode.c"
+            };
+
+            // Compile with Makefile's exact flags (-O2 ... + COLD_OBJS -Os).
+            assert!(
+                Command::new(&gcc)
+                    .args(*mcu_flags)
+                    .args([
+                        "-O2",
+                        "-fno-inline-small-functions",
+                        "-fomit-frame-pointer",
+                        "-falign-functions=16",
+                        "-fno-reorder-blocks",
+                        "-Os",
+                        "-std=c11",
+                        "-ffunction-sections",
+                        "-fdata-sections",
+                        "-fstack-usage",
+                        "-I",
+                    ])
+                    .arg(&fatfs_dir)
+                    .arg("-c")
+                    .arg(fatfs_dir.join(src_c))
+                    .arg("-o")
+                    .arg(&ref_obj)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+
+            let d_built = Command::new(&objdump)
+                .arg("-d")
+                .arg(&built_obj)
+                .output()
+                .unwrap();
+            let d_ref = Command::new(&objdump)
+                .arg("-d")
+                .arg(&ref_obj)
+                .output()
+                .unwrap();
+            assert!(d_built.status.success() && d_ref.status.success());
+            let body_built: Vec<&str> = std::str::from_utf8(&d_built.stdout)
+                .unwrap()
+                .lines()
+                .skip(2)
+                .collect();
+            let body_ref: Vec<&str> = std::str::from_utf8(&d_ref.stdout)
+                .unwrap()
+                .lines()
+                .skip(2)
+                .collect();
+            assert_eq!(
+                body_built, body_ref,
+                "disassembly mismatch for {rust_target} {obj}"
+            );
+        }
+    }
 }

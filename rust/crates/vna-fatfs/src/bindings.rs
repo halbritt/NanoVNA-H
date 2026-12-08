@@ -14,33 +14,17 @@ pub(crate) mod v072 {
     #[cfg(not(target_os = "none"))]
     std::thread_local! {
         static SLOT_072: core::cell::Cell<Option<core::ptr::NonNull<dyn crate::hook::DiskBackend + 'static>>> = const { core::cell::Cell::new(None) };
+        static MOUNTED_072: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     #[cfg(not(target_os = "none"))]
-    static HOOK_072: HookSlot = HookSlot::new(&SLOT_072);
+    static LOCK_072: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(target_os = "none"))]
+    static HOOK_072: HookSlot = HookSlot::new(&SLOT_072, &MOUNTED_072, &LOCK_072);
 
     #[cfg(target_os = "none")]
     static HOOK_072: HookSlot = HookSlot::new();
-
-    #[cfg(target_os = "none")]
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn strchr(s: *const c_char, c: core::ffi::c_int) -> *mut c_char {
-        let mut cur = s.cast::<u8>();
-        let target = c as u8;
-        // SAFETY: C `strchr` reads a NUL-terminated string provided by `FatFs/ff.c`.
-        unsafe {
-            loop {
-                let ch = *cur;
-                if ch == target {
-                    return cur.cast_mut().cast();
-                }
-                if ch == 0 {
-                    return core::ptr::null_mut();
-                }
-                cur = cur.add(1);
-            }
-        }
-    }
 
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_initialize"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_initialize"))]
@@ -54,22 +38,36 @@ pub(crate) mod v072 {
         HOOK_072.on_disk_status(pdrv)
     }
 
+    /// # Safety
+    /// `buff` must be valid for `count * 512` writable bytes when `count > 0` and `pdrv == 0`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_read"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_read"))]
-    pub extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
-        HOOK_072.on_disk_read(pdrv, buff, sector, count)
+    pub unsafe extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
+        // SAFETY: Caller satisfies `disk_read` buffer preconditions.
+        unsafe { HOOK_072.on_disk_read(pdrv, buff, sector, count) }
     }
 
+    /// # Safety
+    /// `buff` must be valid for `count * 512` readable bytes when `count > 0` and `pdrv == 0`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_write"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_write"))]
-    pub extern "C" fn disk_write(pdrv: u8, buff: *const u8, sector: u32, count: u32) -> FatRc {
-        HOOK_072.on_disk_write(pdrv, buff, sector, count)
+    pub unsafe extern "C" fn disk_write(
+        pdrv: u8,
+        buff: *const u8,
+        sector: u32,
+        count: u32,
+    ) -> FatRc {
+        // SAFETY: Caller satisfies `disk_write` buffer preconditions.
+        unsafe { HOOK_072.on_disk_write(pdrv, buff, sector, count) }
     }
 
+    /// # Safety
+    /// Non-null `buff` must satisfy FatFs `disk_ioctl` size requirements for `cmd`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_ioctl"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f072_disk_ioctl"))]
-    pub extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
-        HOOK_072.on_disk_ioctl(pdrv, cmd, buff)
+    pub unsafe extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
+        // SAFETY: Caller satisfies `disk_ioctl` buffer preconditions.
+        unsafe { HOOK_072.on_disk_ioctl(pdrv, cmd, buff) }
     }
 
     #[cfg_attr(target_os = "none", unsafe(export_name = "get_fattime"))]
@@ -156,6 +154,7 @@ pub(crate) mod v072 {
         type Dir = Dir072;
         type FilInfo = FilInfo072;
         type FSize = u32;
+        type Info = crate::fs::FileInfo<13, 0, u32>;
 
         fn zeroed_dir() -> Self::Dir {
             // SAFETY: `Dir072` is a C POD struct whose zero representation is valid.
@@ -168,44 +167,33 @@ pub(crate) mod v072 {
         fn set_dir_pat(dir: &mut Self::Dir, pat: *const c_char) {
             dir.pat = pat;
         }
-        fn fil_size(fil: &Self::Fil) -> u64 {
-            u64::from(fil.obj.objsize)
+        fn fil_size(fil: &Self::Fil) -> Self::FSize {
+            fil.obj.objsize
         }
-        fn fil_tell(fil: &Self::Fil) -> u64 {
-            u64::from(fil.fptr)
+        fn fil_tell(fil: &Self::Fil) -> Self::FSize {
+            fil.fptr
         }
-        fn filinfo_size(info: &Self::FilInfo) -> u64 {
-            u64::from(info.fsize)
+        fn filinfo_has_entry(info: &Self::FilInfo) -> bool {
+            info.fname[0] != 0
         }
-        fn filinfo_date(info: &Self::FilInfo) -> u16 {
-            info.fdate
-        }
-        fn filinfo_time(info: &Self::FilInfo) -> u16 {
-            info.ftime
-        }
-        fn filinfo_attrib(info: &Self::FilInfo) -> u8 {
-            info.fattrib
-        }
-        fn filinfo_name(info: &Self::FilInfo) -> &[u8] {
-            c_bytes_until_nul(&info.fname)
-        }
-        fn filinfo_altname(_info: &Self::FilInfo) -> Option<&[u8]> {
-            None
+        fn fill_filinfo(raw: &Self::FilInfo, dst: &mut Self::Info) {
+            dst.fill_from(
+                raw.fsize,
+                raw.fdate,
+                raw.ftime,
+                raw.fattrib,
+                c_bytes_until_nul(&raw.fname),
+                &[],
+            );
         }
         fn hook_slot() -> &'static HookSlot {
             let _ = disk_initialize as extern "C" fn(u8) -> u8;
             let _ = disk_status as extern "C" fn(u8) -> u8;
-            let _ = disk_read as extern "C" fn(u8, *mut u8, u32, u32) -> FatRc;
-            let _ = disk_write as extern "C" fn(u8, *const u8, u32, u32) -> FatRc;
-            let _ = disk_ioctl as extern "C" fn(u8, u8, *mut c_void) -> FatRc;
+            let _ = disk_read as unsafe extern "C" fn(u8, *mut u8, u32, u32) -> FatRc;
+            let _ = disk_write as unsafe extern "C" fn(u8, *const u8, u32, u32) -> FatRc;
+            let _ = disk_ioctl as unsafe extern "C" fn(u8, u8, *mut c_void) -> FatRc;
             let _ = get_fattime as extern "C" fn() -> u32;
             &HOOK_072
-        }
-
-        #[cfg(not(target_os = "none"))]
-        fn lib_lock() -> &'static std::sync::Mutex<()> {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            &LOCK
         }
 
         unsafe fn f_mount(fs: *mut Self::FatFs, path: *const c_char, opt: u8) -> FatRc {
@@ -311,10 +299,14 @@ pub(crate) mod v303 {
     #[cfg(not(target_os = "none"))]
     std::thread_local! {
         static SLOT_303: core::cell::Cell<Option<core::ptr::NonNull<dyn crate::hook::DiskBackend + 'static>>> = const { core::cell::Cell::new(None) };
+        static MOUNTED_303: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     }
 
     #[cfg(not(target_os = "none"))]
-    static HOOK_303: HookSlot = HookSlot::new(&SLOT_303);
+    static LOCK_303: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(not(target_os = "none"))]
+    static HOOK_303: HookSlot = HookSlot::new(&SLOT_303, &MOUNTED_303, &LOCK_303);
 
     #[cfg(target_os = "none")]
     static HOOK_303: HookSlot = HookSlot::new();
@@ -331,22 +323,36 @@ pub(crate) mod v303 {
         HOOK_303.on_disk_status(pdrv)
     }
 
+    /// # Safety
+    /// `buff` must be valid for `count * 512` writable bytes when `count > 0` and `pdrv == 0`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_read"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f303_disk_read"))]
-    pub extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
-        HOOK_303.on_disk_read(pdrv, buff, sector, count)
+    pub unsafe extern "C" fn disk_read(pdrv: u8, buff: *mut u8, sector: u32, count: u32) -> FatRc {
+        // SAFETY: Caller satisfies `disk_read` buffer preconditions.
+        unsafe { HOOK_303.on_disk_read(pdrv, buff, sector, count) }
     }
 
+    /// # Safety
+    /// `buff` must be valid for `count * 512` readable bytes when `count > 0` and `pdrv == 0`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_write"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f303_disk_write"))]
-    pub extern "C" fn disk_write(pdrv: u8, buff: *const u8, sector: u32, count: u32) -> FatRc {
-        HOOK_303.on_disk_write(pdrv, buff, sector, count)
+    pub unsafe extern "C" fn disk_write(
+        pdrv: u8,
+        buff: *const u8,
+        sector: u32,
+        count: u32,
+    ) -> FatRc {
+        // SAFETY: Caller satisfies `disk_write` buffer preconditions.
+        unsafe { HOOK_303.on_disk_write(pdrv, buff, sector, count) }
     }
 
+    /// # Safety
+    /// Non-null `buff` must satisfy FatFs `disk_ioctl` size requirements for `cmd`.
     #[cfg_attr(target_os = "none", unsafe(export_name = "disk_ioctl"))]
     #[cfg_attr(not(target_os = "none"), unsafe(export_name = "f303_disk_ioctl"))]
-    pub extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
-        HOOK_303.on_disk_ioctl(pdrv, cmd, buff)
+    pub unsafe extern "C" fn disk_ioctl(pdrv: u8, cmd: u8, buff: *mut c_void) -> FatRc {
+        // SAFETY: Caller satisfies `disk_ioctl` buffer preconditions.
+        unsafe { HOOK_303.on_disk_ioctl(pdrv, cmd, buff) }
     }
 
     #[cfg_attr(target_os = "none", unsafe(export_name = "get_fattime"))]
@@ -433,6 +439,7 @@ pub(crate) mod v303 {
         type Dir = Dir303;
         type FilInfo = FilInfo303;
         type FSize = u64;
+        type Info = crate::fs::FileInfo<33, 13, u64>;
 
         fn zeroed_dir() -> Self::Dir {
             // SAFETY: `Dir303` is a C POD struct whose zero representation is valid.
@@ -445,44 +452,33 @@ pub(crate) mod v303 {
         fn set_dir_pat(dir: &mut Self::Dir, pat: *const c_char) {
             dir.pat = pat;
         }
-        fn fil_size(fil: &Self::Fil) -> u64 {
+        fn fil_size(fil: &Self::Fil) -> Self::FSize {
             fil.obj.objsize
         }
-        fn fil_tell(fil: &Self::Fil) -> u64 {
+        fn fil_tell(fil: &Self::Fil) -> Self::FSize {
             fil.fptr
         }
-        fn filinfo_size(info: &Self::FilInfo) -> u64 {
-            info.fsize
+        fn filinfo_has_entry(info: &Self::FilInfo) -> bool {
+            info.fname[0] != 0
         }
-        fn filinfo_date(info: &Self::FilInfo) -> u16 {
-            info.fdate
-        }
-        fn filinfo_time(info: &Self::FilInfo) -> u16 {
-            info.ftime
-        }
-        fn filinfo_attrib(info: &Self::FilInfo) -> u8 {
-            info.fattrib
-        }
-        fn filinfo_name(info: &Self::FilInfo) -> &[u8] {
-            c_bytes_until_nul(&info.fname)
-        }
-        fn filinfo_altname(info: &Self::FilInfo) -> Option<&[u8]> {
-            Some(c_bytes_until_nul(&info.altname))
+        fn fill_filinfo(raw: &Self::FilInfo, dst: &mut Self::Info) {
+            dst.fill_from(
+                raw.fsize,
+                raw.fdate,
+                raw.ftime,
+                raw.fattrib,
+                c_bytes_until_nul(&raw.fname),
+                c_bytes_until_nul(&raw.altname),
+            );
         }
         fn hook_slot() -> &'static HookSlot {
             let _ = disk_initialize as extern "C" fn(u8) -> u8;
             let _ = disk_status as extern "C" fn(u8) -> u8;
-            let _ = disk_read as extern "C" fn(u8, *mut u8, u32, u32) -> FatRc;
-            let _ = disk_write as extern "C" fn(u8, *const u8, u32, u32) -> FatRc;
-            let _ = disk_ioctl as extern "C" fn(u8, u8, *mut c_void) -> FatRc;
+            let _ = disk_read as unsafe extern "C" fn(u8, *mut u8, u32, u32) -> FatRc;
+            let _ = disk_write as unsafe extern "C" fn(u8, *const u8, u32, u32) -> FatRc;
+            let _ = disk_ioctl as unsafe extern "C" fn(u8, u8, *mut c_void) -> FatRc;
             let _ = get_fattime as extern "C" fn() -> u32;
             &HOOK_303
-        }
-
-        #[cfg(not(target_os = "none"))]
-        fn lib_lock() -> &'static std::sync::Mutex<()> {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            &LOCK
         }
 
         unsafe fn f_mount(fs: *mut Self::FatFs, path: *const c_char, opt: u8) -> FatRc {

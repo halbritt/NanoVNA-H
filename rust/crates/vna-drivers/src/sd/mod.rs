@@ -17,29 +17,6 @@ pub use traits::{
 };
 use wire::{rx_be32, rx_data_block, send_cmd, tx_data_block, wait_not_busy};
 
-/// Protocol options controlling optional command and data CRC verification.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SdConfig {
-    pub command_crc: bool,
-    pub data_crc: bool,
-}
-
-impl SdConfig {
-    /// Matches lcd.c default build (#undef SD_USE_COMMAND_CRC / SD_USE_DATA_CRC).
-    pub const fn c_compat() -> Self {
-        Self {
-            command_crc: false,
-            data_crc: false,
-        }
-    }
-}
-
-impl Default for SdConfig {
-    fn default() -> Self {
-        Self::c_compat()
-    }
-}
-
 /// FatFs-compatible disk result code.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -68,15 +45,14 @@ impl From<BusFault> for SdError {
     }
 }
 
-fn wait_ready_cmd<T: SpiTransaction, C: Monotonic>(
+fn wait_ready_cmd<T: SpiTransaction, C: Monotonic, const CRC: bool>(
     tx: &mut T,
     clock: &C,
-    cmd_crc: bool,
     cmd: u8,
     arg: u32,
 ) -> bool {
     let mut cnt = INIT_RETRIES;
-    while send_cmd(tx, clock, cmd_crc, cmd, arg) != 0 {
+    while send_cmd::<T, C, CRC>(tx, clock, cmd, arg) != 0 {
         cnt -= 1;
         if cnt == 0 {
             return false;
@@ -87,22 +63,43 @@ fn wait_ready_cmd<T: SpiTransaction, C: Monotonic>(
 }
 
 /// Persistent SD card protocol state across shared SPI bus transactions.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SdCard {
+///
+/// `CRC` is compile-time fixed (defaults to `false`, matching `lcd.c` without
+/// `SD_USE_COMMAND_CRC` / `SD_USE_DATA_CRC`, so CRC7/CRC16 tables and checks
+/// compile out of firmware).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SdCard<const CRC: bool = false> {
     status: u8,
     sectors: Option<u32>,
-    config: SdConfig,
 }
 
-impl SdCard {
-    pub const fn new(config: SdConfig) -> Self {
+impl SdCard<false> {
+    /// Matches `lcd.c` default build (`#undef SD_USE_COMMAND_CRC / SD_USE_DATA_CRC`).
+    pub const fn c_compat() -> Self {
         Self {
             status: 0,
             sectors: None,
-            config,
         }
     }
+}
 
+impl Default for SdCard<false> {
+    fn default() -> Self {
+        Self::c_compat()
+    }
+}
+
+impl SdCard<true> {
+    /// Enable SPI command CRC7 and block data CRC16 verification (plus `CMD59`).
+    pub const fn with_crc() -> Self {
+        Self {
+            status: 0,
+            sectors: None,
+        }
+    }
+}
+
+impl<const CRC: bool> SdCard<CRC> {
     pub const fn status_bits(&self) -> u8 {
         self.status
     }
@@ -145,19 +142,19 @@ impl SdCard {
         self.status = 0;
         self.sectors = None;
         let _ = bus.take_fault();
-        bus.idle_clocks(10, SD_INIT_MAX_HZ);
+        // M3: lcd.c:1457-1463 clocks 10 idle bytes at LCD SPI speed before selecting SD init rate.
+        bus.idle_clocks(10, SD_WORK_MAX_HZ);
 
         let mut card_type = 0u8;
-        let cmd_crc = self.config.command_crc;
-        let data_crc = self.config.data_crc;
 
         {
             let mut tx = bus.select(SpiMode::SdInit);
-            if send_cmd(&mut tx, clock, cmd_crc, CMD0, 0) == SD_R1_IDLE {
-                if send_cmd(&mut tx, clock, cmd_crc, CMD8, SD_CMD8_CHECK_PATTERN) == SD_R1_IDLE {
+            if send_cmd::<_, _, CRC>(&mut tx, clock, CMD0, 0) == SD_R1_IDLE {
+                if send_cmd::<_, _, CRC>(&mut tx, clock, CMD8, SD_CMD8_CHECK_PATTERN) == SD_R1_IDLE
+                {
                     if rx_be32(&mut tx) == SD_CMD8_CHECK_PATTERN
-                        && wait_ready_cmd(&mut tx, clock, cmd_crc, ACMD41, SD_OCR_CAPACITY)
-                        && send_cmd(&mut tx, clock, cmd_crc, CMD58, 0) == 0
+                        && wait_ready_cmd::<_, _, CRC>(&mut tx, clock, ACMD41, SD_OCR_CAPACITY)
+                        && send_cmd::<_, _, CRC>(&mut tx, clock, CMD58, 0) == 0
                     {
                         card_type = if (rx_be32(&mut tx) & SD_OCR_CAPACITY) != 0 {
                             CT_SD2 | CT_BLOCK
@@ -165,17 +162,17 @@ impl SdCard {
                             CT_SD2
                         };
                     }
-                    if cmd_crc && data_crc {
-                        let _ = send_cmd(&mut tx, clock, cmd_crc, CMD59, 1);
+                    if CRC {
+                        let _ = send_cmd::<_, _, CRC>(&mut tx, clock, CMD59, 1);
                     }
                 } else {
-                    let cmd = if send_cmd(&mut tx, clock, cmd_crc, ACMD41, 0) <= 1 {
+                    let cmd = if send_cmd::<_, _, CRC>(&mut tx, clock, ACMD41, 0) <= 1 {
                         ACMD41
                     } else {
                         CMD1
                     };
-                    if wait_ready_cmd(&mut tx, clock, cmd_crc, cmd, 0)
-                        && send_cmd(&mut tx, clock, cmd_crc, CMD16, SECTOR_SIZE as u32) == 0
+                    if wait_ready_cmd::<_, _, CRC>(&mut tx, clock, cmd, 0)
+                        && send_cmd::<_, _, CRC>(&mut tx, clock, CMD16, SECTOR_SIZE as u32) == 0
                     {
                         card_type = if cmd == ACMD41 { CT_SD1 } else { CT_MMC };
                     }
@@ -206,11 +203,10 @@ impl SdCard {
         let mut switch_status = [0u8; 64];
         let hs = {
             let mut tx = bus.select(SpiMode::SdInit);
-            send_cmd(&mut tx, clock, self.config.command_crc, CMD6, 0x80FF_FFF1) == 0
-                && rx_data_block(
+            send_cmd::<_, _, CRC>(&mut tx, clock, CMD6, 0x80FF_FFF1) == 0
+                && rx_data_block::<_, _, CRC>(
                     &mut tx,
                     clock,
-                    self.config.data_crc,
                     &mut switch_status,
                     SD_TOKEN_START_BLOCK,
                 )
@@ -239,14 +235,8 @@ impl SdCard {
         let mut csd = [0u8; 16];
         let ok = {
             let mut tx = bus.select(SpiMode::SdRead);
-            send_cmd(&mut tx, clock, self.config.command_crc, CMD9, 0) == 0
-                && rx_data_block(
-                    &mut tx,
-                    clock,
-                    self.config.data_crc,
-                    &mut csd,
-                    SD_TOKEN_START_BLOCK,
-                )
+            send_cmd::<_, _, CRC>(&mut tx, clock, CMD9, 0) == 0
+                && rx_data_block::<_, _, CRC>(&mut tx, clock, &mut csd, SD_TOKEN_START_BLOCK)
         };
         bus.idle_clocks(1, SD_WORK_MAX_HZ);
         if bus.take_fault() {
@@ -272,23 +262,21 @@ impl SdCard {
         let _ = bus.take_fault();
         let single = dst.len() == SECTOR_SIZE;
         let addr = self.sector_address(sector);
-        let cmd_crc = self.config.command_crc;
-        let data_crc = self.config.data_crc;
         let mut ok = false;
 
         {
             let mut tx = bus.select(SpiMode::SdRead);
             let cmd = if single { CMD17 } else { CMD18 };
-            if send_cmd(&mut tx, clock, cmd_crc, cmd, addr) == 0 {
+            if send_cmd::<_, _, CRC>(&mut tx, clock, cmd, addr) == 0 {
                 ok = true;
                 for block in dst.as_chunks_mut::<SECTOR_SIZE>().0 {
-                    if !rx_data_block(&mut tx, clock, data_crc, block, SD_TOKEN_START_BLOCK) {
+                    if !rx_data_block::<_, _, CRC>(&mut tx, clock, block, SD_TOKEN_START_BLOCK) {
                         ok = false;
                         break;
                     }
                 }
                 if !single {
-                    let _ = send_cmd(&mut tx, clock, cmd_crc, CMD12, 0);
+                    let _ = send_cmd::<_, _, CRC>(&mut tx, clock, CMD12, 0);
                 }
             }
         }
@@ -307,8 +295,6 @@ impl SdCard {
         let _ = bus.take_fault();
         let single = src.len() == SECTOR_SIZE;
         let addr = self.sector_address(sector);
-        let cmd_crc = self.config.command_crc;
-        let data_crc = self.config.data_crc;
         let mut ok = false;
 
         {
@@ -319,10 +305,10 @@ impl SdCard {
             } else {
                 SD_TOKEN_START_M_BLOCK
             };
-            if send_cmd(&mut tx, clock, cmd_crc, cmd, addr) == 0 {
+            if send_cmd::<_, _, CRC>(&mut tx, clock, cmd, addr) == 0 {
                 ok = true;
                 for block in src.as_chunks::<SECTOR_SIZE>().0 {
-                    if !tx_data_block(&mut tx, data_crc, block, token)
+                    if !tx_data_block::<_, CRC>(&mut tx, block, token)
                         || (!single && !wait_not_busy(&mut tx, clock, MULTI_WRITE_BUSY_TIMEOUT))
                     {
                         ok = false;

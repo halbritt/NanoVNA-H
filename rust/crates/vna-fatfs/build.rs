@@ -77,24 +77,38 @@ fn find_arm_tool(name: &str) -> PathBuf {
 fn build_arm(fatfs_dir: &Path, out_dir: &Path, is_f303: bool) {
     let gcc = find_arm_tool("arm-none-eabi-gcc");
     let ar = find_arm_tool("arm-none-eabi-ar");
+
+    let ver_out = Command::new(&gcc)
+        .arg("-dumpfullversion")
+        .output()
+        .unwrap_or_else(|e| panic!("failed to invoke {}: {e}", gcc.display()));
+    assert!(
+        ver_out.status.success(),
+        "arm-none-eabi-gcc -dumpfullversion failed"
+    );
+    let gcc_ver = String::from_utf8_lossy(&ver_out.stdout).trim().to_string();
+    assert!(
+        gcc_ver == "8.2.1",
+        "unexpected arm-none-eabi-gcc version {gcc_ver:?}; expected 8.2.1 (8-2018-q4-major) matching firmware"
+    );
+
     let mut base_flags: Vec<&str> = if is_f303 {
         vec![
             "-mcpu=cortex-m4",
             "-mthumb",
             "-mfloat-abi=hard",
             "-mfpu=fpv4-sp-d16",
-            "-Os",
             "-DNANOVNA_F303",
         ]
     } else {
-        vec![
-            "-mcpu=cortex-m0",
-            "-mthumb",
-            "-Os",
-            "-fno-inline-small-functions",
-        ]
+        vec!["-mcpu=cortex-m0", "-mthumb"]
     };
     base_flags.extend([
+        "-Os",
+        "-fno-inline-small-functions",
+        "-fomit-frame-pointer",
+        "-falign-functions=16",
+        "-fno-reorder-blocks",
         "-std=c11",
         "-ffunction-sections",
         "-fdata-sections",
