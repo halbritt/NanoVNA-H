@@ -25,10 +25,6 @@ fn main() {
     let board = if h4 { "F303" } else { "F072" };
     let dir = format!("NANOVNA_STM32_{board}");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    if env::var_os("CARGO_FEATURE_PURE_RUST_PROTOTYPE").is_some() {
-        println!("cargo::rustc-link-search={}", manifest.display());
-        println!("cargo::rustc-link-arg-bin={name}-prototype=-Tlink.x");
-    }
     let archive = repo.join("ChibiOS.7z");
     let chibios = out.join("ChibiOS");
     for variable in ["ARM_GCC_BIN", "VNA_C_SIZE", "VNA_ARITHMETIC"] {

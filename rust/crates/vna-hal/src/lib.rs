@@ -1,7 +1,6 @@
 //! Bus and peripheral contracts shared by board support and host device models.
 #![no_std]
 #![forbid(unsafe_code)]
-#![allow(async_fn_in_trait)] // Single-core tasks have no Send requirement.
 
 pub mod board;
 pub mod workspace;
@@ -74,23 +73,6 @@ pub trait SpiTransaction {
     /// Join the wire transfer, drain RX and release the DMA channels. Safe to call
     /// again on an idle selection. A timeout cancels the outstanding operation.
     fn finish(&mut self) -> Result<(), Self::Error>;
-}
-
-/// Start a transfer, render into a separate cell, then join the transfer. An
-/// immediately completed transfer is polled exactly once. The caller retains
-/// the selected bus until this helper returns, including during rendering.
-pub async fn transfer_while<F: core::future::Future, T>(
-    mut transfer: core::pin::Pin<&mut F>,
-    work: impl FnOnce() -> T,
-) -> (F::Output, T) {
-    use core::task::Poll;
-    let first = core::future::poll_fn(|cx| Poll::Ready(transfer.as_mut().poll(cx))).await;
-    let value = work();
-    let result = match first {
-        Poll::Ready(result) => result,
-        Poll::Pending => transfer.await,
-    };
-    (result, value)
 }
 
 pub trait SpiBus {
@@ -263,43 +245,4 @@ pub trait AdcWatchdog: Adc {
 /// physical address alignment and excludes mutation through this same owner.
 pub trait ProgramFlash: Flash {
     fn program_view(&self, address: u32, len: usize) -> Result<&[u8], Self::Error>;
-}
-
-#[cfg(test)]
-mod tests {
-    use super::transfer_while;
-    use core::cell::Cell;
-    use core::future::{Future, poll_fn};
-    use core::pin::pin;
-    use core::task::{Context, Poll, Waker};
-
-    #[test]
-    fn starts_before_render_and_joins_once() {
-        for immediate in [false, true] {
-            let polls = Cell::new(0);
-            let rendered = Cell::new(false);
-            let transfer = pin!(poll_fn(|_| {
-                let n = polls.get();
-                polls.set(n + 1);
-                assert_eq!(rendered.get(), n != 0);
-                if n == 0 && !immediate {
-                    Poll::Pending
-                } else {
-                    Poll::Ready(7)
-                }
-            }));
-            let mut joined = pin!(transfer_while(transfer, || {
-                assert_eq!(polls.get(), 1);
-                rendered.set(true);
-                9
-            }));
-            assert_eq!(
-                joined
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready((7, 9))
-            );
-            assert_eq!(polls.get(), if immediate { 1 } else { 2 });
-        }
-    }
 }

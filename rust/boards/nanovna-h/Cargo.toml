@@ -12,24 +12,13 @@ path = "../retained.rs"
 test = false
 bench = false
 
-[[bin]]
-name = "nanovna-h-prototype"
-path = "src/main.rs"
-required-features = ["pure-rust-prototype"]
-test = false
-bench = false
-
 [features]
 size-probe = []
-blocking-boot = []
-pure-rust-prototype = ["dep:cortex-m-rt", "dep:stm32-metapac"]
 
 [dependencies]
-cortex-m-rt = { workspace = true, optional = true }
 vna-core.workspace = true
 vna-hal.workspace = true
 vna-drivers.workspace = true
 vna-fatfs.workspace = true
 cortex-m.workspace = true
 critical-section.workspace = true
-stm32-metapac = { workspace = true, optional = true, features = ["stm32f072cb"] }

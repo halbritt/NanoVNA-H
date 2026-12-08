@@ -1,53 +1,55 @@
-//! Deterministic host instrument simulator.
-
+//! Host time for the synchronous instrument loop.
 #![forbid(unsafe_code)]
 
-use core::task::{Poll, Waker};
-use vna_core::runtime::{Scheduler, Timebase};
+use core::cell::Cell;
+use vna_hal::Monotonic;
 
-/// Advance the virtual clock, then poll the same two tasks in the board's order.
-/// The caller supplies each pass explicitly, so a wake never needs to unpark a host thread.
-pub fn step(tasks: &mut Scheduler<'_>, clock: &Timebase, elapsed_us: u64) -> Poll<()> {
-    clock.advance(elapsed_us);
-    tasks.step(Waker::noop())
+/// A wait consumes virtual time in the calling thread. The retained hardware
+/// clock measures 10 µs ticks. Tests can also advance to a recorded event time.
+#[derive(Default)]
+pub struct VirtualClock {
+    us: Cell<u64>,
+}
+
+impl VirtualClock {
+    pub fn advance_to(&self, timestamp_us: u64) {
+        self.us.set(self.us.get().max(timestamp_us));
+    }
+}
+
+impl Monotonic for VirtualClock {
+    fn now_us(&self) -> u64 {
+        self.us.get()
+    }
+
+    fn delay_us(&self, us: u64) {
+        let elapsed = us.div_ceil(10).saturating_mul(10);
+        self.us.set(self.now_us().saturating_add(elapsed));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::Cell;
-    use core::pin::pin;
-    use vna_core::runtime::IrqSignal;
-    use vna_hal::Monotonic;
     use vna_hal::workspace::HWorkspace;
 
     #[test]
-    fn file_workspace_survives_irq_and_a_modal_wait() {
+    fn blocking_wait_advances_time_with_file_workspace_borrowed() {
         let mut workspace = HWorkspace::new();
-        let clock = Timebase::new();
-        let irq = IrqSignal::new();
-        let observed = Cell::new(None);
-        {
-            let mut first = pin!(async {
-                let mut lease = workspace.storage();
-                let (scratch, objects) = lease.parts();
-                objects[0] = 0xa5;
-                scratch[0] = irq.wait().await;
-                clock.delay_us(100).await;
-                observed.set(Some((clock.now_us(), scratch[0], objects[0])));
-            });
-            let mut second = pin!(async {
-                irq.signal(7);
-            });
-            let mut tasks = Scheduler::new(first.as_mut(), second.as_mut());
-            assert!(step(&mut tasks, &clock, 0).is_pending());
-            assert!(step(&mut tasks, &clock, 0).is_pending());
-            assert!(step(&mut tasks, &clock, 90).is_pending());
-            assert_eq!(observed.get(), None);
-            assert!(step(&mut tasks, &clock, 10).is_ready());
-            assert!(step(&mut tasks, &clock, 10).is_ready());
-        }
-        assert_eq!(observed.get(), Some((100, 7, 0xa5)));
-        assert_eq!(workspace.display()[2048], 0xa5);
+        let clock = VirtualClock::default();
+        let mut file = workspace.storage();
+        let (scratch, objects) = file.parts();
+        objects[0] = 0xa5;
+        clock.delay_us(0);
+        assert_eq!(clock.now_us(), 0);
+        clock.delay_us(99);
+        assert_eq!(clock.now_us(), 100);
+        clock.advance_to(80);
+        assert_eq!(clock.now_us(), 100);
+        scratch[0] = 7;
+        clock.delay_us(10);
+        assert_eq!(clock.now_us(), 110);
+        let display = file.release().display();
+        assert_eq!((display[0], display[2048]), (7, 0xa5));
     }
 }
