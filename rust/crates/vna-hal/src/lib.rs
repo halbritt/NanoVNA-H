@@ -108,7 +108,14 @@ pub trait Flash {
     type Error;
     /// Absolute byte addresses in the board's saved-data region. Reject bad bounds,
     /// misalignment, and attempts to program a zero back to one without erase.
-    fn read(&self, address: u32, dst: &mut [u8]) -> Result<(), Self::Error>;
+    /// Lend exactly len bytes from saved data. Reject range overflow and addresses
+    /// outside storage. A word-aligned address yields a word-aligned slice, including
+    /// in the simulator. A live view excludes erase/program through their mutable borrow.
+    fn view(&self, address: u32, len: usize) -> Result<&[u8], Self::Error>;
+    fn read(&self, address: u32, dst: &mut [u8]) -> Result<(), Self::Error> {
+        dst.copy_from_slice(self.view(address, dst.len())?);
+        Ok(())
+    }
     fn erase_page(&mut self, page_address: u32) -> Result<(), Self::Error>;
     fn program(&mut self, address: u32, halfwords: &[u16]) -> Result<(), Self::Error>;
 }

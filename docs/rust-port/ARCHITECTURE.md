@@ -8,7 +8,7 @@
 
 Both boards deliver 48 interleaved reference/measurement pairs per DMA half at 192 kHz. The audio DMA interrupt has the highest configurable priority. Only NMI and HardFault can preempt its allocation-free, lock-free sample callback. Interrupt-masked sections elsewhere can still delay entry. The interrupt calls the sample sink while it holds that half. It performs the time-critical reduction before returning the buffer to DMA. A sequence and an overrun flag carry discontinuities across the boundary. Only a reduced result or notification goes to a task. The single-consumer IRQ mailbox retains the latest value. A consumer that needs every block must check sequence continuity.
 
-The board adapters enforce addresses, alignment and peripheral access. The flash interface covers only the saved-data window. `vna-hal/src/board.rs` records LCD controllers, dimensions, flash slot/config layout, maximum points and enabled options from `nanovna.h`, `hardware.h` and the two FatFs configurations.
+The board adapters enforce addresses, alignment and peripheral access. The flash interface lends bytes in the saved-data window for in-place checksum validation. An aligned address yields a word-aligned slice on hardware and in the simulator. Its shared borrow excludes erase/program until validation finishes. Copying reads use the same view. `vna-hal/src/board.rs` records LCD controllers, dimensions, flash slot/config layout, maximum points and enabled options from `nanovna.h`, `hardware.h` and the two FatFs configurations.
 
 | Operation | Baseline C locator |
 |---|---|
