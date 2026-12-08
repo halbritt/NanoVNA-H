@@ -11,6 +11,16 @@ The campaign keeps build inputs, tests, image hashes, section sizes and compiled
 | `03571dd` | An idle UI poll can queue a workspace command. Beginning physical input cancels a queued workspace command, and a pending break command skips the next sweep or idle wait. Protected workspace and remote-modal claims still cancel pending work. | T02 dispatch oracle, T06 loop order, T07 console admission, T08c UI input ownership |
 | `f091a82` | Bound the DMA wait used during SD import recovery. Keep incomplete sweep samples out of shell output, export, plots and marker operations. Retry recovery when a DMA callback returns. | T02 recovery oracle, T06 sweep and publication state, T07 shell availability, T08b plot, T08c UI, T09b files |
 | `95247c4` | A successful file import can publish a valid frozen trace while codec recovery remains pending. Physical acquisition and calibration wait for a complete DMA accumulation. | T02 recovery oracle, T05b calibration, T06 sweep and recovery, T07 shell replies, T08c calibration UI, T09b files |
+| `6790ef3` | Map shell `span` and `cw` to their named stimulus modes and test the resulting grid. | T02 command oracle, T06 stimulus state, T07 shell dispatch |
+| `8933d67` | Validate the entire save/recall slot token, enforce the board's slot count and return defined usage text on rejection. | T02 slot oracle, T05b slot access, T07 shell arguments |
+| `d710a40` | Correct the F072 FFT nibble permutation and exercise it with nontrivial input. | T02 numerical oracle, T04 FFT, T08b time-domain plot |
+| `7d784e0` | Exercise save and recall at the slot boundaries for both board layouts. | T02 slot oracle, T05b slot coverage, T07 shell coverage |
+| `7f646b9` | On an SD read failure, legacy mode fills the advertised remainder with zeros and follows it with a status line. Optional `checked` mode sends length-prefixed blocks and a binary success or failure terminator. Check close and short writes. | T02 wire oracle, T07 framing, T09a file reads and close |
+| `c373b72` | Use a shared STM32 I2C driver with a 20 ms transaction bound. Propagate RF programming failure, withhold incomplete acquisitions and recover the RF devices. | T01 retained bus boundary, T02 fault oracle, T05b calibration, T06 RF recovery, T07 failure replies, T09b export, T10 RF drivers |
+| `d2bb172` | Compile F072 shell handlers with `-Os` while preserving the sweep and DSP optimization settings. | T03 flash attribution, T07 console size |
+| `caf53b4` | Require complete, finite RI decimal tokens, including present S12/S22 fields, before installing Touchstone samples. | T02 malformed-file oracle, T09b Touchstone parsing |
+| `0a0134a` | Preserve a paused display capture during RF recovery and replay generator power. Keep RF controller timing around reset. Ignore spurious master-mode bus faults within the existing transaction deadline. | T01 I2C recovery, T02 RF fault oracle, T06 paused generator, T07 `freq` and `power`, T10 RF timing |
+| `5e425ac` | Paused RF recovery can export an existing frequency-domain capture with all requested channels. Exports requiring acquisition stay gated. `power` and `port` request a sweep break in builds that expose them. | T02 dispatch and export oracles, T06 RF recovery, T07 command flags, T09b export |
 
 ## Images and linked sections
 
