@@ -74,7 +74,37 @@ fn find_arm_tool(name: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn build_arm(fatfs_dir: &Path, out_dir: &Path, is_f303: bool) {
+fn check_enum_sizes(
+    cc: &Path,
+    flags: &[&str],
+    fatfs_dir: &Path,
+    out_dir: &Path,
+    tag: &str,
+    expected_bytes: usize,
+) {
+    let check_c = out_dir.join(format!("enum_size_check_{tag}.c"));
+    let check_o = out_dir.join(format!("enum_size_check_{tag}.o"));
+    fs::write(
+        &check_c,
+        "#include \"ff.h\"\n#include \"diskio.h\"\n\
+         _Static_assert(sizeof(FRESULT) == FATFS_EXPECTED_ENUM_SIZE, \"FRESULT sizeof mismatch\");\n\
+         _Static_assert(sizeof(DRESULT) == FATFS_EXPECTED_ENUM_SIZE, \"DRESULT sizeof mismatch\");\n\
+         typedef int vna_fatfs_enum_check;\n",
+    )
+    .expect("write enum check C source");
+    let def = format!("-DFATFS_EXPECTED_ENUM_SIZE={expected_bytes}");
+    run(Command::new(cc)
+        .args(flags)
+        .arg(&def)
+        .arg("-I")
+        .arg(fatfs_dir)
+        .arg("-c")
+        .arg(&check_c)
+        .arg("-o")
+        .arg(&check_o));
+}
+
+fn build_arm(fatfs_dir: &Path, out_dir: &Path, is_f303: bool, enum_bytes: usize) {
     let gcc = find_arm_tool("arm-none-eabi-gcc");
     let ar = find_arm_tool("arm-none-eabi-ar");
 
@@ -115,6 +145,9 @@ fn build_arm(fatfs_dir: &Path, out_dir: &Path, is_f303: bool) {
         "-fstack-usage",
     ]);
 
+    let tag = if is_f303 { "arm_f303" } else { "arm_f072" };
+    check_enum_sizes(&gcc, &base_flags, fatfs_dir, out_dir, tag, enum_bytes);
+
     let ff_obj = out_dir.join("ff.o");
     run(Command::new(&gcc)
         .args(&base_flags)
@@ -146,7 +179,13 @@ fn build_arm(fatfs_dir: &Path, out_dir: &Path, is_f303: bool) {
     println!("cargo:rustc-link-lib=static=fatfs");
 }
 
-fn build_host_variant(fatfs_dir: &Path, out_dir: &Path, prefix: &str, is_f303: bool) {
+fn build_host_variant(
+    fatfs_dir: &Path,
+    out_dir: &Path,
+    prefix: &str,
+    is_f303: bool,
+    enum_bytes: usize,
+) {
     let cc = env::var_os("CC").unwrap_or_else(|| "cc".into());
     let ar = env::var_os("AR").unwrap_or_else(|| "ar".into());
     let objcopy = env::var_os("OBJCOPY").unwrap_or_else(|| "objcopy".into());
@@ -169,6 +208,14 @@ fn build_host_variant(fatfs_dir: &Path, out_dir: &Path, prefix: &str, is_f303: b
     if is_f303 {
         flags.push("-DNANOVNA_F303");
     }
+    check_enum_sizes(
+        Path::new(&cc),
+        &flags,
+        fatfs_dir,
+        out_dir,
+        prefix,
+        enum_bytes,
+    );
 
     let raw_ff = out_dir.join(format!("ff_{prefix}_raw.o"));
     let ff_obj = out_dir.join(format!("ff_{prefix}.o"));
@@ -214,6 +261,7 @@ fn build_host_variant(fatfs_dir: &Path, out_dir: &Path, prefix: &str, is_f303: b
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(fatfs_target, values(\"f072\", \"f303\", \"host\"))");
+    println!("cargo:rustc-check-cfg=cfg(fatfs_short_enums)");
     println!("cargo:rerun-if-env-changed=ARM_GCC_BIN");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
@@ -231,17 +279,22 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap();
+    let short_enums = target.starts_with("thumbv6m") || target.starts_with("thumbv7em");
+    let enum_bytes = if short_enums { 1 } else { 4 };
+    if short_enums {
+        println!("cargo:rustc-cfg=fatfs_short_enums");
+    }
 
     if target.starts_with("thumbv6m") {
         println!("cargo:rustc-cfg=fatfs_target=\"f072\"");
-        build_arm(&fatfs_dir, &out_dir, false);
+        build_arm(&fatfs_dir, &out_dir, false, enum_bytes);
     } else if target.starts_with("thumbv7em") {
         println!("cargo:rustc-cfg=fatfs_target=\"f303\"");
-        build_arm(&fatfs_dir, &out_dir, true);
+        build_arm(&fatfs_dir, &out_dir, true, enum_bytes);
     } else {
         println!("cargo:rustc-cfg=fatfs_target=\"host\"");
         println!("cargo:rustc-link-search=native={}", out_dir.display());
-        build_host_variant(&fatfs_dir, &out_dir, "f072", false);
-        build_host_variant(&fatfs_dir, &out_dir, "f303", true);
+        build_host_variant(&fatfs_dir, &out_dir, "f072", false, enum_bytes);
+        build_host_variant(&fatfs_dir, &out_dir, "f303", true, enum_bytes);
     }
 }
