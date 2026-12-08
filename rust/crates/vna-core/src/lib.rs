@@ -11,6 +11,8 @@ pub mod dsp;
 
 pub mod math;
 
+pub mod plot;
+
 pub mod storage;
 
 pub mod runtime;
