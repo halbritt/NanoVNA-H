@@ -311,6 +311,10 @@ dependencies = [
 [[package]]
 name = "vna-fatfs"
 version = "0.1.0"
+dependencies = [
+ "vna-drivers",
+ "vna-hal",
+]
 
 [[package]]
 name = "vna-hal"

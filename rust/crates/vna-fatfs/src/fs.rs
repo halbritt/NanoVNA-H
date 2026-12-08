@@ -1,0 +1,566 @@
+//! Safe RAII FatFs volume, file, and directory wrapper over [`StorageWorkspace`].
+
+use core::ffi::c_char;
+use core::marker::PhantomData;
+use core::ptr::null_mut;
+use vna_hal::workspace::StorageWorkspace;
+
+use crate::error::{FatError, OpenMode};
+use crate::hook::DiskBackend;
+use crate::sys::FatFsVariant;
+
+const PATH_CAP: usize = 96;
+
+const fn align_slack_worst<T>(base_align: usize) -> usize {
+    core::mem::align_of::<T>().saturating_sub(base_align)
+}
+
+pub(crate) const fn worst_case_workspace_bytes<V: FatFsVariant>() -> usize {
+    align_slack_worst::<V::FatFs>(4)
+        + core::mem::size_of::<V::FatFs>()
+        + align_slack_worst::<V::Fil>(1)
+        + core::mem::size_of::<V::Fil>()
+}
+
+fn encode_c_path(path: &str, buf: &mut [c_char]) -> Result<(), FatError> {
+    let bytes = path.as_bytes();
+    let Some(nul) = buf.get_mut(bytes.len()) else {
+        return Err(FatError::InvalidName);
+    };
+    if bytes.contains(&0) {
+        return Err(FatError::InvalidName);
+    }
+    *nul = 0;
+    for (dst, &src) in buf.iter_mut().zip(bytes.iter()) {
+        *dst = src as c_char;
+    }
+    Ok(())
+}
+
+fn copy_capped<const N: usize>(src: &[u8]) -> ([u8; N], u8) {
+    let mut dst = [0u8; N];
+    let mut len = 0u8;
+    for (out, &byte) in dst.iter_mut().zip(src.iter()) {
+        *out = byte;
+        len += 1;
+    }
+    (dst, len)
+}
+
+/// Metadata returned by directory scans and `stat`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileInfo {
+    pub size: u64,
+    pub date: u16,
+    pub time: u16,
+    pub attrib: u8,
+    name_len: u8,
+    name: [u8; 33],
+    alt_len: u8,
+    altname: [u8; 13],
+}
+
+impl FileInfo {
+    fn from_raw<V: FatFsVariant>(raw: &V::FilInfo) -> Self {
+        let (name, name_len) = copy_capped(V::filinfo_name(raw));
+        let (altname, alt_len) = match V::filinfo_altname(raw) {
+            Some(src_alt) => copy_capped(src_alt),
+            None => ([0u8; 13], 0),
+        };
+
+        Self {
+            size: V::filinfo_size(raw),
+            date: V::filinfo_date(raw),
+            time: V::filinfo_time(raw),
+            attrib: V::filinfo_attrib(raw),
+            name_len,
+            name,
+            alt_len,
+            altname,
+        }
+    }
+
+    pub fn name_bytes(&self) -> &[u8] {
+        self.name
+            .get(..usize::from(self.name_len))
+            .unwrap_or(&self.name)
+    }
+
+    pub fn name_str(&self) -> Option<&str> {
+        core::str::from_utf8(self.name_bytes()).ok()
+    }
+
+    pub fn altname_bytes(&self) -> &[u8] {
+        self.altname
+            .get(..usize::from(self.alt_len))
+            .unwrap_or(&self.altname)
+    }
+}
+
+/// Active FAT/exFAT filesystem slots inside the second half of [`StorageWorkspace`].
+pub struct Volume<'m, V: FatFsVariant> {
+    fs_ptr: *mut V::FatFs,
+    fil_ptr: *mut V::Fil,
+    mounted: bool,
+    #[cfg(not(target_os = "none"))]
+    _lib_guard: std::sync::MutexGuard<'static, ()>,
+    _lifetime: PhantomData<&'m mut ()>,
+}
+
+/// Mounted FatFs volume leasing [`StorageWorkspace`].
+///
+/// The first workspace half remains directly accessible as [`Self::scratch`] while mounted.
+/// Dropping this handle always unmounts the volume (`f_mount(NULL, "", 0)`).
+pub struct MountedVolume<'m, const HALF: usize, V: FatFsVariant> {
+    volume: Volume<'m, V>,
+    pub scratch: &'m mut [u8; HALF],
+}
+
+impl<'m, const HALF: usize, V: FatFsVariant> MountedVolume<'m, HALF, V> {
+    /// Place `FATFS` and `FIL` into the second half of `storage` and mount drive `""`.
+    pub fn mount(
+        storage: &'m mut StorageWorkspace<'_, HALF>,
+        disk: &mut dyn DiskBackend,
+    ) -> Result<Self, FatError> {
+        const {
+            assert!(worst_case_workspace_bytes::<V>() <= HALF);
+        }
+
+        let (scratch, objects) = storage.parts();
+        let base = objects.as_mut_ptr();
+        let fs_off = base.align_offset(core::mem::align_of::<V::FatFs>());
+        // SAFETY: The compile-time bound guarantees `fs_ptr` is aligned and inside `objects`.
+        let fs_ptr = unsafe { base.add(fs_off).cast::<V::FatFs>() };
+        // SAFETY: `fs_off + size_of::<FatFs>()` stays within `objects`.
+        let after_fs = unsafe { base.add(fs_off + core::mem::size_of::<V::FatFs>()) };
+        let fil_off = after_fs.align_offset(core::mem::align_of::<V::Fil>());
+        // SAFETY: `fil_ptr` is aligned and stays within `objects` by the compile-time bound.
+        let fil_ptr = unsafe { after_fs.add(fil_off).cast::<V::Fil>() };
+        debug_assert!(
+            fs_off + core::mem::size_of::<V::FatFs>() + fil_off + core::mem::size_of::<V::Fil>()
+                <= HALF
+        );
+
+        // SAFETY: `fs_ptr` and `fil_ptr` are valid, aligned, non-overlapping slots within `objects`.
+        unsafe {
+            fs_ptr.write_bytes(0, 1);
+            fil_ptr.write_bytes(0, 1);
+        }
+
+        let volume = Volume {
+            fs_ptr,
+            fil_ptr,
+            mounted: true,
+            #[cfg(not(target_os = "none"))]
+            _lib_guard: V::lib_lock().lock().unwrap_or_else(|e| e.into_inner()),
+            _lifetime: PhantomData,
+        };
+        let handle = Self { volume, scratch };
+
+        let root = [0 as c_char];
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fs_ptr` points to zeroed aligned `FATFS` owned for the lifetime `'m`.
+            unsafe { V::f_mount(handle.volume.fs_ptr, root.as_ptr(), 1) }
+        };
+        FatError::from_fresult(rc)?;
+        Ok(handle)
+    }
+
+    /// Borrow the volume engine and first-half scratch buffer separately so a file can
+    /// stay open while using [`Self::scratch`].
+    pub fn split(&mut self) -> (&mut Volume<'m, V>, &mut [u8; HALF]) {
+        (&mut self.volume, self.scratch)
+    }
+
+    pub fn open<'v>(
+        &'v mut self,
+        disk: &mut dyn DiskBackend,
+        path: &str,
+        mode: OpenMode,
+    ) -> Result<File<'v, 'm, V>, FatError> {
+        self.volume.open(disk, path, mode)
+    }
+
+    pub fn unlink(&mut self, disk: &mut dyn DiskBackend, path: &str) -> Result<(), FatError> {
+        self.volume.unlink(disk, path)
+    }
+
+    pub fn rename(
+        &mut self,
+        disk: &mut dyn DiskBackend,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), FatError> {
+        self.volume.rename(disk, old_path, new_path)
+    }
+
+    pub fn mkdir(&mut self, disk: &mut dyn DiskBackend, path: &str) -> Result<(), FatError> {
+        self.volume.mkdir(disk, path)
+    }
+
+    pub fn stat(&mut self, disk: &mut dyn DiskBackend, path: &str) -> Result<FileInfo, FatError> {
+        self.volume.stat(disk, path)
+    }
+
+    pub fn opendir<'v>(
+        &'v mut self,
+        disk: &mut dyn DiskBackend,
+        path: &str,
+    ) -> Result<Dir<'v, 'm, V>, FatError> {
+        self.volume.opendir(disk, path)
+    }
+
+    pub fn find_first<'v>(
+        &'v mut self,
+        disk: &mut dyn DiskBackend,
+        path: &str,
+        pattern: &str,
+    ) -> Result<(Dir<'v, 'm, V>, Option<FileInfo>), FatError> {
+        self.volume.find_first(disk, path, pattern)
+    }
+
+    pub fn free_clusters(&mut self, disk: &mut dyn DiskBackend) -> Result<u32, FatError> {
+        self.volume.free_clusters(disk)
+    }
+
+    pub fn unmount(self) {}
+}
+
+impl<'m, V: FatFsVariant> Volume<'m, V> {
+    fn ensure_mounted(&self) -> Result<(), FatError> {
+        if self.mounted {
+            Ok(())
+        } else {
+            Err(FatError::MountInvalidated)
+        }
+    }
+
+    pub fn open<'v>(
+        &'v mut self,
+        disk: &mut dyn DiskBackend,
+        path: &str,
+        mode: OpenMode,
+    ) -> Result<File<'v, 'm, V>, FatError> {
+        self.ensure_mounted()?;
+        let mut c_path = [0 as c_char; PATH_CAP];
+        encode_c_path(path, &mut c_path)?;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` is aligned and exclusively borrowed for `'v`; `c_path` is NUL-terminated.
+            unsafe { V::f_open(self.fil_ptr, c_path.as_ptr(), mode.0) }
+        };
+        FatError::from_fresult(rc)?;
+        Ok(File {
+            volume: self,
+            open: true,
+        })
+    }
+
+    pub fn unlink(&mut self, disk: &mut dyn DiskBackend, path: &str) -> Result<(), FatError> {
+        self.ensure_mounted()?;
+        let mut c_path = [0 as c_char; PATH_CAP];
+        encode_c_path(path, &mut c_path)?;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `c_path` is NUL-terminated and disk hook is active.
+            unsafe { V::f_unlink(c_path.as_ptr()) }
+        };
+        FatError::from_fresult(rc)
+    }
+
+    pub fn rename(
+        &mut self,
+        disk: &mut dyn DiskBackend,
+        old_path: &str,
+        new_path: &str,
+    ) -> Result<(), FatError> {
+        self.ensure_mounted()?;
+        let mut c_old = [0 as c_char; PATH_CAP];
+        encode_c_path(old_path, &mut c_old)?;
+        let mut c_new = [0 as c_char; PATH_CAP];
+        encode_c_path(new_path, &mut c_new)?;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: Both paths are NUL-terminated C strings.
+            unsafe { V::f_rename(c_old.as_ptr(), c_new.as_ptr()) }
+        };
+        FatError::from_fresult(rc)
+    }
+
+    pub fn mkdir(&mut self, disk: &mut dyn DiskBackend, path: &str) -> Result<(), FatError> {
+        self.ensure_mounted()?;
+        let mut c_path = [0 as c_char; PATH_CAP];
+        encode_c_path(path, &mut c_path)?;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `c_path` is NUL-terminated.
+            unsafe { V::f_mkdir(c_path.as_ptr()) }
+        };
+        FatError::from_fresult(rc)
+    }
+
+    pub fn stat(&mut self, disk: &mut dyn DiskBackend, path: &str) -> Result<FileInfo, FatError> {
+        self.ensure_mounted()?;
+        let mut c_path = [0 as c_char; PATH_CAP];
+        encode_c_path(path, &mut c_path)?;
+        let mut fno = V::zeroed_filinfo();
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `c_path` is NUL-terminated and `fno` is a valid aligned `FILINFO`.
+            unsafe { V::f_stat(c_path.as_ptr(), &mut fno) }
+        };
+        FatError::from_fresult(rc)?;
+        Ok(FileInfo::from_raw::<V>(&fno))
+    }
+
+    pub fn opendir<'v>(
+        &'v mut self,
+        disk: &mut dyn DiskBackend,
+        path: &str,
+    ) -> Result<Dir<'v, 'm, V>, FatError> {
+        self.ensure_mounted()?;
+        let mut c_path = [0 as c_char; PATH_CAP];
+        encode_c_path(path, &mut c_path)?;
+        let mut raw = V::zeroed_dir();
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `raw` is a valid `DIR` and `c_path` is NUL-terminated.
+            unsafe { V::f_opendir(&mut raw, c_path.as_ptr()) }
+        };
+        FatError::from_fresult(rc)?;
+        Ok(Dir {
+            raw,
+            pat_buf: [0; PATH_CAP],
+            open: true,
+            _vol: PhantomData,
+        })
+    }
+
+    pub fn find_first<'v>(
+        &'v mut self,
+        disk: &mut dyn DiskBackend,
+        path: &str,
+        pattern: &str,
+    ) -> Result<(Dir<'v, 'm, V>, Option<FileInfo>), FatError> {
+        self.ensure_mounted()?;
+        let mut c_path = [0 as c_char; PATH_CAP];
+        encode_c_path(path, &mut c_path)?;
+        let mut c_pat = [0 as c_char; PATH_CAP];
+        encode_c_path(pattern, &mut c_pat)?;
+        let mut raw = V::zeroed_dir();
+        let mut fno = V::zeroed_filinfo();
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `raw`, `fno`, `c_path`, and `c_pat` live for this entire call;
+            // `pat` is cleared immediately afterward so `raw` never stores a dangling pointer.
+            unsafe { V::f_findfirst(&mut raw, &mut fno, c_path.as_ptr(), c_pat.as_ptr()) }
+        };
+        V::set_dir_pat(&mut raw, core::ptr::null());
+        FatError::from_fresult(rc)?;
+        let info = if V::filinfo_name(&fno).is_empty() {
+            None
+        } else {
+            Some(FileInfo::from_raw::<V>(&fno))
+        };
+        Ok((
+            Dir {
+                raw,
+                pat_buf: c_pat,
+                open: true,
+                _vol: PhantomData,
+            },
+            info,
+        ))
+    }
+
+    pub fn free_clusters(&mut self, disk: &mut dyn DiskBackend) -> Result<u32, FatError> {
+        self.ensure_mounted()?;
+        let root = [0 as c_char];
+        let mut nclst = 0u32;
+        let mut out_fs: *mut V::FatFs = null_mut();
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `root` is NUL-terminated and out pointers are valid stack locals.
+            unsafe { V::f_getfree(root.as_ptr(), &mut nclst, &mut out_fs) }
+        };
+        FatError::from_fresult(rc)?;
+        Ok(nclst)
+    }
+
+    fn detach_now(&mut self) {
+        if self.mounted {
+            let root = [0 as c_char];
+            // SAFETY: `f_mount(NULL, "", 0)` clears `FatFs[0]` without performing disk I/O.
+            let _ = unsafe { V::f_mount(null_mut(), root.as_ptr(), 0) };
+            self.mounted = false;
+        }
+    }
+}
+
+impl<V: FatFsVariant> Drop for Volume<'_, V> {
+    fn drop(&mut self) {
+        self.detach_now();
+    }
+}
+
+/// Exclusive open file occupying the `FIL` slot in [`StorageWorkspace`].
+pub struct File<'v, 'm, V: FatFsVariant> {
+    volume: &'v mut Volume<'m, V>,
+    open: bool,
+}
+
+impl<V: FatFsVariant> File<'_, '_, V> {
+    pub fn read(&mut self, disk: &mut dyn DiskBackend, dst: &mut [u8]) -> Result<usize, FatError> {
+        let Ok(btr) = u32::try_from(dst.len()) else {
+            return Err(FatError::InvalidParameter);
+        };
+        let mut br = 0u32;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` is initialized by `f_open` and `dst` is writable for `btr` bytes.
+            unsafe { V::f_read(self.volume.fil_ptr, dst.as_mut_ptr().cast(), btr, &mut br) }
+        };
+        FatError::from_fresult(rc)?;
+        Ok(br as usize)
+    }
+
+    pub fn write(&mut self, disk: &mut dyn DiskBackend, src: &[u8]) -> Result<usize, FatError> {
+        let Ok(btw) = u32::try_from(src.len()) else {
+            return Err(FatError::InvalidParameter);
+        };
+        let mut bw = 0u32;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` is initialized by `f_open` and `src` is readable for `btw` bytes.
+            unsafe { V::f_write(self.volume.fil_ptr, src.as_ptr().cast(), btw, &mut bw) }
+        };
+        FatError::from_fresult(rc)?;
+        Ok(bw as usize)
+    }
+
+    pub fn seek(&mut self, disk: &mut dyn DiskBackend, offset: u64) -> Result<(), FatError> {
+        let Ok(ofs) = V::FSize::try_from(offset) else {
+            return Err(FatError::InvalidParameter);
+        };
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` holds an open `FIL`.
+            unsafe { V::f_lseek(self.volume.fil_ptr, ofs) }
+        };
+        FatError::from_fresult(rc)
+    }
+
+    pub fn sync(&mut self, disk: &mut dyn DiskBackend) -> Result<(), FatError> {
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` holds an open `FIL`.
+            unsafe { V::f_sync(self.volume.fil_ptr) }
+        };
+        FatError::from_fresult(rc)
+    }
+
+    pub fn truncate(&mut self, disk: &mut dyn DiskBackend) -> Result<(), FatError> {
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` holds an open `FIL`.
+            unsafe { V::f_truncate(self.volume.fil_ptr) }
+        };
+        FatError::from_fresult(rc)
+    }
+
+    pub fn size(&self) -> u64 {
+        // SAFETY: `fil_ptr` points to the live `FIL` owned exclusively by `self`.
+        V::fil_size(unsafe { &*self.volume.fil_ptr })
+    }
+
+    pub fn tell(&self) -> u64 {
+        // SAFETY: `fil_ptr` points to the live `FIL` owned exclusively by `self`.
+        V::fil_tell(unsafe { &*self.volume.fil_ptr })
+    }
+
+    /// Flush and close the file. Matching `sd_close_file()`, a close failure detaches
+    /// the volume (`f_mount(NULL, "", 0)`) before returning the error.
+    pub fn close(mut self, disk: &mut dyn DiskBackend) -> Result<(), FatError> {
+        self.open = false;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` holds an open `FIL`.
+            unsafe { V::f_close(self.volume.fil_ptr) }
+        };
+        if rc != 0 {
+            self.volume.detach_now();
+        }
+        FatError::from_fresult(rc)
+    }
+}
+
+impl<V: FatFsVariant> Drop for File<'_, '_, V> {
+    fn drop(&mut self) {
+        if self.open {
+            self.open = false;
+        }
+    }
+}
+
+/// Open directory stream bound to a mounted volume.
+pub struct Dir<'v, 'm, V: FatFsVariant> {
+    raw: V::Dir,
+    pat_buf: [c_char; PATH_CAP],
+    open: bool,
+    _vol: PhantomData<&'v mut Volume<'m, V>>,
+}
+
+impl<V: FatFsVariant> Dir<'_, '_, V> {
+    pub fn read_next(&mut self, disk: &mut dyn DiskBackend) -> Result<Option<FileInfo>, FatError> {
+        let mut fno = V::zeroed_filinfo();
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `self.raw` was opened by `f_opendir` and `fno` is valid.
+            unsafe { V::f_readdir(&mut self.raw, &mut fno) }
+        };
+        FatError::from_fresult(rc)?;
+        if V::filinfo_name(&fno).is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(FileInfo::from_raw::<V>(&fno)))
+        }
+    }
+
+    pub fn find_next(&mut self, disk: &mut dyn DiskBackend) -> Result<Option<FileInfo>, FatError> {
+        let mut fno = V::zeroed_filinfo();
+        V::set_dir_pat(&mut self.raw, self.pat_buf.as_ptr());
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `self.raw.pat` points into `self.pat_buf` pinned in `&mut self` during this call.
+            unsafe { V::f_findnext(&mut self.raw, &mut fno) }
+        };
+        V::set_dir_pat(&mut self.raw, core::ptr::null());
+        FatError::from_fresult(rc)?;
+        if V::filinfo_name(&fno).is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(FileInfo::from_raw::<V>(&fno)))
+        }
+    }
+
+    pub fn close(mut self, disk: &mut dyn DiskBackend) -> Result<(), FatError> {
+        self.open = false;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `self.raw` holds an open `DIR`.
+            unsafe { V::f_closedir(&mut self.raw) }
+        };
+        FatError::from_fresult(rc)
+    }
+}
+
+impl<V: FatFsVariant> Drop for Dir<'_, '_, V> {
+    fn drop(&mut self) {
+        if self.open {
+            self.open = false;
+            // SAFETY: Best-effort invalidate without active disk I/O; safe with `FF_FS_LOCK == 0`.
+            let _ = unsafe { V::f_closedir(&mut self.raw) };
+        }
+    }
+}
