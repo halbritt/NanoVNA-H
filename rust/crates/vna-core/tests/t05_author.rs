@@ -133,9 +133,9 @@ fn flash_images_match_c<const POINTS: usize>(target: &str, layout: Layout<POINTS
     let address = layout.slot_address(slot).unwrap();
     storage.save_config(&mut flash, &config).unwrap();
     storage.save_slot(&mut flash, slot, &props).unwrap();
-    assert_eq!(flash.read(address, slot_bytes.len()).unwrap(), slot_bytes);
+    assert_eq!(flash.view(address, slot_bytes.len()).unwrap(), slot_bytes);
     assert_eq!(
-        flash.read(layout.config_address(), CONFIG_SIZE).unwrap(),
+        flash.view(layout.config_address(), CONFIG_SIZE).unwrap(),
         config_bytes
     );
     assert_eq!(
@@ -223,7 +223,7 @@ impl Flash for TestFlash {
         Ok(())
     }
 
-    fn read(&self, address: u32, length: usize) -> Result<&[u8], Self::Error> {
+    fn view(&self, address: u32, length: usize) -> Result<&[u8], Self::Error> {
         if self.fail == Some(FlashFailure::Read) {
             return Err(FlashFailure::Read);
         }

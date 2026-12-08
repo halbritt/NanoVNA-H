@@ -3,18 +3,20 @@
 mod format;
 
 pub use format::{CONFIG_SIZE, Config, ImageError, Marker, Properties, Trace};
+pub use vna_hal::Flash;
+use vna_hal::board;
 
 use crate::cal::{APPLY, can_apply};
 use format::{advance_checksum, config_header, properties_header, wire_words};
 
 pub const FLASH_BASE: u32 = 0x0800_0000;
-pub const PAGE_SIZE: u32 = 0x800;
-pub const CONFIG_REGION_SIZE: u32 = 0x800;
+pub const PAGE_SIZE: u32 = board::Storage::PAGE_BYTES;
+pub const CONFIG_REGION_SIZE: u32 = PAGE_SIZE;
 pub const CONFIG_MAGIC: u32 = 0x434f_4e56;
 pub const PROPERTIES_MAGIC: u32 = 0x434f_4e54;
 pub const NO_SAVE_SLOT: u16 = u16::MAX;
-pub const H_POINTS: usize = 101;
-pub const H4_POINTS: usize = 401;
+pub const H_POINTS: usize = board::H.max_points;
+pub const H4_POINTS: usize = board::H4.max_points;
 pub const MIN_SWEEP_POINTS: u16 = 21;
 
 pub type HProperties = Properties<H_POINTS>;
@@ -24,42 +26,36 @@ pub type H4Storage = Storage<H4_POINTS>;
 
 #[derive(Clone, Copy)]
 pub struct Layout<const POINTS: usize> {
-    flash_size: u32,
-    slot_size: u32,
-    slots: u16,
+    board: &'static board::Storage,
 }
 
 pub const H: Layout<H_POINTS> = Layout {
-    flash_size: 128 * 1024,
-    slot_size: 0x1800,
-    slots: 5,
+    board: &board::H.storage,
 };
 pub const H4: Layout<H4_POINTS> = Layout {
-    flash_size: 256 * 1024,
-    slot_size: 0x4000,
-    slots: 7,
+    board: &board::H4.storage,
 };
 
 impl<const POINTS: usize> Layout<POINTS> {
     pub const fn slots(self) -> u16 {
-        self.slots
+        self.board.slots as u16
     }
 
     pub const fn slot_size(self) -> u32 {
-        self.slot_size
+        self.board.slot_bytes
     }
 
     pub const fn config_address(self) -> u32 {
-        FLASH_BASE + self.flash_size - CONFIG_REGION_SIZE
+        self.board.config_start()
     }
 
     pub const fn storage_start(self) -> u32 {
-        self.config_address() - self.slots as u32 * self.slot_size
+        self.board.start
     }
 
     pub const fn slot_address(self, slot: u16) -> Option<u32> {
-        if slot < self.slots {
-            Some(self.storage_start() + slot as u32 * self.slot_size)
+        if slot < self.slots() {
+            self.board.slot_start(slot as u8)
         } else {
             None
         }
@@ -71,6 +67,8 @@ const _: () = {
     assert!(H4.storage_start() == 0x0802_3800);
     assert!(H.config_address() == 0x0801_f800);
     assert!(H4.config_address() == 0x0803_f800);
+    assert!(H.storage_start() + H.slots() as u32 * H.slot_size() == H.config_address());
+    assert!(H4.storage_start() + H4.slots() as u32 * H4.slot_size() == H4.config_address());
     assert!(CONFIG_REGION_SIZE % PAGE_SIZE == 0);
     assert!(H.slot_size() % PAGE_SIZE == 0);
     assert!(H4.slot_size() % PAGE_SIZE == 0);
@@ -84,18 +82,6 @@ const _: () = {
 /// byte count ends partway through it. Convert external words from LE.
 pub fn checksum_step(initial: u32, words: &[u32]) -> u32 {
     words.iter().copied().fold(initial, advance_checksum)
-}
-
-/// Flash access for the persistent region. Reads borrow a stable snapshot
-/// from the implementation while no mutating access is possible.
-pub trait Flash {
-    type Error;
-
-    fn erase_page(&mut self, address: u32) -> Result<(), Self::Error>;
-    /// Program little-endian halfwords in order at an even address.
-    /// The caller erases the affected pages before calling this method.
-    fn program(&mut self, address: u32, halfwords: &[u16]) -> Result<(), Self::Error>;
-    fn read(&self, address: u32, length: usize) -> Result<&[u8], Self::Error>;
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -151,7 +137,7 @@ impl<const POINTS: usize> Storage<POINTS> {
 
     pub fn recall_config<F: Flash>(&self, flash: &F) -> Result<Config, Error<F::Error>> {
         let bytes = flash
-            .read(self.layout.config_address(), CONFIG_SIZE)
+            .view(self.layout.config_address(), CONFIG_SIZE)
             .map_err(Error::Flash)?;
         let mut config = Config::decode(bytes).map_err(Error::Image)?;
         config.harmonic_threshold = config.harmonic_threshold.clamp(260_000_000, 300_000_110);
@@ -197,7 +183,7 @@ impl<const POINTS: usize> Storage<POINTS> {
         }
         let address = self.layout.slot_address(slot).ok_or(Error::InvalidSlot)?;
         let bytes = flash
-            .read(address, Properties::<POINTS>::SIZE)
+            .view(address, Properties::<POINTS>::SIZE)
             .map_err(Error::Flash)?;
         properties.recall_image(bytes).map_err(Error::Image)?;
         if !can_apply(properties.calibration.status) {
@@ -248,7 +234,7 @@ fn save<F: Flash>(
             .map_err(Error::Flash)?;
     }
 
-    let stored = flash.read(address, size).map_err(Error::Flash)?;
+    let stored = flash.view(address, size).map_err(Error::Flash)?;
     if stored.len() != size || !wire_words(stored).eq(expected) {
         return Err(Error::Verify);
     }

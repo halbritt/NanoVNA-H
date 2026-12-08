@@ -37,6 +37,27 @@ static void fill(void *record, size_t size) {
     bytes[i] = (uint8_t)(17u + i * 61u + i / 256u);
 }
 
+static bool check_recall(void) {
+  uint32_t slot = SAVEAREA_MAX - 1;
+  if (caldata_recall(NO_SAVE_SLOT) != 0 || lastsaveid != NO_SAVE_SLOT ||
+      caldata_recall(SAVEAREA_MAX) != 1 || caldata_recall(slot) != 1)
+    return false;
+  if (config_recall() != 0 || config._harmonic_freq_threshold != HARMONIC_THRESHOLD_MAX ||
+      caldata_recall(0) != 0 || cal_status != CALSTAT_OPEN)
+    return false;
+  current_props._sweep_points = SWEEP_POINTS_MIN - 1;
+  if (caldata_save(slot) != 0 || caldata_recall(slot) != -1)
+    return false;
+  current_props._sweep_points = SWEEP_POINTS_MAX + 1;
+  if (caldata_save(slot) != 0 || caldata_recall(slot) != -1)
+    return false;
+
+  checksum_ok = 0; /* Fresh lookup after a corrupted image is installed. */
+  flash_slots[sizeof(properties_t) - sizeof(uint32_t) - 1] ^= 1;
+  flash_config.checksum ^= 1;
+  return caldata_recall(0) == 1 && config_recall() == -1;
+}
+
 int main(void) {
   fill(&config, sizeof(config));
   fill(&current_props, sizeof(current_props));
@@ -62,5 +83,5 @@ int main(void) {
       fwrite(&flash_config, sizeof(flash_config), 1, stdout) != 1 ||
       fwrite(flash_slots, sizeof(properties_t), 1, stdout) != 1)
     return 2;
-  return 0;
+  return check_recall() ? 0 : 3;
 }
