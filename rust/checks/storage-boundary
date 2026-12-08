@@ -9,7 +9,8 @@ for row in 'nanovna-h thumbv6m-none-eabi 98304' 'nanovna-h4 thumbv7em-none-eabih
     cat >"$probe/extra.x" <<EOF
 SECTIONS { .control : { BYTE(0xff); . += $bytes - 1; } > flash0 } INSERT BEFORE .rodata;
 EOF
-    if cargo rustc --locked --release --package "$board" --target "$target" --bin "$board" -- -C "link-arg=-T$probe/extra.x" >"$probe/link.log" 2>&1; then
+    # A failed LLD link can still write its map. Keep it outside the normal build.
+    if cargo rustc --locked --release --package "$board" --target "$target" --target-dir "$CARGO_TARGET_DIR/negative-control" --bin "$board" -- -C "link-arg=-T$probe/extra.x" >"$probe/link.log" 2>&1; then
         echo "$board accepted an image over the saved-data boundary" >&2
         exit 1
     fi

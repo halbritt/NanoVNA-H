@@ -159,6 +159,24 @@ fn vna_e1_boundary(
         33 => {
             drive(b.clock.delay_us(address as u64));
         }
+        34 => b.cdc.reset(address != 0),
+        35 => b.uart.reset(),
+        36 => {
+            let _ = black_box(b.adc.vbat());
+        }
+        37 => {
+            if let Ok(mut g) = b.spi.select(SpiMode::DisplayWrite) {
+                let _ = black_box(SpiTransaction::set_display_data(&mut g, address != 0));
+            }
+        }
+        38 => {
+            if let Ok(mut g) = b.spi.select_blocking(SpiMode::DisplayWrite) {
+                let _ = black_box(BlockingSpiTransaction::set_display_data(
+                    &mut g,
+                    address != 0,
+                ));
+            }
+        }
         _ => {
             let _ = black_box(drive(b.i2c.write(Address7::new(0x60).unwrap(), buf)));
         }

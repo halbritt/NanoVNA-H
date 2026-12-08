@@ -19,6 +19,8 @@ from unicorn import (
 from unicorn.arm_const import (
     UC_ARM_REG_LR,
     UC_ARM_REG_R0,
+    UC_ARM_REG_R1,
+    UC_ARM_REG_R2,
     UC_ARM_REG_PC,
     UC_ARM_REG_SP,
     UC_ARM_REG_XPSR,
@@ -212,6 +214,59 @@ def run(path, h4):
     return uc, syms
 
 
+def plain_console(path):
+    machine, syms = run(path, False)
+    assert "VNA_FUTURE_SIZES" not in syms
+    incoming = bytearray(b"AB")
+    attempted = []
+    accepted = bytearray()
+    ports = {
+        syms[n]: n
+        for n in (
+            "vna_cdc_connected",
+            "vna_stream_read",
+            "vna_console_write_bounded",
+            "vna_io_ready",
+        )
+    }
+
+    def stream(uc, pc, size, _):
+        name = ports.get(pc)
+        if name is None:
+            return
+        ret = 1
+        if name == "vna_stream_read":
+            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
+            assert uc.reg_read(UC_ARM_REG_R0) == 0 and uc.reg_read(UC_ARM_REG_R2) == 1
+            assert incoming, "unexpected read before the two echoes completed"
+            uc.mem_write(uc.reg_read(UC_ARM_REG_R1), bytes([incoming.pop(0)]))
+        elif name == "vna_console_write_bounded":
+            assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
+            assert uc.reg_read(UC_ARM_REG_R1) == 1 and uc.reg_read(UC_ARM_REG_R2) == 20
+            value = bytes(uc.mem_read(uc.reg_read(UC_ARM_REG_R0), 1))
+            attempted.append(value)
+            if len(attempted) == 1:
+                ret = 0  # first write times out
+            else:
+                accepted.extend(value)
+        uc.reg_write(UC_ARM_REG_R0, ret)
+        uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+        if len(accepted) == 2:
+            uc.emu_stop()
+
+    machine.hook_add(UC_HOOK_CODE, stream)
+    pc = machine.reg_read(UC_ARM_REG_PC)
+    assert bytes(machine.mem_read(pc, 2)) == b"\x30\xbf"
+    machine.emu_start((pc + 2) | 1, FLASH, count=25_000)
+    assert not incoming and attempted == [b"A", b"A", b"B"] and accepted == b"AB"
+    print(
+        "blocking loop: scripted CDC timeout then recovery echoed both bytes in order"
+    )
+
+
 if __name__ == "__main__":
-    run(sys.argv[1], False)
-    run(sys.argv[2], True)
+    if len(sys.argv) == 3 and sys.argv[1] == "--plain":
+        plain_console(sys.argv[2])
+    else:
+        run(sys.argv[1], False)
+        run(sys.argv[2], True)

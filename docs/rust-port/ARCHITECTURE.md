@@ -23,7 +23,7 @@ The board adapters enforce addresses, alignment and peripheral access. The flash
 | Buttons/lever edge with timestamp | `hardware.c:103`, `ui.c` input handling |
 | DMA audio half notification and sample order | `main.c:1187`, `dsp.c:144`, `nanovna.h:133` |
 | Flash page erase, program and read | `hardware.h:175`, `data_storage.c:66` |
-| USB CDC partial traffic and connection state | `usbcfg.c:20`, `main.c:597`, `main.c:3326` |
+| USB CDC partial traffic, baud and connection reset | `usbcfg.c:20`, `main.c:597`, `main.c:3318`, `main.c:3330` |
 | RTC calendar, DAC code or backlight | `hardware.c:51`, `hardware.c:62`, `nanovna.h:44` |
 | Reset, DFU, idle and three UID words | `main.c:294`, `main.c:645`, `usbcfg.c:215` |
 | Time and submillisecond delay | `chconf.h:51`, `nanovna.h:436` |
@@ -81,3 +81,5 @@ The board keeps live clock sampling safe in interrupt context. Reading the wrapp
 The shared linker rules bound flash load data below the first saved slot, and limit all main SRAM sections including the unused heap span below the reserved DFU address. Stack areas are NOLOAD. Original ChibiOS startup paints them with 0x55555555. The scheduler checks the bottom word of each stack. Neither core implements MSPLIM. The sentinel detects exhaustion after a return to the executor and cannot contain an overflow that has already corrupted memory. The idle thread's working area is counted separately within static RAM.
 
 `rust/run negative` inserts a real oversized load section in both images. `rust/run boot` executes both reset vectors and C initialization into the first Rust pulse. It scripts register-ready bits and elapsed ChibiOS boot sleeps, then advances the retained TIM2 counter. It preserves and checks the reserved DFU words. Physical timing, IRQ entry and return, USB enumeration, RF behavior and DFU remain bench checks.
+
+The linked F072 boundary, blocking-loop comparison, stack observations and full-port budgets are recorded in [E1 and E5 measurements](E1-size.md).
