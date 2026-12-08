@@ -47,6 +47,15 @@ impl<B, C, F> SdDisk<'_, B, C, F> {
     }
 }
 
+#[inline(never)]
+fn sd_to_disk_result(res: Result<(), SdError>) -> DiskResult {
+    match res {
+        Ok(()) => DiskResult::Ok,
+        Err(SdError::Disk(err)) => err,
+        Err(SdError::Bus) => DiskResult::Error,
+    }
+}
+
 impl<B: SpiBus, C: Monotonic, F: FnMut() -> u32> DiskBackend for SdDisk<'_, B, C, F> {
     fn initialize(&mut self) -> u8 {
         match self.card.initialize(self.bus, self.clock) {
@@ -60,27 +69,15 @@ impl<B: SpiBus, C: Monotonic, F: FnMut() -> u32> DiskBackend for SdDisk<'_, B, C
     }
 
     fn read(&mut self, sector: u32, dst: &mut [u8]) -> DiskResult {
-        match self.card.read_sectors(self.bus, self.clock, sector, dst) {
-            Ok(()) => DiskResult::Ok,
-            Err(SdError::Disk(err)) => err,
-            Err(SdError::Bus) => DiskResult::Error,
-        }
+        sd_to_disk_result(self.card.read_sectors(self.bus, self.clock, sector, dst))
     }
 
     fn write(&mut self, sector: u32, src: &[u8]) -> DiskResult {
-        match self.card.write_sectors(self.bus, self.clock, sector, src) {
-            Ok(()) => DiskResult::Ok,
-            Err(SdError::Disk(err)) => err,
-            Err(SdError::Bus) => DiskResult::Error,
-        }
+        sd_to_disk_result(self.card.write_sectors(self.bus, self.clock, sector, src))
     }
 
     fn sync(&mut self) -> DiskResult {
-        match self.card.sync(self.bus, self.clock) {
-            Ok(()) => DiskResult::Ok,
-            Err(SdError::Disk(err)) => err,
-            Err(SdError::Bus) => DiskResult::Error,
-        }
+        sd_to_disk_result(self.card.sync(self.bus, self.clock))
     }
 
     fn sector_count(&self) -> Option<u32> {

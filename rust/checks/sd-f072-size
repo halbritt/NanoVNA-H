@@ -170,7 +170,7 @@ rustc --edition 2024 --target "$target" \
 
 syms=$("$arm_bin/arm-none-eabi-nm" -S --size-sort "$elf")
 echo "$syms" | awk '
-/SdDisk|HookSlot|on_disk_|disk_initialize|disk_status|disk_read|disk_write|disk_ioctl|get_fattime|write_u32_le/ {
+/SdDisk|HookSlot|sd_to_disk_result|on_disk_|disk_initialize|disk_status|disk_read|disk_write|disk_ioctl|get_fattime|write_u32_le/ {
     hooks += strtonum("0x" $2);
     printf("  DISK %5d B  %s\n", strtonum("0x" $2), $4);
     next;

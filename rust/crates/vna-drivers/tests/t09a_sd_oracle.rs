@@ -1057,4 +1057,50 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
     );
     assert!(!st_m.borrow().cs_low);
     assert!(st_m.borrow().time_us - t_before < 10_000);
+
+    // 7. R08b Point b: fault inside ACMD41 retry loop and data-token wait terminates in 1 poll
+    //    via `tx.faulted()`, not after 1 s (100 x 10 ms) or 100 ms timeouts.
+    let mut acmd41_script = Vec::new();
+    acmd41_script.extend(cmd_reply(0x01, &[])); // CMD0 -> idle
+    acmd41_script.extend(cmd_reply(0x01, &[0x00, 0x00, 0x01, 0xAA])); // CMD8 -> SDv2 2.7-3.6V
+    acmd41_script.extend(std::iter::repeat_n(0xFFu8, 64));
+    let st_acmd = RefCell::new(TraceState::new(acmd41_script, 10));
+    // CMD0 + CMD8 consume ~16 bytes; latch fault on the first ACMD41 polling attempt.
+    st_acmd.borrow_mut().fail_after_bytes = Some(16);
+    let mut bus_acmd = StubBus(&st_acmd);
+    let clock_acmd = StubClock(&st_acmd);
+    let mut card_acmd = SdCard::c_compat();
+    assert_eq!(
+        card_acmd.initialize(&mut bus_acmd, &clock_acmd),
+        Err(vna_drivers::sd::BusFault)
+    );
+    assert!(!st_acmd.borrow().cs_low);
+    assert!(
+        st_acmd.borrow().time_us < 10_000,
+        "ACMD41 loop spun after fault ({} us)",
+        st_acmd.borrow().time_us
+    );
+
+    let mut tok_rx = sdv2_init_script(true, false, 0);
+    tok_rx.extend(cmd_reply(0x00, &[])); // CMD17 -> R1=0
+    tok_rx.extend(std::iter::repeat_n(0xFFu8, 64)); // never sends 0xFE before fault
+    let st_tok = RefCell::new(TraceState::new(tok_rx, 10));
+    let mut bus_tok = StubBus(&st_tok);
+    let clock_tok = StubClock(&st_tok);
+    let mut card_tok = SdCard::c_compat();
+    assert_eq!(card_tok.initialize(&mut bus_tok, &clock_tok), Ok(0));
+    // CMD17 takes ~9 bytes; fault mid-way through `DATA_TOKEN_TIMEOUT` wait_byte loop.
+    st_tok.borrow_mut().fail_after_bytes = Some(11);
+    let t_tok = st_tok.borrow().time_us;
+    let mut sec = [0u8; 512];
+    assert_eq!(
+        card_tok.read_sectors(&mut bus_tok, &clock_tok, 0, &mut sec),
+        Err(SdError::Bus)
+    );
+    assert!(!st_tok.borrow().cs_low);
+    assert!(
+        st_tok.borrow().time_us - t_tok < 5_000,
+        "token wait spun after fault ({} us)",
+        st_tok.borrow().time_us - t_tok
+    );
 }

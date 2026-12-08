@@ -993,6 +993,14 @@ fn abandoning_1mib_written_file_closes_cleanly_on_fat12() {
     }));
     assert!(res.is_err());
     assert_fsck_clean(&img_path, &disk.sectors, false);
+
+    // OPEN 5: prove `CloseGuard::drop` actually closed and committed `UNWIND.BIN` (262,144 B vs 0 B no-op).
+    let mut storage = ws.storage();
+    let mut vol = f072::MountedVolume::mount(&mut storage, &mut disk).unwrap();
+    let mut unwind_info = f072::FileInfo::empty();
+    vol.stat(&mut disk, b"UNWIND.BIN", &mut unwind_info)
+        .unwrap();
+    assert_eq!(unwind_info.size, 64 * 4096);
 }
 
 #[test]
