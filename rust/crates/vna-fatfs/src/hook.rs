@@ -5,7 +5,7 @@ use crate::sys::FatRc;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use vna_drivers::sd::{DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SdError, SpiBus};
+use vna_sd::sd::{DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SdError, SpiBus};
 
 /// Synchronous disk I/O backend installed during each FatFs call.
 pub trait DiskBackend {
