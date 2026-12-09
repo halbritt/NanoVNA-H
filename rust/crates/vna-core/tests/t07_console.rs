@@ -916,6 +916,7 @@ struct UsbHost {
     ready_at: Cell<Option<Ticks>>,
     room: Cell<usize>,
     generation: Cell<u32>,
+    reconfigure_on_read: Cell<bool>,
     connected: Cell<bool>,
     timeouts: Cell<usize>,
 }
@@ -928,6 +929,7 @@ impl UsbHost {
             ready_at: Cell::new(None),
             room: Cell::new(usize::MAX),
             generation: Cell::new(0),
+            reconfigure_on_read: Cell::new(false),
             connected: Cell::new(true),
             timeouts: Cell::new(0),
         }
@@ -955,6 +957,9 @@ impl Cdc for TimedCdc<'_> {
             return 0;
         };
         dst[0] = byte;
+        if self.0.reconfigure_on_read.replace(false) {
+            self.0.generation.set(self.0.generation.get() + 1);
+        }
         1
     }
 
@@ -1048,4 +1053,29 @@ fn usb_accepts_a_slow_reader_and_resets_stall_on_reconfigure() {
     assert_eq!(clock.now(), Ticks::from_ms(298));
     assert_eq!(host.timeouts.get(), 1);
     assert_eq!(*host.output.borrow(), b"\r\nNanoVNA Shell\r\nch> ");
+}
+
+#[test]
+fn usb_reconfiguration_during_a_read_discards_the_old_line() {
+    let clock = TestClock::default();
+    let host = UsbHost::new();
+    let mut usb = TimedCdc(&host, &clock);
+    let mut uart = SerialPort::default();
+    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    let mut fixture = Fixture::new(0, false);
+    let mut console = console::Console::default();
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    host.output.borrow_mut().clear();
+
+    host.input.borrow_mut().extend(b"v");
+    host.reconfigure_on_read.set(true);
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    assert!(host.output.borrow().is_empty());
+
+    host.input.borrow_mut().extend(b"version\r");
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    assert_eq!(
+        *host.output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> version\r\n1.2.50\r\nch> "
+    );
 }

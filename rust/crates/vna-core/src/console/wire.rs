@@ -104,11 +104,19 @@ impl<'a> Wire<'a> {
     }
 
     pub(super) fn begin_reply(&mut self) {
-        let generation = self.usb.generation();
+        self.begin_reply_for(self.usb.generation());
+    }
+
+    pub(super) fn begin_reply_for(&mut self, generation: u32) {
         if self.generation != generation {
             self.generation = generation;
             self.stalled = false;
         }
+        self.begin_reply_in_session();
+    }
+
+    // Keep the generation observed when the console accepted this session.
+    pub(super) fn begin_reply_in_session(&mut self) {
         self.discarded = false;
     }
 
@@ -116,17 +124,8 @@ impl<'a> Wire<'a> {
         self.discarded
     }
 
-    pub(super) fn quiet(&mut self) -> Wire<'_> {
-        Wire {
-            usb: self.usb,
-            uart: self.uart,
-            clock: self.clock,
-            connection: self.connection,
-            generation: self.generation,
-            stalled: self.stalled,
-            discarded: self.discarded,
-            quiet: true,
-        }
+    pub(super) fn set_quiet(&mut self, quiet: bool) -> bool {
+        core::mem::replace(&mut self.quiet, quiet)
     }
 
     pub fn connection(&self) -> Connection {
@@ -155,9 +154,14 @@ impl<'a> Wire<'a> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn usb_session_active(&self, generation: u32) -> bool {
+        self.usb.connected() && self.usb.generation() == generation
+    }
+
     fn write_usb(&mut self, mut src: &[u8]) -> Result<(), Error> {
         while !src.is_empty() {
-            if !self.usb.connected() || self.usb.generation() != self.generation {
+            if !self.usb_session_active(self.generation) {
                 self.stalled = false;
                 self.discarded = true;
                 break;
@@ -176,7 +180,7 @@ impl<'a> Wire<'a> {
             if sent > src.len() {
                 return Err(Error::InvalidTransfer);
             }
-            if !self.usb.connected() || self.usb.generation() != self.generation {
+            if !self.usb_session_active(self.generation) {
                 self.stalled = false;
                 self.discarded = true;
                 break;
