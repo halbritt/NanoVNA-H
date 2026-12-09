@@ -2,10 +2,11 @@
 # thumbv6m-none-eabi, release): the roots, the targets of the register calls that the tool cannot
 # resolve by itself, bounded recursion, interrupt masking, context rules and the two stacks.
 # Every entry states its evidence. Addresses and source lines in `why` refer to the image and the
-# sources of 4b01874 (wt/rp-t13, the integrator's build) and to the pinned C baseline; the file
-# also matches the images of 79e2207, edbd37a and 3da093a. When bound.py stops on a stale key, a
-# changed call count or an unknown function, re-establish that entry from the new image and its
-# sources; do not widen it to make the run pass.
+# sources of 4cf0ba8 (wt/rp-t13: the integrator's build with the stack cuts P1 and P2) and to the
+# pinned C baseline; offsets in C functions hold for every image checked. The version of this
+# file at 04e06cd matched the images before the cuts (4b01874, 79e2207, edbd37a, 3da093a). When
+# bound.py stops on a stale key, a changed call count, stale callers or an unknown function,
+# re-establish that entry from the new image and its sources; do not widen it to make the run pass.
 roots = ["Reset_Handler", "_port_switch_from_isr", "NMI_Handler", "_unhandled_exception",
          "Vector54", "Vector58", "Vector6C", "Vector70", "Vector7C", "VectorAC", "VectorBC", "_idle_thread"]
 
@@ -124,23 +125,19 @@ why = "guard cmp r3, #6; bhi (+0x08, +0x0a)"
 # ---- Rust
 [site."i2s_lld_serve_rx_interrupt+0x52"]
 targets = ["nanovna_h::plain::audio::audio"]
-why = "AUDIO_SINK (0x20003880): the one store is vna_rust_main 0x80086ae of audio (literal 0x8008930)"
+why = "AUDIO_SINK (0x20003880) is stored only by set_audio_callback (boards/retained.rs:85-86); the image's one store is vna_rust_main 0x800c918 (str r1, [r6, #8], r6 = 0x20003878) of audio (literal at 0x800c916); the handler loads it at 0x800c884"
 [site."<vna_core::measure::cell::Cell<vna_app::measurement::Text>>::print"]
 calls = 1
 trait = "vna_core::plot::seam::CellText"
 why = "Cell::print takes text: &mut dyn CellText (measure/cell.rs)"
 
 # ---- console command handlers
-[site."<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
-calls = 1
-tables = ["vna_core::console::dispatch::COMMANDS"]
-why = "CommandSpec::run (console/dispatch.rs:131-133) calls the handler of a COMMANDS row; every CommandSpec is a COMMANDS row (dispatch.rs:33, lookup at :102-106)"
 [site."vna_core::console::run"]
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
-except = ["vna_core::console::handlers::scan_command", "vna_core::console::handlers::data", "vna_core::console::handlers::sd_list", "vna_core::console::handlers::sd_read", "vna_core::console::handlers::sd_delete", "vna_core::console::handlers::dump", "vna_core::console::handlers::touchcal", "vna_core::console::handlers::touchtest", "vna_core::console::handlers::msg", "vna_core::console::handlers::cal", "vna_core::console::handlers::capture", "vna_core::console::handlers::reset", "vna_core::console::handlers::config"]
-why = "console::run (mod.rs:208-224, CommandSpec::run inlined, dispatch.rs:132) has one caller, Console::poll at 0x800d2c4 (admit inlined, mod.rs:167): the Direct arm. A command with WAIT and without UI is never Direct (CommandSpec::admission, dispatch.rs:136-151: wait = WAIT && !bypass, bypass needs UI), so the handlers whose every row is WAIT without UI are excluded (dispatch.rs:61-108)"
-
+except = ["vna_core::console::handlers::touchcal", "vna_core::console::handlers::touchtest", "vna_core::console::handlers::msg", "vna_core::console::handlers::capture", "vna_core::console::handlers::transform"]
+callers = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "<vna_core::console::Console>::poll"]
+why = "console::run (console/mod.rs:219-235) calls the handler of its command (CommandSpec::run inlined, dispatch.rs:131-137); every CommandSpec is a COMMANDS row (dispatch.rs:33, lookup at :102-106). Its callers: Console::dispatch (mod.rs:128, inlined into service) and Console::admit (mod.rs:178, inlined into Console::poll). except: CommandSpec::run calls the handler only when backend.supports_command(command) (dispatch.rs:132); console::run calls Device's supports_command directly (bl at 0x800fb78) and writes `err: unavailable` instead when it returns 0 (0x800fb8e). Device's supports_command (vna-app commands.rs:31-40; 0x800a8e0) returns 0 exactly for commands 16, 17, 20, 28 and 41 (mask 0x01ffefec over command - 16, all others 1). In the image's COMMANDS (47 rows, command = row index) those rows are touchcal, touchtest, msg, capture and transform, and no other row has those five handlers. Re-establish this list when supports_command changes"
 [interrupts]
 # Functions entered with interrupts disabled: no exception frame is pushed while they or their
 # callees run. ChibiOS S-class and I-class functions of the kernel and the HAL (the suffix rule;
@@ -177,18 +174,30 @@ nest = 36
 # ---- context rules (bound.py: while `inside` is on the stack above the caller, the calls are not taken)
 [[context]]
 inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize> as vna_core::sweep::Instrument<101: usize>>::poll_console"
-exclude_sites = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
-why = "poll_console calls service(app, false) (vna-app sweep_port.rs:111-114); 0x8005d8a is the handler call of Console::dispatch (addr2line: dispatch.rs:132 < mod.rs:216 < mod.rs:117 < commands.rs:454), which service runs only when deferred (commands.rs:452-456)"
+exclude_calls = [["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "vna_core::console::run"]]
+why = "poll_console calls service(app, false) (vna-app sweep_port.rs:106-107); service runs Console::dispatch, whose run call (console/mod.rs:128) is service's call of console::run, only when deferred (commands.rs:477-481)"
+
+[[context]]
+inside = "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::ui::Host<101: usize>>::wait"
+exclude_calls = [["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "vna_core::console::run"]]
+why = "Host::wait calls service(state, false) (vna-app user_interface.rs:54-55); the dispatch arm runs only when deferred (commands.rs:477-481)"
 
 [[context]]
 inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"
 exclude_from = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
-why = "a nested service call returns at once: the outer call holds the console (commands.rs:445-447 take; put back at :465), so only the nested frame is pushed"
+why = "a nested service call returns at once: the outer call holds the console pair (commands.rs:466-470 take; put back at :489), so only the nested frame is pushed"
 
 [[context]]
-inside = "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::ui::Host<101: usize>>::wait"
-exclude_sites = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
-why = "Host::wait calls service(state, false) (vna-app user_interface.rs:35-39); the dispatch handler call 0x8005d8a runs only when deferred (commands.rs:452-456). The deferred call is vna_rust_main's at 0x8008c0e (r2 = [sp,#172] = 1, stored at 0x8008680)"
+inside = "<vna_core::console::Console>::poll"
+exclude = ["vna_core::console::handlers::scan_command", "vna_core::console::handlers::data", "vna_core::console::handlers::sd_list", "vna_core::console::handlers::sd_read", "vna_core::console::handlers::sd_delete", "vna_core::console::handlers::dump", "vna_core::console::handlers::touchcal", "vna_core::console::handlers::touchtest", "vna_core::console::handlers::msg", "vna_core::console::handlers::cal", "vna_core::console::handlers::capture", "vna_core::console::handlers::reset", "vna_core::console::handlers::config"]
+why = "Console::poll (console/mod.rs:46-100) runs a command only through admit (mod.rs:92), whose run call (mod.rs:178) is the Direct arm. A command with WAIT and without UI is never Direct (CommandSpec::admission, dispatch.rs:139-156: wait = WAIT && !bypass, bypass needs UI), so the handlers whose every row is WAIT without UI are excluded (dispatch.rs:61-108)"
+
+[[context]]
+inside = "vna_core::ui::menu::draw::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"
+exclude_calls = [["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::calibrate"],
+                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::apply_vna_mode::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::save_failed::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"]]
+why = "menu::draw (ui/menu.rs:180-182, with ui::draw::menu inlined) calls callbacks::call only for ADV items and with Some(button) (ui/draw.rs:345-347), to label the button. In call (ui/callbacks.rs:420-912), apply_vna_mode (:451), cal_collect (:464; StorageControl::calibrate, vna-app user_interface.rs:78-80) and save_failed (:484) are in the `let Some(b) = button else` arms of VNA_MODE_ACB, CALOP_ACB and SAVE_ACB, which run only without a button; cal_done (:473; calibrate, user_interface.rs:232-234) and save_failed (:835) are in CALDONE_CB and CONFIG_CB, whose 2 and 5 items are all CALL items, never ADV (menu_data.rs). These are the only calls of the three in call (image sites 0x8005edc, 0x8005f98, 0x80059e0, 0x80061d2, 0x800611c). The other calls of the action arms stay in the bound"
 
 [[context]]
 inside = "<vna_core::plot::text::Painter<vna_app::display::Platform<101: usize>>>::print"
