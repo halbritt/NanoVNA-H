@@ -93,31 +93,31 @@ class Probe:
         return ops
 
 
-def c_images():
-    return {h4: Firmware(os.path.join(OUT, path), core, NM, READELF)
+def c_images(keep_memory=False):
+    return {h4: Firmware(os.path.join(OUT, path), core, NM, READELF, keep_memory)
             for h4, (path, core) in C_IMAGES.items()}
 
 
-def samples(case):
-    """Every (re, im) the case measures."""
-    sets = [case["data"][1]] + [op[2] for op in case["ops"] if op[0] == "data"]
-    return (pair for data in sets for channel in data for pair in channel)
+def probe_images():
+    return {h4: Probe(*target) for h4, target in PROBES.items()}
+
+
+def check_thresholds(image):
+    """The directed cases sit exactly on measure.c's limits, by the C's own
+    arithmetic: otherwise they would not tell <= from <."""
+    for name, (limit, word) in corpus.AT_THRESHOLD.items():
+        image.img.put_words(emu.SCRATCH, [word, 0])
+        got = image.img.call(name, ints=[0, emu.SCRATCH], count=100_000)  # soft float: r0
+        assert got == corpus.bits(limit), "%s(%#x) = %#x, not %r" % (name, word, got, limit)
 
 
 def portable(case):
     """False when a sample is NaN or infinite. Such cases stay out of the vectors
     that `cargo test` runs on the host: the sign and payload of a NaN differ from
     the target's, and the firmware's bit-level sqrt and log read them."""
-    return all(word & 0x7F800000 != 0x7F800000 for pair in samples(case) for word in pair)
-
-
-def two_nans(case):
-    """True when the two parts of a sample are NaNs with different bits. Which of
-    them survives re*re + im*im depends on the operand order, which LLVM leaves
-    open, and the bit-level log reads the survivor. A difference in such a case is
-    reported, not counted as a failure."""
-    return any(re & 0x7FFFFFFF > 0x7F800000 and im & 0x7FFFFFFF > 0x7F800000 and re != im
-               for re, im in samples(case))
+    return all(word & 0x7F800000 != 0x7F800000
+               for data in corpus.data_sets(case) for channel in data
+               for pair in channel for word in pair)
 
 
 def op_text(op):
@@ -170,15 +170,14 @@ def summary(cases, expected):
 
 def compare(cases):
     images = c_images()
-    probes = {h4: Probe(*target) for h4, target in PROBES.items()}
-    expected, failures, nan_order = [], [], []
+    check_thresholds(images[False])
+    probes = probe_images()
+    expected, failures = [], []
     for case in cases:
         want = images[case["h4"]].run(case)
         expected.append(want)
         got = probes[case["h4"]].run(case)
-        if got != want and two_nans(case):
-            nan_order.append(case["name"])
-        elif got != want:
+        if got != want:
             for i, (op, a, b) in enumerate(zip(case["ops"], want, got)):
                 if a != b:
                     failures.append((case["name"], case["h4"], i, op_text(op), a, b))
@@ -192,10 +191,7 @@ def compare(cases):
             if a != b:
                 print("  C    %s\n  Rust %s" % (a, b))
                 break
-    print("%d cases have a sample with two different NaNs; %d of them differ %s" % (
-        sum(map(two_nans, cases)), len(nan_order), nan_order[:8]))
-    print("Rust differs from C in %d of the other %d cases" % (
-        len(failures), len(cases) - len(nan_order)))
+    print("Rust differs from C in %d of %d cases" % (len(failures), len(cases)))
 
     # Negative control: the Rust given data one ulp away must differ from C.
     changed = collections.Counter()
@@ -213,9 +209,88 @@ def compare(cases):
     return 1 if failures or len(changed) != 7 else 0
 
 
+MODES = ("none", "L/C match", "shunt", "series", "crystal", "filter", "cable", "resonance")
+
+
+def shown(events):
+    """What reaches the screen, and a fault."""
+    return [e for e in events if e.startswith(("print ", "fault"))]
+
+
+def stale(cases):
+    """Without rule (a) of firmware.py: C draws from what the previous module
+    left in measure_memory. Reports the cases in which the screen then differs
+    from the Rust, each counted once at its first such draw, under the module
+    drawing. Draws that come before that module's own prepare are counted apart:
+    plot.c prepares before it draws."""
+    images, probes = c_images(keep_memory=True), probe_images()
+    differ, early, examples = collections.Counter(), collections.Counter(), {}
+    faults = 0
+    for case in cases:
+        want = images[case["h4"]].run(case)
+        got = probes[case["h4"]].run(case)
+        faults += sum("fault" in events for events in want)
+        mode, prepared, counted = 0, True, [False, False]
+        for op, a, b in zip(case["ops"], want, got):
+            if op[0] == "mode" and op[1] < len(MODES):
+                mode, prepared = op[1], False
+            elif op[0] == "prepare" and any(e.startswith("memory %d" % mode) for e in a):
+                prepared = True
+            if op[0] != "draw" or shown(a) == shown(b):
+                continue
+            if not counted[prepared]:
+                counted[prepared] = True
+                (differ if prepared else early)[mode] += 1
+            if prepared:
+                pairs = zip(shown(a) + ["-"] * len(b), shown(b) + ["-"] * len(a))
+                examples.setdefault(mode, (case["name"], *next(p for p in pairs if p[0] != p[1])))
+    named = lambda counter: {MODES[m]: n for m, n in sorted(counter.items())}
+    print("%d cases with C keeping the previous module's bytes; %d faults" % (len(cases), faults))
+    print("screen differs after the module's prepare in %d cases: %s" % (
+        sum(differ.values()), named(differ)))
+    for mode, (name, c, rust) in sorted(examples.items()):
+        print("  %-9s %s\n    C    %s\n    Rust %s" % (MODES[mode], name, c, rust))
+    print("screen differs before it (a draw plot.c does not make) in %d cases: %s" % (
+        sum(early.values()), named(early)))
+    return 0 if differ else 1  # nothing found would mean the rule was still on
+
+
+def fused(cases):
+    """The shipped H4 image, which fuses multiply-add, against the unfused build
+    the Rust is held to, on the H4 cases. The Rust takes no part. A case differs
+    "in a decision" when anything but the bits of a float differs: a marker
+    move, an integer result such as a frequency or a count, a string or a line."""
+    unfused = c_images()[True]
+    shipped = Firmware(os.path.join(OUT, "F303/H4.elf"), "m4f", NM, READELF)
+    blur = lambda ops: [[re.sub(r" f(?:[0-9a-f]{8}|nan)\b", " f", e) for e in events]
+                        for events in ops]
+    total, differ, decisions = 0, 0, collections.Counter()
+    for case in cases:
+        if not case["h4"]:
+            continue
+        total += 1
+        a, b = unfused.run(case), shipped.run(case)
+        if a == b:
+            continue
+        differ += 1
+        mode = 0
+        for op, x, y in zip(case["ops"], blur(a), blur(b)):
+            if op[0] == "mode" and op[1] < len(MODES):
+                mode = op[1]
+            if x != y:
+                decisions[mode] += 1
+                break
+    print("%d H4 cases: %d differ between shipped and unfused C, %d of them in a decision" % (
+        total, differ, sum(decisions.values())))
+    print("decisions by module of the first one: %s" % {
+        MODES[m]: n for m, n in sorted(decisions.items())})
+    return 0
+
+
 def write_vectors(path):
     cases = [case for case in corpus.golden() if portable(case)]
     images = c_images()
+    check_thresholds(images[False])
     expected = [images[case["h4"]].run(case) for case in cases]
     header = [
         "Expected behaviour of measure.c, from the unchanged firmware images under",
@@ -281,12 +356,20 @@ def main():
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--vectors")
     parser.add_argument("--coverage", action="store_true")
+    parser.add_argument("--stale", action="store_true")
+    parser.add_argument("--fused", action="store_true")
     args = parser.parse_args()
     if args.vectors:
         return write_vectors(args.vectors)
     cases = corpus.golden() + corpus.random_cases(args.cases, args.seed)
+    changed = corpus.equalize_nans(cases)
+    print("%d cases had a sample with two different NaNs; made equal" % changed)
     if args.coverage:
         return coverage(cases)
+    if args.stale:
+        return stale(cases)
+    if args.fused:
+        return fused(cases)
     return compare(cases)
 
 

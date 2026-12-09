@@ -43,18 +43,26 @@ fn quoted(bytes: &[u8]) -> String {
 #[derive(Default)]
 struct Lines(Vec<String>);
 
+impl Lines {
+    fn push(&mut self, line: String) {
+        // One operation prints a few dozen lines: more means a loop ran away.
+        assert!(self.0.len() < 1000, "events without end, last: {line}");
+        self.0.push(line);
+    }
+}
+
 impl Log for Lines {
     fn accepted(&mut self, accepted: bool) {
-        self.0.push(format!("accepted {}", u8::from(accepted)));
+        self.push(format!("accepted {}", u8::from(accepted)));
     }
     fn moved(&mut self, marker: i8, index: u16) {
-        self.0.push(format!("move {marker} {index}"));
+        self.push(format!("move {marker} {index}"));
     }
     fn rect(&mut self, [x0, y0, x1, y1]: [i32; 4]) {
-        self.0.push(format!("rect {x0} {y0} {x1} {y1}"));
+        self.push(format!("rect {x0} {y0} {x1} {y1}"));
     }
     fn markmap(&mut self) {
-        self.0.push("markmap".to_string());
+        self.push("markmap".to_string());
     }
     fn memory(&mut self, mode: u8, header: Option<&[u8]>, words: &[Word]) {
         let mut line = format!("memory {mode}");
@@ -67,7 +75,7 @@ impl Log for Lines {
                 Word::Float(v) => write!(line, " f{}", float(v)).unwrap(),
             }
         }
-        self.0.push(line);
+        self.push(line);
     }
     fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]) {
         let mut line = format!("print {x} {y} {}", quoted(pattern));
@@ -79,7 +87,7 @@ impl Log for Lines {
                 Arg::Char(v) => write!(line, " c{v:02x}").unwrap(),
             }
         }
-        self.0.push(line);
+        self.push(line);
     }
 }
 

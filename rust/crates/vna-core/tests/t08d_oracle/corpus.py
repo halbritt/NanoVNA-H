@@ -17,12 +17,49 @@ import struct
 NAN = float("nan")
 INF = float("inf")
 
+# For each plot.c value function that measure.c tests against a limit: that limit
+# and the real part of an S-parameter (imaginary part 0) on which the firmware
+# returns exactly the limit. check.py asserts it on the C image.
+AT_THRESHOLD = {
+    "logmag": (-50.0, 0x3B4F3DA9),     # S21_MEASURE_FILTER_THRESHOLD, measure.c
+    "resistance": (0.5, 0xBF7AEE42),   # "RL <= 0.5f", lc_match_calc
+    "swr": (1.1, 0x3D430C34),          # "vswr <= 1.1f", lc_match_calc
+}
+
 
 def bits(x):
     try:
         return struct.unpack("<I", struct.pack("<f", x))[0]
     except OverflowError:
         return 0x7F800000 if x > 0 else 0xFF800000
+
+
+def data_sets(case):
+    """The [S11, S21] sample lists the case uses, in order."""
+    return [case["data"][1]] + [op[2] for op in case["ops"] if op[0] == "data"]
+
+
+def equalize_nans(cases):
+    """Where both parts of a sample are NaN, give the imaginary part the bits of
+    the real part; return how many cases that changed. Which of two different
+    NaNs survives re*re + im*im depends on the operand order, which neither
+    compiler promises, and the bit-level log reads the survivor, so the C and the
+    Rust can then decide differently (COMPAT.md, "Measure input with two
+    different NaNs"). With equal NaNs every difference is a failure."""
+    def nan(word):
+        return word & 0x7FFFFFFF > 0x7F800000
+
+    changed = 0
+    for case in cases:
+        found = False
+        for data in data_sets(case):
+            for channel in data:
+                for i, (re, im) in enumerate(channel):
+                    if nan(re) and nan(im) and re != im:
+                        channel[i] = (re, re)
+                        found = True
+        changed += found
+    return changed
 
 
 def frequency(f0, f1, points, i):  # getFrequency (main.c)
@@ -180,6 +217,12 @@ def golden():
         c["ops"] += [("marker", index, frequency(mhz, 30 * mhz, 101, index)), ("flag", 2),
                      ("prepare",), ("draw", 32, 128)]
     add(c)
+
+    # Exactly on a limit, where <= and < part.
+    for name, mode in (("logmag", 5), ("resistance", 1), ("swr", 1)):
+        at = struct.unpack("<f", struct.pack("<I", AT_THRESHOLD[name][1]))[0]
+        s11, s21 = (0j, complex(at)) if name == "logmag" else (complex(at), 0.05 + 0j)
+        add(shape("at_" + name, constant(s11, s21), mhz, 30 * mhz, [mode], points=21))
 
     # S21 resonators.
     add(shape("series_lc", series_lc(), 5 * mhz, 30 * mhz, [3, 2, 4]))

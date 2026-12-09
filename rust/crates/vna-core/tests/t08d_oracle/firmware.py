@@ -5,8 +5,21 @@ them to the image the way plot.c does and returns what the C code did, one text
 line per event: marker moves, redraw requests, the result memory and every
 cell_printf call with its arguments. world.rs makes the same lines from the Rust.
 
-One rule is not C's: the Rust port gives each module its own zeroed result where
-C reuses one union, so a module that has not computed yet sees zeros here too.
+The measurement code that runs is the image's own, with three rules of this
+harness around it.
+
+(a) The Rust port gives each module its own zeroed result where C reuses one
+    union. The harness zeroes measure_memory when the result type changes, and
+    reads zeros for a module that has not computed, so the comparison does not
+    see that difference. `run stale` (keep_memory) leaves C's bytes alone and
+    lists what then differs.
+(b) A series module that never computed has a null header pointer. C reads
+    address 0 through it, where both images hold the initial stack pointer
+    0x20000100, whose first byte is 0. The harness reads an empty string.
+(c) measure_prepare and cell_draw_measure (plot.c) are inlined into their
+    callers, so _prepare and _draw model them: the mode test, the update-flag
+    test, the call through measure[] and the clearing of the flags. The colour
+    selection is not modelled.
 """
 
 import os
@@ -15,7 +28,7 @@ import struct
 import subprocess
 import sys
 
-from unicorn import UC_HOOK_CODE
+from unicorn import UC_HOOK_CODE, UcError
 from unicorn import arm_const as arm
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "math_dsp_oracle"))
@@ -107,7 +120,8 @@ def parse_format(pattern):
 
 
 class Firmware:
-    def __init__(self, elf, core, nm, readelf):
+    def __init__(self, elf, core, nm, readelf, keep_memory=False):
+        self.keep_memory = keep_memory  # without rule (a)
         self.img = img = emu.Image(elf, core, nm)
         props = struct_offsets(elf, readelf, ["_frequency0", "_markers", "_velocity_factor"])
         config = struct_offsets(elf, readelf, ["_measure_r", "_harmonic_freq_threshold"])
@@ -135,9 +149,7 @@ class Firmware:
 
     def _printf(self, uc, _address, _size, _data):
         x, y = (struct.unpack("<i", struct.pack("<I", self._reg(i)))[0] for i in (0, 1))
-        pointer = self._reg(2)
-        # A series module that never computed has no header: C reads address 0.
-        pattern = self.img.read(pointer, 80).split(b"\0")[0] if pointer else b""
+        pattern = self._string(self._reg(2), 80)
         # AAPCS variadic arguments: r3, then the stack; doubles are 8-aligned.
         sp, used, core_free, args = uc.reg_read(arm.UC_ARM_REG_SP), 0, True, []
         for letter in parse_format(pattern):
@@ -158,6 +170,15 @@ class Firmware:
         # Skip the body: no cell buffer is set up.
         uc.reg_write(arm.UC_ARM_REG_R0, 0)
         uc.reg_write(arm.UC_ARM_REG_PC, uc.reg_read(arm.UC_ARM_REG_LR))
+
+    def _string(self, pointer, limit):
+        if not pointer:
+            return b""  # rule (b)
+        try:
+            return self.img.read(pointer, limit).split(b"\0")[0]
+        except UcError:
+            assert self.keep_memory, "bad string pointer %#x" % pointer
+            return b"<unreadable>"
 
     def _marker(self, _uc, _address, _size, _data):
         marker = struct.unpack("<i", struct.pack("<I", self._reg(0)))[0]
@@ -228,7 +249,7 @@ class Firmware:
             self.events = []
             kind = op[0]
             if kind == "mode":  # plot_set_measure_mode
-                self.img.call("plot_set_measure_mode", ints=[op[1]])
+                self.img.call("plot_set_measure_mode", ints=[op[1]], count=100_000)
                 accepted = int(op[1] < 8)
                 assert not accepted or self.img.read(self.props["_measure"], 1)[0] == op[1]
                 self.events.append(("accepted", accepted))
@@ -265,24 +286,24 @@ class Firmware:
         flags = self.img.read(flags_address, 1)[0]
         if prepare and flags & update:
             if self.owner != FAMILY[mode]:
-                self.img.write(self.img.addr("measure_memory"), bytes(76))
+                if not self.keep_memory:  # rule (a)
+                    self.img.write(self.img.addr("measure_memory"), bytes(76))
                 self.owner = FAMILY[mode]
-            self.img.call(self.names[prepare & ~1], ints=[mode, flags], count=20_000_000)
+            self._call(prepare, [mode, flags], 20_000_000)
         self._u8(flags_address, 0)
         if mode:
             self.events.append(("memory", mode, *self._memory(mode)))
 
     def _memory(self, mode):
         layout = LAYOUT[FAMILY[mode]]
-        if self.owner == FAMILY[mode]:
+        if self.owner == FAMILY[mode] or self.keep_memory:
             words = self.img.words(self.img.addr("measure_memory"), len(layout))
         else:
-            words = [0] * len(layout)
+            words = [0] * len(layout)  # rule (a)
         header = None
         typed = list(zip(layout, words))
         if layout[0] == "p":
-            pointer = words[0]
-            header = self.img.read(pointer, 16).split(b"\0")[0] if pointer else b""
+            header = self._string(words[0], 16)
             typed = typed[1:]
         # int16 num_matches and uint8 count: the rest of the word is padding.
         mask = {1: 0xFFFF, 5: 0xFF}.get(FAMILY[mode])
@@ -296,11 +317,20 @@ class Firmware:
             return
         memory = self.img.addr("measure_memory")
         saved = self.img.read(memory, 76)
-        if self.owner != FAMILY[mode]:
+        if self.owner != FAMILY[mode] and not self.keep_memory:  # rule (a)
             self.img.write(memory, bytes(76))
         x = 10 if self.points_max == 101 else 15  # STR_MEASURE_X
-        self.img.call(self.names[self.table[mode][2] & ~1], ints=[x - x0, 80 - y0], count=1_000_000)
+        self._call(self.table[mode][2], [x - x0, 80 - y0], 1_000_000)
         self.img.write(memory, saved)
+
+    def _call(self, address, ints, count):
+        """Call a measure[] callback; `count` bounds its instructions."""
+        try:
+            self.img.call(self.names[address & ~1], ints=ints, count=count)
+        except UcError:
+            # Only C working from another module's bytes is allowed to fault.
+            assert self.keep_memory, "the firmware faulted"
+            self.events.append(("fault",))
 
     # -- helpers the firmware link removes ------------------------------------
 
@@ -335,6 +365,6 @@ def unused_helpers(elf, nm, rng, cases=12):
             ",".join("%08x" % w for w in series[getx]), ",".join("%08x" % w for w in series[gety]),
             *map(float_text, img.words(result, 2))))
         args = [word(rng.uniform(-100, 100)), word(rng.uniform(-100, 100)), word(rng.uniform(0, 1))]
-        got = img.fcall("linear_interpolation", floats=args)
+        got = img.call("linear_interpolation", floats=args, count=100_000)  # soft float: r0
         out.append("linear_interpolation %s %s" % (" ".join("%08x" % a for a in args), float_text(got)))
     return out
