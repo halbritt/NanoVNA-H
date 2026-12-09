@@ -1887,18 +1887,146 @@ fn dispatch_and_script_flags_are_applied() {
 
 #[test]
 fn invalid_flash_slot_has_a_defined_usage_reply() {
-    // main.c passes these two format arguments in reverse order, so the
-    // pinned C branch cannot serve as a byte oracle for this usage reply.
-    assert_eq!(command_bytes(0, b"save 5"), b"usage: save 0..4\r\n");
-    assert_eq!(command_bytes(0, b"recall 5"), b"usage: recall 0..4\r\n");
+    // main.c at cb6427c passes these two format arguments in reverse order, so
+    // the pinned C branch cannot serve as a byte oracle for the usage reply;
+    // later C (8933d67 / 7d784e0) adds whole-token shell_slot validation on
+    // both H (0..4) and H4 (0..6).
+    for (board, target) in [(&H, "H"), (&H4, "H4")] {
+        let last = board.storage.slots - 1;
+        let past_last = format!("{}", board.storage.slots);
+        let save_usage = format!("usage: save 0..{last}\r\n");
+        let recall_usage = format!("usage: recall 0..{last}\r\n");
+
+        let mut fixture = Fixture::new(0, false);
+        fixture.capture.dimensions = board.lcd_size;
+        fixture.power = 2;
+        for (line, expected_slot) in [
+            (b"save +0b010".as_slice(), 2usize),
+            (b"save 0o003".as_slice(), 3usize),
+            (b"save 0x04".as_slice(), 4usize),
+        ] {
+            assert_eq!(
+                command_bytes_with_fixture(&mut fixture, board, line),
+                b"",
+                "{target}: {line:?}"
+            );
+            assert_eq!(fixture.saved_slots[expected_slot], Some(2));
+        }
+        fixture.power = 1;
+        let save_last = format!("save {last}");
+        assert_eq!(
+            command_bytes_with_fixture(&mut fixture, board, save_last.as_bytes()),
+            b"",
+            "{target}: last slot {last} saves"
+        );
+        fixture.power = 3;
+        let saved_snapshot = fixture.saved_slots;
+
+        let bad_tokens: &[&[u8]] = &[
+            past_last.as_bytes(),
+            b"bad",
+            b"2junk",
+            b"4294967296",
+            b"0x",
+            b"+0x",
+            b"0b",
+            b"0o",
+            b"+",
+            b"-1",
+            b"0b2",
+            b"0o8",
+            b"0xa",
+            b"0X1",
+            b"0b111",
+            b"0o10",
+            b"0x10",
+        ];
+        for token in bad_tokens {
+            for (verb, expected) in [(b"save".as_slice(), &save_usage), (b"recall", &recall_usage)]
+            {
+                let mut cmd = verb.to_vec();
+                cmd.push(b' ');
+                cmd.extend_from_slice(token);
+                assert_eq!(
+                    command_bytes_with_fixture(&mut fixture, board, &cmd),
+                    expected.as_bytes(),
+                    "{target}: {cmd:?}"
+                );
+                assert_eq!(fixture.saved_slots, saved_snapshot);
+                assert_eq!(fixture.power, 3);
+            }
+        }
+        for (bare, extra, expected) in [
+            (&b"save"[..], &b"save 1 2"[..], &save_usage),
+            (&b"recall"[..], &b"recall 1 2"[..], &recall_usage),
+        ] {
+            assert_eq!(
+                command_bytes_with_fixture(&mut fixture, board, bare),
+                expected.as_bytes(),
+                "{target}: {bare:?}"
+            );
+            assert_eq!(
+                command_bytes_with_fixture(&mut fixture, board, extra),
+                expected.as_bytes(),
+                "{target}: {extra:?}"
+            );
+            assert_eq!(fixture.saved_slots, saved_snapshot);
+            assert_eq!(fixture.power, 3);
+        }
+
+        for (line, expected_power) in [
+            (b"recall +0b010".as_slice(), 2),
+            (b"recall 0o003".as_slice(), 2),
+        ] {
+            fixture.power = 3;
+            assert_eq!(
+                command_bytes_with_fixture(&mut fixture, board, line),
+                b"",
+                "{target}: {line:?}"
+            );
+            assert_eq!(fixture.power, expected_power);
+        }
+        let recall_last = format!("recall {last}");
+        for line in [recall_last.as_bytes(), b"recall 0x04".as_slice()] {
+            fixture.power = 3;
+            assert_eq!(
+                command_bytes_with_fixture(&mut fixture, board, line),
+                b"",
+                "{target}: {line:?}"
+            );
+            assert_eq!(
+                fixture.power,
+                if line == b"recall 0x04" && last > 4 { 2 } else { 1 }
+            );
+        }
+    }
+
+    // H4-only boundary slot 6 accepts +0x06 / 6 on H4 and rejects them on H.
+    let mut h4_fixture = Fixture::new(0, false);
+    h4_fixture.power = 2;
     assert_eq!(
-        command_bytes_for(&H4, 0, b"save 7"),
-        b"usage: save 0..6\r\n"
+        command_bytes_with_fixture(&mut h4_fixture, &H4, b"save +0x06"),
+        b""
+    );
+    h4_fixture.power = 0;
+    assert_eq!(
+        command_bytes_with_fixture(&mut h4_fixture, &H4, b"recall +0x06"),
+        b""
+    );
+    assert_eq!(h4_fixture.power, 2);
+    assert_eq!(
+        command_bytes(0, b"save +0x06"),
+        b"usage: save 0..4\r\n"
     );
     assert_eq!(
-        command_bytes_for(&H4, 0, b"recall 7"),
-        b"usage: recall 0..6\r\n"
+        command_bytes(0, b"recall +0x06"),
+        b"usage: recall 0..4\r\n"
     );
+
+    // Unrelated commands continue using permissive fmt::parse::unsigned.
+    let mut fx = Fixture::new(0, false);
+    assert_eq!(command_bytes_with_fixture(&mut fx, &H4, b"power 2junk"), b"");
+    assert_eq!(fx.power, 2);
 }
 
 #[test]
