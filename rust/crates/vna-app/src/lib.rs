@@ -176,6 +176,8 @@ pub trait Hal<const N: usize> {
     fn start_console(_clock: &Self::Clock) {}
     /// Start the sampling trigger once the panel electrodes are in sense mode.
     fn start_touch_timer(_adc: &mut Self::Adc) {}
+    /// Drive the status pin on HALs that expose a physical scan indicator.
+    fn drive_scan_led(_system: &mut Self::System, _high: bool) {}
     fn working_i2c(_i2c: &mut Self::I2c) {}
     fn rtc_on_crystal() -> bool {
         false

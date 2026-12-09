@@ -237,6 +237,10 @@ void vna_gpio_mode(uint8_t id, uint8_t mode) {
   if (mode >= 4) port->BSRR = 1U << (pin + (mode == 4 ? 16 : 0));
   palSetPadMode(port, pin, modes[mode]);
 }
+void vna_drive_scan_led(bool high) {
+  if (high) palSetPad(GPIOC, GPIOC_LED);
+  else palClearPad(GPIOC, GPIOC_LED);
+}
 void vna_gpio_set(uint8_t id, bool high) {
   GPIO_TypeDef *port = id >= 16 ? GPIOB : GPIOA;
   port->BSRR = 1U << ((id & 15) + (high ? 0 : 16));

@@ -41,6 +41,7 @@ pub struct Signals {
     pub bus_down: Cell<bool>,
     bus_error: Cell<Option<I2cError>>,
     pub idles: Cell<u32>,
+    pub scan_led_levels: RefCell<Vec<bool>>,
     pub battery: Cell<i16>,
     pub backlight: Cell<Option<u16>>,
     pub year: Cell<u16>,
@@ -72,6 +73,7 @@ impl Model {
                 bus_down: Cell::new(false),
                 bus_error: Cell::new(None),
                 idles: Cell::new(0),
+                scan_led_levels: RefCell::default(),
                 battery: Cell::new(3700),
                 backlight: Cell::new(None),
                 year: Cell::new(2026),
@@ -428,6 +430,9 @@ impl<B: Profile<N>, const N: usize> Hal<N> for TestHal<B> {
     }
     fn buttons(inputs: &Model) -> u8 {
         inputs.0.buttons.get()
+    }
+    fn drive_scan_led(system: &mut Model, high: bool) {
+        system.0.scan_led_levels.borrow_mut().push(high);
     }
     fn start_touch_timer(adc: &mut Model) {
         adc.0.touch_events.borrow_mut().push(TouchEvent::Timer);
