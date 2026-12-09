@@ -1,4 +1,7 @@
-use crate::{files::packbits, fmt::Arg};
+use crate::{
+    files::{packbits, shell::ReadMode},
+    fmt::Arg,
+};
 
 use super::{
     backend::{DisplayRead, ScreenRead, SdError, SdFiles},
@@ -22,9 +25,14 @@ pub(super) fn list(files: &mut dyn SdFiles, wire: &Wire<'_>, pattern: &[u8]) -> 
     }
 }
 
-pub(super) fn read(files: &mut dyn SdFiles, wire: &Wire<'_>, name: &[u8]) -> Result<(), Error> {
+pub(super) fn read(
+    files: &mut dyn SdFiles,
+    wire: &Wire<'_>,
+    name: &[u8],
+    mode: ReadMode,
+) -> Result<(), Error> {
     let mut output = Ok(());
-    let result = files.read(name, &mut |bytes| {
+    let result = files.read(name, mode, &mut |bytes| {
         output = wire.write(bytes);
         output.is_ok() && !wire.reply_discarded()
     });

@@ -65,6 +65,7 @@ pub struct Signals {
     pub lcd_commands: RefCell<Vec<u8>>,
     pub input: RefCell<VecDeque<u8>>,
     pub output: RefCell<Vec<u8>>,
+    pub usb_output_limit: Cell<usize>,
     pub usb_enabled: Cell<bool>,
     pub usb_generation: Cell<u32>,
 }
@@ -103,6 +104,7 @@ impl Model {
                 lcd_commands: RefCell::default(),
                 input: RefCell::default(),
                 output: RefCell::default(),
+                usb_output_limit: Cell::new(usize::MAX),
                 usb_enabled: Cell::new(true),
                 usb_generation: Cell::new(0),
             }),
@@ -401,8 +403,10 @@ impl Cdc for Model {
         count
     }
     fn write(&mut self, src: &[u8], _: Ticks) -> usize {
-        self.0.output.borrow_mut().extend_from_slice(src);
-        src.len()
+        let mut output = self.0.output.borrow_mut();
+        let count = src.len().min(self.0.usb_output_limit.get().saturating_sub(output.len()));
+        output.extend_from_slice(&src[..count]);
+        count
     }
 }
 impl Serial for Model {

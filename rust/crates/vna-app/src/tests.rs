@@ -5,6 +5,7 @@ mod fixture;
 #[path = "../../vna-fatfs/tests/support/image_spi.rs"]
 mod image_spi;
 mod oracle;
+mod sd_read;
 use crate::commands::Device;
 use fixture::*;
 use vna_core::{
