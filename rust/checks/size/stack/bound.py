@@ -36,13 +36,15 @@ stops the tool. `msr` never changes a frame. An instruction that no path reaches
 function's deepest depth. The frame of a function is its deepest depth.
 
 Instruction classification. Instructions without an explicit constant/address rule fall to a
-sound conservative default: pure non-writing ops and FPU arithmetic leave core registers
-unchanged; 1-dest ALU/DSP/bitfield ops and 2-dest long multiplies (`umull`, `umlal`, `umaal`,
-`smlalbb`, etc.) clear every destination register to unknown and propagate stack-address taint
-conservatively; `vmov` propagates stack-address taint across FP registers; any store without an
-exact stack-word offset (including `vstr`, shifted stores, and exclusive stores) counts
+sound conservative default: pure non-writing ops and FP compares (`vcmp`/`vcmpe`) leave registers
+unchanged; FP arithmetic (`vabs` preserving exact floor; `vneg`, `vadd`, `vcvt*`, etc. conservative)
+and all `vmov`/`vmov.f32`/`vmov.f64` forms (core/FP, FP/FP, two core <-> d or 2 s) propagate
+stack-address taint normalized to `s0-s31`; 1-dest ALU/DSP/bitfield ops (including `bfc`/`bfi`
+reading their destination and zero/unknown-count shifts) and 2-dest long multiplies clear every
+destination register to unknown and propagate stack-address taint conservatively; any store without
+an exact stack-word offset (including `vstr`, shifted stores, and exclusive stores) counts
 conservatively as a stack write. Any instruction the tool cannot classify, or any unmodeled
-write of `sp` or `pc`, stops the tool (exit 2).
+`vmov`/memory addressing form or write of `sp` or `pc`, stops the tool (exit 2).
 
 Calls. A call (bl) or a jump out of the function (b, b<cond>, cbz, cbnz) adds the callee's chain at the
 depth of the instruction. LLVM machine-outlined fragments (`OUTLINED_FUNCTION_*`) are never treated as
@@ -227,6 +229,8 @@ CORE = r"(?:r\d+|lr)"
 CORE_RE = re.compile(rf"^{CORE}$")
 VREG = r"(?:s\d+|d\d+)"
 VREG_RE = re.compile(rf"^{VREG}$")
+SREG_RE = re.compile(r"^s\d+$")
+DREG_RE = re.compile(r"^d\d+$")
 IT_RE = re.compile(r"^it[te]{0,3}$")
 IT_INV = {"eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs", "hs": "lo", "lo": "hs",
           "mi": "pl", "pl": "mi", "vs": "vc", "vc": "vs", "hi": "ls", "ls": "hi",
@@ -236,8 +240,9 @@ COND_BRANCH = re.compile(r"^b(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al
 NO_WRITE = frozenset({"cmp", "cmn", "tst", "teq", "nop", "cpsid", "cpsie", "dmb", "dsb", "isb",
                       "wfi", "wfe", "sev", "yield", "svc", "udf", "bkpt", "msr", "vmsr",
                       "pld", "pli", "dbg", "it"})
+VMOV_MNS = frozenset({"vmov", "vmov.f32", "vmov.f64"})
 VFP_ALU_RE = re.compile(r"^v(?:abs|add|sub|mul|div|neg|sqrt|cmp|cmpe|cvt[a-z]*|"
-                        r"mla|mls|nmla|nmls|nmul|fma|fms|fnma|fnms|mov)"
+                        r"mla|mls|nmla|nmls|nmul|fma|fms|fnma|fnms)"
                         r"\.(?:f32|f64|s32|u32|s16|u16)(?:\.(?:f32|f64|s32|u32|s16|u16))?$")
 LOAD_SINGLE = frozenset({"ldr", "ldrb", "ldrh", "ldrsb", "ldrsh", "ldrt", "ldrbt", "ldrht",
                          "ldrsbt", "ldrsht", "ldrex", "ldrexb", "ldrexh"})
@@ -458,18 +463,47 @@ def store_src_regs(mn, ops):
     return [ops.split(",")[0].strip()] if ops else []
 
 
-def vmov_core_dests(ops):
-    """Core registers written by a `vmov` instruction (e.g. `vmov r0, s1` -> ['r0'])."""
+def vreg_sregs(v):
+    """Expand an FP register ('sK' or 'dK') into its single-precision register names."""
+    if v.startswith("d"):
+        k = int(v[1:])
+        return [f"s{2 * k}", f"s{2 * k + 1}"]
+    return [v]
+
+
+def parse_vmov(mn, ops):
+    """Parse all ARMv7E-M VFPv4 vmov forms -> (dests, srcs) paired 1-to-1 with FP regs normalized
+    to s-regs (srcs entries are register names or None for FP immediates); None if unmodeled."""
     parts = [x.strip() for x in ops.split(",")]
-    out = []
-    for p in parts:
-        if VREG_RE.match(p):
-            break
-        if CORE_RE.match(p):
-            out.append(p)
-        else:
-            return []
-    return out
+    if len(parts) == 2:
+        a, b = parts
+        if mn in ("vmov.f32", "vmov") and SREG_RE.match(a) and b.startswith("#"):
+            return [a], [None]
+        if mn in ("vmov.f64", "vmov") and DREG_RE.match(a) and b.startswith("#"):
+            return vreg_sregs(a), [None, None]
+        if mn in ("vmov.f32", "vmov") and SREG_RE.match(a) and SREG_RE.match(b):
+            return [a], [b]
+        if mn in ("vmov.f64", "vmov") and DREG_RE.match(a) and DREG_RE.match(b):
+            return vreg_sregs(a), vreg_sregs(b)
+        if mn == "vmov" and SREG_RE.match(a) and CORE_RE.match(b):
+            return [a], [b]
+        if mn == "vmov" and CORE_RE.match(a) and SREG_RE.match(b):
+            return [a], [b]
+        return None
+    if mn == "vmov" and len(parts) == 3:
+        a, b, c = parts
+        if DREG_RE.match(a) and CORE_RE.match(b) and CORE_RE.match(c):
+            return vreg_sregs(a), [b, c]
+        if CORE_RE.match(a) and CORE_RE.match(b) and DREG_RE.match(c):
+            return [a, b], vreg_sregs(c)
+        return None
+    if mn == "vmov" and len(parts) == 4:
+        a, b, c, d = parts
+        if SREG_RE.match(a) and SREG_RE.match(b) and CORE_RE.match(c) and CORE_RE.match(d):
+            return [a, b], [c, d]
+        if CORE_RE.match(a) and CORE_RE.match(b) and SREG_RE.match(c) and SREG_RE.match(d):
+            return [a, b], [c, d]
+    return None
 
 
 def modifies_flags(mn, ops):
@@ -477,8 +511,8 @@ def modifies_flags(mn, ops):
     if mn in SETS_FLAGS or (mn == "vmrs" and ops.lower().startswith("apsr")):
         return True
     return mn not in EXACT_ALU and mn not in LOAD_SINGLE and mn not in STORE_MNS and mn not in LDM_MNS \
-        and mn not in VLDM_MNS and mn not in ("pop", "vpop", "ldrd", "vldr", "vmov", "vmrs", "b", "bx") \
-        and not VFP_ALU_RE.match(mn) and mn not in NO_WRITE
+        and mn not in VLDM_MNS and mn not in ("pop", "vpop", "ldrd", "vldr", "vmrs", "b", "bx") \
+        and mn not in VMOV_MNS and not VFP_ALU_RE.match(mn) and mn not in NO_WRITE
 
 
 def writes(mn, ops, reg):
@@ -499,8 +533,9 @@ def writes(mn, ops, reg):
                 return (bool(pm[0]) and pm[0][0] == reg) or wb
             return wb
         return mn in LOAD_SINGLE and ops.split(",")[0].strip() == reg
-    if mn == "vmov":
-        return reg in vmov_core_dests(ops)
+    if mn in VMOV_MNS:
+        pv = parse_vmov(mn, ops)
+        return pv is not None and any(d == reg and CORE_RE.match(d) for d in pv[0])
     if mn == "vmrs":
         return bool(ops) and ops.split(",")[0].strip() == reg
     if mn in ALU_2DEST:
@@ -548,17 +583,23 @@ def validate_insn(label, insn):
         pm = parse_mem(ops)
         if pm is None:
             raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled memory addressing form")
-        if mn in ("ldrd", "strd") and (len(pm[0]) != 2 or "pc" in pm[0]):
+        if mn in ("vldr", "vstr") and pm[2] != "imm" and not (mn == "vldr" and pm[2] == "pc"):
+            raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled VFP memory addressing mode")
+        if mn in ("vldr", "vstr") and (len(pm[0]) != 1 or not VREG_RE.match(pm[0][0])):
+            raise ToolError(f"{label} {addr:#x}: {mn} {ops}: invalid VFP register operand")
+        if mn in ("ldrd", "strd") and (len(pm[0]) != 2 or "pc" in pm[0] or pm[2] == "reg"
+                                       or (mn == "strd" and pm[2] == "pc")):
             raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled doubleword operands")
+        if (mn in STORE_EX or mn in ("ldrex", "ldrexb", "ldrexh")) and pm[2] != "imm":
+            raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled exclusive addressing mode")
         if pm[0] and pm[0][0] == "pc" and not (mn == "ldr" and pm[1] == "sp" and pm[2] == "post"):
             raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled load into pc")
         if "sp" in pm[0] and mn in (LOAD_SINGLE | {"ldrd"}):
             raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled load into sp")
         return
-    if mn == "vmov":
-        parts = [x.strip() for x in ops.split(",")]
-        if any(p in ("sp", "pc") for p in parts):
-            raise ToolError(f"{label} {addr:#x}: vmov {ops}: unmodeled sp/pc operand")
+    if mn in VMOV_MNS:
+        if parse_vmov(mn, ops) is None:
+            raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled vmov form")
         return
     if mn == "vmrs":
         dest = ops.split(",")[0].strip() if ops else ""
@@ -571,8 +612,14 @@ def validate_insn(label, insn):
             raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unexpected destination {dest!r}")
         return
     if mn in EXACT_ALU:
+        parts = [x.strip() for x in ops.split(",")]
+        if not parts or not (CORE_RE.match(parts[0]) or parts[0] in ("sp", "pc")):
+            raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled destination")
         if ops.startswith("pc,") and not (mn in ("mov", "add") and re.match(rf"^pc, {CORE}$", ops)):
             raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled write to pc")
+        if mn in ("mov", "movs", "mvn", "mvns") and len(parts) == 3:
+            if not (CORE_RE.match(parts[1]) and re.match(rf"^(?:(?:lsl|lsr|asr|ror) (?:#\d+|{CORE})|rrx)$", parts[2])):
+                raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled shifted move form")
         return
     if mn in ALU_1DEST:
         parts = [x.strip() for x in ops.split(",")]
@@ -1005,14 +1052,8 @@ MINKEY = -(1 << 30)  # a key below every stack word: all of them
 
 
 def vreg_alias_fl(may, v):
-    """Floor of a stack address in FP register v or any overlapping s/d alias."""
-    keys = [v]
-    if v.startswith("d"):
-        k = int(v[1:])
-        keys += [f"s{2 * k}", f"s{2 * k + 1}"]
-    elif v.startswith("s"):
-        keys.append(f"d{int(v[1:]) // 2}")
-    return functools.reduce(lower, [may[x] for x in keys if x in may], None)
+    """Floor of a stack address in FP register v (FP taint in `may` is normalized to s-regs)."""
+    return functools.reduce(lower, [may[x] for x in vreg_sregs(v) if x in may], None)
 
 
 def apply_wb(base, wb, consts, sp, may):
@@ -1045,7 +1086,8 @@ def stack_writes(insn, state):
     if mn == "vpush":
         unit, vregs = vreglist(ops)
         top = depth + unit * len(vregs)
-        return [(off - top, vregs[off // unit], False) for off in range(0, unit * len(vregs), 4)]
+        sregs = [sr for vr in vregs for sr in vreg_sregs(vr)]
+        return [(4 * i - top, sr, False) for i, sr in enumerate(sregs)]
     if mn in STM_MNS:
         base, regs = ops.split(",")[0].rstrip("!").strip(), reglist(ops)
         is_db = mn in ("stmdb", "stmfd")
@@ -1063,7 +1105,8 @@ def stack_writes(insn, state):
         s = depth if base == "sp" else sp.get(base)
         if s is not None and mn == "vstmdb" and base == "sp":
             top = depth + unit * len(vregs)
-            return [(off - top, vregs[off // unit], False) for off in range(0, unit * len(vregs), 4)]
+            sregs = [sr for vr in vregs for sr in vreg_sregs(vr)]
+            return [(4 * i - top, sr, False) for i, sr in enumerate(sregs)]
         if s is not None or may.get(base, RECEIVED) != RECEIVED:
             fl = -s if s is not None else may[base]
             low = MINKEY if fl == MINKEY else ((fl - unit * len(vregs) if mn == "vstmdb" else fl) & ~3)
@@ -1091,9 +1134,8 @@ def stack_writes(insn, state):
                     return [(key, pre[0], True)]
                 return [(key & ~3, pre[0], False), ((key & ~3) + 4, pre[0], False)]
             if mn == "vstr":
-                r = pre[0]
-                return ([(key & ~3, r, False), ((key + 4) & ~3, r, False)] if r.startswith("d")
-                        else [(key & ~3, r, False)])
+                sregs = vreg_sregs(pre[0])
+                return [((key + 4 * i) & ~3, sr, False) for i, sr in enumerate(sregs)]
             if mn in STORE_EX:
                 return [(key & ~3, srcs[0], False)]
             if mn in ("strh", "strht") and key % 4 == 3:
@@ -1154,7 +1196,7 @@ def floor_from(spw, low):
     return functools.reduce(lower, [v for k, v in spw.items() if type(k) is tuple or low is None or k >= low], None)
 
 
-VCLOBBER = tuple(f"s{i}" for i in range(16)) + tuple(f"d{i}" for i in range(8))
+VCLOBBER = tuple(f"s{i}" for i in range(16))
 
 
 def eval_shift_tail(val, tail):
@@ -1281,11 +1323,10 @@ def step(img, insn, state):
         if mn == "vpop" or mn in VLDM_MNS:
             s = state[0] if base == "sp" else sp.get(base)
             boff = -unit * len(vregs) if is_db else 0
-            for i, vr in enumerate(vregs):
+            sregs = [sr for vr in vregs for sr in vreg_sregs(vr)]
+            for i, sr in enumerate(sregs):
                 if s is not None:
-                    fl = floor_of(spw, boff + unit * i - s)
-                    if unit == 8:
-                        fl = lower(fl, floor_of(spw, boff + unit * i + 4 - s))
+                    fl = floor_of(spw, boff + 4 * i - s)
                 elif base in may:
                     low = may[base] if may[base] in (RECEIVED, MINKEY) else (may[base] + boff if is_db else may[base])
                     fl = floor_from(spw, low)
@@ -1293,9 +1334,9 @@ def step(img, insn, state):
                     fl = RECEIVED
                 else:
                     fl = None
-                may.pop(vr, None)
+                may.pop(sr, None)
                 if fl is not None:
-                    may[vr] = fl
+                    may[sr] = fl
         if mn in (VLDM_MNS | VSTM_MNS) and "!" in ops and base != "sp":
             apply_wb(base, -unit * len(vregs) if is_db else unit * len(vregs), consts, sp, may)
         return depth, consts, sp, may, spw, out
@@ -1355,48 +1396,37 @@ def step(img, insn, state):
                 apply_wb(b, arg, consts, sp, may)
         return depth, consts, sp, may, spw, out
 
-    # ---- FPU single/double load/store & vmov/vmrs
+    # ---- FPU single/double load/store, vmov (all forms), vmrs & VFP ALU
     if mn in ("vldr", "vstr"):
         pm = parse_mem(ops)
         if mn == "vldr" and pm:
             dst, b, mode, arg, _ = pm[0][0], pm[1], pm[2], pm[3], pm[4]
-            fl = None
-            if mode in ("imm", "pre", "post"):
-                aoff = 0 if mode == "post" else arg
-                s = state[0] if b == "sp" else sp.get(b)
-                if s is not None:
-                    fl = floor_of(spw, aoff - s)
-                    if dst.startswith("d"):
-                        fl = lower(fl, floor_of(spw, aoff + 4 - s))
-                elif b in may:
-                    low = may[b] if may[b] in (RECEIVED, MINKEY) else may[b] + min(0, aoff)
-                    fl = floor_from(spw, low)
-                elif out is not None:
-                    fl = RECEIVED
-            may.pop(dst, None)
-            if fl is not None:
-                may[dst] = fl
+            sregs = vreg_sregs(dst)
+            for i, sr in enumerate(sregs):
+                fl = None
+                if mode == "imm":
+                    s = state[0] if b == "sp" else sp.get(b)
+                    if s is not None:
+                        fl = floor_of(spw, arg + 4 * i - s)
+                    elif b in may:
+                        low = may[b] if may[b] in (RECEIVED, MINKEY) else may[b] + min(0, arg)
+                        fl = floor_from(spw, low)
+                    elif out is not None:
+                        fl = RECEIVED
+                may.pop(sr, None)
+                if fl is not None:
+                    may[sr] = fl
         return depth, consts, sp, may, spw, out
-    if mn == "vmov":
-        parts = [x.strip() for x in ops.split(",")]
-        cdests = vmov_core_dests(ops)
-        if cdests:
-            vsrcs = [p for p in parts[len(cdests):] if VREG_RE.match(p)]
-            fl = functools.reduce(lower, [f for v in vsrcs if (f := vreg_alias_fl(may, v)) is not None], None)
-            for d in cdests:
+    if mn in VMOV_MNS:
+        dests, srcs = parse_vmov(mn, ops)
+        vals = [may.get(s) if s is not None else None for s in srcs]
+        for d, fl in zip(dests, vals):
+            if CORE_RE.match(d):
                 consts.pop(d, None)
                 sp.pop(d, None)
-                may.pop(d, None)
-                if fl is not None:
-                    may[d] = fl
-        else:
-            vdests = [p for p in parts if VREG_RE.match(p)]
-            csrcs = [p for p in parts if CORE_RE.match(p)]
-            fl = functools.reduce(lower, [may[r] for r in csrcs if r in may], None)
-            for v in vdests:
-                may.pop(v, None)
-                if fl is not None:
-                    may[v] = fl
+            may.pop(d, None)
+            if fl is not None:
+                may[d] = fl
         return depth, consts, sp, may, spw, out
     if mn == "vmrs":
         d = ops.split(",")[0].strip() if ops else ""
@@ -1404,6 +1434,26 @@ def step(img, insn, state):
             consts.pop(d, None)
             sp.pop(d, None)
             may.pop(d, None)
+        return depth, consts, sp, may, spw, out
+    if VFP_ALU_RE.match(mn):
+        if mn.startswith(("vcmp.", "vcmpe.")):
+            return depth, consts, sp, may, spw, out
+        parts = [x.strip() for x in ops.split(",")]
+        dest_v = parts[0]
+        if mn.startswith("vabs.") and len(parts) == 2 and VREG_RE.match(parts[1]):
+            vals = [may.get(s) for s in vreg_sregs(parts[1])]
+            for d, fl in zip(vreg_sregs(dest_v), vals):
+                may.pop(d, None)
+                if fl is not None:
+                    may[d] = fl
+            return depth, consts, sp, may, spw, out
+        src_parts = parts if mn.startswith(("vmla.", "vmls.", "vnmla.", "vnmls.", "vfma.", "vfms.", "vfnma.", "vfnms.")) else parts[1:]
+        fls = [may[s] for p in src_parts if VREG_RE.match(p) for s in vreg_sregs(p) if s in may]
+        fl = None if not fls else RECEIVED if all(x == RECEIVED for x in fls) else MINKEY
+        for d in vreg_sregs(dest_v):
+            may.pop(d, None)
+            if fl is not None:
+                may[d] = fl
         return depth, consts, sp, may, spw, out
 
     # ---- Single stores (including writeback & strex status register)
@@ -1435,7 +1485,7 @@ def step(img, insn, state):
 
     # ---- Single-destination core instructions (LOAD_SINGLE, EXACT_ALU, ALU_1DEST)
     dest = ops.split(",")[0].strip() if ops else ""
-    if not CORE_RE.match(dest) or mn in WRITES_NOT or VFP_ALU_RE.match(mn):
+    if not CORE_RE.match(dest) or mn in WRITES_NOT:
         return depth, consts, sp, may, spw, out
     regs = [x.strip() for x in ops.split(",")]
     src = regs[1] if len(regs) > 1 else ""
@@ -1495,9 +1545,20 @@ def step(img, insn, state):
     elif is_move(mn, ops):
         c, s, fl = consts.get(src), sp.get(src), may.get(src)
     elif mn in ("mov", "movs", "mvn", "mvns") and len(regs) == 3 and CORE_RE.match(src):
-        v = eval_shift_tail(consts.get(src), regs[2])
-        c = ((~v) & MASK if mn.startswith("mvn") else v) if v is not None else None
-        fl = None
+        m_sh = re.match(rf"^(lsl|lsr|asr|ror) (?:#(\d+)|({CORE}))$", regs[2])
+        if m_sh:
+            op_sh, n_imm, r_sh = m_sh.group(1), m_sh.group(2), m_sh.group(3)
+            n_val = int(n_imm) if n_imm is not None else (consts[r_sh] & 0xFF if r_sh in consts else None)
+            if mn in ("mov", "movs") and n_val == 0:
+                c, s, fl = consts.get(src), sp.get(src), may.get(src)
+            elif mn in ("mov", "movs") and n_val is None:
+                fl = may.get(src)
+            else:
+                v = shift(op_sh, consts[src], n_val) if src in consts and n_val is not None else None
+                c = ((~v) & MASK if mn.startswith("mvn") else v) if v is not None else None
+                fl = None
+        else:
+            fl = None
     elif mn == "mov" and src == "sp":
         s = depth
     elif mn in ("add", "adds", "addw", "sub", "subs", "subw") and re.match(rf"^{CORE}, sp, #", ops):
@@ -1541,9 +1602,20 @@ def step(img, insn, state):
     elif mn in ("lsl", "lsls", "lsr", "lsrs", "asr", "asrs", "ror", "rors"):
         if len(regs) == 3 and CORE_RE.match(src):
             n = imm(regs[2]) if regs[2].startswith("#") else (consts[regs[2]] & 0xFF if regs[2] in consts else None)
-            c = shift(mn, consts[src], n) if src in consts and n is not None else None
+            if n == 0:
+                c, s, fl = consts.get(src), sp.get(src), may.get(src)
+            elif n is None:
+                fl = may.get(src)
+            else:
+                c = shift(mn, consts[src], n) if src in consts else None
         elif len(regs) == 2 and CORE_RE.match(src):
-            c = shift(mn, consts[dest], consts[src] & 0xFF) if dest in consts and src in consts else None
+            n = consts[src] & 0xFF if src in consts else None
+            if n == 0:
+                c, s, fl = consts.get(dest), sp.get(dest), may.get(dest)
+            elif n is None:
+                fl = may.get(dest)
+            else:
+                c = shift(mn, consts[dest], n) if dest in consts else None
     elif mn in BITS:
         if len(regs) == 2 and CORE_RE.match(src):
             c = BITS[mn](consts[dest], consts[src]) & MASK if dest in consts and src in consts else None
@@ -1560,7 +1632,8 @@ def step(img, insn, state):
     elif fl == ():
         rest = ops.split(",", 1)[1] if "," in ops else ""
         srcs = [x for x in re.findall(rf"\b({CORE}|sp)\b", rest) if x == "sp" or x in may]
-        if mn in ("adds", "add", "orrs", "orr", "ands", "and", "bics", "bic") and len(regs) == 2 and dest in may:
+        if (mn in ("bfc", "bfi") or (mn in ("adds", "add", "subs", "sub", "orrs", "orr", "ands", "and",
+                                            "bics", "bic", "orns", "orn") and len(regs) == 2)) and dest in may:
             srcs.append(dest)
         fls = [-state[0] if x == "sp" else may[x] for x in srcs]
         fl = (None if not fls or mn in NOT_ADDRESS else RECEIVED if all(x == RECEIVED for x in fls)
@@ -3491,7 +3564,8 @@ CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_view
             "control_it_block", "control_tb_jump", "control_t2_frames", "control_fpu_frame", "control_ldrd_strd",
             "control_t2_mem_wb", "control_t2_wide_ops", "control_conservative_default", "control_fpu_ext_frame",
             "control_basepri_lock", "control_t2_writeback", "control_t2_quiet_callee",
-            "control_outlined_inline", "control_outlined_refuse", "control_compiler_helpers")
+            "control_outlined_inline", "control_outlined_refuse", "control_compiler_helpers",
+            "control_vmov_taint")
 
 
 def controls(check, raises, failures):
@@ -4540,6 +4614,85 @@ def control_compiler_helpers(check, raises):
     check("str+pop pc constant tail jump adds callee at depth 0", (0, C20, W + 6) in bp.calls[W], True)
     pop_u = [(W, "push", "{r0, r1, r2}"), (W + 2, "str", "r3, [sp, #8]"), (W + 4, "pop", "{r0, r1, pc}")]
     check("str+pop pc unknown target is unresolved tail site", len(one("w", pop_u).unresolved), 1)
+
+
+def control_vmov_taint(check, raises):
+    """R46h finding 2 & step() taint-preservation audit: vmov.f32/f64 and all VFP/core register
+    and memory move forms (vmov all 10 shapes, vabs/vneg, vpush/vpop, vldr/vstr, vldm/vstm,
+    IT-conditional moves, zero/unknown shifts, bfc/bfi, ldrex/strex) preserve stack-address may
+    taint; unmodeled forms fail closed (ToolError)."""
+    LA, lit = 0x2A00, F + 0x70
+    extra = {LA: ("_ZN1a", [(LA, "bx", "lr")])}
+
+    def run(mid):
+        body = ([("push", "{r4, r5, lr}"), ("sub", "sp, #16"),
+                 ("ldr", f"r3, [pc, #{lit - ((F + 12) & ~3)}]"), ("str", "r3, [sp, #4]"),
+                 ("add", "r4, sp, #4"), ("movs", "r0, #0"), ("movs", "r1, #0")]
+                + list(mid)
+                + [("bl", f"{C20:x} <c20>"), ("ldr", "r3, [sp, #4]"), ("blx", "r3"),
+                   ("add", "sp, #16"), ("pop", "{r4, r5, pc}")])
+        ins = [(F + 4 * i, mn, ops) for i, (mn, ops) in enumerate(body)]
+        b = one("_ZN1f", ins, extra, words={lit: LA | 1})
+        return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
+
+    # Baseline clean: r0=0 -> bl c20 does not see sp+4 -> resolves LA
+    check("baseline without passing sp+4: resolves", run([]), ([[LA]], 0))
+    # Exact R46h finding 2 repro: vmov s16, r4; vmov.f32 s2, s16; vmov r0, s2 -> unresolved!
+    check("vmov.f32 s2, s16 keeps may taint (R46h repro)",
+          run([("vmov", "s16, r4"), ("vmov.f32", "s2, s16"), ("vmov", "r0, s2")]), ([], 1))
+    check("vmov.f32 s17, s16 (callee-saved FP->FP) -> vmov r0, s17 keeps taint",
+          run([("vmov", "s16, r4"), ("vmov.f32", "s17, s16"), ("vmov", "r0, s17")]), ([], 1))
+    # vmov.f32 immediate clears taint -> resolves!
+    check("vmov.f32 s2, #0 clears taint",
+          run([("vmov", "s16, r4"), ("vmov.f32", "s2, s16"), ("vmov.f32", "s2, #0"), ("vmov", "r0, s2")]),
+          ([[LA]], 0))
+    # Two core <-> d + vmov.f64 d1, d8 (both low and high lanes!)
+    check("vmov d8, r4, r1 -> vmov.f64 d1, d8 -> vmov r0, r1, d1 (low lane)",
+          run([("vmov", "d8, r4, r1"), ("vmov.f64", "d1, d8"), ("vmov", "r0, r1, d1")]), ([], 1))
+    check("vmov d8, r1, r4 -> vmov.f64 d1, d8 -> vmov r0, r1, d1 (high lane)",
+          run([("vmov", "d8, r1, r4"), ("vmov.f64", "d1, d8"), ("vmov", "r0, r1, d1")]), ([], 1))
+    # Two core <-> two consecutive s registers
+    check("vmov s16, s17, r1, r4 -> vmov r0, r1, s16, s17",
+          run([("vmov", "s16, s17, r1, r4"), ("vmov", "r0, r1, s16, s17")]), ([], 1))
+    # vabs.f32 (identity on 0x2000xxxx) and double vneg.f32 keep taint
+    check("vabs.f32 preserves stack-address taint",
+          run([("vmov", "s16, r4"), ("vabs.f32", "s2, s16"), ("vmov", "r0, s2")]), ([], 1))
+    check("vneg.f32 preserves stack-address taint",
+          run([("vmov", "s16, r4"), ("vneg.f32", "s2, s16"), ("vneg.f32", "s3, s2"), ("vmov", "r0, s3")]),
+          ([], 1))
+    # VFP memory ops: vpush/vpop, vstr/vldr, vstmia/vldmia
+    check("vpush {d8}; vpop {d1} keeps taint",
+          run([("vmov", "d8, r4, r1"), ("vpush", "{d8}"), ("vpop", "{d1}"), ("vmov", "r0, s2")]), ([], 1))
+    check("vstr d8, [sp, #8]; vldr d1, [sp, #8] keeps taint",
+          run([("vmov", "d8, r4, r1"), ("vstr", "d8, [sp, #8]"), ("vldr", "d1, [sp, #8]"), ("vmov", "r0, s2")]),
+          ([], 1))
+    check("vstmia r5, {d8}; vldmia r5, {d1} escapes via pointer",
+          run([("vmov", "d8, r4, r1"), ("vstmia", "r5, {d8}"), ("vldmia", "r5, {d1}"), ("vmov", "r0, s2")]),
+          ([], 1))
+    # IT-conditional FP and core moves
+    check("IT-conditional vmoveq.f32 keeps taint",
+          run([("vmov", "s16, r4"), ("it", "eq"), ("vmoveq.f32", "s2, s16"), ("vmov", "r0, s2")]), ([], 1))
+    check("IT-conditional moveq keeps taint",
+          run([("it", "eq"), ("moveq", "r0, r4")]), ([], 1))
+    # Shifted mov (#0 and unknown reg) and lsl unknown reg
+    check("mov r0, r4, lsl #0 keeps taint", run([("mov", "r0, r4, lsl #0")]), ([], 1))
+    check("mov r0, r4, lsl r5 (unknown shift) keeps taint", run([("mov", "r0, r4, lsl r5")]), ([], 1))
+    check("lsls r0, r4, r5 (unknown shift) keeps taint", run([("lsls", "r0, r4, r5")]), ([], 1))
+    # bfc and bfi preserve dest taint
+    check("bfc r4, #0, #4 keeps taint on r4", run([("bfc", "r4, #0, #4"), ("mov", "r0, r4")]), ([], 1))
+    check("bfi r4, r1, #0, #2 keeps taint on r4", run([("bfi", "r4, r1, #0, #2"), ("mov", "r0, r4")]), ([], 1))
+    # strex / ldrex preserve escape & taint
+    check("strex escapes sp+4 through pointer -> ldrex keeps RECEIVED",
+          run([("strex", "r2, r4, [r5, #0]"), ("ldrex", "r0, [r5, #0]")]), ([], 1))
+    # Fail closed on unmodeled forms
+    raises("unmodeled vmov.32 lane form refused",
+           lambda: one("w", [(W, "vmov.32", "d0[0], r0"), (W + 4, "bx", "lr")]), "unclassifiable")
+    raises("unmodeled vmov sp refused",
+           lambda: one("w", [(W, "vmov", "sp, s0"), (W + 4, "bx", "lr")]), "unmodeled vmov form")
+    raises("unmodeled vldr reg-offset refused",
+           lambda: one("w", [(W, "vldr", "s0, [r4, r5]"), (W + 4, "bx", "lr")]), "unmodeled VFP memory")
+    raises("unmodeled ldrex reg-offset refused",
+           lambda: one("w", [(W, "ldrex", "r0, [r4, r5]"), (W + 4, "bx", "lr")]), "unmodeled exclusive")
 
 
 def run_controls(other=None):
