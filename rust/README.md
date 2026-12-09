@@ -32,11 +32,20 @@ and checks PE re-enable, the flag clear, and the new payload.
 ```sh
 "$BOOT_PYTHON" -B rust/checks/h4_i2c.py \
   "$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4" \
-  --trace "$CARGO_TARGET_DIR/h4-i2c-traces.json"
+  --trace "$CARGO_TARGET_DIR/h4-i2c-traces.json" \
+  --candidate "$CARGO_TARGET_DIR/h4-i2c-candidate.json"
+python3 -B "$oracle_dir/py/verify.py" \
+  --fixture "$oracle_dir/fixtures/h4-4837afc-i2c-v2.json" \
+  --candidate "$CARGO_TARGET_DIR/h4-i2c-candidate.json"
 ```
 
-An optional second positional argument loads the provisional `2ddb14d` JSON
-for aggregate diagnostics. Acceptance requires an independently approved
-fixture and judge. C rejects empty transfers and lengths above 255. H4 rejects
-the empty transfer and preserves the Rust HAL's 256/257-byte reload support,
-checked separately across counter wrap. The regular C baseline is `cb6427c`.
+Set `oracle_dir` to the extracted `tests/reference-c-h4-4837afc` directory
+from `b71e82f`. The candidate JSON retains bytes observed before a failed
+STOP wait. In `timeout_stopf_20ms`, the linked H4 reads `0x78` before the
+timeout, consistent with the pinned C read loop. The fixture reports an
+empty RX list for this case, so the strict judge reports a mismatch.
+Acceptance requires an independently approved fixture and judge.
+
+The candidate length case exercises empty-transfer rejection. C also rejects
+lengths above 255. The separate Rust reload check exercises a 256-byte write
+and a 257-byte read across counter wrap. The regular C baseline is `cb6427c`.
