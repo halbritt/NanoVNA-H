@@ -1,8 +1,10 @@
-//! The NanoVNA S1P/S2P schema and two-pass import (ui.c:1476–1765).
+//! The NanoVNA S1P/S2P schema and two-pass import (ui.c:1476–1791, RI validation from caf53b4).
+
+use core::cmp::Ordering;
 
 use super::{Error, FileSize, FileSystem, OpenFile, Scratch, create, write_full};
 use crate::cal::Sample;
-use crate::fmt::{Arg, Decimal, format_buf, parse};
+use crate::fmt::{Arg, Decimal, format_buf};
 
 const HEADER: &[u8] = b"!File created by NanoVNA\r\n# Hz S RI R 50\r\n";
 const S1P_ROW: &[u8] = b"%u % f % f\r\n";
@@ -99,22 +101,134 @@ impl<'a> Iterator for Tokens<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let remainder = trim_space(self.0);
-        let (&first, tail) = remainder.split_first()?;
-        let quoted = first == b'"';
-        let body = if quoted { tail } else { remainder };
-        let end = body
+        if remainder.is_empty() {
+            self.0 = &[];
+            return None;
+        }
+        let end = remainder
             .iter()
-            .position(|&b| {
-                if quoted {
-                    b == b'"'
-                } else {
-                    matches!(b, b' ' | b'\t')
-                }
-            })
-            .unwrap_or(body.len());
-        self.0 = body.get(end + 1..).unwrap_or_default();
-        body.get(..end)
+            .position(|&b| matches!(b, b' ' | b'\t'))
+            .unwrap_or(remainder.len());
+        self.0 = remainder.get(end + 1..).unwrap_or_default();
+        remainder.get(..end)
     }
+}
+
+/// Halfway between `f32::MAX` and `2^128`: the first decimal that rounds to
+/// infinity in binary32 (caf53b4 `ui.c:1609-1613`).
+const RI_INF_THRESHOLD: &[u8; 39] = b"340282356779733661637539395458142568448";
+
+/// Parse a complete, finite Touchstone RI decimal token (caf53b4 `ui.c:1573-1633`).
+#[inline(never)]
+fn parse_ri(mut token: &[u8]) -> Option<f32> {
+    let negative = token.first() == Some(&b'-');
+    if negative || token.first() == Some(&b'+') {
+        token = &token[1..];
+    }
+    let mut mantissa = 0u32;
+    let mut count = 0i32;
+    let mut scale = 0i32;
+    let mut decimal = false;
+    let mut have_digit = false;
+    let mut limit_cmp = Ordering::Equal;
+    while let Some((&byte, rest)) = token.split_first() {
+        let digit = byte.wrapping_sub(b'0');
+        if digit < 10 {
+            have_digit = true;
+            if digit != 0 || count != 0 {
+                if limit_cmp == Ordering::Equal {
+                    limit_cmp = match RI_INF_THRESHOLD.get(count as usize) {
+                        Some(&limit_byte) => byte.cmp(&limit_byte),
+                        None => Ordering::Greater,
+                    };
+                }
+                if count < 9 {
+                    mantissa = mantissa * 10 + u32::from(digit);
+                }
+                count += 1;
+            }
+            if decimal {
+                scale -= 1;
+            }
+        } else if byte == b'.' && !decimal {
+            decimal = true;
+        } else {
+            break;
+        }
+        token = rest;
+    }
+    if !have_digit {
+        return None;
+    }
+    if let Some((&(b'e' | b'E'), mut rest)) = token.split_first() {
+        let inverse = rest.first() == Some(&b'-');
+        if inverse || rest.first() == Some(&b'+') {
+            rest = &rest[1..];
+        }
+        let (&first, after) = rest.split_first()?;
+        let mut digit = first.wrapping_sub(b'0');
+        if digit >= 10 {
+            return None;
+        }
+        let mut exponent = 0i32;
+        rest = after;
+        loop {
+            // Greater than the entire input line plus the binary32 exponent range.
+            if exponent < 200 {
+                exponent = exponent * 10 + i32::from(digit);
+            }
+            let Some((&next, tail)) = rest.split_first() else {
+                break;
+            };
+            digit = next.wrapping_sub(b'0');
+            if digit >= 10 {
+                break;
+            }
+            rest = tail;
+        }
+        scale += if inverse { -exponent } else { exponent };
+        token = rest;
+    }
+    if !token.is_empty() {
+        return None;
+    }
+    if count != 0 {
+        let total = count + scale;
+        let ge_limit = match limit_cmp {
+            Ordering::Greater => true,
+            Ordering::Equal => count >= RI_INF_THRESHOLD.len() as i32,
+            Ordering::Less => false,
+        };
+        if total > 39 || (total == 39 && ge_limit) {
+            return None;
+        }
+    }
+    if count > 9 {
+        scale += count - 9;
+    }
+    let mut value = mantissa as f32;
+    let (step, eight_decades) = if scale < 0 {
+        scale = -scale;
+        (0.1f32, 1e-8f32)
+    } else {
+        (10.0f32, 1e8f32)
+    };
+    // Even the largest nine-digit mantissa rounds to zero at 10^-56.
+    if scale > 56 {
+        scale = 56;
+    }
+    while scale >= 8 {
+        value *= eight_decades;
+        scale -= 8;
+    }
+    while scale > 0 {
+        value *= step;
+        scale -= 1;
+    }
+    if value.is_infinite() {
+        value = f32::MAX;
+    }
+    Some(if negative { -value } else { value })
 }
 
 fn trim_space(mut text: &[u8]) -> &[u8] {
@@ -205,6 +319,9 @@ fn row(
     grid: &mut [[u8; 4]],
     import: &mut Option<&mut dyn Import>,
 ) -> Result<(), Error> {
+    if line.contains(&b'"') {
+        return Err(Error::Format);
+    }
     let line = trim_space(line);
     if let Some(line) = line.strip_prefix(b"#") {
         return header(line, state);
@@ -214,19 +331,36 @@ fn row(
         return Ok(());
     };
     let hz = scaled_integer(token, state.unit.unwrap_or(0)).ok_or(Error::Format)?;
-    if hz < MIN_HZ || (state.count != 0 && hz <= state.stop) {
+    if hz < MIN_HZ {
+        return Err(Error::Format);
+    }
+    let req_fields = match ports {
+        Ports::One => 2usize,
+        Ports::Two => 4usize,
+    };
+    let max_fields = match ports {
+        Ports::One => 2usize,
+        Ports::Two => 8usize,
+    };
+    let mut sample = [0.0f32; 4];
+    let mut fields = 0usize;
+    for token in args {
+        if fields >= max_fields {
+            return Err(Error::Format);
+        }
+        let value = parse_ri(token).ok_or(Error::Format)?;
+        if fields < req_fields {
+            sample[fields] = value;
+        }
+        fields += 1;
+    }
+    if fields != req_fields && !(ports == Ports::Two && matches!(fields, 6 | 8)) {
         return Err(Error::Format);
     }
     let index = state.count as usize;
     let slot = grid.get_mut(index).ok_or(Error::Format)?;
-    let mut tokens = [&b""[..]; 4];
-    let samples = if ports == Ports::Two { 4 } else { 2 };
-    for slot in tokens.iter_mut().take(samples) {
-        let token = args.next().ok_or(Error::Format)?;
-        if !matches!(token.first(), Some(b'0'..=b'9' | b'-' | b'+' | b'.')) {
-            return Err(Error::Format);
-        }
-        *slot = token;
+    if state.count != 0 && hz <= state.stop {
+        return Err(Error::Format);
     }
     if let Some(receiver) = import {
         if u32::from_le_bytes(*slot) != hz {
@@ -235,12 +369,10 @@ fn row(
         if index == 0 {
             receiver.begin();
         }
-        let [a, b, c, d] = tokens;
-        let mut values = [[parse::float(a), parse::float(b)], [0.0, 0.0]];
-        if ports == Ports::Two {
-            values[1] = [parse::float(c), parse::float(d)];
-        }
-        receiver.sample(state.count, values);
+        receiver.sample(
+            state.count,
+            [[sample[0], sample[1]], [sample[2], sample[3]]],
+        );
     } else {
         *slot = hz.to_le_bytes();
     }
@@ -286,7 +418,8 @@ fn stream(
                     }
                 }
                 b'!' => comment = true,
-                _ if comment || (byte < 32 && byte != b'\t') => {}
+                _ if comment => {}
+                _ if byte < 0x20 && byte != b'\t' => return Err(Error::Format),
                 _ => {
                     *line.get_mut(used).ok_or(Error::Format)? = byte;
                     used += 1;
@@ -367,4 +500,105 @@ pub fn load(
     }
     import.finish(loaded.start, loaded.stop, loaded.count);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ri;
+
+    #[test]
+    fn parse_ri_accepts_caf53b4_finite_tokens_and_boundaries() {
+        assert_eq!(parse_ri(b"+.125").unwrap().to_bits(), 0x3e00_0000);
+        assert_eq!(parse_ri(b"-2.e-1").unwrap().to_bits(), 0xbe4c_cccd);
+        assert_eq!(
+            parse_ri(b"12345678901234567890e-19").unwrap().to_bits(),
+            0x3f9e_0652
+        );
+        assert_eq!(parse_ri(b"-1E+2").unwrap().to_bits(), 0xc2c8_0000);
+        assert_eq!(
+            parse_ri(b"340282356779733661637539395458142568447"),
+            Some(f32::MAX)
+        );
+        assert_eq!(
+            parse_ri(b"-340282356779733661637539395458142568447"),
+            Some(-f32::MAX)
+        );
+        assert_eq!(
+            parse_ri(b"3402823567797336616375393954581425684479e-1"),
+            Some(f32::MAX)
+        );
+        assert_eq!(
+            parse_ri(b"34028235677973366163753939545814256844e1"),
+            Some(f32::MAX)
+        );
+        assert_eq!(
+            parse_ri(b"0000340282356779733661637539395458142568447"),
+            Some(f32::MAX)
+        );
+        assert_eq!(
+            parse_ri(b"0.000340282356779733661637539395458142568447e42"),
+            Some(f32::MAX)
+        );
+        assert_eq!(parse_ri(b"3.4028235e38"), Some(f32::MAX));
+        let underflow = parse_ri(b"-1e-99999999999999").unwrap();
+        assert_eq!(underflow, 0.0);
+        assert_eq!(underflow.to_bits(), (-0.0f32).to_bits());
+        assert_eq!(parse_ri(b"0.00000e999"), Some(0.0));
+        assert_eq!(parse_ri(b"-0.0e+999").unwrap().to_bits(), (-0.0f32).to_bits());
+        assert_eq!(parse_ri(b".0"), Some(0.0));
+        assert_eq!(parse_ri(b"0."), Some(0.0));
+        assert_eq!(parse_ri(b"1e-45").unwrap().to_bits(), 0x0000_0001);
+        assert_eq!(parse_ri(b"1e-56"), Some(0.0));
+        assert_eq!(parse_ri(b"1e+000038").unwrap().to_bits(), 0x7e96_769a);
+        // Exact caf53b4 snp_parse_ri bit patterns (9-digit mantissa + decade steps).
+        assert_eq!(parse_ri(b"0.123456").unwrap().to_bits(), 0x3dfc_d682);
+        assert_eq!(parse_ri(b"-0.815679").unwrap().to_bits(), 0xbf50_d058);
+        assert_eq!(parse_ri(b"0.050001").unwrap().to_bits(), 0x3d4c_cddb);
+        assert_eq!(parse_ri(b"-0.999999").unwrap().to_bits(), 0xbf7f_fff0);
+        assert_eq!(parse_ri(b"0.110000").unwrap().to_bits(), 0x3de1_47af);
+    }
+
+    #[test]
+    fn parse_ri_rejects_malformed_and_overflow_tokens() {
+        for bad in [
+            &b""[..],
+            b".",
+            b"+",
+            b"-",
+            b"+.",
+            b"-.",
+            b".e1",
+            b"1junk",
+            b"1e",
+            b"1E",
+            b"1e+",
+            b"-2e+",
+            b"1e-",
+            b"1e+x",
+            b"1e2x",
+            b"1e++2",
+            b"1.2.3",
+            b"1k",
+            b"-Inf",
+            b"Inf",
+            b"NaN",
+            b"++1",
+            b"--1",
+            b"1,5",
+            b"4e38",
+            b"-4e38",
+            b"1e+000039",
+            b"-1e99999999999999999999999",
+            b"3.4028236e38",
+            b"340282356779733661637539395458142568448",
+            b"-340282356779733661637539395458142568448",
+            b"3402823567797336616375393954581425684480e-1",
+            b"0000340282356779733661637539395458142568448",
+            b"0.000340282356779733661637539395458142568448e42",
+            b"1\x002",
+            b"1\x7f",
+        ] {
+            assert_eq!(parse_ri(bad), None, "expected reject for {bad:?}");
+        }
+    }
 }
