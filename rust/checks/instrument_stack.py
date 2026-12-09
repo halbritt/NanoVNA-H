@@ -71,6 +71,20 @@ def experiment(
     path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
 ):
     uc, symbols = run(path, h4, stop_at_instrument=True)
+    saved_baud = None
+    if scenario == "version":
+        # Seal the actual default config with a non-default rate and cold boot
+        # again. The Rust constructor has to restore this record before sdStart.
+        saved_baud = 57600
+        config = bytearray(uc.mem_read(symbols["config"], 116))
+        struct.pack_into("<I", config, 0, 0x434F4E56)
+        struct.pack_into("<I", config, 96, saved_baud)
+        checksum = 0
+        for (word,) in struct.iter_unpack("<I", config[:-4]):
+            checksum = (((checksum << 1) | (checksum >> 31)) + word) & 0xffffffff
+        struct.pack_into("<I", config, 112, checksum)
+        uc, symbols = run(path, h4, stop_at_instrument=True, saved_config=bytes(config))
+        assert int.from_bytes(uc.mem_read(symbols["config"] + 96, 4), "little") == saved_baud
 
     def word(address):
         return int.from_bytes(uc.mem_read(address, 4), "little")
@@ -190,6 +204,7 @@ def experiment(
         symbols["audio_dma"], b"".join(struct.pack("<hh", *pair) for pair in block)
     )
     names = [
+        "sd_lld_setbaudrate",
         "sduStart",
         "usbStart",
         "initI2S",
@@ -209,6 +224,8 @@ def experiment(
     wfi = start + wfi_bytes.index(b"\x30\xbf")
     ports[wfi] = "WFI"
 
+    seen_bauds = []
+
     def boundary(machine, pc, size, arg):
         nonlocal scheduling, button_reads
         name = ports[pc]
@@ -218,7 +235,11 @@ def experiment(
             "queue wait",
         ):
             return
-        if name in ("sduStart", "usbStart", "initI2S"):
+        if name == "sd_lld_setbaudrate":
+            if saved_baud is not None:
+                assert machine.reg_read(reg.UC_ARM_REG_R1) == saved_baud
+                seen_bauds.append(saved_baud)
+        elif name in ("sduStart", "usbStart", "initI2S"):
             if name == "sduStart":
                 assert len(boot_colors) == 2, "USB started before both boot text colors"
             startup.append(name)
@@ -338,6 +359,15 @@ def experiment(
             )
     else:
         raise AssertionError("interrupt budget expired")
+    if saved_baud is not None:
+        assert seen_bauds == [saved_baud], seen_bauds
+        state = uc.context_save()
+        uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+        uc.emu_start(symbols["vna_uart_clock"] | 1, FLASH, count=32)
+        assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+        clock_hz = uc.reg_read(reg.UC_ARM_REG_R0)
+        uc.context_restore(state)
+        assert word(0x4001380c) == clock_hz // saved_baud
     assert startup == ["sduStart", 10000, "usbStart", 20000, "initI2S"], startup
     if h4:
         for index, (base, top) in enumerate(((pbase, ptop), (mbase, mtop))):
