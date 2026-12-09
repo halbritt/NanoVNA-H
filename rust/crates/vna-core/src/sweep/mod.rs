@@ -95,6 +95,13 @@ pub trait Instrument<const POINTS: usize> {
     /// or not an acquisition is pending (main.c:1194–1198), so an acquisition
     /// is seen complete at most one block late, as in C.
     ///
+    /// The board must therefore keep the audio capture and its interrupt
+    /// running from start-up on, as C does (`initI2S`, main.c:3680, with no
+    /// stop). It must not stop them when [`Acquisition::pending`] reaches 0:
+    /// not in the interrupt handler, not between the points of a sweep and
+    /// not between sweeps. With the capture stopped there, the wait above
+    /// would end only on its bound, up to 1 ms late.
+    ///
     /// The bound is for an audio clock that stops. The acquisition then stays
     /// pending and the sweep waits, as the sweep thread of C does in
     /// `DSP_WAIT`. The audio wait still reads the console every millisecond,
