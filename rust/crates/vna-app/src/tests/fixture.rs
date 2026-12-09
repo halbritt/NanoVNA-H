@@ -50,6 +50,7 @@ pub struct Signals {
     pub display_writes: Cell<usize>,
     screen_pixels: usize,
     pub full_screen_fills: Cell<usize>,
+    pub first_screen_read: Cell<Option<(usize, usize)>>,
     pub first_clear: RefCell<Option<FirstClear>>,
     pub boot_pixels: RefCell<Vec<u8>>,
     i2c_started: Cell<bool>,
@@ -85,6 +86,7 @@ impl Model {
                 display_writes: Cell::new(0),
                 screen_pixels,
                 full_screen_fills: Cell::new(0),
+                first_screen_read: Cell::new(None),
                 first_clear: RefCell::new(None),
                 boot_pixels: RefCell::default(),
                 i2c_started: Cell::new(false),
@@ -163,6 +165,13 @@ impl SpiTransaction for Selected<'_> {
                     card.xfer(byte);
                 }
             }
+        } else if matches!(self.mode, SpiMode::DisplayRead(_))
+            && !self.data
+            && bytes == [vna_drivers::lcd::commands::RAMRD]
+            && io.first_screen_read.get().is_none()
+        {
+            io.first_screen_read
+                .set(Some((io.full_screen_fills.get(), io.display_writes.get())));
         } else if self.mode == SpiMode::DisplayWrite {
             if !self.data {
                 io.lcd_commands.borrow_mut().extend_from_slice(bytes);
