@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+workspace=$(basename "$(cd .. && pwd)")
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/$workspace}
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+target=thumbv6m-none-eabi
+probe_dir="$CARGO_TARGET_DIR/$target/t10-f072-probe"
+elf="$probe_dir/t10-f072-probe"
+
+cargo build --locked --release --target "$target" -p vna-hal -p vna-drivers
+
+mkdir -p "$probe_dir"
+cat > "$probe_dir/link.x" <<'EOF'
+ENTRY(vna_t10_size_probe_entry)
+MEMORY
+{
+  FLASH : ORIGIN = 0x08000000, LENGTH = 128K
+  RAM   : ORIGIN = 0x20000000, LENGTH = 16K
+}
+SECTIONS
+{
+  .text : {
+    KEEP(*(.text.vna_t10_size_probe_entry))
+    *(.text .text.*)
+  } > FLASH
+  .rodata : { *(.rodata .rodata.*) } > FLASH
+  .data : { *(.data .data.*) } > RAM AT > FLASH
+  .bss : { *(.bss .bss.*) } > RAM
+  /DISCARD/ : { *(.ARM.exidx*) *(.ARM.extab*) }
+}
+EOF
+
+cat > "$probe_dir/probe.rs" <<'EOF'
+#![no_std]
+#![no_main]
+
+use core::hint::black_box;
+use core::mem::size_of;
+use core::panic::PanicInfo;
+use vna_drivers::si5351::{
+    BandMode, DEFAULT_IF_OFFSET, DriveStrength, HARMONIC_THRESHOLD_DEFAULT, Si5351, Target,
+    XTAL_FREQ_DEFAULT, sweep_start_delay,
+};
+use vna_drivers::tlv320aic3204::{Channel, Tlv320Aic3204};
+use vna_hal::{Address7, I2c, I2cError, Monotonic, Ticks};
+
+struct ProbeI2c;
+
+impl I2c for ProbeI2c {
+    #[inline(never)]
+    fn write(&mut self, address: Address7, bytes: &[u8]) {
+        let _ = black_box((address, bytes));
+    }
+    #[inline(never)]
+    fn write_read(&mut self, address: Address7, write: &[u8], read: &mut [u8]) {
+        let _ = black_box((address, write, read));
+    }
+    #[inline(never)]
+    fn take_error(&mut self) -> Option<I2cError> {
+        black_box(None)
+    }
+}
+
+struct ProbeClock;
+
+impl Monotonic for ProbeClock {
+    #[inline(never)]
+    fn now(&self) -> Ticks {
+        black_box(Ticks::ZERO)
+    }
+    #[inline(never)]
+    fn delay(&self, duration: Ticks) {
+        let _ = black_box(duration);
+    }
+}
+
+static mut SI5351_STATE: Si5351 = Si5351::new(
+    BandMode::Zeetk,
+    XTAL_FREQ_DEFAULT,
+    HARMONIC_THRESHOLD_DEFAULT,
+    DEFAULT_IF_OFFSET,
+);
+
+#[panic_handler]
+fn panic(_info: &PanicInfo) -> ! {
+    loop {}
+}
+
+#[inline(never)]
+#[unsafe(no_mangle)]
+pub extern "C" fn vna_t10_size_probe_entry() {
+    let mut i2c = ProbeI2c;
+    let clock = ProbeClock;
+    // SAFETY: Single-threaded bare-metal size probe entry point.
+    let si = unsafe { &mut *(&raw mut SI5351_STATE) };
+
+    let _ = black_box(size_of::<Si5351>() + size_of::<Tlv320Aic3204>());
+    let _ = black_box(si.init(&mut i2c, &clock, black_box(BandMode::Zeetk)));
+    si.set_tcxo(black_box(26_000_000));
+    si.set_frequency_offset(black_box(12_000));
+    si.set_harmonic_threshold(black_box(300_000_110));
+    let _ = black_box(si.harmonic_level(black_box(150_000_000)));
+    if let Ok(delay) = si.set_frequency(
+        &mut i2c,
+        &clock,
+        black_box(145_000_000),
+        black_box(DriveStrength::Auto),
+    ) {
+        let _ = black_box(delay.ticks(Target::H));
+    }
+    let _ = black_box(sweep_start_delay(Target::H));
+    let _ = black_box(si.set_power(&mut i2c, &clock, black_box(DriveStrength::Ma8)));
+    let _ = black_box(si.disable_output(&mut i2c));
+    let _ = black_box(si.enable_output(&mut i2c));
+    let _ = black_box(si.frequency());
+
+    let _ = black_box(Tlv320Aic3204::init(&mut i2c));
+    let _ = black_box(Tlv320Aic3204::select(&mut i2c, black_box(Channel::Reflection)));
+    let _ = black_box(Tlv320Aic3204::set_gain(&mut i2c, black_box(40), black_box(40)));
+    let _ = black_box(Tlv320Aic3204::write_reg(&mut i2c, black_box(0), black_box(0x1b), black_box(0x4c)));
+}
+EOF
+
+deps_dir="$CARGO_TARGET_DIR/$target/release/deps"
+rust_lld="$(dirname "$(rustc --print target-libdir --target "$target")")/bin/rust-lld"
+if [ ! -x "$rust_lld" ]; then
+    rust_lld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/rust-lld"
+fi
+
+libgcc=$("$arm_bin/arm-none-eabi-gcc" -mthumb -mcpu=cortex-m0 -print-libgcc-file-name)
+
+rustc --edition 2024 --target "$target" \
+    -C opt-level=z -C lto=fat -C codegen-units=1 -C panic=abort \
+    -C linker="$rust_lld" -C linker-flavor=ld.lld \
+    -C link-arg="-T$probe_dir/link.x" -C link-arg=--gc-sections \
+    -C link-arg="$libgcc" \
+    -L dependency="$deps_dir" \
+    --extern vna_hal="$CARGO_TARGET_DIR/$target/release/libvna_hal.rlib" \
+    --extern vna_drivers="$CARGO_TARGET_DIR/$target/release/libvna_drivers.rlib" \
+    "$probe_dir/probe.rs" -o "$elf"
+
+rodata_bytes=$("$arm_bin/arm-none-eabi-objdump" -h "$elf" | awk '$2 == ".rodata" { print strtonum("0x" $3); exit }')
+syms=$("$arm_bin/arm-none-eabi-nm" -S --size-sort "$elf")
+"$arm_bin/arm-none-eabi-size" "$elf"
+echo "$syms" | awk -v rodata="$rodata_bytes" '
+/vna_drivers.*tlv320aic3204/ {
+    sz = strtonum("0x" $2);
+    t = $3;
+    if (t == "r" || t == "R" || t == "d" || t == "D") codec_ro += sz;
+    else codec_txt += sz;
+    printf("  CODEC (%s) %5d B  %s\n", t, sz, $4);
+    next;
+}
+/vna_drivers.*si5351/ {
+    sz = strtonum("0x" $2);
+    t = $3;
+    if (t == "r" || t == "R" || t == "d" || t == "D") si_ro += sz;
+    else si_txt += sz;
+    printf("  SI5351(%s) %5d B  %s\n", t, sz, $4);
+    next;
+}
+/vna_t10_size_probe_entry/ {
+    probe_txt += strtonum("0x" $2);
+    printf("  ENTRY (%s) %5d B  %s\n", $3, strtonum("0x" $2), $4);
+    next;
+}
+/ProbeI2c|ProbeClock/ {
+    stub_txt += strtonum("0x" $2);
+    printf("  STUB  (%s) %5d B  %s\n", $3, strtonum("0x" $2), $4);
+    next;
+}
+/SI5351_STATE/ {
+    ram += strtonum("0x" $2);
+    printf("  RAM   (%s) %5d B  %s\n", $3, strtonum("0x" $2), $4);
+    next;
+}
+/__aeabi_|__udivmod|compiler_builtins/ {
+    rt += strtonum("0x" $2);
+    next;
+}
+END {
+    driver_txt = si_txt + codec_txt;
+    rust_total = driver_txt + probe_txt + rodata;
+    c_total = 2290;
+    printf("Named driver .text: si5351=%d B, tlv320aic3204=%d B (subtotal %d B; entry+inlined wrappers=%d B, .rodata=%d B, stubs=%d B, runtime=%d B, static RAM=%d B)\n",
+        si_txt, codec_txt, driver_txt, probe_txt, rodata, stub_txt, rt, ram);
+    printf("Like-for-like Flash total (driver+entry+.rodata vs BASELINE.md F072 C si5351.o=2102+tlv320aic3204.o=188): Rust=%d B vs C=%d B (%+d B)\n",
+        rust_total, c_total, rust_total - c_total);
+}
+'
+"$arm_bin/arm-none-eabi-objdump" -h "$elf" | awk '
+/\.text|\.rodata|\.data|\.bss/ { printf("  SEC %-8s %5d B\n", $2, strtonum("0x" $3)); }
+'
+
+if "$arm_bin/arm-none-eabi-objdump" -d "$elf" | awk '
+    /<.*(si5351|tlv320aic3204|vna_t10_size_probe_entry).*>/ { in_fn=1; next }
+    /^[0-9a-f]+ </ { in_fn=0 }
+    in_fn && /bl[[:space:]]+.*panic/ { print; found=1 }
+    END { exit found }
+'; then
+    echo "OK: 0 panic calls in Si5351/TLV320AIC3204 probe disassembly."
+else
+    echo "ERROR: panic call found in T10 probe disassembly" >&2
+    exit 1
+fi

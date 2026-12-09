@@ -35,6 +35,14 @@ impl<const HALF: usize> Workspace<HALF> {
     /// let _cells = workspace.display();
     /// file.parts().0.fill(0);
     /// ```
+    ///
+    /// ```
+    /// use vna_hal::workspace::HWorkspace;
+    /// let mut workspace = HWorkspace::new();
+    /// let mut file = workspace.storage();
+    /// file.parts().0.fill(0);
+    /// let _cells = file.release().display();
+    /// ```
     pub fn storage(&mut self) -> StorageWorkspace<'_, HALF> {
         StorageWorkspace(self)
     }

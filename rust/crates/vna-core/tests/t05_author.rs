@@ -41,6 +41,8 @@ fn compile_oracle(module: &str, target: &str, sources: impl FnOnce(&Path, &Path)
         .args([
             "-std=c11",
             "-O2",
+            "-fshort-enums",
+            "-funsigned-char",
             "-fno-fast-math",
             "-ffp-contract=off",
             "-ffunction-sections",

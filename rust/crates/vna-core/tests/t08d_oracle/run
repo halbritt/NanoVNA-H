@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Author tests of vna-core's measurement modules against measure.c as compiled
+# into the unchanged firmware.
+#
+#   run check [--cases N] [--seed S]   the Rust against the C images, both
+#                                      built for their targets and emulated
+#   run vectors                        rewrite ../t08d_vectors.txt from the C images
+#   run stale [--cases N] [--seed S]   what differs when C keeps the previous
+#                                      module's results (rule (a), firmware.py)
+#   run fused [--cases N] [--seed S]   the shipped H4 C against the unfused build
+#   run coverage [--cases N]           instructions of measure.c the corpus reaches
+#   run size                           flash and RAM against the C functions
+#   run build                          only build the images
+#
+# The C side is the F072 image (101 points) and the F303 image built with
+# -ffp-contract=off (401 points; the shipped F303 code may fuse multiply-add).
+# Both are built from the pinned copies of the C baseline and its ChibiOS
+# (rust/checks/c-baseline). Output goes under ~/.cache, never into the checkout. At most three build jobs
+# (JOBS); on a shared host also bound the memory, e.g.
+#   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- .../run check
+set -euo pipefail
+jobs=${JOBS:-3}
+export CARGO_BUILD_JOBS=$jobs
+
+here=$(cd "$(dirname "$0")" && pwd)
+rust=$(cd "$here/../../../.." && pwd)
+checkout=$(basename "$(git -C "$here" rev-parse --show-toplevel)")  # c-source-guard: allow (the name of the checkout)
+out=${ORACLE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/t08d-$checkout}
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+export PATH="$arm_bin:$PATH"
+
+command=${1:-}
+case "$command" in
+    check | vectors | stale | fused | coverage | size | build) shift ;;
+    *) sed -n '2,/^set /{/^set /!p}' "$0" >&2; exit 2 ;;
+esac
+
+build() {
+    local baseline chibios
+    baseline=$("$rust/checks/c-baseline")
+    chibios=$("$rust/checks/c-baseline" chibios)
+    mkdir -p "$out"
+    local builds=(F072:F072: F303:F303-unfused:-ffp-contract=off)
+    [[ $command == fused ]] && builds+=(F303:F303:) # as shipped
+    for build in "${builds[@]}"; do
+        IFS=: read -r chip name copt <<<"$build"
+        # From nothing: make would take an object of another source tree as current.
+        rm -rf "${out:?}/$name"
+        make -C "$baseline" -j"$jobs" TARGET="$chip" CHIBIOS="$chibios" BUILDDIR="$out/$name" VERSION=oracle \
+            USE_COPT="$copt" >"$out/$name.log" 2>&1 || { tail -30 "$out/$name.log" >&2; exit 1; }
+    done
+
+    # plot.o (which includes measure.c) linked without section removal, for the
+    # two helpers the firmware link drops.
+    cat >"$out/helpers.ld" <<'LD'
+MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 256K
+         RAM (rw)   : ORIGIN = 0x20000000, LENGTH = 40K }
+SECTIONS {
+  .text : { *(.text*) *(.rodata*) } > FLASH
+  .bss (NOLOAD) : { *(.bss*) *(COMMON) } > RAM
+}
+LD
+    arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -nostdlib -Wl,-e,0 -Wl,--unresolved-symbols=ignore-all \
+        -T "$out/helpers.ld" "$out/F072/obj/plot.o" -lgcc -o "$out/F072-helpers.elf"
+
+    # The probe is outside the workspace and gets the workspace's locked versions.
+    # Its manifest is copied under the output directory so that no Cargo.lock is
+    # written into the checkout; cargo still runs from the checkout, which pins
+    # the toolchain.
+    probe=$out/probe-crate
+    rm -rf "$probe" && mkdir -p "$probe"
+    sed "s|path = \"../../..\"|path = \"$rust/crates/vna-core\"|" "$here/probe/Cargo.toml" >"$probe/Cargo.toml"
+    cp "$rust/Cargo.lock" "$probe/Cargo.lock"
+    ln -s "$here/probe/src" "$here/probe/build.rs" "$here/probe/probe.ld" "$probe/"
+    # The F072 probe runs on libgcc's float routines, as the firmware does.
+    rm -rf "$out/libgcc" && mkdir -p "$out/libgcc"
+    libgcc=$(arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -print-libgcc-file-name)
+    (cd "$out/libgcc" && arm-none-eabi-ar x "$libgcc" addsf3.o subsf3.o mulsf3.o divsf3.o fixsfsi.o \
+        floatsisf.o floatunsisf.o _fixunssfsi.o _arm_cmpsf2.o eqsf2.o gesf2.o lesf2.o unordsf2.o _clzsi2.o)
+    # Debug information changes no code; `run size` attributes bytes with it.
+    (cd "$here/probe" && PROBE_EXTRA_OBJECTS="$(echo "$out"/libgcc/*.o)" CARGO_TARGET_DIR="$out/probe" \
+        SIZE_MAP="$out/size-h.map" CARGO_PROFILE_RELEASE_DEBUG=2 \
+        cargo build --quiet --release --manifest-path "$probe/Cargo.toml" --target thumbv6m-none-eabi)
+    (cd "$here/probe" && CARGO_TARGET_DIR="$out/probe" SIZE_MAP="$out/size-h4.map" \
+        cargo build --quiet --release --manifest-path "$probe/Cargo.toml" --target thumbv7em-none-eabihf)
+    # Strong definitions must have replaced compiler-builtins' weak ones.
+    for symbol in addsf3:__aeabi_fadd mulsf3:__aeabi_fmul floatunsisf:__aeabi_ui2f divsf3:__aeabi_fdiv; do
+        want=$(arm-none-eabi-nm -S "$out/libgcc/${symbol%:*}.o" | awk -v n="${symbol#*:}" '$4 == n {print $2}')
+        got=$(arm-none-eabi-nm -S "$out/probe/thumbv6m-none-eabi/release/probe" |
+            awk -v n="${symbol#*:}" '$4 == n {print $2}')
+        [[ -n $want && $want == "$got" ]] || { echo "libgcc ${symbol#*:} was not linked" >&2; exit 1; }
+    done
+}
+
+build
+[[ $command == build ]] && exit 0
+
+python="$out/venv/bin/python"
+[[ -x $python ]] || {
+    uv venv --quiet --python 3.12 "$out/venv"
+    uv pip install --quiet --python "$python" unicorn==2.1.4
+}
+# `size` and `coverage` name source lines. The compiler's own addr2line (binutils
+# 2.31) cannot read all of the probe's debug data, and then names a libgcc file
+# for Rust code: take the host's.
+if [[ $command == size || $command == coverage ]]; then
+    ADDR2LINE=$(command -v addr2line) || { echo "need the host's addr2line (binutils)" >&2; exit 2; }
+    export ADDR2LINE
+fi
+# -B: no __pycache__ in the checkout.
+export ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" READELF="$arm_bin/arm-none-eabi-readelf" \
+    OBJDUMP="$arm_bin/arm-none-eabi-objdump"
+case "$command" in
+    check) "$python" -B "$here/check.py" "$@" ;;
+    stale) "$python" -B "$here/check.py" --stale "$@" ;;
+    fused) "$python" -B "$here/check.py" --fused "$@" ;;
+    vectors) "$python" -B "$here/check.py" --vectors "$here/../t08d_vectors.txt" ;;
+    coverage) "$python" -B "$here/check.py" --coverage "$@" ;;
+    size) "$python" -B "$here/size.py" ;;
+esac

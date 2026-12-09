@@ -1,53 +1,81 @@
-//! Deterministic host instrument simulator.
-
+//! Deterministic time for the blocking instrument loop and its SPI device models.
 #![forbid(unsafe_code)]
 
-use core::task::{Poll, Waker};
-use vna_core::runtime::{Scheduler, Timebase};
+use core::cell::Cell;
+use vna_hal::{Monotonic, Ticks};
+mod spi;
+pub use spi::TimedSpi;
 
-/// Advance the virtual clock, then poll the same two tasks in the board's order.
-/// The caller supplies each pass explicitly, so a wake never needs to unpark a host thread.
-pub fn step(tasks: &mut Scheduler<'_>, clock: &Timebase, elapsed_us: u64) -> Poll<()> {
-    clock.advance(elapsed_us);
-    tasks.step(Waker::noop())
+/// Sub-tick wire activity accumulates between calls. The instrument observes
+/// the same wrapping 100 kHz counter as the board. The host may schedule an
+/// external event by its absolute microsecond timestamp.
+#[derive(Default)]
+pub struct VirtualClock {
+    nanoseconds: Cell<u64>,
+}
+impl VirtualClock {
+    pub fn advance_to(&self, timestamp_us: u64) {
+        self.elapse_until(timestamp_us.saturating_mul(1_000));
+    }
+    fn elapse_until(&self, end_ns: u64) {
+        self.nanoseconds.set(self.nanoseconds.get().max(end_ns));
+    }
+}
+impl Monotonic for VirtualClock {
+    fn now(&self) -> Ticks {
+        Ticks((self.nanoseconds.get() / 10_000) as u32)
+    }
+    fn delay(&self, duration: Ticks) {
+        let now = self.nanoseconds.get();
+        self.nanoseconds
+            .set(now.saturating_add(u64::from(duration.0) * 10_000));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::cell::Cell;
-    use core::pin::pin;
-    use vna_core::runtime::IrqSignal;
-    use vna_hal::Monotonic;
     use vna_hal::workspace::HWorkspace;
 
     #[test]
-    fn file_workspace_survives_irq_and_a_modal_wait() {
+    fn paused_pass_wakes_without_external_events() {
+        let clock = VirtualClock::default();
+        vna_core::idle(&clock);
+        assert_eq!(clock.now(), Ticks::from_ms(1));
+        vna_core::idle(&clock);
+        assert_eq!(clock.now(), Ticks::from_ms(2));
+    }
+    #[test]
+    fn deadlines_and_edges_share_the_wrapping_hardware_tick() {
+        let clock = VirtualClock::default();
+        clock.advance_to(u64::from(u32::MAX) * 10);
+        let start = clock.now();
+        let deadline = start.wrapping_add(Ticks::from_us(11));
+        assert!(!start.reached(deadline));
+        clock.delay(Ticks(1));
+        assert_eq!(clock.now(), Ticks::ZERO);
+        assert!(!clock.now().reached(deadline));
+        clock.delay(Ticks(1));
+        assert!(clock.now().reached(deadline));
+        assert_eq!(clock.now().elapsed_since(start), Ticks(2));
+    }
+    #[test]
+    fn blocking_wait_advances_time_with_file_workspace_borrowed() {
         let mut workspace = HWorkspace::new();
-        let clock = Timebase::new();
-        let irq = IrqSignal::new();
-        let observed = Cell::new(None);
-        {
-            let mut first = pin!(async {
-                let mut lease = workspace.storage();
-                let (scratch, objects) = lease.parts();
-                objects[0] = 0xa5;
-                scratch[0] = irq.wait().await;
-                clock.delay_us(100).await;
-                observed.set(Some((clock.now_us(), scratch[0], objects[0])));
-            });
-            let mut second = pin!(async {
-                irq.signal(7);
-            });
-            let mut tasks = Scheduler::new(first.as_mut(), second.as_mut());
-            assert!(step(&mut tasks, &clock, 0).is_pending());
-            assert!(step(&mut tasks, &clock, 0).is_pending());
-            assert!(step(&mut tasks, &clock, 90).is_pending());
-            assert_eq!(observed.get(), None);
-            assert!(step(&mut tasks, &clock, 10).is_ready());
-            assert!(step(&mut tasks, &clock, 10).is_ready());
-        }
-        assert_eq!(observed.get(), Some((100, 7, 0xa5)));
-        assert_eq!(workspace.display()[2048], 0xa5);
+        let clock = VirtualClock::default();
+        let mut file = workspace.storage();
+        let (scratch, objects) = file.parts();
+        objects[0] = 0xa5;
+        clock.delay(Ticks::ZERO);
+        assert_eq!(clock.now(), Ticks::ZERO);
+        clock.delay(Ticks::from_us(99));
+        assert_eq!(clock.now(), Ticks(10));
+        clock.advance_to(80);
+        assert_eq!(clock.now(), Ticks(10));
+        scratch[0] = 7;
+        clock.delay(Ticks(1));
+        assert_eq!(clock.now(), Ticks(11));
+        let display = file.release().display();
+        assert_eq!((display[0], display[2048]), (7, 0xa5));
     }
 }

@@ -1,0 +1,22 @@
+nanovna-scenario 1
+# S0_m1: T11 M1 smallest useful host instrument slice (shared with T12a).
+# Boot to the first completed sweep against the tone DUT, capture the main
+# screen frame, and run three console commands (info, sweep, data 0).
+scenario S0_m1
+board F072
+dut tone refl=0.5 trans=0.8
+
+run for 300ms
+frame boot
+run until console-wait
+run for 1s
+frame main
+
+send "info\r"
+run until console-wait
+send "sweep\r"
+run until console-wait
+send "data 0\r"
+run until console-wait
+expect-magnitude data s=0.5 points=101 tol=1e-4
+end

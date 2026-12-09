@@ -1,0 +1,222 @@
+//! CLI driver for nanovna-host-sim (T11).
+//! Subcommands:
+//!   parse-scenario <FILE>        Validate a `nanovna-scenario 1` file (exit 0 or 2).
+//!   decode-i2c-trace <FILE>      Replay 0x60 writes from an i2c.trace through si5351_decode.
+//!   cap-control                  Runaway-loop & trace-cap guard negative control (exits 3).
+//!   run <SCENARIO> <OUTDIR>      Execute production `vna-app::Instrument` (awaits vna-app pin).
+
+use std::cell::RefCell;
+use std::env;
+use std::fs;
+use std::process::ExitCode;
+use std::rc::Rc;
+
+use vna_hal::{Address7, Cdc, I2c, Monotonic, SpiBus, SpiMode, SpiTransaction, SystemControl, Ticks};
+use vna_sim::InterruptSource;
+
+use nanovna_host_sim::adapters::{
+    BoundedSystem, SimCdc, SimClock, SimDisplaySpi, SimI2c, SimScheduler,
+};
+use nanovna_host_sim::ffi::{CdcPipeModel, I2cBusModel, LcdModel, Si5351Decode};
+use nanovna_host_sim::limits::{LimitExceeded, SimLimits, catch_sim_abort};
+use nanovna_host_sim::run_bounded_loop;
+use nanovna_host_sim::scenario::parse_scenario;
+
+fn cmd_parse_scenario(path: &str) -> ExitCode {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("host-sim: read {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    match parse_scenario(&text) {
+        Ok(sc) => {
+            println!(
+                "scenario={} board={:?} refl={} trans={} directives={}",
+                sc.name, sc.board, sc.dut.refl, sc.dut.trans, sc.directives.len()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("host-sim: {path}: {e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn cmd_decode_i2c_trace(path: &str) -> ExitCode {
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("host-sim: read {path}: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let mut dec = Si5351Decode::new(26_000_000);
+    let mut last_rf_rounded: Option<i64> = None;
+    let mut count = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let body = line.split('|').next().unwrap_or(line);
+        let mut parts = body.split_whitespace();
+        let _tick = parts.next();
+        if parts.next() != Some("W") || parts.next() != Some("60") {
+            continue;
+        }
+        let mut payload = Vec::new();
+        for tok in parts {
+            if let Ok(b) = u8::from_str_radix(tok, 16) {
+                payload.push(b);
+            }
+        }
+        dec.write(&payload);
+        let vna = dec.vna();
+        if vna.valid {
+            let rounded = vna.rf_hz.round() as i64;
+            if last_rf_rounded != Some(rounded) {
+                last_rf_rounded = Some(rounded);
+                count += 1;
+                println!(
+                    "point={count} rf_hz={:.2} if_hz={:.2} mul={}/{}",
+                    vna.rf_hz, vna.if_hz, vna.mul_tx, vna.mul_lo
+                );
+            }
+        }
+    }
+    if count == 0 {
+        eprintln!("host-sim: no valid Si5351 frequencies decoded from {path}");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
+fn cmd_cap_control() -> ExitCode {
+    let tight = SimLimits {
+        max_loop_steps: 25,
+        max_interrupts_per_directive: 10,
+        max_virtual_ticks: 500,
+        max_console_bytes: 64,
+        max_trace_bytes: 96,
+    };
+
+    // 1. Loop-step cap via run_bounded_loop (aborts on step > 25).
+    let e_loop = run_bounded_loop(tight, |_| false);
+
+    // 2. Real spinning `while blocks < 20 { sys.wait_for_interrupt(); }` with cap 10
+    //    MUST terminate via SimAbort(Interrupts), never spin forever (R33 F3).
+    struct PeriodicAudio {
+        next_us: u64,
+        blocks: u64,
+    }
+    impl InterruptSource for PeriodicAudio {
+        fn next_us(&self) -> Option<u64> {
+            Some(self.next_us)
+        }
+        fn dispatch(&mut self, _now: Ticks) {
+            self.next_us += 250;
+            self.blocks += 1;
+        }
+    }
+    let clock = Rc::new(SimClock::with_limit(tight.max_virtual_ticks));
+    let sched = Rc::new(RefCell::new(SimScheduler::new(tight)));
+    let audio = Rc::new(RefCell::new(PeriodicAudio { next_us: 250, blocks: 0 }));
+    sched.borrow_mut().add_source(audio.clone());
+    let mut sys = BoundedSystem::new(clock.clone(), sched, [1, 2, 3]);
+    let mut wfi_iters = 0u64;
+    let e_wfi = catch_sim_abort(|| {
+        while audio.borrow().blocks < 20 {
+            wfi_iters += 1;
+            sys.wait_for_interrupt();
+        }
+    });
+
+    // 3. SimClock::delay() MUST enforce max_virtual_ticks (R33 F3).
+    let delay_clock = Rc::new(SimClock::with_limit(tight.max_virtual_ticks));
+    let e_delay = catch_sim_abort(|| {
+        delay_clock.delay(Ticks(1_000));
+    });
+
+    // 4. SimI2c::write() trace cap MUST abort via SimAbort, never bus fault (R33 F3).
+    let i2c_clock = Rc::new(SimClock::default());
+    let i2c_bus = Rc::new(RefCell::new(I2cBusModel::new(tight.max_trace_bytes)));
+    let si = Rc::new(RefCell::new(Si5351Decode::new(26_000_000)));
+    let mut i2c = SimI2c::new(i2c_bus, si, i2c_clock);
+    let e_i2c = catch_sim_abort(|| {
+        let codec = Address7::new(0x18).unwrap();
+        for _ in 0..50 {
+            i2c.write(codec, &[0x00, 0x01]);
+        }
+    });
+
+    // 5. SimDisplaySpi LCD trace cap MUST abort via SimAbort, never SPI fault (R33 F3).
+    let lcd_clock = Rc::new(SimClock::default());
+    let lcd = Rc::new(RefCell::new(LcdModel::new(None, tight.max_trace_bytes)));
+    let mut spi = SimDisplaySpi::new(lcd, lcd_clock);
+    let e_lcd = catch_sim_abort(|| {
+        for _ in 0..50 {
+            let mut tx = spi.select(SpiMode::DisplayWrite);
+            tx.set_display_data(false);
+            tx.write(&[0x2A]);
+            tx.set_display_data(true);
+            tx.write(&[0, 0, 0, 10]);
+        }
+    });
+
+    // 6. SimCdc::write() console cap MUST abort via SimAbort (R33 F3).
+    let cdc_clock = Rc::new(SimClock::default());
+    let pipe = Rc::new(RefCell::new(CdcPipeModel::new(tight.max_console_bytes)));
+    let mut cdc = SimCdc::new(pipe, cdc_clock);
+    let e_cdc = catch_sim_abort(|| {
+        let chunk = [b'A'; 40];
+        for _ in 0..10 {
+            let _ = cdc.write(&chunk, Ticks::ZERO);
+        }
+    });
+
+    match (e_loop, e_wfi, e_delay, e_i2c, e_lcd, e_cdc) {
+        (
+            Err(e1 @ LimitExceeded::LoopSteps { .. }),
+            Err(e2 @ LimitExceeded::Interrupts { .. }),
+            Err(e3 @ LimitExceeded::VirtualTicks { .. }),
+            Err(e4 @ LimitExceeded::TraceBytes { kind: "i2c", .. }),
+            Err(e5 @ LimitExceeded::TraceBytes { kind: "lcd", .. }),
+            Err(e6 @ LimitExceeded::ConsoleBytes { .. }),
+        ) if wfi_iters <= 12 => {
+            eprintln!("host-sim cap-control triggered all 6 aborts (wfi_iters={wfi_iters}): {e1}; {e2}; {e3}; {e4}; {e5}; {e6}");
+            ExitCode::from(3)
+        }
+        other => {
+            eprintln!("host-sim cap-control FAILED (wfi_iters={wfi_iters}): {other:?}");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().collect();
+    match args.get(1).map(String::as_str) {
+        Some("parse-scenario") if args.len() == 3 => cmd_parse_scenario(&args[2]),
+        Some("decode-i2c-trace") if args.len() == 3 => cmd_decode_i2c_trace(&args[2]),
+        Some("cap-control") if args.len() == 2 => cmd_cap_control(),
+        Some("run") if args.len() == 4 => {
+            if cmd_parse_scenario(&args[2]) != ExitCode::SUCCESS {
+                return ExitCode::from(2);
+            }
+            eprintln!(
+                "host-sim: scenario {} valid; production Instrument runner awaits rust/crates/vna-app pin from T13",
+                args[2]
+            );
+            ExitCode::from(4)
+        }
+        _ => {
+            eprintln!(
+                "usage: nanovna-host-sim {{parse-scenario FILE|decode-i2c-trace FILE|cap-control|run SCENARIO OUTDIR}}"
+            );
+            ExitCode::from(2)
+        }
+    }
+}

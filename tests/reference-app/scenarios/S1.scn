@@ -1,0 +1,39 @@
+nanovna-scenario 1
+# S1: the V6 spike's console session, through the real boot in firmware main()
+# and the real main/Thread1 hand-off. Format: README.md, "Scenario format".
+# Agreed by agent-3609 (T02) in the M0 answer, with points=11 on the data check.
+scenario S1
+board F072
+dut tone refl=0.5 trans=0.8
+
+run for 300ms                     # boot splash on screen while main() sleeps after the codec start
+frame boot
+run until console-wait            # banner and first prompt written; main waits for input
+run for 1s                        # Thread1: UI init, sweeps against the tone DUT, redraws
+frame main
+
+send "version\r"
+run until console-wait
+send "frequencies\r"
+run until console-wait
+send "scan 1000000 10000000 11 7\r"
+run until console-wait
+expect-magnitude scan s11=0.5 s21=0.8 tol=1e-4
+send "data 0\r"
+run until console-wait
+expect-magnitude data s=0.5 points=11 tol=1e-4
+send "pause\r"
+run until console-wait
+send "sweep\r"
+run until console-wait
+send "bogus\r"
+run until console-wait
+send "resume\r"
+run until console-wait
+send "capture\r"
+run until console-wait
+frame capture
+expect-capture
+run for 1s                        # sweeps continue after resume
+frame after_scan
+end

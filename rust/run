@@ -24,7 +24,8 @@ build() {
 sizes() {
     build "$h" nanovna-h
     build "$h4" nanovna-h4
-    "$arm_bin/arm-none-eabi-size" "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
+    checks/size-report "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$arm_bin"
+    checks/size-report "$CARGO_TARGET_DIR/$h4/release/nanovna-h4" "$arm_bin"
 }
 
 case "${1:-}" in
@@ -32,6 +33,49 @@ case "${1:-}" in
     build-h) build "$h" nanovna-h ;;
     build-h4) build "$h4" nanovna-h4 ;;
     size) sizes ;;
+    stack|boundary)
+        target="$CARGO_TARGET_DIR/stack"
+        cargo build --locked --release --target "$h" -p nanovna-h --features stack-probe --target-dir "$target"
+        if [[ $1 == stack ]]; then
+            "${BOOT_PYTHON:-python3}" -B checks/stack.py "$target/$h/release/nanovna-h"
+        else
+            cargo build --locked --release --target "$h4" -p nanovna-h4 --features stack-probe --target-dir "$target"
+            "${BOOT_PYTHON:-python3}" -B checks/boundary.py "$target/$h/release/nanovna-h" "$target/$h4/release/nanovna-h4"
+        fi
+        ;;
+    e1|e1-h4|plain)
+        chip=$h
+        board=nanovna-h
+        features=()
+        case "$1" in
+            e1) label=e1-retained; features=(--features size-probe) ;;
+            e1-h4) label=e1-retained-h4; chip=$h4; board=nanovna-h4; features=(--features size-probe) ;;
+            plain) label=plain-retained ;;
+        esac
+        target="$CARGO_TARGET_DIR/$label"
+        mkdir -p "$target"
+        cargo build --message-format=json-render-diagnostics --locked --release --target "$chip" --package "$board" \
+            "${features[@]}" --target-dir "$target" > "$target/outputs.jsonl"
+        map_path=$(python3 - "$target/outputs.jsonl" <<'PYMAP'
+import json
+from pathlib import Path
+import sys
+with open(sys.argv[1]) as source:
+    messages = (json.loads(line) for line in source)
+    paths = [Path(m["out_dir"])/"firmware.map" for m in messages if m.get("reason")=="build-script-executed"]
+maps = [p for p in paths if p.is_file()]
+if len(maps) != 1:
+    raise SystemExit(f"expected the firmware map from one board build, got {maps}")
+print(maps[0])
+PYMAP
+)
+        checks/size-report "$target/$chip/release/$board" "$arm_bin" --map "$map_path"
+        ;;
+    transport)
+        build "$h" nanovna-h
+        build "$h4" nanovna-h4
+        "${BOOT_PYTHON:-python3}" -B checks/transport.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
+        ;;
     negative) checks/storage-boundary ;;
     boot)
         build "$h" nanovna-h
@@ -39,5 +83,5 @@ case "${1:-}" in
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
     check) checks/c-source-guard; host_test; sizes ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|negative|boot|check}" >&2; exit 2 ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|e1-h4|plain|stack|boundary|transport|negative|boot|check}" >&2; exit 2 ;;
 esac

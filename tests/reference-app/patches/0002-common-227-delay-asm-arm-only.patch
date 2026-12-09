@@ -1,0 +1,39 @@
+Patch-list entry: 0002
+Location: common.c:227-241 (_delay_8t, the busy-wait behind delayMicroseconds
+  and delayMilliseconds)
+Baseline: cb6427c9c20002ebe26efd55808e50daee837bce
+Defect (host build): the body is a Thumb assembler loop (subs, nop, bne 1b with
+  an "l" register constraint). x86-64 cannot assemble it. At -O2 GCC deletes the
+  statement, because the asm is not volatile and its only output is dead after
+  it; at -O0 GCC keeps it and the assembler fails, so the -O0 build cannot link.
+Change: the asm statement is compiled only when __arm__ is defined. The host
+  function returns at once.
+ARM-object: unchanged
+ARM unchanged: arm-none-eabi-gcc defines __arm__, so the device preprocesses the
+  same statement. run.sh arm compiles common.c with the device's own command
+  (make -n TARGET=F072) with and without this patch and requires the same
+  disassembly with relocations and byte-identical objects without debug
+  sections.
+Device behaviour kept: in H.elf at cb6427c (image sha256 87858bc2...),
+  _delay_8t at 0x08008d74 is one instruction, `bx lr`: arm-none-eabi-gcc 8.2.1
+  at -O2 also deletes the dead asm. Busy-wait delays take no time on the device
+  build, and none on the host.
+Reported: to agent-3610 for COMPAT.md as a current C behaviour (the delays are
+  empty on the device), by agent-3626 (T12a). Not a 64-bit defect.
+
+--- a/common.c
++++ b/common.c
+@@ -226,6 +226,7 @@
+  */
+ void _delay_8t(uint32_t cycles) {
+   if(cycles < 1) return;
++#if defined(__arm__)
+   __asm (
+     "1: \n"
+     " subs  %[cyc], %[cyc], #1 \n"  // 1 cycle
+@@ -239,4 +240,5 @@
+    : // no inputs
+    : // No memory
+   );
++#endif
+ }

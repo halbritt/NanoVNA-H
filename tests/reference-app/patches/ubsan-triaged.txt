@@ -1,0 +1,8 @@
+# UBSan reports accepted without a patch. One per line: file:line:column, then
+# the check as libubsan names it in its SUMMARY line (report_error_type=1):
+# invalid-shift-base is the shift-base check (a left shift of a negative value).
+# The argument for each is in README.md ("UBSan triage, not patched").
+# The sanitizer build fails on any other report, invalid-shift-exponent included.
+plot.c:298:32 invalid-shift-base
+plot.c:305:24 invalid-shift-base
+plot.c:306:24 invalid-shift-base

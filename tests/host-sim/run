@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Host instrument simulator (T11) M1 groundwork entry point.
+#
+#   tests/host-sim/run check                  run all C/Rust tests, C-side S0_m1,
+#                                             Si5351 trace cross-check, compare.py
+#                                             and all runnable negative controls
+#   tests/host-sim/run test                   compile & run C + Rust unit tests only
+#   tests/host-sim/run c-oracle SCN OUTDIR    run T12a C oracle on SCN into OUTDIR
+#   tests/host-sim/run compare C_DIR R_DIR    compare C and Rust records
+#
+# Always invoke under the host rule:
+#   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
+#     env CARGO_BUILD_JOBS=3 tests/host-sim/run check
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+sim_models="$repo/tests/sim-models"
+die() { echo "host-sim/run: $*" >&2; exit 1; }
+say() { echo "host-sim/run: $*"; }
+
+# Pinned revisions (resolved to full 40-char SHAs and recorded in provenance.json).
+# Never silently swapped for working-tree files: pass --use-tree or HOST_SIM_USE_TREE=1
+# to explicitly build against the working tree instead of the pinned revisions (R33 F10).
+HAL_PIN=${HOST_SIM_HAL_PIN:-80f18a9}
+T12A_PIN=${HOST_SIM_T12A_PIN:-9a54b7edc358705d785622bccba15eaa39f822ef}
+USE_TREE=${HOST_SIM_USE_TREE:-0}
+if [ "${1:-}" = "--use-tree" ]; then
+    USE_TREE=1
+    shift
+fi
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
+
+HEAD_SHA=$(git -C "$repo" rev-parse --verify HEAD)
+HAL_SHA=""
+T12A_SHA=""
+if [ "$USE_TREE" != "1" ]; then
+    HAL_SHA=$(git -C "$repo" rev-parse --verify "${HAL_PIN}^{commit}")
+    T12A_SHA=$(git -C "$repo" rev-parse --verify "${T12A_PIN}^{commit}")
+fi
+
+OUT=$(realpath -m -- "${HOST_SIM_OUT:-$HOME/.cache/build/nanovna-rust-port/t11/$(basename "$repo")}")
+for t in /tmp /var/tmp; do
+    case "$OUT/" in "$(realpath -m "$t")"/*) die "build/output dir must not be under $t: $OUT" ;; esac
+done
+mkdir -p "$OUT"
+
+record_provenance() {
+    local hal_src models_src oracle_src use_tree_json
+    if [ "$USE_TREE" = "1" ]; then
+        hal_src="working-tree:$HEAD_SHA"
+        models_src="working-tree:$HEAD_SHA"
+        oracle_src="working-tree:$HEAD_SHA"
+        use_tree_json="true"
+    else
+        hal_src="pin:$HAL_SHA"
+        models_src="pin:$T12A_SHA"
+        oracle_src="pin:$T12A_SHA"
+        use_tree_json="false"
+    fi
+    cat > "$OUT/provenance.json" <<EOF
+{
+  "schema": "nanovna-host-sim-provenance/1",
+  "host_sim_head": "$HEAD_SHA",
+  "use_tree": $use_tree_json,
+  "hal_source": "$hal_src",
+  "sim_models_source": "$models_src",
+  "si5351_decode_source": "working-tree:$HEAD_SHA",
+  "c_oracle_source": "$oracle_src"
+}
+EOF
+    say "provenance: hal=$hal_src models=$models_src oracle=$oracle_src si5351=working-tree:${HEAD_SHA:0:8}"
+}
+
+run_si5351_tests() {
+    local d="$OUT/si5351-test"
+    mkdir -p "$d"
+    cc -std=c11 -Wall -Wextra -Werror -O2 -fno-fast-math -ffp-contract=off \
+        -I"$sim_models" "$sim_models/si5351_decode.c" "$sim_models/test_si5351_decode.c" \
+        -lm -o "$d/test_o2"
+    "$d/test_o2"
+    cc -std=c11 -Wall -Wextra -Werror -O1 -g -fno-fast-math -ffp-contract=off \
+        -fsanitize=address,undefined -fno-sanitize-recover=all \
+        -I"$sim_models" "$sim_models/si5351_decode.c" "$sim_models/test_si5351_decode.c" \
+        -lm -o "$d/test_san"
+    "$d/test_san"
+}
+
+stage_models_dir() {
+    if [ "$USE_TREE" = "1" ]; then
+        [ -f "$sim_models/lcd_ili9341.c" ] || die "--use-tree set but $sim_models/lcd_ili9341.c missing"
+        echo "$sim_models"
+        return
+    fi
+    local d="$OUT/models-${T12A_SHA:0:12}"
+    if [ ! -f "$d/lcd_ili9341.c" ]; then
+        rm -rf "$d" && mkdir -p "$d"
+        git -C "$repo" archive "$T12A_SHA" -- tests/sim-models \
+            | tar -x -C "$d" --strip-components=2
+    fi
+    echo "$d"
+}
+
+build_and_test_rust() {
+    local models_dir
+    models_dir=$(stage_models_dir)
+    local manifest target_dir bin
+    if [ "$USE_TREE" = "1" ]; then
+        local st="$OUT/stage-tree"
+        rm -rf "$st" && mkdir -p "$st"
+        cp -r "$repo/rust" "$st/rust"
+        cp -r "$here" "$st/rust/host-sim"
+        manifest="$st/rust/Cargo.toml"
+        target_dir="$OUT/target-tree"
+    else
+        local st="$OUT/stage-${HAL_SHA:0:12}"
+        rm -rf "$st" && mkdir -p "$st"
+        git -C "$repo" archive "$HAL_SHA" -- rust | tar -x -C "$st"
+        cp -r "$here" "$st/rust/host-sim"
+        manifest="$st/rust/Cargo.toml"
+        target_dir="$OUT/target-${HAL_SHA:0:12}"
+    fi
+    python3 -I -B - "$(dirname "$manifest")" <<'PY'
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+hs = root / "host-sim" / "Cargo.toml"
+hs.write_text(hs.read_text("utf-8").replace("../../rust/crates/", "../crates/"), "utf-8")
+ws = root / "Cargo.toml"
+ws.write_text(re.sub(r'(members\s*=\s*\[)', r'\1"host-sim", ', ws.read_text("utf-8"), count=1), "utf-8")
+lk = root / "Cargo.lock"
+if 'name = "nanovna-host-sim"' not in lk.read_text("utf-8"):
+    lk.write_text(
+        lk.read_text("utf-8")
+        + '\n[[package]]\nname = "nanovna-host-sim"\nversion = "0.1.0"\n'
+        + 'dependencies = [\n "vna-hal",\n "vna-sim",\n]\n',
+        "utf-8",
+    )
+PY
+    CARGO_TARGET_DIR="$target_dir" \
+    SIM_MODELS_CANONICAL_DIR="$sim_models" \
+    SIM_MODELS_DIR="$models_dir" \
+        cargo test --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim
+    CARGO_TARGET_DIR="$target_dir" \
+    SIM_MODELS_CANONICAL_DIR="$sim_models" \
+    SIM_MODELS_DIR="$models_dir" \
+        cargo build --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim --bin nanovna-host-sim
+    bin="$target_dir/debug/nanovna-host-sim"
+    echo "$bin" > "$OUT/host-sim-bin.path"
+}
+
+prepare_t12a() {
+    if [ "$USE_TREE" = "1" ]; then
+        [ -x "$repo/tests/reference-app/run.sh" ] || die "--use-tree set but tests/reference-app/run.sh missing"
+        echo "$repo/tests/reference-app/run.sh"
+        return
+    fi
+    local src="$OUT/refapp-src-${T12A_SHA:0:12}"
+    if [ ! -x "$src/tests/reference-app/run.sh" ]; then
+        rm -rf "$src" && mkdir -p "$src/rust/checks"
+        git -C "$repo" archive "$T12A_SHA" -- tests/reference-app tests/sim-models | tar -x -C "$src"
+        cat > "$src/rust/checks/c-baseline" <<EOF
+#!/usr/bin/env bash
+exec "$repo/rust/checks/c-baseline" "\$@"
+EOF
+        chmod +x "$src/rust/checks/c-baseline"
+        git -C "$src" init -q
+    fi
+    echo "$src/tests/reference-app/run.sh"
+}
+
+run_c_oracle_s0_m1() {
+    local refsh
+    refsh=$(prepare_t12a)
+    local bdir="$OUT/refapp-build"
+    local o2a="$OUT/c-S0_m1-O2-1" o2b="$OUT/c-S0_m1-O2-2" o0="$OUT/c-S0_m1-O0" san="$OUT/c-S0_m1-san"
+    rm -rf "$o2a" "$o2b" "$o0" "$san"
+    REFAPP_BUILD="$bdir" "$refsh" build
+    REFAPP_BUILD="$bdir" "$refsh" run O2 "$here/scenarios/S0_m1.scn" "$o2a"
+    REFAPP_BUILD="$bdir" "$refsh" run O2 "$here/scenarios/S0_m1.scn" "$o2b"
+    REFAPP_BUILD="$bdir" "$refsh" run O0 "$here/scenarios/S0_m1.scn" "$o0"
+    REFAPP_BUILD="$bdir" "$refsh" run san "$here/scenarios/S0_m1.scn" "$san"
+    diff -u "$o2a/SHA256SUMS" "$o2b/SHA256SUMS" || die "S0_m1 O2 non-deterministic"
+    diff -u "$o2a/SHA256SUMS" "$o0/SHA256SUMS"  || die "S0_m1 O0 != O2"
+    diff -u "$o2a/SHA256SUMS" "$san/SHA256SUMS" || die "S0_m1 san != O2"
+    diff -u "$here/expected/S0_m1.SHA256SUMS" "$o2a/SHA256SUMS" || die "S0_m1 differs from expected/S0_m1.SHA256SUMS"
+    say "C oracle S0_m1 verified (O2x2 == O0 == san == expected/S0_m1.SHA256SUMS)"
+}
+
+verify_si5351_on_c_trace() {
+    local bin
+    bin=$(cat "$OUT/host-sim-bin.path")
+    "$bin" parse-scenario "$here/scenarios/S0_m1.scn"
+    python3 -I -B - "$bin" "$OUT/c-S0_m1-O2-1/i2c.trace" <<'PY'
+import re, subprocess, sys
+out = subprocess.check_output([sys.argv[1], "decode-i2c-trace", sys.argv[2]], text=True)
+freqs = set()
+harmonics = set()
+for line in out.splitlines():
+    m = re.search(r"rf_hz=([0-9.]+) if_hz=([0-9.-]+) mul=(\d+)/(\d+)", line)
+    if not m:
+        continue
+    rf, iff = float(m.group(1)), float(m.group(2))
+    if abs(iff - 12000.0) < 5.0:
+        freqs.add(round(rf))
+        harmonics.add(f"{m.group(3)}/{m.group(4)}")
+expected = {50000 + k * 8999500 for k in range(101)}
+missing = sorted(expected - freqs)
+if missing:
+    raise SystemExit(f"si5351_decode missed grid points: {missing[:5]}")
+print(f"si5351_decode cross-check on real C S0_m1 i2c.trace: PASS (101/101 grid points, bands={sorted(harmonics)})")
+PY
+}
+
+case "${1:-}" in
+    test)
+        record_provenance
+        run_si5351_tests
+        build_and_test_rust
+        ;;
+    c-oracle)
+        [ $# -eq 3 ] || die "usage: $0 [--use-tree] c-oracle SCENARIO OUTDIR"
+        record_provenance
+        refsh=$(prepare_t12a)
+        REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
+        REFAPP_BUILD="$OUT/refapp-build" "$refsh" run O2 "$2" "$3"
+        ;;
+    compare)
+        shift
+        exec python3 -I -B "$here/py/compare.py" "$@"
+        ;;
+    check)
+        record_provenance
+        run_si5351_tests
+        build_and_test_rust
+        run_c_oracle_s0_m1
+        verify_si5351_on_c_trace
+        bin=$(cat "$OUT/host-sim-bin.path")
+        python3 -I -B "$here/py/compare.py" \
+            --self-check \
+            --c-dir "$OUT/c-S0_m1-O2-1" \
+            --scenario "$here/scenarios/S0_m1.scn" \
+            --work-dir "$OUT/compare-controls" \
+            --host-sim-bin "$bin"
+        say "ALL M1 GROUNDWORK CHECKS PASSED"
+        ;;
+    *)
+        die "usage: $0 [--use-tree] {check|test|c-oracle SCENARIO OUTDIR|compare ...}"
+        ;;
+esac

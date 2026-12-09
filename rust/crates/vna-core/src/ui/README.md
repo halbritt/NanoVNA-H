@@ -1,0 +1,523 @@
+# User interface (task T08c)
+
+Rust port of `ui.c` and of the UI half of `vna_modules/vna_browser.c`. C locators name the baseline `cb6427c`.
+
+Status: milestone M1. The menu tree, the menu engine, the lever and touch state machines, the dispatch of `ui_process`, the menu drawing, the message box, the keypad and all menu and keypad callbacks are ported and compared with ui.c event by event on both boards. The normal mode, the touch calibration and test, the version, DFU and brightness screens (M2) and the file browser and the save flow (M3) are the three `pending_*` methods of `Host`.
+
+| File | Content | C |
+|---|---|---|
+| `mod.rs` | `Host`, `Ui`, `Board`, `process`, `mode_normal` | ui.c:51-190, 4058 |
+| `input.rs` | Lever and touch state machines, remote touch | ui.c:245-520, 596 |
+| `menu_data.rs` | The menu tree: `ITEMS`, `LABELS`, callback numbers | ui.c:2290-2880 |
+| `menu.rs` | Menu engine: stack, selection, lever, touch, invoke | ui.c:2900-3120 |
+| `draw.rs` | Button, message box, menu drawing, the button icons | ui.c:522-575, 2975-3060, icons_menu.c:74 |
+| `keypad.rs` | Keypad tables, drawing, entry, the 17 input callbacks | ui.c:3130-3790 |
+| `callbacks.rs` | The 49 menu callbacks and `apply_vna_mode` | ui.c:740-2290 |
+| `oracle.c` | ui.c for the host: table dump and event record | |
+
+## Size split of ui.o
+
+`ui.o` holds `ui.c`, `icons_menu.c` and `vna_browser.c`. The table at the end of this file lists every input section of `ui.o` in the two baseline images, with its owner. Reproduce it with `tests/t08c_size/split.py` (it reads `H.map` and `H4.map` of the pinned C build under `~/.cache/build/nanovna-rust-port/t03-cb6427c`). A size is the room that the section takes in the linked image: the map gives each input section its size in the object, and the script counts it up to the address of the next map entry, as BASELINE.md does.
+
+| Owner | H flash | H4 flash | Content |
+|---|---:|---:|---|
+| UI, replaced through M1 | 14,662 | 14,441 | What the Rust code of this milestone replaces |
+| UI, later milestones | 2,815 | 3,002 | Rows marked "UI later" in the table: normal mode, screens, browser, start-up |
+| UI, another owner in the port | 32 | 32 | `handle_button_interrupt` and `handle_touch_interrupt`: the request flags are behind `Host::requests` (T06) |
+| UI | 17,509 | 17,475 | Everything of T08c that no other task shares |
+| shared | 1,647 | 1,676 | `ui_save_file`, `browser_key_press`, `browser_draw_page` with their strings |
+| T09b | 3,413 | 3,383 | File formats, loaders and savers, `file_opt`, `sd_findnext`, `sd_close_file` |
+| ui.o | 22,569 | 22,534 | |
+
+Static RAM of `ui.o`: 77 B on both boards (`kp_buf` is 19 B on both).
+
+Three corrections to earlier tables:
+
+- Linked sizes. Three string sections of `ui.o` take no room in the image, because the linker found each of their strings in an earlier section: those of `menu_channel_acb` (25 B), `menu_draw` (82 B on H, 84 B on H4) and `menu_rtc_out_acb` (14 B). The table of M1 at `13907eb` counted them at their size in the object. That made the C figures 121 B (H) and 123 B (H4) too high: `ui.o` 22,690 and 22,657, UI 17,630 and 17,598, the replaced part 14,783 and 14,564, and the margin of the port 256 B and 135 B. BASELINE.md has `ui.o` without the button icons: 22,437 and 22,402, which is this table less 132 B.
+
+- `units` (16 B, the frequency units of the SnP header parser, ui.c:1602) is T09b's. M0 counted it for the UI, so the UI row was 17,646 and 17,614.
+- At M0 the object sizes were 132 B above the `ui.o` row of BASELINE.md on both boards (22,690 and 22,657 against 22,558 and 22,525). The cause is `button_icons` (icons_menu.c, 132 B on both boards: six 11x11 icons of 22 B), which ui.c includes and which is an input section of `ui.o`. The port holds the icons in the UI too (`draw::ICONS`), so they are on both sides of the comparison below.
+
+The three shared functions each hold code of both tasks:
+
+- `ui_save_file` (ui.c:2170; 328 B and 61 B of strings on H). T09b names, creates, writes and closes the file. The UI owns the measurement claim, the console claim, the sweep pause, the redraw before a screenshot and the message box.
+- `browser_key_press` (vna_browser.c:268; 840 B and 96 B of strings on H) contains `browser_open_file` and `browser_run_file_io`. T09b selects, deletes and loads the file (`files::browser`). The UI owns the keys, the claims, the message box and the viewer loop.
+- `browser_draw_page` (vna_browser.c:215; 296 B and 26 B of strings on H). T09b reads the directory page. The UI draws the buttons, the page line and the NO CARD box.
+
+The split inside these functions is not measured. With about half of each on either side, the UI base is about 18,330 B on H; the limits are 17,509 B and 19,156 B.
+
+## Size of the ported part (M0 and M1)
+
+`tests/t08c_size/measure` builds a probe for each board with the release profile of the workspace. The probe exports what other C modules call in the ported part of `ui.o` (`ui_process`, `apply_VNA_mode`, `touch_position`, `remote_touch_set`, `ui_message_box`), and every `Host` method is an external call. Run on 2026-12-08 on master `4837afc`, flash bytes:
+
+| Area | C, H | Rust, H | C, H4 | Rust, H4 |
+|---|---:|---:|---:|---:|
+| Buttons and touch | 900 | 824 | 940 | 774 |
+| Process, modes, menu and keypad engine | 1,988 | 2,398 | 1,876 | 2,342 |
+| Drawing | 972 | 1,480 | 904 | 1,510 |
+| Menu callbacks | 3,597 | 4,316 | 3,403 | 4,362 |
+| Keypad callbacks | 1,338 | 1,488 | 1,346 | 1,388 |
+| Tables, texts and initial data | 5,867 | 3,939 | 5,972 | 3,939 |
+| Probe only: `Host` methods and shared code | 0 | 78 | 0 | 114 |
+| Total | 14,662 | 14,523 | 14,441 | 14,429 |
+
+The Rust code is 139 B (H) and 12 B (H4) below the part of `ui.o` that it replaces. The limit of the message box delay (review R34) is 12 B of the Rust figure on both boards.
+
+The areas and not the functions are compared: with link-time optimization a Rust function holds every function that it alone calls. `callbacks::call` (3,924 B on H) is all 49 menu callbacks, `keypad::callback` (1,488 B) is the 17 input callbacks and `ui_keyboard_cb`, and the exported `ui_process` (800 B) holds the lever and touch handlers of the menu and the keypad. `measure --symbols` lists the sections of the probe; `split.py` lists the C symbols and gives each its area.
+
+Where the two sides differ:
+
+- Tables. A C menu item is 10 B: type, data, a label pointer and a function pointer. `ITEMS` has one word an item (302 items, 1,208 B) with the label as an offset into `LABELS` (1,647 B) and the callback as a number. A C keypad mode is 10 B and a row of `MODES` is 4 B, with the names in `NAMES`. The tables are 1,928 B smaller on H.
+- Engine and drawing. The code that reads the packed tables is here: the fields of an item word, the label by offset, the name of a keypad mode by count, and the argument type of a label, which C reads from a union.
+- Menu callbacks. C reaches a callback through the pointer in its item. `callbacks::call` selects by the callback number. The setters of `AppState` that have one caller are inline in it; C calls them in `main.o`.
+- `menu_config_cb` (412 B on H) is counted with the later milestones because most of it is the version screen. Its save and reset branches are ported and are in the Rust column.
+
+Not in the Rust column: the setters of `vna_core::app` that stay functions of their own in the probe (1,044 B on H, 932 B on H4: `update_frequencies`, `set_sweep_frequency`, `set_sweep_points`, `set_trace_scale`, `set_trace_refpos`, `set_trace_channel`, `set_electrical_delay`, `restore_sweep_grid`, `toggle_sweep`). Their C counterparts are in `main.o`.
+
+Panic and formatter: the probe object has no symbol of `core::panicking` or `core::fmt`; `measure` fails if it has one.
+
+Runtime helpers that the probe object needs, next to those of the C `ui.o`:
+
+| Board | Rust probe | C `ui.o` |
+|---|---|---|
+| H | `__aeabi_f2iz`, `fadd`, `fsub`, `fmul`, `fdiv`, `fcmpeq`, `fcmpge`, `fcmpgt`, `fcmplt`, `fcmpun`, `i2f`, `ui2f`, `idiv`, `uidiv`, `uidivmod`, `lmul`, `memclr4`, `memcpy` | `__aeabi_f2d`, `f2iz`, `fadd`, `fsub`, `fmul`, `fdiv`, `fcmpeq`, `fcmpge`, `fcmpgt`, `fcmplt`, `i2f`, `ui2f`, `idiv`, `idivmod`, `uidiv`, `uidivmod`, `lasr`, `__gnu_thumb1_case_shi`, `_uhi`, `_uqi`, `memcpy`, `memset` |
+| H4 | `__aeabi_memclr4`, `__aeabi_memcpy` | `__aeabi_f2d`, `memcpy`, `memset` |
+
+- `__aeabi_fcmpun` is the test for a number that is not a number, which the C build leaves out under `-ffast-math`. The C image has the helper for `plot.o`.
+- `__aeabi_lmul` is called only in `set_sweep_frequency` of `vna_core::app`. The C image has it for `main.o`.
+- `__aeabi_memclr4` clears the label of a `Button`; C calls `memset`.
+- C needs `__aeabi_f2d` because a float argument of its formatter becomes a double. The port gives the formatter an `f32`.
+
+Static RAM: the UI has no static of its own. `Ui` is 52 B (asserted in `mod.rs`) and is a field of the state object of the image; the C statics of `ui.o` are 77 B.
+
+### Statics above 64 bytes
+
+All are read-only tables in flash, the same on both boards.
+
+| Table | Bytes | Content | C |
+|---|---:|---|---|
+| `menu_data::LABELS` | 1,647 | The menu labels, each ended by a zero byte | The label strings of the menu tables |
+| `menu_data::ITEMS` | 1,208 | 302 menu items of one word | `menu_top` to `menu_measure_resonance`, 10 B an item |
+| `keypad::NAMES` | 234 | The names of the keypad modes | The name strings of `keypads_mode_tbl` |
+| `keypad::MODES` | 132 | 33 keypad modes of one word | `keypads_mode_tbl`, 330 B |
+| `draw::ICONS` | 132 | Six 11x11 button icons | `button_icons`, 132 B |
+| `keypad::TAILS` | 70 | The last five keys of the seven numeric layouts | `keypads_freq` to `keypads_percent`, 34 B each |
+
+The other 46 read-only sections of the probe are 64 B or smaller and 516 B together.
+
+### Stack
+
+`tests/t08c_size/stack.py` reads the frames and the calls of the probe object; `measure` prints its result. A call out of the object (a `Host` method) is not followed: that stack is the called module's. The object has no recursion and no call through a function pointer; its 17 calls through a register go to addresses from the literal pool of the caller.
+
+| Function | H frame | H4 frame |
+|---|---:|---:|
+| `ui_process` (the export, with `ui::process`) | 40 | 40 |
+| `menu::invoke` | 24 | 16 |
+| `menu::draw` | 152 | 144 |
+| `callbacks::call` | 96 | 112 |
+| `callbacks::keyboard` | 16 | 16 |
+| `keypad::mode_keypad` | 40 | 36 |
+| `keypad::draw_button` | 96 | 88 |
+| `draw::button` | 152 | 152 |
+| Deepest chain | 616 | 604 |
+
+The number is an upper limit from the call graph. The script does not know the arguments: `menu::draw` calls a callback only to fill a button, and with a button `callbacks::keyboard` does not open the keypad, so this chain does not occur as a whole.
+
+## Wait list
+
+Every loop of the C UI that waits for input or for time. "Sleeps" is a thread sleep in C, during which its console thread runs. "Spins" is a loop without a sleep, which relies on the higher priority of the console thread. In Rust each pass calls `Host::wait`, the one service point; a pass in which C spins waits `IDLE_WAIT` (1 ms).
+
+| C loop | C | Rust wait per pass | Milestone |
+|---|---|---|---|
+| `btn_check` debounce, ui.c:262-267 | sleeps 2 ms | 2 ms, `input::btn_check` | M0 |
+| `btn_wait_release`, ui.c:286-320 | sleeps 10 ms | 10 ms, `input::btn_wait_release` | M0 |
+| `touch_wait_release`, ui.c:517-520 | spins | `IDLE_WAIT`, `input::touch_wait_release` | M0 |
+| `ui_message_box`, ui.c:570-572 | sleeps `delay` once, or 50 ms a pass until a click or a touch | the same times, `draw::message_box` | M1 |
+| `getTouchPoint`, ui.c:582 | `touch_wait_release` | as above | M2 |
+| `ui_touch_draw_test` outer loop, ui.c:630-643 | spins | `IDLE_WAIT` | M2 |
+| `ui_touch_draw_test` drag loop, ui.c:634-641 | sleeps 50 ms | 50 ms | M2 |
+| `ui_show_version`, ui.c:704-728 | sleeps 40 ms | 40 ms | M2 |
+| `menu_brightness_acb` outer loop, ui.c:1441-1456 (H4) | spins | `IDLE_WAIT` | M2 |
+| `menu_brightness_acb` step loop, ui.c:1444-1452 (H4) | sleeps 200 ms, then `btn_wait_release` | 200 ms, then as above | M2 |
+| `ui_menu_lever`, ui.c:3091-3102 | sleeps 100 ms, then `btn_wait_release` | 100 ms, then as above; `menu::lever` | M0 |
+| `ui_menu_touch`, ui.c:3112 and 3118 | `touch_wait_release` | as above; `menu::touch` | M0 |
+| `ui_keypad_touch`, ui.c:3762 | `touch_wait_release` | as above; `keypad::touch` | M1 |
+| `ui_keypad_lever`, ui.c:3778-3787 | sleeps 100 ms, then `btn_wait_release` | 100 ms, then as above; `keypad::lever` | M1 |
+| `lever_move_marker`, ui.c:3816-3823 | `btn_wait_release` | as above | M2 |
+| `lever_frequency`, ui.c:3865, 3871, 3875, 3879 | `btn_wait_release` until zero | as above | M2 |
+| `lever_edelay`, ui.c:3897 | `btn_wait_release` until zero | as above | M2 |
+| `touch_pickup_marker` drag, ui.c:3936-3944 | sleeps 50 ms when the marker stays; spins while it moves | 50 ms, or `IDLE_WAIT` | M2 |
+| `touch_lever_mode_select`, ui.c:3956 | `touch_wait_release` | as above | M2 |
+| `touch_made_screenshot`, ui.c:4012 | `touch_wait_release` | as above | M2 |
+| `ui_normal_touch`, ui.c:4026 | `touch_wait_release` | as above | M2 |
+| `browser_open_file` viewer loop, vna_browser.c:171-194 | spins: a CPU delay of 100 ms at :188, no thread sleep | 100 ms | M3 |
+| `browser_open_file`, vna_browser.c:185 | `touch_wait_release` | as above | M3 |
+| `ui_browser_touch`, vna_browser.c:334 | `touch_wait_release` | as above | M3 |
+| `ui_browser_lever`, vna_browser.c:348-357 | sleeps 100 ms, then `btn_wait_release` | 100 ms, then as above | M3 |
+
+`ui_message_box` with a time is also called at ui.c:856, 884, 2226 and 4063 and at vna_browser.c:166 and 223; these waits go through the same function. The disabled code at ui.c:324 and 4001 is not built.
+
+These loops last as long as the input lasts, as in C: the release loops end when the lever or the panel is released, and the box without a time ends at a click or a touch. With both lever directions down at once the selection of a menu does not move and `ui_menu_lever` repeats until the release (ui.c:3091-3103); the port does the same and adds no limit. No loop of the port allocates: `vna-core` has no heap.
+
+Not service points: the ADC conversions of the touch sampling and every delay inside a driver.
+
+Whether a wait reads console input is decided inside the wait function, not here: while a console command is stored or executing (`touchcal`, `touchtest`, `msg`) it reads nothing (DECISION.md section 1, invariant 1).
+
+## Interfaces defined here
+
+`Host` in `mod.rs` is the one port of the UI: one implementation per image, static dispatch. Every call from ui.c into another module is one method. Where the owning module is on master the method names its function; where it is not, the method is the narrowest one the UI needs and the image adapts it.
+
+| Methods | Stands for | Owner |
+|---|---|---|
+| `app`, `app_plot`, `ui` | The image owns the application state, the plot hooks and the UI state in one object, so a UI function takes one pointer | T08c |
+| `now`, `wait`, `requests`, `clear_requests` | `vna_core::sweep` service point and the operation requests | T06 |
+| `cal_collect` | `cal_collect`, main.c: one calibration standard, with its sweep | T06 |
+| `ui_claim`, `update_serial_speed`, `reset_console` | `shell_ui_claim` (main.c:257), `shell_update_speed`, `shell_reset_console` | T03 |
+| `buttons`, `touch_mode`, `touch_drive`, `touch_sample`, `touch_watchdog` | `GpioPin::is_high`, `GpioPin::configure` with `vna_hal::PinMode`, `GpioPin::set_high`, `Adc::sample`, `AdcWatchdog::set_touch_watchdog` of `vna-hal` | T01 |
+| `system_reset`, `rtc_output`, `toggle_rtc_output`, `rtc_bcd`, `set_rtc_bcd`, `rtc_trim`, `set_rtc_trim` | `SystemControl::reset`, `RtcControl` of `vna-hal`, and the BCD registers | T01 |
+| `lcd_colors`, `lcd_background`, `lcd_fill`, `lcd_text`, `lcd_font`, `lcd_bitmap`, `lcd_digit`, `lcd_char_size`, `lcd_text_size`, `lcd_set_flip` | `gfx::Screen` and the LCD driver. The image owns the digit bitmaps (the 16x22 numeric font, `numfont16x22.c`) | E7 |
+| `format` | `fmt::format_buf` (`plot_printf`) with the decimal sign of `VNA_MODE_SEPARATOR`. `ui::Arg` is `fmt::Arg` | T07 |
+| `parse_float`, `parse_uint` | `my_atof`, `my_atoui`, common.c | T03 |
+| `set_area_size`, `request_to_draw_cells_behind_menu`, `redraw_after_flip`, `trace_type_name`, `smith_format_name`, `trace_symbol`, `trace_value`, `group_delay`, `marker_search`, `marker_search_dir`, `stored_traces`, `toggle_stored_trace` | `vna_core::plot` | T08b |
+| `set_measure_mode`, `cable_length`, `set_cable_length` | `vna_core::measure` | T08d |
+| `cal_done`, `cal_eterm_defaults`, `load_properties`, `save_slot`, `save_config`, `clear_config_and_slots`, `slot_range`, `last_save_slot`, `detach_save_slot` | Calibration solve and the stored settings | T05 |
+| `synth_power`, `set_frequency_offset`, `set_band_mode`, `set_tcxo` | The si5351 driver | T02 |
+| `pending_screen`, `pending_lever`, `pending_touch` | Not ported yet: M2 and M3 | T08c |
+
+The setters of `AppState` (T06, on master) are called directly, with the plot hooks of `app_plot`.
+
+The panel lines take the pin modes of `vna-hal` in the order of C. C sets the level of a line and then makes it an output (ui.c:363-366, 386-391), so `touch_drive` comes before `touch_mode` with `OutputHigh` or `OutputLow`, and the mode names the level that the line already has. `PinMode` has the same variants on master and at the HAL pin 851471c. The methods of `GpioPin` can fail on master; the `Host` methods return nothing, so the image decides what a failure of a line does.
+
+Decisions that a reviewer should check:
+
+- `ui_process` clears all operation requests at its end, as C does (ui.c:4076). A lever or touch edge that arrives during the pass is dropped, as in C.
+- `touch_position` divides by the calibration span without a test in C (ui.c:609, 611), so equal calibration corners divide by zero. Both images give zero then, for every dividend, and the Rust code gives zero and does not panic: pixel 16 on each axis, mirrored on a flipped display. H calls `__divsi3` of libgcc, whose path for a zero divisor loads zero and returns through `__aeabi_idiv0` (`H.elf`, 0x080004da to 0x080004e2). H4 has the `sdiv` instruction (`H4.elf`, 0x0800d9da and 0x0800d9f8) with the divide trap off. Review R34b ran both images in an emulator for this; the first fix of R34 had the H saturate, which only the ARM-state code of libgcc does.
+- `1 << selection` with no selection (ui.c:3092, 3109) is zero on the target (Thumb shift by 255). The Rust code gives zero.
+- A timed message box waits `delay` milliseconds. The firmware multiplies the delay by 100,000 in 32 bits (`MS2ST`, ui.c:571; `H.elf`, 0x0800fd6a), so from 42,950 ms on the product wraps and C waits another, shorter time. The port waits the given time up to 42,949,672 ms, the most that the tick counter holds, and that long for a larger delay. Only the console command `msg` gives a delay of its own (main.c:3135); the delays of the UI are 2,000 ms.
+- A menu label is a formatter pattern with at most one argument, which C takes from a union (`b->p1`). The port reads the conversion of the label and gives the formatter the argument of that type (`draw::label_argument`): `%d` signed, `%s` text, `%F` and `%f` float (the union bits), any other unsigned.
+- `apply_vna_mode` with a bit beyond the 11 rows of `vna_mode_data` reads past the table in C (ui.c:1090). The port changes bit 11 to 15 as C does and requests the backup redraw only; a bit from 16 on changes nothing, as in C. The menu data and the name list of the console command give 0 to 10.
+- `menu_marker_search_dir_cb` without an active marker reads `markers[-1].index` in C; the search then returns at once. The port passes 0.
+- `Host::system_reset` returns nothing so that a host can implement it; on the target it does not return. The code after it is what C has after `NVIC_SystemReset`.
+- `Host::rtc_bcd` gives the registers as `rtc_get_dr_bcd` and `rtc_get_tr_bcd` do, without the weekday and the reserved bits (hardware.h:107).
+- The float arithmetic of the callbacks and of the keypad has the order of the C source and single-precision constants (the firmware is built with `-fsingle-precision-constant`). It does not follow what `-ffast-math` permits the firmware compiler; see "Limits of the comparison".
+- The two `memmove` of the sign key (ui.c:3684, 3688) are byte loops, and a row of `keypad::MODES` is one aligned word. A slice copy brings a panic path, and an unaligned row brings `__aeabi_uread4` on Cortex-M0.
+
+## Verification state
+
+Run each command under the host rule of the campaign, from `rust/`: `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- env CARGO_BUILD_JOBS=3 <command>`.
+
+- `cargo test --locked -p vna-core --test t08c_menu` (3 tests): every item of every C menu table, the buttons that `menu_next_item` gives for each table, the 33 keypad modes with their names, the eight key layouts, the two key grids, the font of each board and the 132 bytes of the button icons, read back from the C compiled for the host. Negative controls: two reordered items of the top menu, and two swapped keys of each layout, are reported.
+- `cargo test --locked -p vna-core --test t08c_events` (10 tests; two of them, `inputs_without_a_defined_c_result` and `message_box_delay_is_limited_to_the_tick_counter`, do not run C: they hold the results of the four decisions above for which C has no defined result, on both boards): scripts of lever, touch and set-up events run against ui.c compiled for the host and against this module. Each side prints every display call, every wait, every call into another module and, after each event, the UI and application state (mode, menu level and name, selection, keypad state, touch state, and the fields of `AppState` that a callback can change). The two records must be equal line for line, for both boards.
+- `crates/vna-core/tests/t08c_size/measure`: the size, helper and stack evidence above.
+
+| Test of `t08c_events` | Covers |
+|---|---|
+| `every_menu_item_matches_c` | Each button of each of the 42 menus drawn and clicked, from five application states (default; paused sweep with an interpolated calibration; SWR on S21 with two markers; Smith formats without a marker; a nano-unit trace) |
+| `every_trace_type_matches_c` | Each of the 30 trace types on each channel, and the Smith chart with each of its 13 marker formats: every button of the ten menus whose items depend on the trace |
+| `every_measure_and_band_mode_matches_c` | Each of the 8 measurement modes with the 3 band modes: every button of the menus that hold an item which depends on them |
+| `keypad_matches_c` | Each of the 33 keypad modes: nine entries by touch, each ended by each key of the layout that ends an entry, for two trace types; backspace on an empty entry; a touch beside the keys; the lever with steps, held repeat and click; the text keypad with a full name, corrections, cancel and confirm |
+| `menu_lever_matches_c` | Steps, held repeat, leaving the menu at either end, both directions, a long push, and all of it with the display flipped |
+| `menu_touch_matches_c` | Panel and console touches on each button row of three menus and beside the menu, normal and flipped; the console claim |
+| `message_box_and_modes_match_c` | The message box with a time, without a text, ended by click, by panel touch and by console touch; each of the 11 mode bits cleared, set and toggled; single-button redraws |
+| `script_constants_match_the_port` | The numbers that the scripts use are those of the port |
+
+One run compares 394 scripts on each board: 210 of `every_menu_item_matches_c` (42 menus from five states), 84 of `every_trace_type_matches_c`, 64 of `every_measure_and_band_mode_matches_c`, 33 of `keypad_matches_c` and one each of the lever, touch and message box tests. In `rust/run check` on 2026-12-08 the event test took 73 s to 98 s and the table test 4 s.
+
+How the comparison is built:
+
+- Both sides stop at the same boundary. A call from ui.c into a module that `Host` stands for is replaced in the oracle by a macro and a recording stand-in; the Rust test host has the same stand-in. The setters of `AppState` and the C functions of main.c that they port run for real on both sides, and the state lines compare their effect.
+- The formatter stand-in prints a conversion as its specification and the raw argument (`{.6F:4974240a}`), so the record shows the pattern and the argument the UI gives. The Rust stand-in also gives each pattern with its arguments to `vna_core::fmt` and fails if the formatter refuses them. What the formatter prints is T07's check.
+- A bitmap is recorded with its bytes, so the icon that each button gets is compared as data.
+- The number parser stand-in records the text of the entry and reads its decimal prefix.
+- A pass of the spin loop of `touch_wait_release` is recorded as a 1 ms wait on both sides: the oracle wraps `touch_check` and adds the wait to each pass after the first.
+- Time is virtual and moves only in the waits. An input change is scheduled for a time and applied by the wait that reaches it.
+- Each scenario lists the calls it must reach (`assert_reached`), so a script that stops reaching a call fails.
+- All C comes from the directory that `rust/checks/c-baseline` prints.
+
+Negative controls: a lever that is not swapped under a flipped display is found at the first step after the flip; a release loop without one service wait is found at that line (lever and touch).
+
+Limits that make a wrong script fail and not grow (the first version of the scripts held an input for ever, and the two records grew until the kernel ended the test): more than 200,000 waits in one script fail on both sides (`WAITS`; the oracle exits with status 3); the Rust record fails above 2,000,000 lines (`RECORD_LINES`); the C record is read up to 256 MiB and the oracle is killed above that (`RECORD_BYTES`); the tests that run C take one lock (`ONE_AT_A_TIME`), so one C process runs at a time. These limits are in the test harness only.
+
+A manual check on 2026-12-08, not part of the repository: 15 single-line changes of the port, one at a time, each run through both tests. The first 14 changed the order of the calibration steps, the harmonic limit, the days of a month, the text line of the message box, the long-press time, the touch threshold, the spin wait, three trace type masks, the offset step, the scale of the k, M and G keys, two keys of a layout and the round-grid mask. The tests found 11. The three that they did not find were type masks (`S11_AND_S21_TYPE_MASK`, `NANO_TYPE_MASK`, `SMITH_FORMATS`): no script had every trace type as the current trace. `every_trace_type_matches_c` and `every_measure_and_band_mode_matches_c` were added for that, and they find these three and a changed row of `MEASURE_MENUS`.
+
+### Limits of the comparison
+
+- The oracle is built with `-funsigned-char -fshort-enums -fsingle-precision-constant -ffp-contract=off`, which are the types and constants of the firmware build. With and without `-fshort-enums` the table dump and the records of all scripts were equal (checked on 2026-12-08). It is not built with `-ffast-math`: what that permits differs between the host compiler and the firmware compiler. Where the firmware compiler reorders a float expression of ui.c, the target result can differ from this record in the last bit; that comparison belongs on the target.
+- One function of main.c is replaced in the oracle for that reason: `update_marker_index` (main.c:1700). The firmware evaluates `(points - 1) * (1 / span) * (f - start) + 0.5`, `AppState` follows it (T06), and a host build of the source gives another index where the value falls on a half: the default marker 1 goes to point 10 and not 9 when 101 points become 51.
+- The items of later milestones are not clicked: touch calibration, touch test and version (`menu_config_cb` with 0 to 2), DFU, brightness, the file browser. A save from the menu or the keypad ends at `pending_screen` on both sides.
+- The lever and the touch in normal mode are not sent: C would run the M2 code.
+- The display is compared as calls with their arguments. Pixels are the display task's check.
+- The size probe measures the UI without an image. The final numbers are those of the linked images, when the `Host` of each image exists.
+
+## Symbols of ui.o
+
+Every loadable and RAM input section of `ui.o` in `H.map` and `H4.map` (output of `tests/t08c_size/split.py`). Sizes are bytes in the linked image; 0 means that the board does not have the symbol, or that the linker found all strings of the section in an earlier one.
+
+| Symbol | Kind | H | H4 | Owner |
+|---|---|---:|---:|---|
+| `bmp_header_v4` | rodata | 122 | 122 | T09b |
+| `cal_crc_warning` | rodata | 16 | 16 | T09b |
+| `file_opt` | rodata | 112 | 112 | T09b |
+| `load_bmp` | code | 120 | 132 | T09b |
+| `load_cal` | code | 556 | 548 | T09b |
+| `load_cal` | strings | 11 | 11 | T09b |
+| `load_cmd` | code | 124 | 136 | T09b |
+| `load_cmd` | strings | 9 | 9 | T09b |
+| `load_snp` | code | 204 | 204 | T09b |
+| `load_tiff` | code | 272 | 256 | T09b |
+| `partial_import` | rodata | 18 | 18 | T09b |
+| `s1_file_header` | rodata | 43 | 43 | T09b |
+| `s1_file_param` | rodata | 13 | 13 | T09b |
+| `s2_file_header` | rodata | 43 | 43 | T09b |
+| `s2_file_param` | rodata | 29 | 29 | T09b |
+| `save_bin` | code | 16 | 12 | T09b |
+| `save_bmp` | code | 100 | 104 | T09b |
+| `save_cal` | code | 52 | 52 | T09b |
+| `save_snp` | code | 176 | 184 | T09b |
+| `save_tiff` | code | 156 | 160 | T09b |
+| `sd_close_file` | code | 36 | 36 | T09b |
+| `sd_findnext` | code | 98 | 88 | T09b |
+| `sd_read_full` | code | 30 | 28 | T09b |
+| `sd_write_full` | code | 30 | 28 | T09b |
+| `snp_parse_line` | code | 484 | 464 | T09b |
+| `snp_parse_line` | strings | 3 | 3 | T09b |
+| `snp_scaled_integer` | code | 128 | 112 | T09b |
+| `snp_stream_file` | code | 292 | 300 | T09b |
+| `tif_header` | rodata | 104 | 104 | T09b |
+| `units` | rodata | 16 | 16 | T09b |
+| `(file scope)` | rodata | 65 | 65 | UI |
+| `(file scope)` | strings | 1813 | 1832 | UI |
+| `apply_VNA_mode` | code | 112 | 108 | UI |
+| `browser_btn` | rodata | 40 | 40 | UI later |
+| `browser_draw_button` | code | 144 | 162 | UI later |
+| `browser_draw_buttons` | code | 52 | 56 | UI later |
+| `browser_draw_buttons` | strings | 8 | 8 | UI later |
+| `browser_get_button_pos` | code | 88 | 72 | UI later |
+| `browser_get_max` | code | 56 | 56 | UI later |
+| `browser_mode` | bss | 2 | 2 | UI later |
+| `btn_check` | code | 88 | 84 | UI |
+| `btn_wait_release` | code | 140 | 140 | UI |
+| `button_icons` | rodata | 132 | 132 | UI |
+| `c_list` | rodata | 10 | 10 | UI |
+| `current_menu_get_count` | code | 64 | 40 | UI |
+| `current_page` | bss | 2 | 2 | UI later |
+| `ensure_selection` | code | 64 | 64 | UI |
+| `file_count` | bss | 2 | 2 | UI later |
+| `gen_names` | rodata | 12 | 12 | UI |
+| `get_buttons` | code | 40 | 40 | UI |
+| `getTouchPoint` | code | 84 | 88 | UI later |
+| `getTouchPoint` | strings | 11 | 11 | UI later |
+| `handle_button_interrupt` | code | 16 | 16 | UI elsewhere |
+| `handle_touch_interrupt` | code | 16 | 16 | UI elsewhere |
+| `input_amplitude` | code | 276 | 268 | UI |
+| `input_amplitude` | strings | 20 | 20 | UI |
+| `input_cable_len` | code | 84 | 84 | UI |
+| `input_cable_len` | strings | 13 | 13 | UI |
+| `input_date_time` | code | 264 | 276 | UI |
+| `input_edelay` | code | 84 | 92 | UI |
+| `input_edelay` | strings | 22 | 22 | UI |
+| `input_filename` | code | 20 | 16 | UI |
+| `input_freq` | code | 100 | 116 | UI |
+| `input_freq` | strings | 19 | 19 | UI |
+| `input_harmonic` | code | 52 | 48 | UI |
+| `input_measure_r` | code | 28 | 28 | UI |
+| `input_points` | code | 32 | 32 | UI |
+| `input_ref` | code | 32 | 32 | UI |
+| `input_rtc_cal` | code | 24 | 28 | UI |
+| `input_s21_offset` | code | 32 | 32 | UI |
+| `input_scale` | code | 32 | 32 | UI |
+| `input_var_delay` | code | 68 | 68 | UI |
+| `input_var_delay` | strings | 16 | 16 | UI |
+| `input_vbat` | code | 28 | 24 | UI |
+| `input_velocity` | code | 32 | 28 | UI |
+| `input_xtal` | code | 28 | 28 | UI |
+| `key_pos` | rodata | 16 | 16 | UI |
+| `keyboard_get_float` | code | 16 | 12 | UI |
+| `keyboard_get_freq` | code | 16 | 12 | UI |
+| `keyboard_temp` | bss | 1 | 1 | UI |
+| `keypad_click` | code | 576 | 568 | UI |
+| `keypad_draw_button` | code | 152 | 160 | UI |
+| `keypad_mode` | bss | 1 | 1 | UI |
+| `keypad_type_list` | rodata | 32 | 32 | UI |
+| `keypads` | bss | 4 | 4 | UI |
+| `keypads_float` | rodata | 34 | 34 | UI |
+| `keypads_freq` | rodata | 34 | 34 | UI |
+| `keypads_mfloat` | rodata | 34 | 34 | UI |
+| `keypads_mkufloat` | rodata | 34 | 34 | UI |
+| `keypads_mode_tbl` | rodata | 330 | 330 | UI |
+| `keypads_nfloat` | rodata | 34 | 34 | UI |
+| `keypads_percent` | rodata | 34 | 34 | UI |
+| `keypads_text` | rodata | 82 | 82 | UI |
+| `keypads_ufloat` | rodata | 34 | 34 | UI |
+| `kp_buf` | bss | 19 | 19 | UI |
+| `last_button` | bss | 2 | 2 | UI |
+| `last_button_down_ticks` | bss | 4 | 4 | UI |
+| `last_button_repeat_ticks` | bss | 4 | 4 | UI |
+| `last_touch_status` | bss | 1 | 1 | UI |
+| `last_touch_x` | bss | 2 | 2 | UI |
+| `last_touch_y` | bss | 2 | 2 | UI |
+| `lcd_setBrightness` | code | 0 | 22 | UI later |
+| `menu_auto_scale_cb` | code | 448 | 396 | UI |
+| `menu_back` | rodata | 20 | 20 | UI |
+| `menu_back_cb` | code | 10 | 6 | UI |
+| `menu_band_sel_acb` | code | 56 | 52 | UI |
+| `menu_bandwidth` | rodata | 70 | 70 | UI |
+| `menu_bandwidth_acb` | code | 40 | 36 | UI |
+| `menu_bandwidth_sel_acb` | code | 36 | 32 | UI |
+| `menu_brightness_acb` | code | 0 | 164 | UI later |
+| `menu_brightness_acb` | strings | 0 | 41 | UI later |
+| `menu_button_height` | data | 2 | 2 | UI |
+| `menu_cal` | rodata | 80 | 80 | UI |
+| `menu_cal_apply_acb` | code | 72 | 64 | UI |
+| `menu_cal_enh_acb` | code | 40 | 32 | UI |
+| `menu_cal_range_acb` | code | 108 | 124 | UI |
+| `menu_cal_range_acb` | strings | 25 | 25 | UI |
+| `menu_cal_reset_cb` | code | 40 | 32 | UI |
+| `menu_caldone_cb` | code | 32 | 32 | UI |
+| `menu_calop` | rodata | 80 | 80 | UI |
+| `menu_calop_acb` | code | 60 | 64 | UI |
+| `menu_channel_acb` | code | 88 | 84 | UI |
+| `menu_channel_acb` | strings | 0 | 0 | UI |
+| `menu_clear` | rodata | 20 | 20 | UI |
+| `menu_config` | rodata | 80 | 90 | UI |
+| `menu_config_cb` | code | 412 | 400 | UI later |
+| `menu_config_cb` | strings | 82 | 84 | UI later |
+| `menu_connection` | rodata | 30 | 30 | UI |
+| `menu_current_level` | bss | 1 | 1 | UI |
+| `menu_device` | rodata | 90 | 90 | UI |
+| `menu_device1` | rodata | 70 | 70 | UI |
+| `menu_dfu` | rodata | 20 | 20 | UI |
+| `menu_dfu_cb` | code | 8 | 4 | UI later |
+| `menu_display` | rodata | 90 | 90 | UI |
+| `menu_draw` | code | 464 | 372 | UI |
+| `menu_draw` | strings | 0 | 0 | UI |
+| `menu_format2` | rodata | 100 | 100 | UI |
+| `menu_format3` | rodata | 80 | 80 | UI |
+| `menu_format4` | rodata | 80 | 80 | UI |
+| `menu_format_acb` | code | 212 | 212 | UI |
+| `menu_format_acb` | strings | 8 | 8 | UI |
+| `menu_formatS11` | rodata | 100 | 100 | UI |
+| `menu_formatS21` | rodata | 100 | 100 | UI |
+| `menu_invoke` | code | 188 | 120 | UI |
+| `menu_keyboard_acb` | code | 72 | 48 | UI |
+| `menu_marker` | rodata | 70 | 70 | UI |
+| `menu_marker_delta_acb` | code | 40 | 32 | UI |
+| `menu_marker_disable_all_cb` | code | 72 | 52 | UI |
+| `menu_marker_op_cb` | code | 208 | 208 | UI |
+| `menu_marker_ops` | rodata | 60 | 60 | UI |
+| `menu_marker_s11smith` | rodata | 100 | 100 | UI |
+| `menu_marker_s21smith` | rodata | 80 | 80 | UI |
+| `menu_marker_search_dir_cb` | code | 48 | 48 | UI |
+| `menu_marker_sel` | rodata | 110 | 110 | UI |
+| `menu_marker_sel_acb` | code | 200 | 196 | UI |
+| `menu_marker_smith_acb` | code | 76 | 72 | UI |
+| `menu_marker_tracking_acb` | code | 28 | 28 | UI |
+| `menu_measure` | rodata | 90 | 90 | UI |
+| `menu_measure_acb` | code | 72 | 72 | UI |
+| `menu_measure_cable` | rodata | 50 | 50 | UI |
+| `menu_measure_cb` | code | 28 | 24 | UI |
+| `menu_measure_filter` | rodata | 30 | 30 | UI |
+| `menu_measure_lc` | rodata | 30 | 30 | UI |
+| `menu_measure_list` | rodata | 32 | 32 | UI |
+| `menu_measure_resonance` | rodata | 30 | 30 | UI |
+| `menu_measure_s21` | rodata | 60 | 60 | UI |
+| `menu_move_back` | code | 36 | 36 | UI |
+| `menu_offset` | rodata | 90 | 90 | UI |
+| `menu_offset_acb` | code | 44 | 36 | UI |
+| `menu_offset_sel_acb` | code | 32 | 24 | UI |
+| `menu_pause_acb` | code | 48 | 48 | UI |
+| `menu_pause_acb` | strings | 13 | 13 | UI |
+| `menu_points_acb` | code | 44 | 40 | UI |
+| `menu_points_sel_acb` | code | 32 | 24 | UI |
+| `menu_power` | rodata | 60 | 60 | UI |
+| `menu_power_acb` | code | 40 | 36 | UI |
+| `menu_power_sel_acb` | code | 52 | 48 | UI |
+| `menu_power_sel_acb` | strings | 14 | 14 | UI |
+| `menu_push_submenu` | code | 36 | 32 | UI |
+| `menu_recall` | rodata | 70 | 90 | UI |
+| `menu_recall_acb` | code | 40 | 40 | UI |
+| `menu_rtc` | rodata | 50 | 50 | UI |
+| `menu_rtc_out_acb` | code | 52 | 44 | UI |
+| `menu_rtc_out_acb` | strings | 0 | 0 | UI |
+| `menu_save` | rodata | 70 | 90 | UI |
+| `menu_save_acb` | code | 64 | 64 | UI |
+| `menu_save_acb` | strings | 18 | 18 | UI |
+| `menu_scale` | rodata | 100 | 100 | UI |
+| `menu_scale_keyboard_acb` | code | 72 | 84 | UI |
+| `menu_sdcard` | rodata | 80 | 80 | UI |
+| `menu_sdcard_browse` | rodata | 50 | 50 | UI |
+| `menu_sdcard_browse_cb` | code | 28 | 24 | UI |
+| `menu_sdcard_cb` | code | 72 | 80 | UI |
+| `menu_serial_speed` | rodata | 110 | 110 | UI |
+| `menu_serial_speed_acb` | code | 44 | 40 | UI |
+| `menu_serial_speed_sel_acb` | code | 32 | 24 | UI |
+| `menu_smooth_acb` | code | 36 | 34 | UI |
+| `menu_smooth_count` | rodata | 80 | 80 | UI |
+| `menu_stack` | data | 20 | 20 | UI |
+| `menu_stimulus` | rodata | 90 | 90 | UI |
+| `menu_stored_trace_acb` | code | 40 | 44 | UI |
+| `menu_stored_trace_acb` | strings | 12 | 12 | UI |
+| `menu_sweep_points` | rodata | 40 | 70 | UI |
+| `menu_top` | rodata | 100 | 100 | UI |
+| `menu_trace` | rodata | 60 | 60 | UI |
+| `menu_trace_acb` | code | 96 | 96 | UI |
+| `menu_traces_acb` | code | 40 | 36 | UI |
+| `menu_transform` | rodata | 70 | 70 | UI |
+| `menu_transform_acb` | code | 56 | 60 | UI |
+| `menu_transform_filter_acb` | code | 40 | 36 | UI |
+| `menu_transform_window_acb` | code | 80 | 80 | UI |
+| `menu_transform_window_acb` | strings | 23 | 23 | UI |
+| `menu_vna_mode_acb` | code | 88 | 64 | UI |
+| `operation_requested` | bss | 1 | 1 | UI elsewhere |
+| `page_count` | bss | 2 | 2 | UI later |
+| `period_pos` | code | 24 | 24 | UI |
+| `point_counts_set` | rodata | 4 | 10 | UI |
+| `remote_touch_set` | code | 80 | 116 | UI |
+| `save_retry_notice` | bss | 1 | 1 | UI later |
+| `select_lever_mode` | code | 32 | 32 | UI |
+| `selection` | data | 1 | 1 | UI |
+| `step_round` | code | 60 | 60 | UI later |
+| `touch_bitmap` | rodata | 18 | 18 | UI later |
+| `touch_check` | code | 244 | 260 | UI |
+| `touch_position` | code | 156 | 140 | UI |
+| `touch_prepare_sense` | code | 64 | 68 | UI |
+| `touch_remote` | bss | 1 | 1 | UI |
+| `touch_start_watchdog` | code | 48 | 56 | UI |
+| `touch_status_flag` | bss | 1 | 1 | UI |
+| `touch_stop_watchdog` | code | 28 | 24 | UI |
+| `touch_wait_release` | code | 12 | 12 | UI |
+| `ui_browser_lever` | code | 124 | 120 | UI later |
+| `ui_browser_touch` | code | 124 | 124 | UI later |
+| `ui_draw_button` | code | 164 | 180 | UI |
+| `ui_enter_dfu` | code | 40 | 40 | UI later |
+| `ui_enter_dfu` | strings | 81 | 81 | UI later |
+| `ui_handler` | rodata | 32 | 32 | UI |
+| `ui_init` | code | 60 | 64 | UI later |
+| `ui_keypad_lever` | code | 160 | 148 | UI |
+| `ui_keypad_touch` | code | 140 | 148 | UI |
+| `ui_menu_lever` | code | 112 | 120 | UI |
+| `ui_menu_touch` | code | 84 | 88 | UI |
+| `ui_message_box` | code | 192 | 192 | UI |
+| `ui_mode` | bss | 1 | 1 | UI |
+| `ui_mode_browser` | code | 80 | 84 | UI later |
+| `ui_mode_keypad` | code | 200 | 188 | UI |
+| `ui_mode_menu` | code | 36 | 40 | UI |
+| `ui_mode_normal` | code | 60 | 56 | UI |
+| `ui_normal_lever` | code | 568 | 512 | UI later |
+| `ui_normal_touch` | code | 388 | 400 | UI later |
+| `ui_process` | code | 208 | 204 | UI |
+| `ui_process` | strings | 12 | 12 | UI later |
+| `ui_set_slot_label` | code | 68 | 84 | UI |
+| `ui_set_slot_label` | strings | 14 | 14 | UI |
+| `ui_touch_cal_exec` | code | 68 | 72 | UI later |
+| `ui_touch_cal_exec` | strings | 23 | 23 | UI later |
+| `ui_touch_draw_test` | code | 128 | 128 | UI later |
+| `ui_touch_draw_test` | strings | 56 | 56 | UI later |
+| `usart_speed` | rodata | 40 | 40 | UI |
+| `vna_mode_data` | rodata | 66 | 66 | UI |
+| `browser_draw_page` | code | 296 | 304 | shared |
+| `browser_draw_page` | strings | 26 | 26 | shared |
+| `browser_key_press` | code | 840 | 828 | shared |
+| `browser_key_press` | strings | 96 | 96 | shared |
+| `ui_save_file` | code | 328 | 352 | shared |
+| `ui_save_file` | strings | 61 | 70 | shared |

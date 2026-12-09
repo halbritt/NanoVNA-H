@@ -22,35 +22,68 @@ Before flashing any Rust image to the `NanoVNA-H` (`F072`), written owner approv
 - **Lever-push DFU entry (works only if startup reaches `__early_init`):** Hold the lever **push button** (`PA2` / `GPIOA_PUSH`) pressed down while powering on or resetting, then release (`NANOVNA_STM32_F072/board.c:65-83`, `board.h:52`; requires vector table + reset path + `board.c` startup under `RET-BOARD`). Device enumerates on USB as STMicroelectronics DFU `0483:df11` (`INVENTORY.md:255`).
 - **Last-resort recovery if the vector table or reset path fails (case must be opened):** Neither `PA2` nor `reset dfu` works if the CPU faults or hangs before `__early_init`. Recovery requires opening the `NanoVNA-H` enclosure and using one of:
   - **Hardware `BOOT0` pin (`README.md:183`):** jumper the `BOOT0` pads high (`BOOT0`–`VDD`) on the PCB while powering/resetting so STM32 hardware boots directly into ROM DFU (`0x1FFFC800`, USB `0483:df11`), recover with `dfu-util` (`-a 0`), remove the jumper, and power-cycle.
-  - **SWD probe (`PA13`/`PA14`, `INVENTORY.md:245`):** connect an **ST-Link V2/V3** adapter to `SWDIO` (`PA13`), `SWCLK` (`PA14`), `GND`, and `3V3` pads on the PCB and restore the full backup or `H.bin` with `openocd` or `st-flash`.
+  - **SWD probe (`PA13`/`PA14`, `INVENTORY.md:245`):** connect an **ST-Link V2/V3** adapter to `SWDIO` (`PA13`), `SWCLK` (`PA14`), `GND`, and target `3V3` sense (`VTref` reference only — power the unit from its battery or USB; do not supply `3V3` from the probe) and restore the full backup or `H.bin` with `openocd` or `st-flash`.
 - **Existing bench-unit full backup (`2026-12-08 10:24`, archive durably out of `~/.cache`):**
   - Source dump in cache (`0x08000000..0x08020000`, `131,072 B`): `~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin` (SHA-256 `eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a`; `VERIFICATION.md:471-474`, `provenance.json:10-16`). Archive it with its `.sha256` under a durable non-cache path named for serial `400`, e.g. `~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin` (+ `.sha256`).
   - Committed storage window (`0x08018000..0x08020000`, `32,768 B`): `tests/reference-c/evidence/F072/storage-area.bin` (SHA-256 `16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2`; slots `0..1` valid `0x434f4e54`, slots `2..4` erased, `config` valid `0x434f4e56` SHA-256 `d007a1421eb443b8d42bf5d4e7ff9afa6ff9f2ca22f5db097a607c6e4901a667`; `VERIFICATION.md:468-480`).
 - **Pinned C baseline rollback image (`cb6427c`, `BASELINE.md:27-31`):**
   - Rollback path on host: `~/.cache/build/nanovna-rust-port/t03-cb6427c/f072/H.bin` (`96,404 B`, SHA-256 `87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca`; copy durably as `~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin` + `.sha256`, or rebuild per `BASELINE.md:112-135`; matching `H.hex` `271,227 B` SHA-256 `636fccf4bfd35bb94a869c2386b471a9e78f806b5c563e6e8d38e4f3dcc88c97`).
 - **Bench commands (`Makefile:308-309`, `README.md:189`, `provenance.json:14`):**
-  1. **Archive `original-full.bin` + `H.bin` durably and capture a fresh pre-flash full backup (`dfu-util 0.11`, confirm upload flags with `dfu-util -h`):**
-     Verify attached DFU descriptors first (`dfu-util -l` must list `alt=0, name="@Internal Flash..."` and NOT target `alt=1` Option Bytes), then save outside `~/.cache`:
+  1. **While C firmware is still running: capture console state and export every valid calibration slot to SD (`provenance.json:33-38`, required if `A24` is adopted, recommended anyway):**
+     Record baseline console replies (`info`, `sweep`, `cal`, `data 0`, `vbat`, `sd_list`, `edelay s21`; `VERIFICATION.md:470-496`). Because `SD CARD -> SAVE CALIBRATION` exports only the **currently active** calibration and serial `400` has both slot `0` and slot `1` valid, insert a FAT microSD card and export each slot individually (`recall 0` -> `SD CARD -> SAVE CALIBRATION`, e.g. `SLOT0`; then `recall 1` -> `SD CARD -> SAVE CALIBRATION`, e.g. `SLOT1`).
+  2. **Enter DFU mode, archive durable sn400 backups with documented `.sha256` files, and capture a fresh pre-flash full backup (`dfu-util 0.11`, check upload syntax with `dfu-util -h`):**
+     Enter DFU from the running C unit via `reset dfu` on the CDC console (or `CONFIG -> EXPERT -> >DFU`, or power-on while holding lever push `PA2`). Confirm `dfu-util -l` lists `alt=0, name="@Internal Flash..."` (never `alt=1` Option Bytes), copy the documented artifacts out of `~/.cache`, write their documented full SHA-256 digests directly into `.sha256` files (do not re-hash copies over documented `.sha256` files, and create each new backup's `.sha256` once), then capture and verify the fresh 128 KiB backup inside `~/nanovna-backups/sn400`:
      ```bash
      mkdir -p ~/nanovna-backups/sn400
-     cp ~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin \
+     cp --update=none ~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin \
        ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin
-     cp ~/.cache/build/nanovna-rust-port/t03-cb6427c/f072/H.bin \
+     chmod a-w ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin
+     [ -e ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin.sha256 ] || \
+       printf '%s  %s\n' \
+         'eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a' \
+         'F072-sn400-original-full-2026-12-08.bin' \
+         > ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin.sha256
+     cp --update=none ~/.cache/build/nanovna-rust-port/t03-cb6427c/f072/H.bin \
        ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
-     dfu-util -d 0483:df11 -a 0 -s 0x08000000:131072 \
-       -U ~/nanovna-backups/sn400/F072-sn400-prerust-full-$(date +%F).bin
-     (cd ~/nanovna-backups/sn400 && for f in F072-sn400-*.bin; do sha256sum "$f" > "$f.sha256"; done)
+     chmod a-w ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
+     [ -e ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin.sha256 ] || \
+       printf '%s  %s\n' \
+         '87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca' \
+         'F072-sn400-cb6427c-H.bin' \
+         > ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin.sha256
+     backup="F072-sn400-prerust-full-$(date +%F).bin"
+     dfu-util -d 0483:df11 -a 0 -s 0x08000000:131072 -U "$HOME/nanovna-backups/sn400/$backup" \
+       && (cd ~/nanovna-backups/sn400 \
+           && sha256sum "$backup" > "$backup.sha256" \
+           && chmod a-w "$backup" "$backup.sha256" \
+           && sha256sum -c F072-sn400-original-full-2026-12-08.bin.sha256 \
+                           F072-sn400-cb6427c-H.bin.sha256 "$backup.sha256" \
+           && test "$(wc -c < "$backup")" -eq 131072)
      ```
-     Confirm `wc -c` is `131072`, check `F072-sn400-original-full-2026-12-08.bin.sha256` (`eed19df3...`) and `F072-sn400-cb6427c-H.bin.sha256` (`87858bc2...`), and capture baseline console output (`info`, `sweep`, `cal`, `data 0`, `vbat`, `sd_list`) on C beforehand (`VERIFICATION.md:470-496`).
-  2. **Export calibrations to SD (required if `A24` is adopted, recommended anyway):** Insert microSD card and save active calibration (`SD CARD -> SAVE CALIBRATION`).
-  3. **STOP — do not execute this write step until ALL §1.1 checks hold (`hw-rust-write-auth`, `f072-scope`, durable `.sha256` verification passing via `sha256sum -c` immediately before `-D`, and `dfu-util -l` confirming `alt=0` is `"@Internal Flash"`):**
-     Flash Rust candidate (`<= 98,304 B`, application window only):
-     `dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D <rust-H.bin>` (`OPEN`: exact artifact name pending `T13`).
-  4. **Restore unit after test (verify `.sha256` with `sha256sum -c` and confirm `alt=0` is `"@Internal Flash"` via `dfu-util -l` before `-D`):**
-     - **Required full restore (`131,072 B`, restoring firmware + slots `0..4` + `config`):** ALWAYS flash the verified full backup after running any image that wrote storage (`save`, `saveconfig`, `clearconfig`, `touchcal` + `SAVE CONFIG`) or used `A24`:
-       `dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D ~/nanovna-backups/sn400/F072-sn400-prerust-full-<YYYY-MM-DD>.bin` (or `F072-sn400-original-full-2026-12-08.bin`).
-     - **Application-only C rollback (`96,404 B`, preserves `0x08018000..` unchanged):** Only when no flash storage write or `A24` change occurred:
-       `dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin`.
+  3. **STOP — do not execute this write step until ALL §1.1 checks hold (`hw-rust-write-auth`, `f072-scope`, `dfu-util -l` confirms `alt=0` is `"@Internal Flash"`, and `sha256sum -c` of both the backup and candidate `.sha256` passes in the chained command):**
+     Flash Rust candidate (`<= 98,304 B`, application window only; `OPEN`: exact artifact name pending `T13`):
+     ```bash
+     dfu-util -l   # confirm alt=0 names "@Internal Flash..."
+     sha256sum -c <rust-H.bin>.sha256 \
+       && (cd ~/nanovna-backups/sn400 && sha256sum -c "F072-sn400-prerust-full-$(date +%F).bin.sha256") \
+       && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D <rust-H.bin>
+     ```
+  4. **Restore unit after test (default: full `131,072 B` restore; always confirm `alt=0` is `"@Internal Flash"` via `dfu-util -l` and chain `sha256sum -c` with `&&`):**
+     - **Default full restore (`131,072 B`, restoring firmware + slots `0..4` + `config`) — required after any storage write (`save`, `saveconfig`, `clearconfig`, `touchcal` + `SAVE CONFIG`) or `A24`, and the recommended default after every Rust run:**
+       ```bash
+       dfu-util -l   # confirm alt=0 names "@Internal Flash..."
+       (cd ~/nanovna-backups/sn400 && sha256sum -c F072-sn400-prerust-full-<YYYY-MM-DD>.bin.sha256) \
+         && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave \
+            -D ~/nanovna-backups/sn400/F072-sn400-prerust-full-<YYYY-MM-DD>.bin
+       ```
+       (or substitute `F072-sn400-original-full-2026-12-08.bin.sha256` / `.bin`).
+     - **Optional application-only C rollback (`96,404 B`, preserves `0x08018000..` unchanged; only when no flash storage write or `A24` layout change occurred):**
+       ```bash
+       dfu-util -l   # confirm alt=0 names "@Internal Flash..."
+       (cd ~/nanovna-backups/sn400 && sha256sum -c F072-sn400-cb6427c-H.bin.sha256) \
+         && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave \
+            -D ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
+       ```
 
 ### 1.3 What must NEVER be done
 - **Never flash STM32 System Memory (`0x1FFFC800`)** — ST's read-only factory ROM DFU bootloader lives there (`NANOVNA_STM32_F072/board.h:39`).
@@ -198,7 +231,7 @@ Since there is no OSLT calibration kit on the bench, functional RF/UI/file check
 | `SD-CAL-LOAD` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `SD CARD -> LOAD -> LOAD CAL` on saved `.CAL` and negative `BADCAL.CAL` (`provenance.json:77-80`, `INVENTORY.md:136`) | Valid `.CAL` restores properties (`Bad CRC! Loaded` only if stale checksum); `BADCAL.CAL` rejects cleanly without clobbering live state (`COMPAT.md:14`). |
 | `SD-BROWSER` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Open `SD CARD -> LOAD -> LOAD S1P` / `LOAD SCREENSHOT`, page up/down with lever/touch, delete or step screenshots (`INVENTORY.md:137`) | Lists matching files paginated cleanly; lever/touch open & exit restore sweep plot without artifacts (`vna_browser.c:49-358`). |
 | `SD-NAMES` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Test both `AUTO NAME` ON (`SD CARD -> SAVE S1P`) and OFF (keypad entry `"TESTA"`) (`INVENTORY.md:138`, `ui.c:2191-2202`) | On H (`FF_USE_LFN == 0`), `AUTO NAME` ON shows lowercase `%08x.s1p` on the LCD popup (`ui.c:2198,2216,2227`) while FatFs stores capitals so `sd_list` prints `<8HEX>.S1P` (`main.c:3077`); OFF opens keypad and displays `"TESTA.s1p"` on LCD / `"TESTA.S1P"` in `sd_list`, overwriting if repeated. |
-| `SD-SCRIPTS` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Place `SYN23.CMD` (`provenance.json:89-92`) on SD; run `CONFIG -> EXPERT -> > MORE -> LOAD COMMAND SCRIPT`; optionally test a custom `msg 0 "HOLD"` script (`INVENTORY.md:139`) | `SYN23.CMD` runs `msg 150 Step1..5 SYN23` + `edelay s21 11..55`: expect 5 brief (~150 ms) popup boxes (NOT `msg 0`), then restore `edelay s21 0`. A separate `msg 0` script tests modal `err: busy` for console commands until `touch`/`release` dismiss (`COMPAT.md:50`). |
+| `SD-SCRIPTS` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Record `edelay s21` first; place `SYN23.CMD` (`provenance.json:89-92`) on SD and run `CONFIG -> EXPERT -> > MORE -> LOAD COMMAND SCRIPT`; optionally test a custom `msg 0 "HOLD"` script (`INVENTORY.md:139`) | `SYN23.CMD` runs `msg 150 Step1..5 SYN23` + `edelay s21 11..55`: expect 5 brief (~150 ms) popup boxes (NOT `msg 0`), then restore the recorded `edelay s21` value (or power-cycle without `save`/`saveconfig`). A separate `msg 0` script tests modal `err: busy` until `touch`/`release` dismiss (`COMPAT.md:50`). |
 | `SD-FW-DUMP` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `CONFIG -> EXPERT -> > MORE -> DUMP FIRMWARE`, read `.BIN` via `sd_read` (`INVENTORY.md:140`, `ui.c:2073-2079`) | Creates 128 KiB (`131,072 B`) `.BIN` matching internal flash `0x08000000..0x08020000` (`dfu-util` upload comparison). |
 | `SD-RECOVERY` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Remove SD card mid-operation or eject before `SAVE S1P` / `LOAD S1P`, then reinsert card (`INVENTORY.md:141`) | Displays `"  Fail write  "` / error cleanly, detaches FatFs volume, recovers redraw, and works cleanly once card is reinserted (`COMPAT.md:23`). |
 | `SD-FAT` | `UNIMPLEMENTED` (`T09a` in R08c, `E10-SD` `e015052`) | `UNIMPLEMENTED` | Create/list/read/delete FAT16/FAT32 8.3 files with uppercase + wildcard `sd_list *.S1P`, inspect RTC timestamp (`INVENTORY.md:142`) | FAT16/32 mounts, directory wildcards and `get_fattime` timestamps match `time`, `sd_delete` removes cleanly. |
@@ -266,7 +299,7 @@ Since there is no OSLT calibration kit on the bench, functional RF/UI/file check
 | Unverified item | Source / gate | Why blocked on current bench | Cheapest tool that closes it |
 |---|---|---|---|
 | **Audio interrupt (`E2`) service time & zero missed halves** | `VERIFICATION.md:365-434` (`<= 150 us` worst case over `BW × IF offset`, `>= 100,000` IRQs/cell) | Cortex-M0 has no DWT cycle counter; no oscilloscope/logic analyzer on bench (`INDEX.md:268`). | ~$10–15 24 MHz 8-ch USB logic analyzer (`FX2LP` + PulseView) toggling a spare GPIO (`PA0`/`PA4`, `board.h:50`) around `i2s_lld_serve_rx_interrupt` (`DECISION.md` / `VERIFICATION.md:425`). |
-| **Pre-`__early_init` fault / stack & unbrick recovery (SWD)** | `INVENTORY.md:245`, §1.2 recovery rule | No SWD debug probe on bench; USB/`PA2` DFU only works once code reaches `__early_init` (`board.c:65-88`). | ~$3–15 `ST-Link V2` (or ~$25 `ST-Link/V3-MINIE`) wired to `PA13`/`PA14`/`GND`/`3V3` inside opened case + `openocd` / `probe-rs` / `st-flash` for `HardFault`, stack high-water, and recovery. |
+| **Pre-`__early_init` fault / stack & unbrick recovery (SWD)** | `INVENTORY.md:245`, §1.2 recovery rule | No SWD debug probe on bench; USB/`PA2` DFU only works once code reaches `__early_init` (`board.c:65-88`). | ~$3–15 `ST-Link V2` (or ~$25 `ST-Link/V3-MINIE`) wired to `PA13`/`PA14`/`GND` + `VTref` `3V3` sense (power unit from battery or USB, never back-power `3V3` from probe) inside opened case + `openocd` / `probe-rs` / `st-flash` for `HardFault`, stack high-water, and recovery. |
 | **SPI, I2C, and I2S waveforms** | `DECISION.md §2` (`PCMSYNC` long-sync vs "Short sync" comment), `COMPAT.md:102-103` (`SYN-42` cold SD 80-clock pre-init, `900 kHz` I2C margins) | No oscilloscope or logic analyzer to capture bus edges, I2S frame sync, or SD init clock rate. | Same ~$10–15 24 MHz USB logic analyzer for SPI/I2C/I2S protocol/timing (or ~$60–100 entry digital scope for I2C/SPI analog rise-time margins). |
 | **Calibrated RF accuracy, directivity & harmonic output** | `COMPAT.md:98-99` (`SYN-37` floor `< 1584 Hz`, `SYN-33` low-pass fidelity), `INDEX.md:268` | No Open/Short/Load/Thru (OSLT) calibration kit or RF frequency counter/analyzer on bench. | ~$15–40 SMA NanoVNA OSLT kit + coax patch cable (closures for `cal`, `S11`/`S21`, `cable`); ~$35–60 `tinySA` or frequency counter (`freq` CW harmonic/threshold verification). |
 | **Paused supply current (`IDLE_WAIT` vs `WFI`)** | `DECISION.md §1` ("Idle wait", `chcore_v6m.h:104-105`) | Core remains active in 1 ms idle sleep (`CORTEX_ENABLE_WFI_IDLE == FALSE`). | ~$10–20 inline USB power/current meter or DMM in battery lead. |

@@ -15,8 +15,11 @@ bytes.
   and a binary64 value as its 16-digit bit pattern. The format is described in
   `tests/reference-c/py/fixture.py`.
 - `device/F072/storage-area.bin` is the storage area read from the F072 bench
-  unit. `device/F072/sd/` holds the synthetic files that were on its SD card;
-  they are inputs, not device output. See `MANIFEST.json`, key `evidence`.
+  unit. `device/F072/console-data.vec` holds its console replies to
+  `frequencies`, `data 0` (S11) and `data 1` (S21), two reads of each, with
+  the binary32 nearest to each printed value. `device/F072/sd/` holds the
+  synthetic files that were on its SD card; they are inputs, not device
+  output. See `MANIFEST.json`, key `evidence`.
 
 The acceptance criterion for each subject (exact, bit-exact against the F072
 image, or a derived error bound for F303 floats) and the reason each oracle

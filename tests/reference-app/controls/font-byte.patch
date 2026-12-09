@@ -1,0 +1,20 @@
+Negative control (not a patch-list entry): a seeded change in one font byte.
+The F072 screen font is Font6x10 (nanovna.h: _USE_FONT_ 1 for LCD_320x240).
+The control sets one more pixel in row 5 of the glyph 'S', which the main
+screen draws in "S11" and "S21". run.sh check builds S1 with this change at O2
+and requires every output below to differ from the clean run: a frame, the
+frame that the capture command returns, and console.bin, which holds the
+capture reply.
+# must-change: main.rgb565 capture.rgb565 console.bin
+
+--- a/fonts/Font6x10.c
++++ b/fonts/Font6x10.c
+@@ -1056,7 +1056,7 @@
+   0b10001000,       // |*   *   |
+   0b10001000,       // |*   *   |
+   0b01000000,       // | *      |
+-  0b00100000,       // |  *     |
++  0b00101000,       // |  *     |
+   0b00010000,       // |   *    |
+   0b10001000,       // |*   *   |
+   0b10001000,       // |*   *   |

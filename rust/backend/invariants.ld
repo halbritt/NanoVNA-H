@@ -1,0 +1,11 @@
+
+ASSERT(ORIGIN(flash0) + LENGTH(flash0) == ORIGIN(flash7), "application and saved-data windows disagree")
+ASSERT(LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(flash7), "firmware overlaps saved data")
+ASSERT(__ram0_free__ <= ORIGIN(ram0) + LENGTH(ram0), "RAM overlaps the DFU reservation")
+ASSERT((spi_buffer & 3) == 0, "spi_buffer must be word aligned")
+ASSERT(spi_buffer >= ORIGIN(ram0) && spi_buffer + 4096 <= ORIGIN(ram0) + LENGTH(ram0), "workspace must fit in DMA SRAM")
+ASSERT(DEFINED(__vna_runtime_selected), "use the linker in rust/.cargo/config.toml")
+ASSERT(audio_dma >= ORIGIN(ram0) && audio_dma + 384 <= ORIGIN(ram0) + LENGTH(ram0) && (audio_dma & 3) == 0, "audio DMA must be aligned in main SRAM")
+ASSERT(DEFINED(vna_spi_discard) ? (vna_spi_discard >= ORIGIN(ram0) && vna_spi_discard + 1 <= ORIGIN(ram0) + LENGTH(ram0)) : 1, "SPI DMA sink outside main SRAM")
+ASSERT(DEFINED(vna_spi_repeat_word) ? (vna_spi_repeat_word >= ORIGIN(ram0) && vna_spi_repeat_word + 2 <= ORIGIN(ram0) + LENGTH(ram0)) : 1, "SPI DMA fill outside main SRAM")
+ASSERT(DEFINED(vna_spi_ccm_tail) ? (vna_spi_ccm_tail >= ORIGIN(ram0) && vna_spi_ccm_tail + 1 <= ORIGIN(ram0) + LENGTH(ram0)) : 1, "SPI DMA tail outside main SRAM")

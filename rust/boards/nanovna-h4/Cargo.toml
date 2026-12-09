@@ -8,16 +8,18 @@ build = "../build.rs"
 
 [[bin]]
 name = "nanovna-h4"
-path = "src/main.rs"
+path = "../retained.rs"
 test = false
 bench = false
 
+[features]
+size-probe = []
+stack-probe = ["size-probe"]
+
 [dependencies]
-cortex-m-rt.workspace = true
 vna-core.workspace = true
 vna-hal.workspace = true
 vna-drivers.workspace = true
 vna-fatfs.workspace = true
 cortex-m.workspace = true
 critical-section.workspace = true
-stm32-metapac = { workspace = true, features = ["stm32f303cc"] }
