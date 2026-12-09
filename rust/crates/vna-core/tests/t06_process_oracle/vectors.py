@@ -272,6 +272,9 @@ def h4_delay_cases(rng):
         mask = 31 if number == 8 else masks[number % len(masks)]
         samples = [value(rng) for _ in range(4 * points)]
         yield [points, start, stop, delay11, delay21, offset, mask], samples
+    # Subnormal-before-offset regressions (channel 1 / S21) where applyEDelay subnormal rounding is scaled by applyOffset.
+    yield [2, 16_777_216, 16_777_216, 0, 0x3256D19A, bits(200.0), 31], [0, 0, 0x00000002, 0x00000001, 0, 0, 0, 0]
+    yield [2, 16_777_216, 16_777_216, 0, 0x322AA8CF, bits(60.0), 31], [0, 0, 0x0005B88F, 0x000915CB, 0, 0, 0, 0]
 
 
 def h4_offset_cases(rng):

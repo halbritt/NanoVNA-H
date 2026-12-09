@@ -23,7 +23,7 @@ use vna_core::storage::{Config, H_POINTS, H4_POINTS};
 use vna_core::sweep::{self, Accumulator, Acquisition, Frontend, Instrument};
 
 const VECTORS: &str = include_str!("t06_process_vectors.txt");
-const MIN_H4_DELAY_CASES: usize = 30;
+const MIN_H4_DELAY_CASES: usize = 32;
 const MIN_H4_OFFSET_CASES: usize = 20;
 const MIN_H4_SMOOTH_CASES: usize = 40;
 const APPLY_S21_OFFSET_BIT: u16 = 16;
@@ -269,7 +269,9 @@ fn differences(kind: &str, fault: Fault) -> (usize, usize) {
 /// Derived bound between Rust's unfused `applyEDelay` and the shipped F303 image
 /// (`main.c:1270-1272`, `vna_math.c:284-285`, `main.c:1275-1278,1297`):
 ///
-/// Let `u = 2^-24` be the binary32 unit roundoff (`0.5 * f32::EPSILON`).
+/// Let `u = 2^-24` be the binary32 unit roundoff (`0.5 * f32::EPSILON`) and
+/// `subnormal_step = 2^-149` (`f32::MIN_POSITIVE * f32::EPSILON`, so each
+/// subnormal rounding contributes at most `0.5 * subnormal_step = 2^-150`).
 /// 1. `vna_sincosf` (`vna_math.c:284-285`) interpolates `a + frac * d` (`|a| <= 1`,
 ///    `0 <= frac < 1`, `|d| <= 1`, `|a + frac * d| <= 1`). Shipped F303 contracts
 ///    the expression with `vfma.f32`, eliminating the inner product roundoff `u * |frac * d|`
@@ -283,19 +285,31 @@ fn differences(kind: &str, fault: Fault) -> (usize, usize) {
 ///    - propagated `sincosf` difference: `<= 3.01 * u * M`
 ///    - inner product roundoffs (`re * c` unfused vs fused, `im * s` roundings): `<= 2.00 * u * M`
 ///    - outer add/fma roundings: `<= 2.01 * u * M`
-///    Summing gives `<= 7.02 * u * M < 8.0 * u * M` (plus at most 4 subnormal
-///    roundings of `0.5 ulp = 2^-150`).
-/// 3. When `APPLY_S21_OFFSET` is active on channel 1, `applyOffset`
-///    (`main.c:1275-1278,1297`, `vna_math.c:744`) multiplies both components by
-///    `vna_expf(s21_offset * ln(10)/20)` (no FMA in `vna_expf` or `applyOffset`;
-///    quartic spline error `< 1e-4`), scaling `M` by
-///    `exp(s21_offset * ln(10)/20) * (1 + 1e-4)` and adding at most 2 more
-///    subnormal roundings (`<= 6 * 2^-149` total).
-fn delay_fma_bound(real: f32, imag: f32, offset_scale: f64) -> f64 {
+///    - 5 pre-offset subnormal roundings (`re * c_u`, `im * s_u`, `im * s_s`, unfused
+///      outer, FMA outer): `<= 2.51 * subnormal_step`
+///    So before `applyOffset`, `|r_s - r_u| <= 7.02 * u * M + 2.51 * subnormal_step`
+///    and `|r_u|, |r_s| <= (1 + 2.01 * u) * M + 1.5 * subnormal_step`.
+/// 3. When `APPLY_S21_OFFSET` is active on channel 1 (`has_offset == true`), `applyOffset`
+///    (`main.c:1275-1278,1297`, `vna_math.c:744`) multiplies both `r_u` and `r_s` by
+///    `off = vna_expf(s21_offset * ln(10)/20)` (no FMA in `vna_expf` or `applyOffset`;
+///    quartic spline error `< 1e-4`), scaling `offset_scale = exp(s21_offset * ln(10)/20) * (1 + 1e-4)`.
+///    Because `applyEDelay` runs before `applyOffset` (`main.c:1354-1355`), both the
+///    pre-offset normal error and pre-offset subnormal error are scaled by `offset_scale`;
+///    the two `applyOffset` multiplications `fl(r_u * off)` and `fl(r_s * off)` add
+///    `(|r_u| + |r_s|) * offset_scale * u <= 2.01 * u * M * offset_scale + 3 * u * offset_scale * subnormal_step`
+///    plus 2 post-offset subnormal roundings (`1.0 * subnormal_step`).
+///    Summing normal (`<= 9.04 * u * M * offset_scale`) and subnormal terms gives:
+///    - with `applyOffset`: `9.5 * u * M * offset_scale + (2.6 * offset_scale + 1.0) * subnormal_step`
+///    - without `applyOffset`: `7.5 * u * M + 2.6 * subnormal_step`.
+fn delay_fma_bound(real: f32, imag: f32, offset_scale: f64, has_offset: bool) -> f64 {
     let u = f64::from(f32::EPSILON) * 0.5;
     let m = (f64::from(real).abs() + f64::from(imag).abs()) * offset_scale;
     let subnormal_step = f64::from(f32::MIN_POSITIVE * f32::EPSILON);
-    8.0 * u * m + 6.0 * subnormal_step
+    if has_offset {
+        9.5 * u * m + (2.6 * offset_scale + 1.0) * subnormal_step
+    } else {
+        7.5 * u * m + 2.6 * subnormal_step
+    }
 }
 
 fn check_h4_delay_shipped_word(
@@ -304,9 +318,10 @@ fn check_h4_delay_shipped_word(
     real: f32,
     imag: f32,
     offset_scale: f64,
+    has_offset: bool,
 ) -> Result<(f64, f64), String> {
     if same(got_bits, shipped_bits) {
-        return Ok((0.0, delay_fma_bound(real, imag, offset_scale)));
+        return Ok((0.0, delay_fma_bound(real, imag, offset_scale, has_offset)));
     }
     let got = f32::from_bits(got_bits);
     let shipped = f32::from_bits(shipped_bits);
@@ -321,7 +336,7 @@ fn check_h4_delay_shipped_word(
         ));
     }
     let err = (f64::from(got) - f64::from(shipped)).abs();
-    let bound = delay_fma_bound(real, imag, offset_scale);
+    let bound = delay_fma_bound(real, imag, offset_scale, has_offset);
     if err <= bound {
         Ok((err, bound))
     } else {
@@ -343,7 +358,8 @@ fn check_h4_delay(vectors: &str) -> Result<usize, String> {
         assert_eq!(got.len(), shipped.len());
         let mask = case.head[6].parse::<u16>().unwrap();
         let offset_db = f32::from_bits(hex(case.head[5]));
-        let s21_scale = if mask & APPLY_S21_OFFSET_BIT != 0 {
+        let offset_enabled = mask & APPLY_S21_OFFSET_BIT != 0;
+        let s21_scale = if offset_enabled {
             (f64::from(offset_db) * core::f64::consts::LN_10 / 20.0).exp() * 1.0001
         } else {
             1.0
@@ -357,10 +373,11 @@ fn check_h4_delay(vectors: &str) -> Result<usize, String> {
             }
             let point = word / 4;
             let channel = (word / 2) % 2;
+            let has_offset = channel == 1 && offset_enabled;
             let re = f32::from_bits(case.samples[4 * point + 2 * channel]);
             let im = f32::from_bits(case.samples[4 * point + 2 * channel + 1]);
-            let scale = if channel == 1 { s21_scale } else { 1.0 };
-            check_h4_delay_shipped_word(got[word], shipped[word], re, im, scale)
+            let scale = if has_offset { s21_scale } else { 1.0 };
+            check_h4_delay_shipped_word(got[word], shipped[word], re, im, scale, has_offset)
                 .map_err(|e| format!("sweep-h4-delay case {line} word {word}: {e}"))?;
         }
         count += 1;
@@ -498,14 +515,30 @@ fn h4_delay_bound_rejects_out_of_bound_shipped_word() {
         .filter(|line| line.starts_with("sweep-h4-delay "))
         .map(str::to_owned)
         .collect();
+    let case = cases_from(&lines[0], "sweep-h4-delay").next().unwrap();
     let (prefix, shipped) = lines[0].rsplit_once(" | ").unwrap();
     let mut shipped_words: Vec<String> = shipped.split(' ').map(str::to_owned).collect();
-    let pos = shipped_words
-        .iter()
-        .position(|w| hex(w) != 0)
-        .expect("non-zero shipped word");
-    let bad = hex(&shipped_words[pos]) ^ 0x0080_0000;
-    shipped_words[pos] = format!("{bad:08x}");
+    let u = f64::from(f32::EPSILON) * 0.5;
+    // Perturb by a fixed ~1.33x of the channel-0 bound (7.5*u*m) without calling
+    // delay_fma_bound, so any >=2x loosening of delay_fma_bound fails this control.
+    let (pos, bad_bits) = (0..case.results.len())
+        .find_map(|word| {
+            let point = word / 4;
+            let channel = (word / 2) % 2;
+            if channel != 0 {
+                return None;
+            }
+            let got = f32::from_bits(case.results[word]);
+            let re = f32::from_bits(case.samples[4 * point]);
+            let im = f32::from_bits(case.samples[4 * point + 1]);
+            let m = f64::from(re).abs() + f64::from(im).abs();
+            let bad = (f64::from(got) + 10.0 * u * m) as f32;
+            let delta = (f64::from(bad) - f64::from(got)).abs();
+            (got.is_finite() && got != 0.0 && delta > 7.5 * u * m && delta < 14.0 * u * m)
+                .then_some((word, bad.to_bits()))
+        })
+        .expect("a channel-0 word with fixed perturbation inside (1.0x, 1.9x) bound");
+    shipped_words[pos] = format!("{bad_bits:08x}");
     lines[0] = format!("{prefix} | {}", shipped_words.join(" "));
     let err = check_h4_delay(&lines.join("\n")).unwrap_err();
     assert!(err.contains("derived bound"), "{err}");
