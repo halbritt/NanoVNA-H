@@ -5,7 +5,7 @@ use super::input::{self, event, touch};
 use super::keypad::{self, km};
 use super::menu;
 use super::menu_data::cb;
-use super::{Host, IDLE_WAIT, TICKS_PER_MS};
+use super::{Host, IDLE_WAIT, TICKS_PER_MS, browser};
 use crate::app::{
     FREQUENCY_MAX, FREQUENCY_MIN, LM_EDELAY, LM_FREQ_0, LM_FREQ_1, LM_MARKER, Stimulus, props_mode,
 };
@@ -17,8 +17,6 @@ const MARKER_SPEEDUP: u32 = 3;
 const STEP_RATIO: f32 = 0.2;
 /// `UI_MARKER_Y0`, nanovna.h:654: the marker text is above this line.
 pub const MARKER_TEXT_BOTTOM: i16 = 30;
-/// `FMT_BMP_FILE`, ui.c:95.
-const FMT_BMP_FILE: u8 = 2;
 
 /// `lever_move_marker`, ui.c:3812. C reads the active marker on each pass.
 fn lever_move_marker<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut status: u8) {
@@ -283,7 +281,7 @@ fn touch_made_screenshot<const POINTS: usize, H: Host<POINTS>>(
         return false;
     }
     input::touch_wait_release(host);
-    callbacks::call(host, cb::SDCARD_CB, FMT_BMP_FILE, None);
+    callbacks::call(host, cb::SDCARD_CB, browser::format::BMP, None);
     true
 }
 

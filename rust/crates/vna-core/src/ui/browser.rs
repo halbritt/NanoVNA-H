@@ -106,7 +106,11 @@ fn page_count(board: &Board, files: u16) -> u16 {
 }
 
 /// `browser_draw_button`, vna_browser.c:67.
-fn draw_button<const POINTS: usize, H: Host<POINTS>>(host: &mut H, index: i32, text: Option<&[u8]>) {
+fn draw_button<const POINTS: usize, H: Host<POINTS>>(
+    host: &mut H,
+    index: i32,
+    text: Option<&[u8]>,
+) {
     if index < 0 {
         return;
     }
@@ -240,11 +244,10 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
         let pictures = matches!(kind, format::BMP | format::TIF);
         if let Some(error) = loaded.error {
             host.lcd_clear();
-            let length = name.iter().position(|&byte| byte == 0).unwrap_or(name.len());
             let detail: &[u8] = if loaded.close_failed {
                 b"SD close failed"
             } else {
-                name.get(..length).unwrap_or(&[])
+                name.get(..loaded.name as usize).unwrap_or(&[])
             };
             draw::message_box(
                 host,

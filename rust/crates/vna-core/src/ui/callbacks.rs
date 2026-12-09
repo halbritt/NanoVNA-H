@@ -8,7 +8,7 @@ use super::draw::{Button, color, icon, message_box};
 use super::keypad::{self, km};
 use super::menu::{move_back, push_submenu, set_submenu};
 use super::menu_data::{cb, menu as menus};
-use super::{Arg, Host, mode_normal, screen, screens};
+use super::{Arg, Host, browser, mode_normal, screens};
 use crate::app::{
     AppState, DRIVE_STRENGTH_AUTO, LM_EDELAY, LM_MARKER, MARKER_INVALID, Stimulus, props_mode,
     redraw, sweep_mode, vna_mode,
@@ -30,9 +30,6 @@ const SMITH_FORMATS: [u32; 2] = [0x01ff, 0x1e07];
 const NGRIDY: f32 = 8.0;
 /// `FREQUENCY_OFFSET_STEP`, nanovna.h.
 const FREQUENCY_OFFSET_STEP: i32 = 4000;
-/// `FMT_BMP_FILE` and `FMT_TIF_FILE`, nanovna.h.
-const FMT_BMP_FILE: u8 = 2;
-const FMT_TIF_FILE: u8 = 3;
 /// `UI_MARKER_EDELAY`, ui.c:1246.
 const UI_MARKER_EDELAY: u8 = 6;
 /// `MK_SEARCH_RIGHT`, nanovna.h.
@@ -410,8 +407,8 @@ fn keyboard<const POINTS: usize, H: Host<POINTS>>(
 
 /// `fixScreenshotFormat`, ui.c:2231.
 fn fix_screenshot_format<const POINTS: usize, H: Host<POINTS>>(host: &mut H, format: u8) -> u8 {
-    if format == FMT_BMP_FILE && host.app().vna_mode(vna_mode::TIFF) {
-        FMT_TIF_FILE
+    if format == browser::format::BMP && host.app().vna_mode(vna_mode::TIFF) {
+        browser::format::TIF
     } else {
         format
     }
@@ -429,7 +426,7 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
         cb::BACK_CB => move_back(host, false),
         cb::SDCARD_BROWSE_CB => {
             let format = fix_screenshot_format(host, data);
-            host.pending_screen(screen::BROWSER, format);
+            browser::mode_browser(host, format);
         }
         cb::SDCARD_CB => {
             let (app, plot) = host.app_plot();
@@ -441,7 +438,7 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
             host.ui().keyboard_temp = running;
             let format = fix_screenshot_format(host, data);
             if auto_name {
-                host.pending_screen(screen::SAVE_AUTO, format);
+                browser::save_file(host, false, format);
             } else {
                 // Without automatic names the text keypad asks for one.
                 keypad::mode_keypad(host, format + km::S1P_NAME);
