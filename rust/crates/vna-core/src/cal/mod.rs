@@ -140,6 +140,8 @@ impl<const POINTS: usize> Properties<POINTS> {
     /// Solve the collected standards in place, following `cal_done`.
     /// After success, the caller must detach the selected flash slot, as C
     /// does by setting `lastsaveid = NO_SAVE_SLOT` in main.c.
+    // Collecting a standard services the console. It does not need the finish frame.
+    #[inline(never)]
     pub fn finish(&mut self, sweep: Grid) -> Result<(), InvalidGrid> {
         let points = Self::point_count(self.calibration_grid())?;
         let mut status = self.calibration_status;

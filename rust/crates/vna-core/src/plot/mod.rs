@@ -24,7 +24,7 @@ pub use seam::{
     Arg, CellText, Decimal, Error, Invalidation, Math, NoOverlay, Overlay, Platform, Rect, Screen,
     Sink, System,
 };
-pub use value::{defaults, kind, sample_value, smith, smith_format_name, type_name, value};
+pub use value::{defaults, kind, sample_value, smith, smith_format_name, symbol, type_name, value};
 
 use crate::app::{AppState, PlotHooks, props_mode, redraw, vna_mode};
 use crate::storage::Trace;

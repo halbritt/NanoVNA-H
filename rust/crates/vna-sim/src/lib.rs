@@ -5,6 +5,8 @@ use core::cell::Cell;
 use vna_hal::{Monotonic, Ticks};
 mod spi;
 pub use spi::TimedSpi;
+mod system;
+pub use system::{InterruptSource, SimExit, SimSystem};
 
 /// Sub-tick wire activity accumulates between calls. The instrument observes
 /// the same wrapping 100 kHz counter as the board. The host may schedule an

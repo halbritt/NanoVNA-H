@@ -8,8 +8,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use vna_drivers::sd::SdCard;
 use vna_fatfs::{DiskBackend, FatError, FileInfo, MountedVolume, OpenMode, SdDisk};
 use vna_hal::{
-    Address7, Cdc, Dac, Edge, EdgeEvent, I2c, I2cError, InputEdges, Monotonic, SpiBus, SpiMode,
-    SpiTransaction, workspace::StorageWorkspace,
+    Address7, Cdc, Dac, Edge, EdgeEvent, Flash, I2c, I2cError, InputEdges, Monotonic, SpiBus,
+    SpiMode, SpiTransaction, workspace::StorageWorkspace,
 };
 
 #[unsafe(no_mangle)]
@@ -35,6 +35,11 @@ pub(super) fn run(board: &mut Board) {
         }
         #[cfg(board_h4)]
         10 => ccm_display(board),
+        11 => {
+            let addr = super::capabilities().storage.flash_end - 6;
+            let words = [0, 0x5aa5, 0x1234];
+            board.flash.program(addr, &words).is_ok() && board.flash.program(addr, &words).is_ok()
+        }
         _ => false,
     };
     E5_COMMAND.store(0, Ordering::Relaxed);

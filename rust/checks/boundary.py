@@ -1,4 +1,4 @@
-"""Run the linked Rust HAL against STM32 SPI/DMA and I²C register fixtures."""
+"""Run the linked Rust HAL against STM32 peripheral register fixtures."""
 
 import struct
 import sys
@@ -11,7 +11,8 @@ from spi_model import RX, TX, SPI, SpiDma
 class I2c:
     base = 0x40005400
 
-    def __init__(self, uc, case):
+    def __init__(self, uc, case, *, addresses=(0x60,)):
+        self.addresses = {a << 1 for a in addresses}
         self.uc, self.case = uc, case
         self.phases, self.sent = [], bytearray()
         self.remaining = self.control = self.received = 0
@@ -49,7 +50,7 @@ class I2c:
                     bool(value & (1 << 25)),
                 )
             )
-            assert (value & 1023) == 0xC0
+            assert value & 1023 in self.addresses
             self.failing = self.case in (6, 7) and len(self.phases) == 1
         elif off == 0x28:
             assert self.remaining > 0 and not self.failing
@@ -81,6 +82,40 @@ class I2c:
             else:
                 flags = (1 << 15) | 64
             uc.mem_write(addr, struct.pack("<I", flags))
+
+
+def check_flash_program(uc, syms, h4, word, write_word):
+    # The last three halfwords stay within saved data on either layout.
+    record = FLASH + (0x40000 if h4 else 0x20000) - 6
+    keyr, sr, cr = 0x40022004, 0x4002200C, 0x40022010
+    lock, pg = 1 << 7, 1
+    keys, writes = [], []
+
+    def key(uc, access, addr, size, value, arg):
+        keys.append(value)
+        if value == 0xCDEF89AB:
+            assert keys[-2:] == [0x45670123, 0xCDEF89AB]
+            write_word(cr, word(cr) & ~lock)
+
+    def programmed(uc, access, addr, size, value, arg):
+        assert size == 2 and word(cr) & (lock | pg) == pg
+        writes.append((addr - record, value))
+
+    uc.mem_write(record, struct.pack("<3H", 0, 0x5AA5, 0xFFFF))
+    write_word(cr, lock)
+    uc.hook_add(UC_HOOK_MEM_WRITE, key, begin=keyr, end=keyr)
+    # Program completes immediately. Status flags are write-one-to-clear.
+    uc.hook_add(UC_HOOK_MEM_READ, lambda *_: write_word(sr, 0), begin=sr, end=sr)
+    uc.hook_add(UC_HOOK_MEM_WRITE, programmed, begin=FLASH, end=record + 5)
+    write_word(syms["E5_COMMAND"], 11)
+    uc.emu_start(uc.reg_read(reg.UC_ARM_REG_PC) | 1, FLASH, count=500_000)
+    assert word(syms["E5_RESULT"]) == 1 and word(cr) & (lock | pg) == lock
+    assert keys == [0x45670123, 0xCDEF89AB] * 2
+    # The second request finds all three halfwords already equal.
+    expected = [(4, 0x1234)] if h4 else [(0, 0), (4, 0x1234), (0, 0)]
+    assert writes == expected, f"flash program stores {writes}, expected {expected}"
+    assert uc.mem_read(record, 6) == struct.pack("<3H", 0, 0x5AA5, 0x1234)
+    return writes
 
 
 def execute(path, h4):
@@ -317,6 +352,10 @@ def execute(path, h4):
             i2c.close()
         for hook in hooks:
             uc.hook_del(hook)
+    uc.context_restore(state)
+    uc.mem_write(ram, saved_ram)
+    writes = check_flash_program(uc, syms, h4, word, write_word)
+    print(f"{path.split('/')[-1]}: flash program stores (offset, value) {writes}")
     print(
         f"{path.split('/')[-1]}: scoped DMA/last wire bit/RX, timeout and latch, empty callback, RGB565 fill, repeated START, I2C reload and recovery, non-consuming input and overflow passed"
     )

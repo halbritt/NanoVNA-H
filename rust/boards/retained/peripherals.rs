@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn vna_rtc_save(index: u8, word: u32);
     fn vna_reset() -> !;
     fn vna_dfu() -> !;
+    fn vna_wait_for_interrupt();
 }
 
 pub struct I2cPort {
@@ -416,5 +417,8 @@ impl SystemControl for System {
     }
     fn idle(&mut self) {
         vna_core::idle(&BoardClock)
+    }
+    fn wait_for_interrupt(&mut self) {
+        unsafe { vna_wait_for_interrupt() }
     }
 }

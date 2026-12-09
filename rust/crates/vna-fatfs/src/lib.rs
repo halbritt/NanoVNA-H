@@ -13,6 +13,7 @@ mod hook;
 mod sys;
 
 pub use error::{FatError, OpenMode, attr, pack_fattime};
+pub use fs::DirectoryPattern;
 pub use hook::{DiskBackend, SdDisk};
 
 #[cfg(target_os = "none")]

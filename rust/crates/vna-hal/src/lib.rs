@@ -192,6 +192,10 @@ pub trait SystemControl {
     /// between the last check and sleep is served by the next pass even when
     /// I²S is inactive. The simulator advances virtual time before returning.
     fn idle(&mut self);
+    /// Wait in thread context with interrupts enabled for any interrupt.
+    /// The handler runs before the thread resumes. This wait has no timeout.
+    /// The audio loop rechecks its block counter after every return.
+    fn wait_for_interrupt(&mut self);
 }
 
 /// Gregorian civil date/time. The board adapter checks register validity.

@@ -1,0 +1,139 @@
+use crate::{Audio, Hal, Profile};
+use vna_core::{
+    app::{AppState, sweep_mode},
+    console::{Console, wire::Wire},
+    plot::Board as _,
+    sweep::{self, Acquisition},
+};
+use vna_drivers::{
+    lcd::Lcd,
+    si5351::{DriveStrength, Si5351, sweep_start_delay},
+    tlv320aic3204::{Channel, Tlv320Aic3204},
+};
+use vna_hal::{InputEdges, Monotonic, SystemControl};
+pub struct Port<'io, H: Hal<N>, const N: usize> {
+    pub(crate) measurements: &'io mut crate::Measurements,
+    pub(crate) graph: &'io mut crate::Graph<H::Board, N>,
+    pub(crate) workspace: &'io mut vna_hal::workspace::HWorkspace,
+    pub(crate) ui: vna_core::ui::Ui,
+    pub(crate) ui_font: vna_core::gfx::FontKind,
+    pub(crate) ui_fg: vna_core::gfx::Pixel,
+    pub(crate) ui_bg: vna_core::gfx::Pixel,
+    pub(crate) touch: [H::Pin; 4],
+    pub(crate) flip_redraw_pending: bool,
+    pub(crate) input_bits: u8,
+    pub(crate) card: vna_drivers::sd::SdCard,
+    pub(crate) audio: H::Audio,
+    pub(crate) clock: &'io H::Clock,
+    pub(crate) console: Option<&'io mut (Console, Wire<'io>)>,
+    pub(crate) flash: H::Flash,
+    pub(crate) storage: vna_core::storage::Storage<N>,
+    pub(crate) rtc: H::Rtc,
+    pub(crate) adc: H::Adc,
+    pub(crate) last_battery: i16,
+    pub(crate) command_break: bool,
+    pub(crate) i2c: H::I2c,
+    pub(crate) spi: H::Spi,
+    pub(crate) panel: Lcd<H::Pin, <H::Board as Profile<N>>::Panel>,
+    pub(crate) synth: Si5351,
+    pub(crate) system: H::System,
+    pub(crate) inputs: H::Inputs,
+    pub(crate) sweep_color: u16,
+    pub(crate) grid_color: u16,
+}
+
+impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
+    fn progress(&mut self, from: u16, width: u16, color: u16) {
+        // OFFSETX + CELLOFFSETX, main.c:1366.
+        self.panel.fill(
+            &mut self.spi,
+            H::Board::OFFSET_X as u16 + 5 + from,
+            0,
+            width,
+            1,
+            color,
+        );
+    }
+}
+
+impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
+    type Accumulator = <H::Audio as Audio>::Sums;
+    const SWEEP_START_DELAY: u32 = sweep_start_delay(H::Board::TARGET).0;
+    const CHANNEL_CHANGE_DELAY: u32 = 20;
+    const PLOT_WIDTH: u16 = H::Board::WIDTH as u16;
+
+    fn acquisition(&self) -> &Acquisition<Self::Accumulator> {
+        self.audio.gate()
+    }
+    fn now(&self) -> u32 {
+        self.clock.now().0
+    }
+    fn operation_requested(&mut self) -> bool {
+        self.command_break || self.input_bits != 0 || self.inputs.pending()
+    }
+
+    fn set_frequency(&mut self, hz: u32, power: u8) -> u32 {
+        self.synth
+            .set_frequency(
+                &mut self.i2c,
+                self.clock,
+                hz,
+                DriveStrength::from_raw(power),
+            )
+            .map_or(0, |delay| delay.systime_ticks(H::Board::TARGET))
+    }
+
+    fn harmonic_level(&self, hz: u32) -> u32 {
+        u32::from(self.synth.harmonic_level(hz))
+    }
+    fn select_channel(&mut self, channel: u8) {
+        let channel = if channel == 0 {
+            Channel::Reflection
+        } else {
+            Channel::Transmission
+        };
+        let _ = Tlv320Aic3204::select(&mut self.i2c, channel);
+    }
+
+    // The T01 pin set does not yet expose the scan LED.
+    fn scanning(&mut self, _: bool) {}
+    fn draw_progress(&mut self, from: u16, width: u16) {
+        self.progress(from, width, self.sweep_color);
+    }
+    fn erase_progress(&mut self, width: u16) {
+        self.progress(0, width, self.grid_color);
+    }
+    fn poll_console(&mut self, app: &mut AppState<N>) -> bool {
+        self.service(app, false);
+        self.command_break
+            || self
+                .console
+                .as_ref()
+                .is_some_and(|(console, _)| console.has_pending())
+    }
+    fn idle(&mut self) {
+        self.system.idle();
+    }
+    fn wait_for_interrupt(&mut self) {
+        self.system.wait_for_interrupt();
+    }
+}
+
+impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
+    fn run_console_commands(&mut self, app: &mut AppState<N>) {
+        self.service(app, true);
+    }
+    fn ui_process(&mut self, app: &mut AppState<N>) {
+        self.process_input(app);
+    }
+    fn request_battery_redraw(&mut self, app: &mut AppState<N>) {
+        self.graph.request_battery_redraw(app, self.last_battery);
+    }
+    fn draw_all(&mut self, app: &mut AppState<N>) {
+        if self.flip_redraw_pending && app.sweep_mode() & sweep_mode::UI_BUSY != 0 {
+            return;
+        }
+        self.flip_redraw_pending = false;
+        self.draw(app);
+    }
+}
