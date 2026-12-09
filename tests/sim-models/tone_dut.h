@@ -29,4 +29,18 @@ typedef struct {
 void tone_dut_fill(const tone_dut *d, int16_t *dst, unsigned frames, int input,
                    double f_rf_hz, uint32_t f_if_hz, uint32_t fs_hz, uint64_t first);
 
+/* The same frames with the IF the synthesizer really makes: the signed exact
+ * rational if_num / if_den Hz and the RF that si5351_decode recovers from the
+ * Si5351 registers (si5351_vna_state: valid, rf_hz, if_num, if_den).
+ *   reference(n) = round(A * cos(w n)), signal(n) = round(A * m * cos(w n + phi))
+ * with w n = 2 pi * ((if_num * n) mod (if_den * fs)) / (if_den * fs), reduced
+ * exactly in 128-bit integers. A negative IF (LO below RF) turns w n the other
+ * way, so the signal's phase relative to the reference is conjugated, as a
+ * real mixer does. Exact silence, every sample of both channels 0, when
+ * !valid, or |IF| < 1 Hz (if_num 0 included), or |IF| >= fs / 2, as T11's feed
+ * (tests/host-sim/README.md, "DUT audio feed (F4)"). For an integer IF in
+ * range (if_den 1) the samples are those of tone_dut_fill, bit for bit. */
+void tone_dut_fill_exact(const tone_dut *d, int16_t *dst, unsigned frames, int input, int valid,
+                         double f_rf_hz, int64_t if_num, uint64_t if_den, uint32_t fs_hz, uint64_t first);
+
 #endif

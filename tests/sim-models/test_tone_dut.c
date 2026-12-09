@@ -7,6 +7,7 @@
  *   channel carries the reference.
  * Nothing here comes from the firmware. */
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "test_check.h"
@@ -75,5 +76,48 @@ int main(void) {
   int peak = 0;
   for (unsigned k = 0; k < N; k++) peak = a[2 * k + 1] > peak ? a[2 * k + 1] : peak;
   CHECK(peak == 32767);
+  /* tone_dut_fill_exact. An integer IF in range (if_den 1) gives the samples
+   * of tone_dut_fill, bit for bit, for each input (2 is neither bridge). */
+  int same = 1;
+  for (int in = 0; in <= 2; in++) {
+    tone_dut_fill(&d, a, N, in, 1e6 + 7e5 * in, FIF, FS, 12345u * (in + 1));
+    tone_dut_fill_exact(&d, b, N, in, 1, 1e6 + 7e5 * in, FIF, 1, FS, 12345u * (in + 1));
+    same &= memcmp(a, b, sizeof a) == 0;
+  }
+  CHECK(same);
+
+  /* A negative IF (LO below RF): the real mixer's output turns the other way,
+   * so against the reference the signal leads by 1 rad instead of lagging. */
+  tone_dut_fill_exact(&d, a, N, 0, 1, 1e6, -(int64_t)FIF, 1, FS, 0);
+  ref = measure(a, N, 0);
+  sig = measure(a, N, 1);
+  CHECK(fabsl(sig.amp / ref.amp - 0.5L) < 1e-4L && fabsl(remainderl(sig.phase - ref.phase - 1.0L, 2 * PI)) < 1e-4L);
+
+  /* A rational IF, 8000.5 Hz = 16001 / 2: one second (fs samples) later the
+   * half hertz has turned both channels by pi, so each sample is negated
+   * (within the rounding of one LSB); two seconds later they repeat exactly. */
+  tone_dut_fill_exact(&d, a, N, 1, 1, 3e6, 16001, 2, FS, 77);
+  tone_dut_fill_exact(&d, b, N, 1, 1, 3e6, 16001, 2, FS, 77 + (uint64_t)FS);
+  int negated = 1;
+  for (unsigned k = 0; k < 2 * N; k++) negated &= abs(a[k] + b[k]) <= 1;
+  CHECK(negated && memcmp(a, b, sizeof a) != 0);
+  tone_dut_fill_exact(&d, b, N, 1, 1, 3e6, 16001, 2, FS, 77 + 2 * (uint64_t)FS);
+  CHECK(memcmp(a, b, sizeof a) == 0);
+
+  /* Exact silence, both channels: outputs off, IF 0, IF under 1 Hz, |IF| at
+   * fs / 2 either sign. Just under fs / 2 is not silent. */
+  static const int16_t zero[2 * N];
+  tone_dut_fill_exact(&d, a, N, 0, 0, 1e6, FIF, 1, FS, 0);
+  CHECK(memcmp(a, zero, sizeof a) == 0);
+  tone_dut_fill_exact(&d, a, N, 0, 1, 1e6, 0, 1, FS, 0);
+  CHECK(memcmp(a, zero, sizeof a) == 0);
+  tone_dut_fill_exact(&d, a, N, 0, 1, 1e6, 1, 2, FS, 0);
+  CHECK(memcmp(a, zero, sizeof a) == 0);
+  tone_dut_fill_exact(&d, a, N, 0, 1, 1e6, FS / 2, 1, FS, 0);
+  CHECK(memcmp(a, zero, sizeof a) == 0);
+  tone_dut_fill_exact(&d, a, N, 0, 1, 1e6, -(int64_t)(FS / 2), 1, FS, 0);
+  CHECK(memcmp(a, zero, sizeof a) == 0);
+  tone_dut_fill_exact(&d, a, N, 0, 1, 1e6, (int64_t)FS - 1, 2, FS, 0);
+  CHECK(memcmp(a, zero, sizeof a) != 0);
   return test_report("tone_dut (ideal DUT; TI SLAA557 frame layout)");
 }
