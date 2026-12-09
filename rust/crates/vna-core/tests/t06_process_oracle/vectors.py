@@ -172,15 +172,15 @@ class Firmware:
     def transform(self, points, mode, mask, seed):
         """The two whole arrays after `transform_domain`."""
         img = self.img
-        base = img.addr("measured")
-        half = img.symbols["measured"][1] // 2
-        words = generated(seed, half // 2)
-        img.put_words(base, words[:half // 4])
-        img.put_words(base + half, words[half // 4:])
+        base, size = img.symbols["measured"]
+        count = size // 4  # words, half of them in each array
+        words = generated(seed, count)
+        assert len(words) == count
+        img.put_words(base, words)
         self.put("current_props", self.props, "_sweep_points", "H", points)
         self.put("current_props", self.props, "_mode", "H", mode)
         img.call("transform_domain", ints=(mask,), count=LIMIT)
-        return img.words(base, half // 4), img.words(base + half, half // 4)
+        return img.words(base, count // 2), img.words(base + size // 2, count // 2)
 
     def smooth(self, points, factor, arithmetic, samples):
         img = self.img
@@ -246,11 +246,11 @@ def smooth_cases(rng):
         yield [points, factor, arithmetic], samples
 
 
-def generated(seed, points):
-    """The input of a transform case: 2 words for each of `points` entries of
-    both arrays, S11 first. Every value is a multiple of 2**-23 in [-1, 1)."""
+def generated(seed, count):
+    """The input of a transform case: the words of both arrays, S11 first.
+    Every value is a multiple of 2**-23 in [-1, 1)."""
     state, words = seed, []
-    for _ in range(4 * points):
+    for _ in range(count):
         state = (state * 6364136223846793005 + 1442695040888963407) % 2 ** 64
         words.append(bits(((state >> 40) - 2 ** 23) / 2 ** 23))
     return words
@@ -264,15 +264,18 @@ def fnv(words):
 
 
 def transform_cases(longest, counts):
-    """Points, mode and mask. Neighbours mostly differ in one setting, which
-    would show a window that the firmware keeps from the case before."""
+    """Points, mode and mask. The firmware keeps the window's scale between
+    calls: neighbours mostly differ in one setting, which would show a value
+    kept too long, and some repeat a setting, which uses the kept value."""
     # TD_FUNC in bits 1 and 2, TD_WINDOW in bits 3 and 4, also the unused codes.
     for func in range(4):
         for window in ((0, 1, 2, 3) if func % 2 == 0 else (3, 2, 1, 0)):
             yield longest, 1 | func << 1 | window << 3, 3
+    yield longest, 1 | 3 << 1, 1
     for number, points in enumerate(counts):
         for func in (1, 2, 0):
             yield points, 1 | func << 1, (1, 2, 3)[(number + func) % 3]
+        yield points, 1, 3
 
 
 def same(a, b):
