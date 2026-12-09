@@ -119,9 +119,53 @@
    },
    "sha256": "16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2",
    "source": "bytes 0x18000..0x20000 of a full 128 KiB internal-flash upload"
+  },
+  "device/F072/console-data": {
+   "description": "console replies of the bench unit to frequencies, data 0 (S11) and data 1 (S21), two reads of each data array, recorded with the storage-area backup (provenance.json)",
+   "device": "NanoVNA-H, STM32F072xB, the campaign's bench unit, running 1.2.50 (provenance.json capture.running_firmware)",
+   "file": "console-data.json",
+   "format": "data N prints measured[N][i][0] and [1] for each sweep point with \"%f %f\" (main.c cmd_data at cb6427c; chprintf FLOAT_PRECISION 9 decimals); frequencies prints getFrequency(i), one per line",
+   "procedure": {
+    "dut": "what was connected to the ports is not recorded",
+    "order": "as that version's state() orders it: the state replies (info to measure, among them sweep, frequencies and trace; provenance.json console_state), then capture, then data 0, a pause, data 0, then data 1, a pause, data 1, then the SD files. The pause is 0.65 s in that version (time.sleep(.65)); it is not an observed interval",
+    "reply": "as stored in original.json: each reply starts at its first output line and ends without the final CR LF; lines are separated by CR LF. That version's V.cmd gives this form: the bytes after the command echo up to the ch> prompt, decoded as ASCII and stripped of leading and trailing white space",
+    "script": "~/.cache/build/NanoVNA-H/arch-bench-3602/bench.py (sha256 86b27192db4cb5bc423499ddf627b279232af14e7839f6f74d659893215bbdf8), function state(); read as text, not run. This file is a version saved after the capture: it was created at 10:23:10 and modified at 10:40:17, and original.json was written once, at 10:23:15 (file times, 2026-12-08 PST). The text that ran is not preserved",
+    "support": "the capture is read from that version because: the keys of original.json are in the command order of its state(); original.png (10:23:11.78) precedes the first SD file (HELLO.TXT, 10:23:15.37) by 3.6 s, time enough for four data reads and two pauses; the later copy arch-bench-3602/archon/bench.py (sha256 5dec5286f6963dcdce6613193c82bb6e5cd3783c02134dd29e0725bc36b8717b, modified 12:25:22) has the same state() text",
+    "sweeping": "all 101 points differ between the two reads of each array, so the unit was sweeping (that version's state() sends no pause command), and each read is the measured array at that moment. The two reads of one array come from different sweeps, and the S11 and S21 reads are not simultaneous."
+   },
+   "replies_sha256": {
+    "data 0": [
+     "590074f2240414d55a79a7a8161514b505405d05e668cab76ae014c8e218ee9c",
+     "03a4ecd6d5a2708ce09c30e09477c39be7ac0f2ebe65ac88605b0b8a624324fb"
+    ],
+    "data 1": [
+     "2b734cf7dea4e4e09633b73a4a32aef937cd4192f168c5719d18bb0d3793407d",
+     "64062e53dac7d18de775ace5a3390cee97c1906dc9e9097c56ceb59a5264be1a"
+    ],
+    "frequencies": "8076c7080790626a31d27a9bfeeacffe162866a037ba27cbc61c490ba76aa864"
+   },
+   "sha256": "a14232681950326e48327a01c22e6740390b0019a3793d232d3162dc08582914",
+   "source": "~/.cache/build/NanoVNA-H/arch-bench-3602/original.json (sha256 48d158429565b66af443753580d3bfe983a2e6f370258c501ed94045fa814d9e), keys frequencies, data 0 and data 1; copied here because that directory is not durable"
   }
  },
  "files": [
+  {
+   "bytes": 27287,
+   "crosscheck": {
+    "points_differing_between_reads": {
+     "S11": 101,
+     "S21": 101
+    },
+    "strtof_equal": 808
+   },
+   "oracle": "device",
+   "path": "device/F072/console-data.vec",
+   "rows": 404,
+   "seed": null,
+   "sha256": "94fcae733698afd7524ac79132bff4e03b138802a9dce49fe2a692cb8463313a",
+   "subject": "device.console_data",
+   "target": "F072"
+  },
   {
    "bytes": 21,
    "oracle": "device",
@@ -418,9 +462,9 @@
  "format": "nanovna-fixture 1",
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=2e46ba564fc6724b831ea4308a8993709ac15373 -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=186f95fc7efca54a26380ac79dbefc923bb0bb22 -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "2e46ba564fc6724b831ea4308a8993709ac15373"
+  "tree": "186f95fc7efca54a26380ac79dbefc923bb0bb22"
  },
  "images": {
   "F072": {
@@ -438,7 +482,7 @@
   "arm-gcc": "the production ARM compiler and flags (arm/layout.c compiled like main.c); governs struct layout",
   "arm-image": "the unmodified production image executed under Unicorn (tests/reference-c/arm); governs float and target-specific integer subjects",
   "arm-image+order": "the expected values follow the F072 compiled order (lead ruling b154e823); the target image is recorded beside them",
-  "device": "bytes read from a real device; provenance in tests/reference-c/evidence",
+  "device": "bytes and console replies read from a real device; provenance in tests/reference-c/evidence",
   "exact": "exact rational arithmetic (py/refmath.py); governs F303 float subjects through the bounds in VERIFICATION.md",
   "host-c": "the C baseline compiled for x86-64 (tests/reference-c/host); governs portable integer subjects"
  },

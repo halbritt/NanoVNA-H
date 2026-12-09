@@ -2,8 +2,9 @@
 # Thumb code and read-only data of the T06 probe for each board, next to the C
 # functions it replaces in the baseline images. Usage: measure [--symbols]
 #
-# Two groups. The state group is everything of vna_core::app. The sweep group
-# is printed row by row: C symbols, then the Rust sections that do their work.
+# Three groups. The state group is the setters and getters of vna_core::app.
+# The sweep group and the settings group are printed row by row: C symbols,
+# then the Rust sections that do their work.
 # The Rust side is counted by section (one per function or constant), so that
 # constants without a symbol count too: anonymous tables and switch tables.
 set -euo pipefail
@@ -40,6 +41,17 @@ prepare_touchstone_export;^prepare_touchstone_export$;[.]t06_prepare_touchstone_
 cal_collect + calibration_set;^(cal_collect|calibration_set[.][0-9]+)$;[.]t06_cal_collect$|11cal_collectK
 (part of cmd_scan);^cmd_scan$;[.]t06_scan$|8vna_core5sweep4scanK|9scan_mask
 (part of Thread1);^Thread1$;[.]t06_loop_step$|9loop_stepK'
+# Settings rows. load_settings is inline in the C main: its row counts the
+# instructions from the call of load_default_properties to the call of
+# plot_set_measure_mode, without the literal pool. The Rust side of each row
+# has the storage code (vna_core::storage) that the compiler placed in it; the
+# last row has the rest of it, against the C recall functions.
+settings_rows='update_backup_data;^update_backup_data$;[.]t06_update_backup$|12backup_words
+load_settings (inline in main);@main;[.]t06_load_settings$|11load_config|9load_slot
+load_properties;^load_properties$;[.]t06_load_properties$|15load_properties
+restore_after_cal_read_error;^restore_after_cal_read_error$;[.]t06_restore_after_cal_read_error$|28restore_after_cal_read_error
+config_recall caldata_recall get_properties;^(config_recall|caldata_recall|get_properties)$;11recall_slot|13recall_config|23apply_loaded_properties|8vna_core7storage'
+settings_rust='[.]t06_(load_settings|load_properties|restore_after_cal_read_error|update_backup)$|8settings|8vna_core7storage'
 sweep_rust='[.]t06_(audio_block|sweep|sweep_mask|reacquire_sweep|prepare_touchstone_export|scan|cal_collect|loop_step|dump_start)$|8vna_core5sweep'
 
 probe() { # board target [feature]
@@ -54,8 +66,9 @@ probe() { # board target [feature]
         END { printf "%s Rust probe: text %d, rodata %d, total %d, .data %d, .bss %d (with the zeroed state)\n", board, text, rodata, text + rodata, data, bss }'
     "$arm_bin/arm-none-eabi-size" -A "$work/$object" |
         awk '$1 ~ /^[.](text|rodata)/ { print $1, $2 }' > "$CARGO_TARGET_DIR/$1.rust.sections"
-    awk -v board="$1" -v sweep="$sweep_rust" '{ if ($1 ~ sweep) s += $2; else a += $2 }
-        END { printf "%s Rust code and constants: state group %d, sweep group %d\n", board, a, s }' \
+    awk -v board="$1" -v sweep="$sweep_rust" -v settings="$settings_rust" '
+        { if ($1 ~ settings) t += $2; else if ($1 ~ sweep) s += $2; else a += $2 }
+        END { printf "%s Rust code and constants: state group %d, sweep group %d, settings group %d\n", board, a, s, t }' \
         "$CARGO_TARGET_DIR/$1.rust.sections"
     # Every static of more than 64 bytes, by section: flash constants and RAM.
     "$arm_bin/arm-none-eabi-size" -A "$work/$object" |
@@ -80,15 +93,38 @@ probe() { # board target [feature]
     rm -r "$work"
 }
 
-sweep_table() { # board elf
+# The instructions of the inline load_settings in the C main.
+inline_load_settings() { # elf
+    "$arm_bin/arm-none-eabi-objdump" -d "$1" | awk '
+        /^[0-9a-f]+ <main>:$/ { inside = 1; next }
+        inside && /^[0-9a-f]+ <.*>:$/ { inside = 0 }
+        inside && /<load_default_properties>$/ && !first { first = strtonum("0x" substr($1, 1, length($1) - 1)) }
+        inside && /<plot_set_measure_mode>$/ { last = strtonum("0x" substr($1, 1, length($1) - 1)) + 4 }
+        END { if (!first || last <= first) exit 1; print last - first }'
+}
+
+group_table() { # board elf name rows
     "$arm_bin/arm-none-eabi-nm" --print-size "$2" > "$CARGO_TARGET_DIR/$1.c.nm"
-    printf '%s sweep group, bytes:\n  %-32s %6s %6s\n' "$1" "C symbols" C Rust
+    printf '%s %s group, bytes:\n  %-44s %6s %6s\n' "$1" "$3" "C symbols" C Rust
+    c_total=0 rust_total=0
     while IFS=';' read -r label c_pattern rust_pattern; do
-        c=$(awk -v p="$c_pattern" 'NF == 4 && $4 ~ p { n += strtonum("0x" $2) } END { print n + 0 }' "$CARGO_TARGET_DIR/$1.c.nm")
-        rust=$(awk -v p="$rust_pattern" '$1 ~ p { n += $2 } END { print n + 0 }' "$CARGO_TARGET_DIR/$1.rust.sections")
-        printf '  %-32s %6d %6d\n' "$label" "$c" "$rust"
-    done <<< "$sweep_rows"
-    rm "$CARGO_TARGET_DIR/$1.c.nm" "$CARGO_TARGET_DIR/$1.rust.sections"
+        if [ "$c_pattern" = @main ]; then
+            c=$(inline_load_settings "$2")
+        else
+            c=$(awk -v p="$c_pattern" 'NF == 4 && $4 ~ p { n += strtonum("0x" $2) } END { print n + 0 }' "$CARGO_TARGET_DIR/$1.c.nm")
+        fi
+        rust=$(awk -v p="$rust_pattern" '$1 ~ p && !seen[$1]++ { n += $2 } END { print n + 0 }' "$CARGO_TARGET_DIR/$1.rust.sections")
+        printf '  %-44s %6d %6d\n' "$label" "$c" "$rust"
+        c_total=$((c_total + c)) rust_total=$((rust_total + rust))
+    done <<< "$4"
+    [ "$3" = settings ] && printf '  %-44s %6d %6d\n' total "$c_total" "$rust_total"
+    rm "$CARGO_TARGET_DIR/$1.c.nm"
+}
+
+sweep_table() { # board elf
+    group_table "$1" "$2" sweep "$sweep_rows"
+    group_table "$1" "$2" settings "$settings_rows"
+    rm "$CARGO_TARGET_DIR/$1.rust.sections"
 }
 
 baseline() { # board elf

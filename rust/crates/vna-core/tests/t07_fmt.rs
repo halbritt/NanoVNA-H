@@ -473,28 +473,53 @@ fn out_of_range_floats_saturate_and_preserve_columns() {
         (
             b"left [%+.0f] %u".as_slice(),
             1.8e19,
+            Decimal::Dot,
             b"left [+4294967040] 7\0".as_slice(),
         ),
         (
             b"left [%+.0f] %u",
             -4_294_967_296.0,
+            Decimal::Dot,
             b"left [-4294967040] 7\0",
         ),
-        (b"left [%+.0F] %u", -f32::MAX, b"left [-4294967040Y] 7\0"),
+        (
+            b"left [%+.0F] %u",
+            -f32::MAX,
+            Decimal::Dot,
+            b"left [-4294967040Y] 7\0",
+        ),
+        (
+            b"left [%+.0F] %u",
+            5.0e33,
+            Decimal::Dot,
+            b"left [+4294967040Y] 7\0",
+        ),
+        (
+            b"left [%.3f] %u",
+            5.0e9,
+            Decimal::Dot,
+            b"left [4294967040.000] 7\0",
+        ),
+        (
+            b"left [%+.3f] %u",
+            1.8e19,
+            Decimal::Comma,
+            b"left [+4294967040,000] 7\0",
+        ),
     ];
-    for (pattern, value, expected) in cases {
+    for (pattern, value, decimal, expected) in cases {
         let args = [Arg::Float(value), Arg::Unsigned(7)];
         let (_, bytes) = expected.split_last().unwrap();
         let mut sink = Bytes(Vec::new());
         assert_eq!(
-            fmt::format(&mut sink, pattern, &args, Decimal::Dot),
+            fmt::format(&mut sink, pattern, &args, decimal),
             Ok(bytes.len())
         );
         assert_eq!(sink.0, bytes);
 
         let mut buffer = [0xff; 32];
         assert_eq!(
-            fmt::format_buf(&mut buffer, pattern, &args, Decimal::Dot),
+            fmt::format_buf(&mut buffer, pattern, &args, decimal),
             Ok(bytes.len())
         );
         assert_eq!(&buffer[..expected.len()], expected);

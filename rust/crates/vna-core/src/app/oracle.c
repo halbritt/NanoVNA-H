@@ -19,6 +19,17 @@ static uint8_t oracle_flash_area[SAVEAREA_MAX * SAVE_PROP_CONFIG_SIZE];
 #define SAVE_CONFIG_ADDR ((uintptr_t)&oracle_flash_config)
 #define SAVE_PROP_CONFIG_ADDR ((uintptr_t)oracle_flash_area)
 #include "data_storage.c"
+#ifdef ORACLE_SETTINGS
+/* The settings oracle takes the marker frequencies of a recalled image as the
+ * frequencies before the next update of the marker indexes. */
+static void sync_shadow(void);
+static int oracle_recall(uint32_t id) {
+  int result = caldata_recall(id);
+  sync_shadow();
+  return result;
+}
+#define caldata_recall(id) oracle_recall(id)
+#endif
 #ifdef ORACLE_SWEEP
 /* The sweep oracle records the LED writes of main.c:1296 and 1378. */
 #undef palClearPad
@@ -60,7 +71,20 @@ static void sync_shadow(void) {
   for (int m = 0; m < MARKERS_MAX; m++) shadow_frequency[m] = markers[m].frequency;
 }
 
+#ifdef ORACLE_SETTINGS
+/* The settings oracle records the calls of the plot in their order. */
+static char events[160];
+static unsigned event_count;
+static void plot_event(char kind) {
+  if (event_count + 1 >= sizeof events) exit(3);
+  events[event_count++] = kind;
+}
+#else
+#define plot_event(kind) ((void)0)
+#endif
+
 void update_grid(freq_t start, freq_t stop) {
+  plot_event('g');
   grid_calls++;
   grid_start = start;
   grid_stop = stop;
@@ -75,6 +99,7 @@ void update_grid(freq_t start, freq_t stop) {
 }
 void request_to_redraw(uint16_t mask) { redraw_request |= mask; }
 void request_to_draw_marker(uint16_t idx) {
+  plot_event('e');
   if (erased_count < ARRAY_COUNT(erased)) erased[erased_count++] = idx;
 }
 void si5351_set_power(uint8_t d) {
@@ -148,7 +173,19 @@ void plot_init(void) {}
 void draw_all(void) {}
 void request_battery_redraw(void) {}
 #endif
+#ifdef ORACLE_SETTINGS
+/* plot.c:1158, with a count in place of the write of data_update. */
+static unsigned measure_updates;
+void plot_set_measure_mode(uint8_t mode) {
+  plot_event('m');
+  if (mode >= MEASURE_END) return;
+  current_props._measure = mode;
+  measure_updates++;
+  request_to_redraw(REDRAW_AREA);
+}
+#else
 void plot_set_measure_mode(uint8_t m) { (void)m; }
+#endif
 void si5351_init(void) {}
 void si5351_disable_output(void) {}
 void si5351_enable_output(void) {}
@@ -297,7 +334,7 @@ static bool state_op(const char *name, unsigned long a, unsigned long b, unsigne
     return true;
 }
 
-#ifndef ORACLE_SWEEP
+#if !defined(ORACLE_SWEEP) && !defined(ORACLE_SETTINGS)
 int main(void) {
   char name[16];
   unsigned long a, b, c;
