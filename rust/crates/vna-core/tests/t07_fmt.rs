@@ -2,7 +2,7 @@ use std::{
     env,
     fs::{self, File},
     io::{BufWriter, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
 };
@@ -257,17 +257,28 @@ fn corpus() -> Vec<Case> {
     cases
 }
 
+fn c_baseline() -> PathBuf {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Command::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
+}
+
 fn oracle(target: &str, cases: &[Case]) -> Vec<u8> {
     static RUN: AtomicUsize = AtomicUsize::new(0);
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = here.ancestors().nth(3).unwrap();
+    let baseline = c_baseline();
     let cache = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let run = RUN.fetch_add(1, Ordering::Relaxed);
     let dir = cache.join(format!("t07-fmt-{target}-{}-{run}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let result = OracleDirectory(dir);
     let executable = result.0.join("oracle");
-    let config = repo.join(format!("NANOVNA_STM32_{target}"));
+    let config = baseline.join(format!("NANOVNA_STM32_{target}"));
     let compiler = env::var_os("CC").unwrap_or_else(|| "gcc".into());
     let object = result.0.join("oracle.o");
     let mut command = Command::new(&compiler);
@@ -285,9 +296,9 @@ fn oracle(target: &str, cases: &[Case]) -> Vec<u8> {
     }
     let build = command
         .arg("-I")
-        .arg(repo.join("tests/host/stubs"))
+        .arg(baseline.join("tests/host/stubs"))
         .arg("-I")
-        .arg(repo)
+        .arg(&baseline)
         .arg("-I")
         .arg(config)
         .arg("-c")
