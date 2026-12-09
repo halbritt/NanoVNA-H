@@ -11,6 +11,9 @@ Argument: the slot count. Input lines:
   slot N HEX         save the sealed C record HEX (4,252 B) in slot N
   config HEX         save the sealed C configuration record HEX (116 B)
   clear              remove all slots and the configuration
+  sequence HEX       not an operation of the firmware: give the current
+                     metadata page this sequence number, as on a device with
+                     that many saves, and erase the other page
 """
 
 import struct
@@ -129,6 +132,14 @@ def clear(image):
     erase(image, 0, METADATA)
 
 
+def set_sequence(image, sequence):
+    page, _, payload = current(image)
+    at = METADATA + page * PAGE
+    header = struct.pack("<4sHHI", b"E8MD", 1, PAYLOAD, sequence)
+    image[at:at + 16] = header + struct.pack("<I", zlib.crc32(header + payload))
+    erase(image, METADATA + (1 - page) * PAGE, PAGE)
+
+
 def main():
     image = None
     for count, line in enumerate(sys.stdin):
@@ -146,6 +157,8 @@ def main():
             save_config(image, bytes.fromhex(words[1]))
         elif words[0] == "clear":
             clear(image)
+        elif words[0] == "sequence":
+            set_sequence(image, int(words[1], 16))
         else:
             raise SystemExit(f"unknown operation {words[0]}")
         print(image.hex())
