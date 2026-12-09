@@ -1,39 +1,16 @@
 //! What the plot calls in other modules.
 //!
-//! The traits stand in for modules that have not landed, with their names, so
-//! that each can later be replaced by the module itself: [`Math`] for
-//! `vna_core::math`; the formatter types and [`Platform::format`] for
-//! `vna_core::fmt`; the drawing part of [`Platform`] for `vna_core::gfx`'s
+//! The traits stand in for modules the plot does not call yet, with their
+//! names, so that each can later be replaced by the module itself: [`Math`] for
+//! `vna_core::math`; [`Platform::format`] for `vna_core::fmt`, whose types the
+//! plot uses already; the drawing part of [`Platform`] for `vna_core::gfx`'s
 //! cell surface and tables; [`Screen`] for the display driver; [`Overlay`] for
 //! `vna_core::measure`.
 
 use super::board::CELL_BYTES;
 use crate::app::{AppState, PlotHooks};
 
-/// One argument of a formatter pattern (`vna_core::fmt::Arg`).
-#[derive(Clone, Copy)]
-pub enum Arg<'a> {
-    Signed(i32),
-    Unsigned(u32),
-    Float(f32),
-    Char(u8),
-    Str(&'a [u8]),
-}
-
-/// The decimal separator of printed numbers.
-#[derive(Clone, Copy)]
-pub enum Decimal {
-    Dot,
-    Comma,
-}
-
-/// A formatter or sink failure.
-pub struct Error;
-
-/// A byte destination of the formatter.
-pub trait Sink {
-    fn write(&mut self, bytes: &[u8]) -> Result<(), Error>;
-}
+pub use crate::fmt::{Arg, Decimal, Error, Sink};
 
 /// The `vna_math.c` routines, as the board computes them.
 pub trait Math {
