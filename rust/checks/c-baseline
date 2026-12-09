@@ -33,6 +33,12 @@
 # baseline, docs/rust-port/BASELINE.md).
 #
 # NANOVNA_C_BASELINE_CACHE names another parent directory for the copies.
+#
+# The script reads the baseline commit from the repository that holds this
+# file. A copy of the sources without a repository (`git archive` of a commit,
+# as a review uses) has none: there NANOVNA_C_BASELINE_REPOSITORY names a
+# repository that holds the baseline commit, by its working tree or its git
+# directory. The copy is checked against c-baseline.pin in the same way.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -50,9 +56,15 @@ tree=$(awk '$1 == "tree" { print $2 }' "$here/c-baseline.pin")
     || die "c-baseline.pin must name one full commit id and one full tree id"
 # git archive and git ls-tree read only the part of a tree that matches the
 # current directory of a working tree. Naming the repository alone avoids that.
-repository=$(git -C "$here" rev-parse --absolute-git-dir)
+if [ -n "${NANOVNA_C_BASELINE_REPOSITORY:-}" ]; then
+    repository=$(git -C "$NANOVNA_C_BASELINE_REPOSITORY" rev-parse --absolute-git-dir 2>/dev/null) \
+        || die "NANOVNA_C_BASELINE_REPOSITORY is not a git repository: $NANOVNA_C_BASELINE_REPOSITORY"
+else
+    repository=$(git -C "$here" rev-parse --absolute-git-dir 2>/dev/null) \
+        || die "$here is in no git repository. Set NANOVNA_C_BASELINE_REPOSITORY to a repository that holds commit $commit."
+fi
 [ "$(git --git-dir="$repository" rev-parse --verify --quiet "$commit^{tree}")" = "$tree" ] \
-    || die "commit $commit is not in this repository, or its tree is not $tree"
+    || die "commit $commit is not in $repository, or its tree is not $tree"
 
 parent=${NANOVNA_C_BASELINE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/c-baseline}
 # The system removes old files under /tmp and /var/tmp. The rule is about where
