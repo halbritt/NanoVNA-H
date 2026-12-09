@@ -3,7 +3,7 @@
 //! (ui.c:732) and brightness (ui.c:1426-1460).
 
 use super::draw::{FONT_STR_HEIGHT, color};
-use super::input::{self, CALIBRATION_OFFSET, button, event, touch};
+use super::input::{self, CALIBRATION_OFFSET, event, touch};
 use super::{Arg, Host, IDLE_WAIT, TICKS_PER_MS, mode_normal};
 use crate::app::{redraw, vna_mode};
 
@@ -235,11 +235,10 @@ fn print_brightness<const POINTS: usize, H: Host<POINTS>>(host: &mut H, value: i
 /// The action of `menu_brightness_acb`, ui.c:1437 (H4): the lever changes
 /// the backlight in steps of five percent until a click.
 ///
-/// One change against C (lead, 2026-12-08, README "Decisions of M2"): the
-/// step loop also ends on the click event of `btn_wait_release` when the
-/// stored lever state has the push, and the item then closes with the value
-/// last shown. In C the loop ends only on zero, and from that state C stays
-/// in the loop until a reset. Every other path is as in C.
+/// Uses [`input::btn_wait_step`] (lead, 2026-12-08, COMPAT
+/// `compat-lever-rule-long-tick`): the step loop ends at a click event with
+/// the push stored when `dt >= 500 ms`, returning to the outer loop where a
+/// later step or click works normally. Every path that ends in C matches C.
 pub(crate) fn brightness<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     let board = H::BOARD;
     let centre = board.lcd_width as i32 / 2;
@@ -273,12 +272,8 @@ pub(crate) fn brightness<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
                 print_brightness(host, value);
                 set_brightness(host, value as u8);
                 host.wait(200 * TICKS_PER_MS);
-                status = input::btn_wait_release(host);
-                // C: `while ((status = btn_wait_release()) != 0)`. With the
-                // push in the stored state, the click event is the release
-                // of the push, and C gives it at every sample from here on.
-                if status == 0 || (status == event::CLICK && host.ui().buttons & button::PUSH != 0)
-                {
+                status = input::btn_wait_step(host);
+                if status == 0 {
                     break;
                 }
             }
