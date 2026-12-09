@@ -45,13 +45,17 @@ pinned `vna-app` revisions (`HOST_SIM_HAL_PIN=5cd5427`, etc.):
   `schema == "nanovna-host-sim/1"` and `spi_timing` intake on the Rust side
   [the surrogate C-vs-C exception requires BOTH explicit `--allow-c-candidate`
   AND the recognized `nanovna-reference-app-manifest 1` shape], numeric tick
-  prefixes on `events.log` and all trace files [non-numeric prefixes fail
-  rather than being stripped], zero `FAIL` / `-> FAIL` lines, validated
-  `expect-flash` `-> pass` receipts [address, size, magic, erased byte length,
-  and C-vs-Rust equality on retained `expect-flash record` checksums] matching
-  the scenario's `expect-flash` directives, equal flash counts in `events.log`,
-  non-empty `i2c.trace` validated against the `i2c_bus` write/codec-annotation
-  grammar on both sides, `lcd.trace` RAMWR/MADCTL invariants on both sides,
+  prefixes on `events.log` and all trace files [invalid UTF-8 and non-numeric
+  prefixes fail cleanly with JSON `ok: false` rather than raising a traceback
+  or being stripped], zero `FAIL` / `-> FAIL` lines, validated `expect-flash`
+  `-> pass` receipts [address, size, magic, erased byte length, C-vs-Rust
+  equality on retained `expect-flash record` checksums, and direct agreement
+  with each side's final `flash.bin` magic, stored checksum, independently
+  recomputed `P-CHECKSUM`, and erased bytes for every `expect-flash` after the
+  final `send`] matching the scenario's `expect-flash` directives, equal flash
+  counts in `events.log`, non-empty `i2c.trace` validated against the exact
+  `i2c_bus.c` codec-decode state machine on both sides (plus 7-bit address and
+  `>= 1` payload byte), `lcd.trace` RAMWR/MADCTL invariants on both sides,
   exact board save-area extent `flash.bin` (`32768 B` for `F072`, `116736 B`
   for `F303`), exact board-sized `*.rgb565` frames verified bit-exact against
   their companion `*.ppm` files, strict numeric-tick-stripped `i2c.trace`, and
@@ -91,23 +95,28 @@ directly outside a Git checkout).
 Interface selection against `crates/vna-app` is explicit and compile-checked
 (with zero `build.rs` text/substring probing):
 
-- Default `HOST_SIM_VNA_APP_ABI=integration` builds `--features instrument`,
-  which unconditionally implements `vna_app::Audio::start`,
+- Default when `crates/vna-app` is present: if `HOST_SIM_VNA_APP_ABI` is unset
+  or empty (an empty value `HOST_SIM_VNA_APP_ABI=""` is treated identically to
+  unset), `run` defaults to `integration` (`--features instrument`) and records
+  `"vna_app_abi": "integration"` in `$HOST_SIM_OUT/provenance.json`. This mode
+  unconditionally implements `vna_app::Audio::start`,
   `vna_app::Audio::capture(&mut [[u8; 2]; 192])`, and `vna_app::Hal::start_console`
-  (used by `5cd5427` and later pins). Missing or incompatible trait items fail
-  compilation (`E0407`/`E0053`), and the runner asserts that `vna_app::boot`
-  invokes both hooks once before returning.
+  (used by `5cd5427` and later pins). Building a legacy pre-boot-hooks pin
+  (such as `58405c5`) under this default fails compilation with `E0407`
+  (`Audio::start` and `Hal::start_console` are not members of those traits) and
+  `E0053` (`Audio::capture` signature mismatch); the runner also asserts at
+  runtime that `vna_app::boot` invokes both hooks once before returning.
 - Explicit `HOST_SIM_VNA_APP_ABI=legacy` builds `--features legacy-vna-app`,
   selecting the historical pre-boot-hooks `i16` capture ABI (e.g. `58405c5`).
   A compile-time negative trait guard fails compilation (`E0034`) if the pinned
   `vna-app` crate defines either `Audio::start` or `Hal::start_console`, so an
   existing boot hook can never silently fall back to a default no-op.
-- Unknown `HOST_SIM_VNA_APP_ABI` values, or setting it on a pin without
-  `crates/vna-app`, fail immediately. `vna_app_abi` is recorded in
-  `$HOST_SIM_OUT/provenance.json`, and `tests/host-sim/run check` exercises
-  live compile-time and boot-behavior regression controls (including
-  whitespace-reformatted `fn start_console (`, wrong-feature builds, missing
-  hooks, and injected hooks).
+- Unknown `HOST_SIM_VNA_APP_ABI` values, or setting a non-empty value on a pin
+  without `crates/vna-app`, fail immediately (when unset or empty on a pin
+  without `crates/vna-app`, `provenance.json` records `"vna_app_abi": "none"`).
+  `tests/host-sim/run check` exercises live compile-time and boot-behavior
+  regression controls (including whitespace-reformatted `fn start_console (`,
+  wrong-feature builds, missing hooks, and injected hooks).
 
 ## Meaning of a PASS
 
@@ -137,11 +146,14 @@ assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
   (`1234`) `clearconfig` keys, post-clear `recall 1`, and `save 0`. Checks all
   asserted replies, six ordered `expect-flash` range/magic/erasure receipts
   (and equal `expect-flash record` checksums across C and Rust), equal flash
-  counters, bit-exact final 32768-byte `flash.bin`, and the `saved` frame.
-  **Runner attestation limit**: the final `flash.bin` image cannot
+  counters, bit-exact final 32768-byte `flash.bin` verified directly against
+  the final slot-0 record (magic, stored checksum, independently recomputed
+  `P-CHECKSUM`, and receipt checksum) and final erased range, and the `saved`
+  frame. **Runner attestation limit**: the final `flash.bin` image cannot
   independently prove the contents of earlier overwritten or erased slots
-  (for example, slot 1 and config before `clearconfig 1234`); those
-  intermediate states rely on the runners' `events.log` receipts.
+  (for example, slot 1 and config before `clearconfig 1234`, before the final
+  `send`); those intermediate states rely on the runners' `events.log`
+  receipts.
 
 ### Common coverage and non-claims
 
@@ -151,10 +163,17 @@ assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
   `console.bin` at the configured `--data-tol` and documented in-place
   `Build Time:` exception (`--allow-build-time-diff`); bit-exact board-sized
   `*.rgb565` snapshots and matching `*.ppm` images; exact board-extent
-  `flash.bin` (`32768 B` for `F072`, `116736 B` for `F303`); equal ordered
-  `i2c.trace` payload text matching the `i2c_bus` write/codec-annotation
-  grammar with numeric ticks stripped; and per-side `lcd.trace` RAMWR (`2C`)
-  and MADCTL (`36 == 28`) invariants.
+  `flash.bin` (`32768 B` for `F072`, `116736 B` for `F303`) verified against
+  every trailing `expect-flash` directive after the final `send`; equal ordered
+  `i2c.trace` payload text with numeric ticks stripped, replayed against the
+  exact `tests/sim-models/i2c_bus.c:58-75` codec-decode state machine from
+  initial `codec_page = 0` (`addr == 0x18` and `n >= 2` required for
+  annotations, at most one `| page=<u8>` per transfer at `reg == 0`, exact
+  `| p1r37=<XX> input=<-1|0|1>` when `codec_page == 1` and `reg == 0x37`), plus
+  two comparator-level NanoVNA transfer bounds not enforced by `i2c_bus.c`
+  itself (7-bit address `00..7F` and `>= 1` payload byte); per-side `lcd.trace`
+  RAMWR (`2C`) and MADCTL (`36 == 28`) invariants; and clean JSON `ok: false`
+  errors on invalid UTF-8 in text traces/logs.
 - **Not proved by a PASS**:
   - **No LCD stream equality**: raw `lcd.trace` command streams differ across C
     and Rust (only per-side RAMWR/MADCTL invariants and snapshot pixels are
@@ -203,9 +222,11 @@ with frozen time or converting trace caps into bus faults:
   checksums for every scenario `expect-flash` directive, and matching
   bus-level flash counts `flash_erases`, `flash_programs`, `flash_errors`; raw
   event lines and C two-thread scheduler counters differ and are not compared
-  byte-for-byte, and intermediate pre-final overwritten or erased flash states
-  rely on the runners' validated `events.log` receipts [runner attestation]
-  while final `flash.bin` is checked byte-exact at exact board extent), and
+  byte-for-byte; any `expect-flash` directive after the final `send` is
+  verified directly against each side's final `flash.bin` image (magic, stored
+  checksum, independently recomputed `P-CHECKSUM`, receipt checksum, and erased
+  bytes), while earlier pre-final overwritten or erased flash states rely on
+  the runners' validated `events.log` receipts [runner attestation]), and
   `lcd.trace` invariants on both C and Rust (numeric tick prefixes, non-zero
   RAMWR `2C`, valid `MADCTL == 0x28`; raw LCD traces differ across C and Rust).
   Console segmentation frames binary `capture` and `scan`/`scan_bin` replies by
@@ -217,10 +238,13 @@ with frozen time or converting trace caps into bus faults:
   fail). Cross-language byte-exact checks apply to scenario-matched board-sized
   `*.rgb565` frames (plus bit-exact companion `*.ppm` verification), exact
   board-extent `flash.bin` (`32768 B` for `F072`, `116736 B` for `F303`;
-  required whenever `flash_erases > 0` or `flash_programs > 0`), and non-float
-  console replies; strict non-empty numeric-tick-stripped exact checks apply to
-  `i2c.trace` (with every event validated against `i2c_bus` write/codec-annotation
-  grammar on both sides) and `flash.trace` (non-numeric tick prefixes fail).
+  required whenever `flash_erases > 0`, `flash_programs > 0`, or the scenario
+  has final `expect-flash` directives), and non-float console replies; strict
+  non-empty numeric-tick-stripped exact checks apply to `i2c.trace` (replaying
+  the exact `i2c_bus.c:58-75` codec-decode state machine on both sides, plus
+  7-bit address `00..7F` and `>= 1` payload byte, which `i2c_bus.c` itself does
+  not restrict) and `flash.trace` (invalid UTF-8 and non-numeric tick prefixes
+  fail cleanly with JSON `ok: false`).
   Agreed Option B with T12a: `tests/sim-models/flash.c` counts programmed
   halfwords (`f->programs += done`, matching RM0091 16-bit flash writes
   regardless of call chunking) so `flash_programs` stays in `FLASH_KEYS`.
