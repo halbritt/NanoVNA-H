@@ -121,6 +121,19 @@ struct Fixture<'io> {
     fail_capture: bool,
     dump_samples: Option<[[u8; 2]; 192]>,
     dump_lane: Option<Option<bool>>,
+    power: u8,
+    delay: [f32; 2],
+    offset_db: f32,
+    trace_enabled: bool,
+    trace_scale: f32,
+    sweeping: bool,
+    refresh_enabled: bool,
+    reset_requested: bool,
+    touch_test_requested: bool,
+    flash_written: bool,
+    saved_slots: [Option<u8>; 8],
+    uart_sent: Vec<u8>,
+    oracle_info: Option<String>,
 }
 impl Fixture<'_> {
     fn new(mode: u8, compressed: bool) -> Self {
@@ -155,6 +168,19 @@ impl Fixture<'_> {
             fail_capture: false,
             dump_samples: Some([[0; 2]; 192]),
             dump_lane: None,
+            power: 255,
+            delay: [0.0; 2],
+            offset_db: 0.0,
+            trace_enabled: false,
+            trace_scale: 10.0,
+            sweeping: false,
+            refresh_enabled: false,
+            reset_requested: false,
+            touch_test_requested: false,
+            flash_written: false,
+            saved_slots: [None; 8],
+            uart_sent: Vec::new(),
+            oracle_info: None,
         }
     }
     fn change(&self) {
@@ -213,20 +239,28 @@ impl SweepControl for Fixture<'_> {
         0
     }
     fn power(&self) -> u8 {
-        255
+        self.power
     }
     fn smoothing(&self) -> u8 {
         0
     }
-    fn electrical_delay(&self, _: u8) -> f32 {
-        0.0
+    fn electrical_delay(&self, channel: u8) -> f32 {
+        self.delay[usize::from(channel)]
     }
     fn s21_offset(&self) -> f32 {
-        0.0
+        self.offset_db
     }
     fn change_sweep(&mut self, change: SweepChange) {
-        if let SweepChange::Frequency { mode, hz } = change {
-            self.last_frequency_change = Some((mode, hz));
+        match change {
+            SweepChange::Frequency { mode, hz } => self.last_frequency_change = Some((mode, hz)),
+            SweepChange::Power(power) => self.power = power,
+            SweepChange::ElectricalDelay { channel, seconds } => {
+                self.delay[usize::from(channel)] = seconds
+            }
+            SweepChange::S21Offset(offset) => self.offset_db = offset,
+            SweepChange::Resume => self.sweeping = true,
+            SweepChange::Pause => self.sweeping = false,
+            _ => {}
         }
         self.change();
     }
@@ -251,25 +285,32 @@ impl StorageControl for Fixture<'_> {
         self.change();
     }
     fn save_config(&mut self) -> bool {
+        self.flash_written = true;
         true
     }
     fn clear_config_and_slots(&mut self) -> bool {
         true
     }
-    fn save_slot(&mut self, _: u8) -> bool {
+    fn save_slot(&mut self, slot: u8) -> bool {
+        self.saved_slots[usize::from(slot)] = Some(self.power);
         true
     }
-    fn recall_slot(&mut self, _: u8) -> bool {
-        false
+    fn recall_slot(&mut self, slot: u8) -> bool {
+        if let Some(power) = self.saved_slots[usize::from(slot)] {
+            self.power = power;
+            true
+        } else {
+            false
+        }
     }
 }
 impl UiControl for Fixture<'_> {
-    fn trace(&self, _: u8) -> Trace {
+    fn trace(&self, index: u8) -> Trace {
         Trace {
-            enabled: false,
+            enabled: self.trace_enabled && index == 0,
             name: b"LOGMAG",
             channel: 0,
-            scale: 10.0,
+            scale: self.trace_scale,
             reference: 0.0,
         }
     }
@@ -283,13 +324,17 @@ impl UiControl for Fixture<'_> {
     fn palette_rgb(&self, _: u8) -> u32 {
         0
     }
-    fn change_plot(&mut self, _: PlotChange) {
+    fn change_plot(&mut self, change: PlotChange) {
+        if let PlotChange::Scale { trace: 0, scale } = change {
+            self.trace_scale = scale;
+        }
         self.change();
     }
     fn touch_calibration(&mut self) -> [i16; 4] {
-        [0; 4]
+        [320, 480, 3600, 3500]
     }
     fn touch_test(&mut self) {
+        self.touch_test_requested = true;
         self.change();
     }
     fn message(&mut self, delay: u32, _: Option<&[u8]>, _: Option<&[u8]>) {
@@ -307,7 +352,10 @@ impl UiControl for Fixture<'_> {
             self.script_console = Some((console, wire));
         }
     }
-    fn refresh(&mut self, _: Option<bool>) {
+    fn refresh(&mut self, enabled: Option<bool>) {
+        if let Some(enabled) = enabled {
+            self.refresh_enabled = enabled;
+        }
         self.change();
     }
     fn remote_touch(&mut self, pressed: bool, _: i16, _: i16) {
@@ -370,13 +418,17 @@ impl System for Fixture<'_> {
         self.change();
     }
     fn request_reset(&mut self, _: bool) {
+        self.reset_requested = true;
         self.change();
     }
     fn version(&self) -> &[u8] {
         b"1.2.50"
     }
     fn info(&self) -> &[u8] {
-        b"fixture\r\n"
+        self.oracle_info
+            .as_deref()
+            .unwrap_or("fixture\r\n")
+            .as_bytes()
     }
 }
 
@@ -384,7 +436,14 @@ impl SdFiles for Fixture<'_> {
     fn check_mount(&mut self) -> Result<(), SdError> {
         Ok(())
     }
-    fn list(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8], u32) -> bool) -> Result<(), SdError> {
+    fn list(
+        &mut self,
+        pattern: &[u8],
+        emit: &mut dyn FnMut(&[u8], u32) -> bool,
+    ) -> Result<(), SdError> {
+        if pattern == b"*.s1p" {
+            emit(b"trace1.s1p", 17);
+        }
         Ok(())
     }
     fn read(&mut self, _: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), SdError> {
@@ -480,11 +539,15 @@ const DUMP_SAMPLE_PATTERN: [i16; 12] = [
 ];
 const DUMP_TRANSCRIPT_MODE: u8 = 4;
 
-fn transcripts(cases: &[(u8, &[u8])]) -> Vec<u8> {
-    transcripts_for("F072", cases)
+const EXTENDED_MODE: u8 = 5;
+const CONTINUE_MODE: u8 = 128;
+
+struct Oracle {
+    scratch: Scratch,
+    exe: PathBuf,
 }
 
-fn transcripts_for(target: &str, cases: &[(u8, &[u8])]) -> Vec<u8> {
+fn c_oracle(target: &str) -> Oracle {
     static RUN: AtomicUsize = AtomicUsize::new(0);
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
@@ -528,8 +591,38 @@ fn transcripts_for(target: &str, cases: &[(u8, &[u8])]) -> Vec<u8> {
     let mut c_fixture = c_fixture
         .replace("int main(void) {", "int wi7_test_main(void) {")
         .replace(wait_hook, &dump_wait);
+    // The pinned handlers run unchanged. Replace the host fixture's
+    // peripheral boundaries so modal commands can return and be observed.
+    let main_include = "#include \"../../main.c\"";
+    assert_eq!(c_fixture.matches(main_include).count(), 1);
+    c_fixture = c_fixture.replace(
+        main_include,
+        r#"
+#define NVIC_SystemReset oracle_reset
+#define ui_touch_cal_exec oracle_touchcal
+#define ui_touch_draw_test oracle_touchtest
+#define sdReadTimeout oracle_serial_read
+#define sdWriteTimeout oracle_serial_write
+#define streamWrite oracle_stream_write
+#define draw_all oracle_draw_all
+#include "../../main.c"
+#undef draw_all
+#undef streamWrite
+#undef sdWriteTimeout
+#undef sdReadTimeout
+#undef ui_touch_draw_test
+#undef ui_touch_cal_exec
+#undef NVIC_SystemReset
+"#,
+    );
+    let empty_findnext =
+        "FRESULT f_findnext(DIR *dp, FILINFO *fno) { (void)dp; (void)fno; return FR_NO_FILE; }";
+    assert_eq!(c_fixture.matches(empty_findnext).count(), 1);
+    c_fixture = c_fixture.replace(empty_findnext, "");
+
     let exe = scratch.0.join("oracle");
     let mut command = Process::new("cc");
+    command.env("SOURCE_DATE_EPOCH", "0");
     command.args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast"]);
     if target == "F303" {
         command.arg("-DNANOVNA_F303");
@@ -564,17 +657,32 @@ fn transcripts_for(target: &str, cases: &[(u8, &[u8])]) -> Vec<u8> {
         "{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let path = scratch.0.join("input");
-    let mut input = File::create(&path).unwrap();
-    for (mode, line) in cases {
-        input.write_all(&[*mode, line.len() as u8]).unwrap();
-        input.write_all(line).unwrap();
+    Oracle { scratch, exe }
+}
+
+impl Oracle {
+    fn run(&self, cases: &[(u8, &[u8])]) -> std::process::Output {
+        let path = self.scratch.0.join("input");
+        let mut input = File::create(&path).unwrap();
+        for (mode, line) in cases {
+            input
+                .write_all(&[*mode, line.len().try_into().unwrap()])
+                .unwrap();
+            input.write_all(line).unwrap();
+        }
+        drop(input);
+        // A fault in one host C case must leave the other cases runnable.
+        Process::new("timeout")
+            .arg("10s")
+            .arg(&self.exe)
+            .stdin(File::open(path).unwrap())
+            .output()
+            .unwrap()
     }
-    drop(input);
-    let output = Process::new(exe)
-        .stdin(File::open(path).unwrap())
-        .output()
-        .unwrap();
+}
+
+fn transcripts_for(target: &str, cases: &[(u8, &[u8])]) -> Vec<u8> {
+    let output = c_oracle(target).run(cases);
     assert!(
         output.status.success(),
         "{:?}: {}",
@@ -590,6 +698,7 @@ fn command_bytes(mode: u8, line: &[u8]) -> Vec<u8> {
 
 fn command_bytes_for(board: &vna_hal::board::Capabilities, mode: u8, line: &[u8]) -> Vec<u8> {
     let mut fixture = Fixture::new(mode, line == b"capture compressed");
+    fixture.capture.dimensions = board.lcd_size;
     command_bytes_with_fixture(&mut fixture, board, line)
 }
 
@@ -620,6 +729,9 @@ fn run_command_with_fixture(
         scan_input: None,
     };
     let mut uart = SerialPort::default();
+    if line.starts_with(b"usart ") {
+        uart.input.extend(b"UART reply\r\n");
+    }
     let clock = TestClock::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let result = if line == b"@region" {
@@ -640,6 +752,7 @@ fn run_command_with_fixture(
     } else {
         console::execute(fixture, &mut wire, board, line)
     };
+    fixture.uart_sent = uart.output;
     (result, output.into_inner())
 }
 
@@ -655,9 +768,7 @@ fn dump_replies_and_lanes_match_c() {
             transcripts_for(target, &cases.map(|(line, _)| (DUMP_TRANSCRIPT_MODE, line)));
         let mut remaining = reference.as_slice();
         for (line, lane) in cases {
-            let (length, rest) = remaining.split_first_chunk::<4>().unwrap();
-            let (expected, rest) = rest.split_at(u32::from_le_bytes(*length) as usize);
-            remaining = rest;
+            let expected = take_transcript(&mut remaining);
             let mut fixture = Fixture::new(0, false);
             let shift = usize::from(lane.unwrap_or(false));
             let samples = std::array::from_fn(|i| {
@@ -709,6 +820,35 @@ fn compressed_capture_rejects_a_short_row() {
     let (result, bytes) = run_command_with_fixture(&mut fixture, &H4, b"capture compressed");
     assert!(matches!(result, Err(WireError::Display)));
     assert_eq!(bytes.len(), 74); // The header and palette precede the first row.
+}
+
+fn report_transcript(
+    target: &str,
+    line: &[u8],
+    expected: &[u8],
+    actual: &[u8],
+    result: Result<(), WireError>,
+) -> bool {
+    if result.is_ok() && actual == expected {
+        return true;
+    }
+    let offset = actual
+        .iter()
+        .zip(expected)
+        .position(|(a, b)| a != b)
+        .unwrap_or(actual.len().min(expected.len()));
+    let start = offset.saturating_sub(16);
+    let end = offset + 112;
+    eprintln!(
+        "{target} {:?}: Rust returned success={}; first difference at {offset}, C {} bytes, Rust {} bytes\nC: {:?}\nRust: {:?}",
+        String::from_utf8_lossy(line),
+        result.is_ok(),
+        expected.len(),
+        actual.len(),
+        &expected[start..expected.len().min(end)],
+        &actual[start..actual.len().min(end)],
+    );
+    false
 }
 
 #[test]
@@ -768,25 +908,152 @@ fn command_replies_match_c() {
         (3, b"config"),
         (3, b"release"),
     ];
-    let reference = transcripts(cases);
-    let mut unread = reference.as_slice();
-    for &(mode, line) in cases {
-        let size = u32::from_le_bytes(unread[..4].try_into().unwrap()) as usize;
-        let expected = &unread[4..4 + size];
-        let actual = command_bytes(mode, line);
-        let mismatch = actual.iter().zip(expected).position(|(a, b)| a != b);
-        assert!(
-            mismatch.is_none() && actual.len() == size,
-            "{:?} in mode {mode}, len {} vs {size} at {mismatch:?}: {:?} versus {:?}",
-            String::from_utf8_lossy(line),
-            actual.len(),
-            &actual[..actual.len().min(130)],
-            &expected[..expected.len().min(130)]
+    let mut failures = 0;
+    for (target, board) in [("F072", &H), ("F303", &H4)] {
+        let oracle = c_oracle(target);
+        let mut compared = 0;
+        for &(mode, line) in cases {
+            let output = oracle.run(&[(mode, line)]);
+            if !output.status.success() {
+                failures += 1;
+                report_oracle_failure(target, line, &output);
+                continue;
+            }
+            let mut unread = output.stdout.as_slice();
+            let expected = take_transcript(&mut unread);
+            assert!(unread.is_empty());
+            let mut fixture = Fixture::new(mode, line == b"capture compressed");
+            fixture.capture.dimensions = board.lcd_size;
+            let (result, actual) = run_command_with_fixture(&mut fixture, board, line);
+            compared += 1;
+            if !report_transcript(target, line, expected, &actual, result) {
+                failures += 1;
+            }
+        }
+        println!(
+            "{target}: {} existing cases run, {compared} compared",
+            cases.len()
         );
-        unread = &unread[4 + size..];
     }
-    assert!(unread.is_empty());
-    println!("{} console responses from the C fixture", cases.len());
+    assert_eq!(
+        failures, 0,
+        "existing C console oracle failures or mismatches"
+    );
+}
+
+fn take_transcript<'a>(unread: &mut &'a [u8]) -> &'a [u8] {
+    let (length, rest) = unread.split_first_chunk::<4>().unwrap();
+    let (expected, rest) = rest.split_at(u32::from_le_bytes(*length) as usize);
+    *unread = rest;
+    expected
+}
+
+fn report_oracle_failure(target: &str, line: &[u8], output: &std::process::Output) {
+    eprintln!(
+        "{target} {:?}: host C oracle exited {} after {} output bytes\n{}",
+        String::from_utf8_lossy(line),
+        output.status,
+        output.stdout.len(),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn extended_fixture(board: &vna_hal::board::Capabilities) -> Fixture<'static> {
+    let mut fixture = Fixture::new(0, false);
+    fixture.capture.dimensions = board.lcd_size;
+    fixture.trace_enabled = true;
+    let (width, height) = board.lcd_size;
+    let adc_khz = if width == 320 { 192 } else { 384 };
+    // The host baseline defines BOARD_NAME and the three platform strings
+    // in its stub hal.h. Its compiler uses a fixed SOURCE_DATE_EPOCH above.
+    fixture.oracle_info = Some(format!(
+        concat!(
+            "Board: NanoVNA-H\r\n2019-2026 Copyright NanoVNA.com\r\n",
+            "based on  @DiSlord @edy555 ... source\r\nLicensed under GPL.\r\n",
+            "Version: 1.2.50 [p:{}, IF:12k, ADC:{}k, Lcd:{}x{}]\r\n",
+            "Build Time: Jan  1 1970 - 00:00:00\r\n",
+            "Architecture: HOST Core Variant: HOST\r\nPlatform: HOST\r\n",
+        ),
+        board.max_points, adc_khz, width, height,
+    ));
+    fixture
+}
+
+// An @ line reports a host-boundary effect as a separate transcript frame.
+// Neither side sends the observation through firmware's command parser.
+fn observe_effect(fixture: &Fixture<'_>, line: &[u8]) -> Option<Vec<u8>> {
+    Some(match line {
+        b"@resume" => vec![u8::from(fixture.sweeping)],
+        b"@refresh" => vec![u8::from(fixture.refresh_enabled)],
+        b"@reset" => vec![u8::from(fixture.reset_requested)],
+        b"@touchtest" => vec![u8::from(fixture.touch_test_requested)],
+        b"@flash" => vec![u8::from(fixture.flash_written)],
+        b"@slot1" => vec![u8::from(fixture.saved_slots[1].is_some())],
+        b"@serial" => fixture.uart_sent.clone(),
+        _ => return None,
+    })
+}
+
+#[test]
+fn extended_command_replies_match_c() {
+    // All these commands are present on both pinned targets. Each row runs
+    // on a fresh device, with state retained for commands within that row.
+    let cases: &[&[&[u8]]] = &[
+        &[b"power 2", b"power"],
+        &[b"sd_list *.s1p"],
+        &[b"saveconfig", b"@flash"],
+        &[b"touchcal"],
+        &[b"touchtest", b"@touchtest"],
+        &[b"resume", b"@resume"],
+        &[b"save 1", b"@slot1"],
+        &[b"power 2", b"save 1", b"power 3", b"recall 1", b"power"],
+        &[b"edelay 1500", b"edelay"],
+        &[b"s21offset 1.5", b"s21offset"],
+        &[b"refresh on", b"@refresh"],
+        &[b"reset", b"@reset"],
+        &[b"usart ping 5", b"@serial"],
+        &[b"info"],
+        &[b"trace 0 scale 1e10", b"trace"],
+    ];
+    let mut failures = 0;
+    for (target, board) in [("F072", &H), ("F303", &H4)] {
+        let oracle = c_oracle(target);
+        let mut compared = 0;
+        for &steps in cases {
+            let input: Vec<_> = steps
+                .iter()
+                .enumerate()
+                .map(|(i, &line)| (if i == 0 { EXTENDED_MODE } else { CONTINUE_MODE }, line))
+                .collect();
+            let output = oracle.run(&input);
+            if !output.status.success() {
+                failures += 1;
+                report_oracle_failure(target, steps[0], &output);
+                continue;
+            }
+            let mut fixture = extended_fixture(board);
+            let mut unread = output.stdout.as_slice();
+            let mut matching = true;
+            for &line in steps {
+                let expected = take_transcript(&mut unread);
+                let (result, actual) = match observe_effect(&fixture, line) {
+                    Some(effect) => (Ok(()), effect),
+                    None => run_command_with_fixture(&mut fixture, board, line),
+                };
+                matching &= report_transcript(target, line, expected, &actual, result);
+            }
+            assert!(unread.is_empty());
+            compared += 1;
+            if !matching {
+                failures += 1;
+            }
+        }
+        println!(
+            "{target}: {} added cases run, {compared} compared",
+            cases.len()
+        );
+    }
+    assert_eq!(failures, 0, "added C console oracle failures or mismatches");
 }
 
 #[test]
