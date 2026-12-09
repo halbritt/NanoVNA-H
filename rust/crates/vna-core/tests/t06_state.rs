@@ -557,11 +557,19 @@ fn check_board<const POINTS: usize>(target: &str, config: &Config, seed: u64) {
 
 #[test]
 fn h_state_setters_match_c() {
+    // matrix: ACQ-RANGE H [query,set,effect]
+    // matrix: ACQ-SWEEP H [query,set,effect]
+    // matrix: UI-BW H [query,set,effect]
+    // matrix: UI-STIMULUS H [query,set,effect]
     check_board::<H_POINTS>("F072", &H_DEFAULT_CONFIG, 0x06c0_ffee_1234_5678);
 }
 
 #[test]
 fn h4_state_setters_match_c() {
+    // matrix: ACQ-RANGE H4 [query,set,effect]
+    // matrix: ACQ-SWEEP H4 [query,set,effect]
+    // matrix: UI-BW H4 [query,set,effect]
+    // matrix: UI-STIMULUS H4 [query,set,effect]
     check_board::<H4_POINTS>("F303", &H4_DEFAULT_CONFIG, 0x0f30_3f30_3abc_def1);
 }
 

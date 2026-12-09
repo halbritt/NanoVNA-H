@@ -1053,10 +1053,19 @@ fn check_board<const POINTS: usize>(
 
 #[test]
 fn h_settings_match_c() {
+    // matrix: ACQ-RANGE H [query,set,effect]
+    // matrix: P-CONFIG H [query,set,error,effect]
+    // matrix: P-RTC H [query,set,effect]
+    // matrix: P-SLOTS H [query,set,error,effect]
     check_board::<H_POINTS>("F072", H, &H_DEFAULT_CONFIG, 0x5e77_1065_0f07_2001);
 }
 
 #[test]
 fn h4_settings_match_c() {
+    // matrix: ACQ-RANGE H4 [query,set,effect]
+    // matrix: P-CONFIG H4 [query,set,error,effect]
+    // matrix: P-RTC H4 [query,set,effect]
+    // matrix: P-SLOTS H4 [query,set,error,effect]
+    // matrix: P-SLOTS-EXT H4 [query,set,error,effect]
     check_board::<H4_POINTS>("F303", H4, &H4_DEFAULT_CONFIG, 0x5e77_1065_0f30_3001);
 }

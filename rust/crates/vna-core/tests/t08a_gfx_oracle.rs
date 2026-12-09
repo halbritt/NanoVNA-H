@@ -798,6 +798,7 @@ fn run_rust_primitives(
 
 #[test]
 fn h_gfx_primitives_and_cells_match_c_oracle() {
+    // matrix: BRD-LCD-H H [effect]
     let c = run_c_gfx_oracle("F072");
     let (r_trace, r_gram, r_cell, r_dot_len, r_comma_len) =
         run_rust_primitives(&board::H, &FontSet::H, b"NanoVNA-H", MarkerSet::H);
@@ -813,6 +814,7 @@ fn h_gfx_primitives_and_cells_match_c_oracle() {
 
 #[test]
 fn h4_gfx_primitives_and_cells_match_c_oracle() {
+    // matrix: BRD-LCD-H4 H4 [effect]
     let c = run_c_gfx_oracle("F303");
     let (r_trace, r_gram, r_cell, r_dot_len, r_comma_len) =
         run_rust_primitives(&board::H4, &FontSet::H4, b"NanoVNA-H 4", MarkerSet::H4);

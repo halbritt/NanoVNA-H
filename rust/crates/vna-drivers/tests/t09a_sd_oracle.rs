@@ -531,6 +531,7 @@ fn sdv2_init_script(hc: bool, with_cmd59: bool, acmd41_retries: usize) -> Vec<u8
 
 #[test]
 fn parity_sdv2_hc_and_sc_single_and_multi_rw() {
+    // matrix: SD-SPI H,H4 [query,set,effect]
     let mut sector_a = vec![0u8; 512];
     for (i, b) in sector_a.iter_mut().enumerate() {
         *b = (i.wrapping_mul(37) ^ 0xA5) as u8;
@@ -634,6 +635,7 @@ fn parity_sdv2_hc_and_sc_single_and_multi_rw() {
 
 #[test]
 fn parity_sdv1_mmc_and_init_failures() {
+    // matrix: SD-SPI H,H4 [set,error,effect]
     // SDv1: CMD8 fails (0x05), ACMD41 probe <= 1, retry loop -> 0, CMD16 -> 0
     let mut rx_v1 = vec![0xFF; 10];
     rx_v1.extend(cmd_reply(0x01, &[])); // CMD0
@@ -682,6 +684,7 @@ fn parity_sdv1_mmc_and_init_failures() {
 
 #[test]
 fn parity_errors_timeouts_and_write_protect() {
+    // matrix: SD-SPI H,H4 [error,effect]
     let mut sector = vec![0x42u8; 512];
     sector[0] = 0x99;
 
@@ -848,6 +851,7 @@ fn card_types_csd_and_negative_controls() {
 
 #[test]
 fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
+    // matrix: SD-SPI H,H4 [error,effect]
     let sector = vec![0x3Cu8; 512];
     let two_sectors = [sector.as_slice(), sector.as_slice()].concat();
 

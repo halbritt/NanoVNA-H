@@ -542,6 +542,10 @@ impl calibration::Record for Record {
 
 #[test]
 fn calibration_save_load_and_media_changes_match_c() {
+    // matrix: P-CAL H,H4 [query,set,error,effect]
+    // matrix: SD-CAL-SAVE H,H4 [set,effect]
+    // matrix: SD-CAL-LOAD H,H4 [query,set,error]
+    // matrix: SD-RECOVERY H,H4 [error]
     for (chip, points) in BOARDS {
         let oracle = Oracle::new(chip);
         let c_save = oracle.run("cal", None);
@@ -745,6 +749,11 @@ fn compare_touchstone(
 
 #[test]
 fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
+    // matrix: SD-S1P-SAVE H,H4 [set,effect]
+    // matrix: SD-S2P-SAVE H,H4 [set,effect]
+    // matrix: SD-S1P-LOAD H,H4 [query,set,error]
+    // matrix: SD-S2P-LOAD H,H4 [query,set,error]
+    // matrix: SD-RECOVERY H,H4 [error]
     for (chip, points) in BOARDS {
         let oracle = Oracle::new(chip);
         for (format, ports) in [
@@ -965,6 +974,8 @@ fn script_can_draw_through_the_whole_first_half_with_fatfs_open() {
 
 #[test]
 fn scripts_and_firmware_dump_match_c_calls_and_bytes() {
+    // matrix: SD-SCRIPTS H,H4 [query,set,effect]
+    // matrix: SD-FW-DUMP H,H4 [set,effect]
     let mut commands = b"\n\rinit\r\nfr\x00eq\t\x01 3\r".to_vec();
     commands.extend([b'x'; 490]);
     commands.extend_from_slice(b"\r\n\nend");
@@ -984,6 +995,7 @@ fn scripts_and_firmware_dump_match_c_calls_and_bytes() {
 
 #[test]
 fn save_open_write_and_close_errors_match_c_calls() {
+    // matrix: SD-RECOVERY H,H4 [error]
     let flash: Vec<_> = (0..=255).map(|byte| byte ^ 0x93).collect();
     for (chip, _) in BOARDS {
         let oracle = Oracle::new(chip);
@@ -1037,6 +1049,7 @@ impl files::NameClock for Clock {
 
 #[test]
 fn save_names_match_c_and_read_rtc_in_order() {
+    // matrix: SD-NAMES H,H4 [query,effect]
     for (chip, _) in BOARDS {
         let oracle = Oracle::new(chip);
         let trace = Trace::with_data(&oracle.run("name", None));
@@ -1107,6 +1120,8 @@ impl browser::Recovery for Recovery {
 
 #[test]
 fn browser_directory_order_delete_and_partial_recovery_match_c() {
+    // matrix: SD-BROWSER H,H4 [query,set,error,effect]
+    // matrix: SD-RECOVERY H,H4 [error]
     for (chip, points) in BOARDS {
         let oracle = Oracle::new(chip);
         let mut fs = Mock {
@@ -1192,6 +1207,7 @@ fn browser_directory_order_delete_and_partial_recovery_match_c() {
 
 #[test]
 fn console_listing_read_delete_and_failures_match_c() {
+    // matrix: SD-RECOVERY H,H4 [query,set,error]
     let data: Vec<_> = (0..900).map(|n| n as u8).collect();
     for (chip, _) in BOARDS {
         let oracle = Oracle::new(chip);
@@ -1316,6 +1332,8 @@ fn read_only_device_backups_match_the_c_loader() {
 
 #[test]
 fn both_screenshot_formats_match_c_bytes_and_write_calls() {
+    // matrix: SD-BMP-SAVE H,H4 [set,effect]
+    // matrix: SD-TIFF H,H4 [set,effect]
     for (chip, panel) in [("F072", Panel::H), ("F303", Panel::H4)] {
         let oracle = Oracle::new(chip);
         for (format, kind) in [("bmp", Kind::Bmp), ("tif", Kind::Tiff)] {
@@ -1342,6 +1360,8 @@ fn both_screenshot_formats_match_c_bytes_and_write_calls() {
 
 #[test]
 fn c_screenshots_load_on_both_targets_and_truncation_is_rejected() {
+    // matrix: SD-BMP-LOAD H,H4 [query,error,effect]
+    // matrix: SD-TIFF H,H4 [query,error,effect]
     for (chip, panel, width, height) in
         [("F072", Panel::H, 320, 240), ("F303", Panel::H4, 480, 320)]
     {

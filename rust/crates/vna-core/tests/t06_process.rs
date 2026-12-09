@@ -225,6 +225,7 @@ fn differences(kind: &str, fault: Fault) -> (usize, usize) {
 
 #[test]
 fn delay_and_offset_match_the_firmware() {
+    // matrix: ACQ-SWEEP H [effect]
     assert_eq!(differences("sweep", Fault::None), (60, 0));
     // The cases tell a wrong delay or offset apart.
     for fault in [Fault::Delays, Fault::Offset] {
@@ -235,6 +236,7 @@ fn delay_and_offset_match_the_firmware() {
 
 #[test]
 fn smoothing_matches_the_firmware() {
+    // matrix: UI-BW H [effect]
     assert_eq!(differences("smooth", Fault::None), (94, 0));
     let (count, wrong) = differences("smooth", Fault::Mean);
     assert!(wrong > count / 2, "only {wrong} of {count} cases notice");
@@ -326,6 +328,7 @@ fn transform_differences(fault: u16) -> (usize, usize) {
 
 #[test]
 fn transform_matches_the_firmware() {
+    // matrix: UI-TIME H,H4 [effect]
     assert_eq!(transform_differences(0), (126, 0));
     // The cases tell another window apart, except the 8 of -0.0 throughout:
     // their output is zeros whatever the window.

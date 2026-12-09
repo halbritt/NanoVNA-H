@@ -95,11 +95,20 @@ fn word(bytes: &mut &[u8]) -> u32 {
 
 #[test]
 fn h_flash_images_match_c() {
+    // matrix: P-CONFIG H [query,set,error,effect]
+    // matrix: P-PROPS H [query,set,effect]
+    // matrix: P-SLOTS H [query,set,effect]
+    // matrix: P-CHECKSUM H [query,set,error,effect]
     flash_images_match_c("F072", H);
 }
 
 #[test]
 fn h4_flash_images_match_c() {
+    // matrix: P-CONFIG H4 [query,set,error,effect]
+    // matrix: P-PROPS H4 [query,set,effect]
+    // matrix: P-SLOTS H4 [query,set,error,effect]
+    // matrix: P-SLOTS-EXT H4 [query,set,error,effect]
+    // matrix: P-CHECKSUM H4 [query,set,error,effect]
     flash_images_match_c("F303", H4);
 }
 
@@ -366,6 +375,8 @@ fn failures_invalidate_only_the_selected_slot_being_written() {
 
 #[test]
 fn solve_apply_and_interpolate_match_c() {
+    // matrix: ACQ-SWEEP H [query,set,error,effect]
+    // matrix: UI-CAL H [query,set,error,effect]
     let c = compile_oracle("cal", "F072", |repo, output_dir| {
         let main = fs::read_to_string(repo.join("main.c")).unwrap();
         // Select definitions rather than the declarations or calls in main.c.

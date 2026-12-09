@@ -81,6 +81,8 @@ const RECORDS: [(&str, usize); 9] = [
 
 #[test]
 fn matches_the_c_firmware() {
+    // matrix: ACQ-DSP H,H4 [effect]
+    // matrix: BRD-M4DSP H4 [effect]
     let mut seen = BTreeMap::new();
     for (name, v) in records(include_str!("dsp_vectors.txt")) {
         *seen.entry(name).or_insert(0) += 1;

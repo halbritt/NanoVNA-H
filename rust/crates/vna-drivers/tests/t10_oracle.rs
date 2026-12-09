@@ -552,18 +552,21 @@ fn assert_matches_c(target_name: &str, target: Target, ops: &[Op]) -> (Vec<u8>, 
 
 #[test]
 fn h_f072_exact_i2c_trace_and_delays_match_c() {
+    // matrix: ACQ-SWEEP H [set,effect]
     let ops = build_corpus();
     let _ = assert_matches_c("F072", Target::H, &ops);
 }
 
 #[test]
 fn h4_f303_exact_i2c_trace_and_delays_match_c() {
+    // matrix: ACQ-SWEEP H4 [set,effect]
     let ops = build_corpus();
     let _ = assert_matches_c("F303", Target::H4, &ops);
 }
 
 #[test]
 fn band_table_and_harmonic_levels_match_c() {
+    // matrix: ACQ-RANGE H,H4 [query,effect]
     let mut ops = Vec::new();
     for mode in [0u16, 1, 2, 3, 99] {
         ops.push(Op::SiBandTable(mode));

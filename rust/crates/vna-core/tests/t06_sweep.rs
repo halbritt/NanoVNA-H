@@ -1620,6 +1620,12 @@ fn check_board<
 /// `OFFSETX + CELLOFFSETX` 15 (nanovna.h:550–567).
 #[test]
 fn h_sweep_matches_c() {
+    // matrix: ACQ-RANGE H [query,set,effect]
+    // matrix: ACQ-SWEEP H [query,set,effect]
+    // matrix: UI-BW H [query,set,effect]
+    // matrix: UI-STIMULUS H [query,set,effect]
+    // matrix: UI-TIME H [effect]
+    // matrix: UI-CAL H [effect]
     check_board::<H_POINTS, 50, 51, 300, 301, 15>("F072", &H_DEFAULT_CONFIG, 0x5eed_0720_1357_9bdf);
 }
 
@@ -1627,6 +1633,12 @@ fn h_sweep_matches_c() {
 /// `OFFSETX + CELLOFFSETX` 20 (nanovna.h:605–622).
 #[test]
 fn h4_sweep_matches_c() {
+    // matrix: ACQ-RANGE H4 [query,set,effect]
+    // matrix: ACQ-SWEEP H4 [query,set,effect]
+    // matrix: UI-BW H4 [query,set,effect]
+    // matrix: UI-STIMULUS H4 [query,set,effect]
+    // matrix: UI-TIME H4 [effect]
+    // matrix: UI-CAL H4 [effect]
     check_board::<H4_POINTS, 200, 201, 455, 456, 20>(
         "F303",
         &H4_DEFAULT_CONFIG,

@@ -1491,6 +1491,21 @@ fn menu_buttons(bench: &Bench) -> Vec<(String, Vec<(String, u8)>)> {
 /// key with an empty entry, which cancels.
 #[test]
 fn every_menu_item_matches_c() {
+    // matrix: UI-NAV H,H4 [query,set,effect]
+    // matrix: UI-TRACE H,H4 [query,set,effect]
+    // matrix: UI-S11FMT H,H4 [query,set,effect]
+    // matrix: UI-S21FMT H,H4 [query,set,effect]
+    // matrix: UI-MARKERS H,H4 [query,set,effect]
+    // matrix: UI-SMITH H,H4 [query,set,effect]
+    // matrix: UI-STIMULUS H,H4 [query,set,effect]
+    // matrix: UI-BW H,H4 [query,set,effect]
+    // matrix: UI-TIME H,H4 [query,set,effect]
+    // matrix: UI-CAL H,H4 [query,set,effect]
+    // matrix: UI-SLOTS H,H4 [query,set,effect]
+    // matrix: UI-MEASURE H,H4 [query,set]
+    // matrix: UI-CONFIG H,H4 [query,set,effect]
+    // matrix: UI-EXPERT H,H4 [query,set,effect]
+    // matrix: UI-BRIGHT H4 [query,set]
     let _one = one_at_a_time();
     for (target, _, calibration) in BOARDS {
         let bench = Bench::new(target);
@@ -1577,6 +1592,10 @@ const TYPE_MENUS: [&str; 10] = [
 /// clicked with that trace as the current one.
 #[test]
 fn every_trace_type_matches_c() {
+    // matrix: UI-TRACE H,H4 [query,set]
+    // matrix: UI-S11FMT H,H4 [query,set]
+    // matrix: UI-S21FMT H,H4 [query,set]
+    // matrix: UI-SMITH H,H4 [query,set]
     let _one = one_at_a_time();
     for (target, _, _) in BOARDS {
         let bench = Bench::new(target);
@@ -1630,6 +1649,8 @@ fn every_trace_type_matches_c() {
 /// hold an item which depends on one of them.
 #[test]
 fn every_measure_and_band_mode_matches_c() {
+    // matrix: UI-MEASURE H,H4 [query,set]
+    // matrix: UI-EXPERT H,H4 [query,set]
     let _one = one_at_a_time();
     const CALLBACKS: [&str; 3] = ["menu_measure_cb", "menu_measure_acb", "menu_band_sel_acb"];
     for (target, _, _) in BOARDS {
@@ -1695,6 +1716,10 @@ fn line_after(record: &[String], from: usize, after: &str, line: &str) -> usize 
 /// the 1-2-5 step and every limit, the electrical delay, and the click.
 #[test]
 fn normal_lever_matches_c() {
+    // matrix: UI-LEVER H,H4 [set,effect]
+    // matrix: UI-MARKERS H,H4 [set,effect]
+    // matrix: UI-STIMULUS H,H4 [set]
+    // matrix: UI-TIME H,H4 [set]
     use vna_core::app::{
         FREQUENCY_MAX, FREQUENCY_MIN, LM_EDELAY, LM_FREQ_0, LM_FREQ_1, LM_MARKER, LM_SEARCH,
         props_mode,
@@ -1908,6 +1933,11 @@ fn normal_lever_matches_c() {
 /// dragged, the screenshot, the lever mode with its keypads, and the menu.
 #[test]
 fn normal_touch_matches_c() {
+    // matrix: UI-TOUCH H,H4 [set,effect]
+    // matrix: UI-REMOTE H,H4 [set]
+    // matrix: UI-MARKERS H,H4 [set,effect]
+    // matrix: UI-STIMULUS H,H4 [set]
+    // matrix: UI-TIME H,H4 [set]
     use vna_core::app::{LM_EDELAY, LM_FREQ_0, LM_FREQ_1, LM_MARKER, props_mode};
     let _one = one_at_a_time();
     for (target, board, calibration) in BOARDS {
@@ -2120,6 +2150,12 @@ fn normal_touch_matches_c() {
 /// brightness. The DFU screen is an item of `every_menu_item_matches_c`.
 #[test]
 fn screens_match_c() {
+    // matrix: UI-LEVER H,H4 [set]
+    // matrix: UI-TOUCH H,H4 [set,effect]
+    // matrix: UI-REMOTE H,H4 [set]
+    // matrix: UI-CONFIG H,H4 [query,set,effect]
+    // matrix: UI-BRIGHT H4 [query,set,effect]
+    // matrix: BRD-LCD-H4 H4 [query,set,effect]
     let _one = one_at_a_time();
     for (target, board, calibration) in BOARDS {
         let bench = Bench::new(target);
@@ -2482,6 +2518,8 @@ fn field<'a>(state: &'a str, key: &str) -> &'a str {
 /// are checked on both boards.
 #[test]
 fn step_loops_end_at_the_release_of_the_push() {
+    // matrix: UI-LEVER H,H4 [set]
+    // matrix: SD-BROWSER H,H4 [set]
     use vna_core::app::{LM_EDELAY, LM_FREQ_0, LM_MARKER};
     let _one = one_at_a_time();
     // A click with the push released again, and the same click with the
@@ -2778,6 +2816,8 @@ fn step_loops_end_at_the_release_of_the_push() {
 /// push, and the swap of the two directions under a flipped display.
 #[test]
 fn menu_lever_matches_c() {
+    // matrix: UI-NAV H,H4 [set,effect]
+    // matrix: UI-LEVER H,H4 [set,effect]
     let _one = one_at_a_time();
     for (target, _, _) in BOARDS {
         let bench = Bench::new(target);
@@ -2847,6 +2887,9 @@ fn raw(pixel: i32, low: i16, high: i16, size: u16) -> i32 {
 /// the panel and by the console, with the display normal and flipped.
 #[test]
 fn menu_touch_matches_c() {
+    // matrix: UI-NAV H,H4 [set,effect]
+    // matrix: UI-TOUCH H,H4 [set,effect]
+    // matrix: UI-REMOTE H,H4 [set]
     let _one = one_at_a_time();
     for (target, board, calibration) in BOARDS {
         let bench = Bench::new(target);
@@ -2919,6 +2962,14 @@ fn key_id(layout: u8, glyph: u8) -> Option<i32> {
 /// layout, completed by each key that ends an entry, and abandoned.
 #[test]
 fn keypad_matches_c() {
+    // matrix: UI-LEVER H,H4 [set]
+    // matrix: UI-TOUCH H,H4 [set]
+    // matrix: UI-KEYPAD H,H4 [query,set,effect]
+    // matrix: UI-STIMULUS H,H4 [set]
+    // matrix: UI-TIME H,H4 [set]
+    // matrix: UI-MEASURE H,H4 [set]
+    // matrix: UI-CONFIG H,H4 [set]
+    // matrix: UI-EXPERT H,H4 [set]
     let _one = one_at_a_time();
     use keypad::key;
     let entries: [&[u8]; 9] = [
@@ -3071,6 +3122,8 @@ fn keypad_matches_c() {
 /// The message box, the mode bits and the redraw of single buttons.
 #[test]
 fn message_box_and_modes_match_c() {
+    // matrix: UI-REMOTE H,H4 [set]
+    // matrix: UI-EXPERT H,H4 [query,set,effect]
     let _one = one_at_a_time();
     for (target, _, calibration) in BOARDS {
         let bench = Bench::new(target);
@@ -3674,6 +3727,10 @@ fn browse_formats(menus: &[(String, Vec<(String, u8)>)]) -> Vec<u8> {
 /// console command.
 #[test]
 fn browser_matches_c() {
+    // matrix: UI-LEVER H,H4 [set]
+    // matrix: UI-TOUCH H,H4 [set]
+    // matrix: UI-REMOTE H,H4 [set]
+    // matrix: SD-BROWSER H,H4 [query,set,error,effect]
     let _one = one_at_a_time();
     for (target, board, _) in BOARDS {
         let bench = Bench::new(target);
@@ -4199,6 +4256,8 @@ fn browser_matches_c() {
 /// for a console command.
 #[test]
 fn save_file_matches_c() {
+    // matrix: UI-KEYPAD H,H4 [set,error,effect]
+    // matrix: SD-NAMES H,H4 [set,error]
     use keypad::key;
     let _one = one_at_a_time();
     for (target, board, _) in BOARDS {

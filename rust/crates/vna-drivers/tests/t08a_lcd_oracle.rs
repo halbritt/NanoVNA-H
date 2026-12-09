@@ -1075,12 +1075,14 @@ fn verify_controller_with<Panel: PanelFamily>(
 
 #[test]
 fn ili9341_matches_c_oracle() {
+    // matrix: BRD-LCD-H H [query,set,effect]
     verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, |rst| Lcd::for_board(&board::H, rst));
     verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, |rst| Lcd::for_h(rst));
 }
 
 #[test]
 fn st7789v_and_p3_match_c_oracle() {
+    // matrix: BRD-LCD-H H [query,set,effect]
     verify_controller_with(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, |rst| Lcd::for_board(&board::H, rst));
     verify_controller_with(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, |rst| Lcd::for_h(rst));
     verify_controller_with(&board::H, "F072", 0x8181B3 << 7, DisplayController::St7789, |rst| Lcd::for_h(rst));
@@ -1088,6 +1090,7 @@ fn st7789v_and_p3_match_c_oracle() {
 
 #[test]
 fn st7796s_matches_c_oracle() {
+    // matrix: BRD-LCD-H4 H4 [query,set,effect]
     verify_controller_with(&board::H4, "F303", 0, DisplayController::St7796s, |rst| Lcd::for_board(&board::H4, rst));
     verify_controller_with(&board::H4, "F303", 0, DisplayController::St7796s, |rst| Lcd::for_h4(rst));
 }
@@ -1447,6 +1450,8 @@ impl RemoteMirror for RecordingRemote {
 
 #[test]
 fn gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote() {
+    // matrix: BRD-LCD-H H [set,effect]
+    // matrix: BRD-LCD-H4 H4 [set,effect]
     for (target, caps, fonts) in [
         ("F072", &board::H, &FontSet::H),
         ("F303", &board::H4, &FontSet::H4),

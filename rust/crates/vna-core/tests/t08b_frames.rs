@@ -1501,24 +1501,44 @@ fn random_states<Bd: Board, const B: usize, const N: usize>() -> usize {
 
 #[test]
 fn h_every_trace_type() {
+    // matrix: UI-TRACE H [effect]
+    // matrix: UI-S11FMT H [effect]
+    // matrix: UI-S21FMT H [effect]
+    // matrix: UI-MARKERS H [effect]
+    // matrix: UI-SMITH H [effect]
     let _guard = lock(H_BOARD);
     println!("{} cases", every_type::<H, H_BOARD, 101>());
 }
 
 #[test]
 fn h4_every_trace_type() {
+    // matrix: UI-TRACE H4 [effect]
+    // matrix: UI-S11FMT H4 [effect]
+    // matrix: UI-S21FMT H4 [effect]
+    // matrix: UI-MARKERS H4 [effect]
+    // matrix: UI-SMITH H4 [effect]
     let _guard = lock(H4_BOARD);
     println!("{} cases", every_type::<H4, H4_BOARD, 401>());
 }
 
 #[test]
 fn h_random_states() {
+    // matrix: UI-TRACE H [query,effect]
+    // matrix: UI-S11FMT H [query,effect]
+    // matrix: UI-S21FMT H [query,effect]
+    // matrix: UI-MARKERS H [query,effect]
+    // matrix: UI-SMITH H [query,effect]
     let _guard = lock(H_BOARD);
     println!("{} cases", random_states::<H, H_BOARD, 101>());
 }
 
 #[test]
 fn h4_random_states() {
+    // matrix: UI-TRACE H4 [query,effect]
+    // matrix: UI-S11FMT H4 [query,effect]
+    // matrix: UI-S21FMT H4 [query,effect]
+    // matrix: UI-MARKERS H4 [query,effect]
+    // matrix: UI-SMITH H4 [query,effect]
     let _guard = lock(H4_BOARD);
     println!("{} cases", random_states::<H4, H4_BOARD, 401>());
 }
@@ -1591,6 +1611,7 @@ fn oracle_formats_floats() {
 
 #[test]
 fn h_redraw_sequence_and_small_sweeps() {
+    // matrix: UI-TRACE H [effect]
     let _guard = lock(H_BOARD);
     let cases = redraw_sequence::<H, H_BOARD, 101>() + small_sweeps::<H, H_BOARD, 101>();
     println!("{cases} cases");
@@ -1598,6 +1619,7 @@ fn h_redraw_sequence_and_small_sweeps() {
 
 #[test]
 fn h4_redraw_sequence_and_small_sweeps() {
+    // matrix: UI-TRACE H4 [effect]
     let _guard = lock(H4_BOARD);
     let cases = redraw_sequence::<H4, H4_BOARD, 401>() + small_sweeps::<H4, H4_BOARD, 401>();
     println!("{cases} cases");
@@ -1605,6 +1627,10 @@ fn h4_redraw_sequence_and_small_sweeps() {
 
 #[test]
 fn names_match() {
+    // matrix: UI-TRACE H [query]
+    // matrix: UI-S11FMT H [query]
+    // matrix: UI-S21FMT H [query]
+    // matrix: UI-SMITH H [query]
     let _guard = lock(H_BOARD);
     let c = oracle(H_BOARD);
     // SAFETY: the names are static strings.
@@ -1625,6 +1651,9 @@ fn names_match() {
 
 #[test]
 fn defaults_match() {
+    // matrix: UI-TRACE H,H4 [query]
+    // matrix: UI-S11FMT H,H4 [query]
+    // matrix: UI-S21FMT H,H4 [query]
     for board in [H_BOARD, H4_BOARD] {
         let _guard = lock(board);
         for k in 0..kind::COUNT {

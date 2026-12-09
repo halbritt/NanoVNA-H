@@ -393,11 +393,46 @@ fn check(target: &str, board: Board) {
 
 #[test]
 fn menu_tree_matches_c_on_h() {
+    // matrix: UI-NAV H [query]
+    // matrix: UI-TOUCH H [query]
+    // matrix: UI-KEYPAD H [query]
+    // matrix: UI-TRACE H [query]
+    // matrix: UI-S11FMT H [query]
+    // matrix: UI-S21FMT H [query]
+    // matrix: UI-MARKERS H [query]
+    // matrix: UI-SMITH H [query]
+    // matrix: UI-STIMULUS H [query]
+    // matrix: UI-BW H [query]
+    // matrix: UI-TIME H [query]
+    // matrix: UI-CAL H [query]
+    // matrix: UI-SLOTS H [query]
+    // matrix: UI-MEASURE H [query]
+    // matrix: UI-CONFIG H [query]
+    // matrix: UI-EXPERT H [query]
+    // matrix: SD-BROWSER H [query]
     check("F072", ui::H);
 }
 
 #[test]
 fn menu_tree_matches_c_on_h4() {
+    // matrix: UI-NAV H4 [query]
+    // matrix: UI-TOUCH H4 [query]
+    // matrix: UI-KEYPAD H4 [query]
+    // matrix: UI-TRACE H4 [query]
+    // matrix: UI-S11FMT H4 [query]
+    // matrix: UI-S21FMT H4 [query]
+    // matrix: UI-MARKERS H4 [query]
+    // matrix: UI-SMITH H4 [query]
+    // matrix: UI-STIMULUS H4 [query]
+    // matrix: UI-BW H4 [query]
+    // matrix: UI-TIME H4 [query]
+    // matrix: UI-CAL H4 [query]
+    // matrix: UI-SLOTS H4 [query]
+    // matrix: UI-MEASURE H4 [query]
+    // matrix: UI-CONFIG H4 [query]
+    // matrix: UI-EXPERT H4 [query]
+    // matrix: UI-BRIGHT H4 [query]
+    // matrix: SD-BROWSER H4 [query]
     check("F303", ui::H4);
 }
 
