@@ -1,4 +1,4 @@
-use crate::fmt::Arg;
+use crate::{files::packbits, fmt::Arg};
 
 use super::{
     backend::{DisplayRead, ScreenRead, SdError, SdFiles},
@@ -78,8 +78,10 @@ pub(super) fn capture(
 }
 
 fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<(), Error> {
+    const MAX_WIDTH: usize = 480;
+    const PACKED_CAPACITY: usize = MAX_WIDTH + MAX_WIDTH.div_ceil(128) + 1;
     let (width, height) = view.dimensions();
-    if width > 480 {
+    if usize::from(width) > MAX_WIDTH {
         return Err(Error::Display);
     }
     let width_bytes = width.to_le_bytes();
@@ -107,8 +109,9 @@ fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<
         bytes = rest;
     }
     wire.write(&palette_bytes)?;
-    let mut indices = [0u8; 480];
-    let mut packed = [0u8; 484];
+    // Keep the unread palette indices beyond the largest possible output.
+    let mut packed = [0u8; PACKED_CAPACITY + MAX_WIDTH];
+    let source_end = PACKED_CAPACITY + usize::from(width);
     for y in 0..height {
         if wire.reply_discarded() {
             break;
@@ -118,6 +121,9 @@ fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<
         if row.len() != width * 2 {
             return Err(Error::Display);
         }
+        let indices = packed
+            .get_mut(PACKED_CAPACITY..source_end)
+            .ok_or(Error::Display)?;
         for (slot, pair) in indices.iter_mut().zip(row.as_chunks::<2>().0) {
             let pixel = u16::from_le_bytes(*pair);
             *slot = palette
@@ -125,45 +131,10 @@ fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<
                 .position(|&color| color == pixel)
                 .unwrap_or(0) as u8;
         }
-        let size = packbits(indices.get(..width).ok_or(Error::Display)?, &mut packed)?;
+        let size = packbits::encode(&mut packed, PACKED_CAPACITY..source_end)
+            .map_err(|_| Error::Display)?;
         wire.write(&(size as u16).to_le_bytes())?;
         wire.write(packed.get(..size).ok_or(Error::Display)?)?;
     }
     Ok(())
-}
-
-/// Reproduce the firmware's PackBits split: a run of two stays in a
-/// preceding literal packet, while a run at a packet boundary can use RLE.
-fn packbits(mut input: &[u8], output: &mut [u8]) -> Result<usize, Error> {
-    let mut out = 0;
-    let mut literal: Option<usize> = None;
-    while let Some(&byte) = input.first() {
-        let mut run = input.iter().take(128).take_while(|&&b| b == byte).count();
-        if literal.is_some() && run < 3 {
-            run = 1;
-        }
-        if run > 1 {
-            let Some([tag, value]) = output.get_mut(out..out + 2) else {
-                return Err(Error::Display);
-            };
-            *tag = (1i16 - run as i16) as u8;
-            *value = byte;
-            out += 2;
-            literal = None;
-        } else {
-            let header = if let Some(header) = literal {
-                header
-            } else {
-                let header = out;
-                out += 1;
-                header
-            };
-            *output.get_mut(out).ok_or(Error::Display)? = byte;
-            *output.get_mut(header).ok_or(Error::Display)? = (out - header - 1) as u8;
-            literal = (out - header < 128).then_some(header);
-            out += 1;
-        }
-        input = input.get(run..).ok_or(Error::Display)?;
-    }
-    Ok(out)
 }
