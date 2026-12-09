@@ -4,3 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+
+[features]
+# Storage layout A24 on the F072 board: the saved data starts at 0x0801A000.
+a24-storage = []
