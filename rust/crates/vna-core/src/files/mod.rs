@@ -8,7 +8,7 @@ pub mod shell;
 pub mod touchstone;
 
 mod fatfs;
-pub use fatfs::with_fatfs;
+pub use fatfs::{with_fatfs, with_script_fatfs};
 
 use vna_hal::board;
 

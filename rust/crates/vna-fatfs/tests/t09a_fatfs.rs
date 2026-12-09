@@ -836,7 +836,8 @@ fn end_to_end_fatfs_hooks_through_sd_spi_driver() {
         let clock = ImgClock(Cell::new(0));
         let mut sd = SdCard::c_compat();
         let mut time_fn = || pack_fattime(2026, 12, 8, 13, 45, 0);
-        let mut disk = SdDisk::new(&mut sd, &mut bus, &clock, &mut time_fn);
+        let bus = RefCell::new(&mut bus);
+        let mut disk = SdDisk::new_shared(&mut sd, &bus, &clock, &mut time_fn);
 
         let mut ws = HWorkspace::new();
         let mut storage = ws.storage();
@@ -870,7 +871,12 @@ fn end_to_end_fatfs_hooks_through_sd_spi_driver() {
             let mut vol3 = f072::MountedVolume::mount(&mut st3, &mut disk).unwrap();
             vol3.with_file(&mut disk, b"SPI.TXT", OpenMode::READ, &mut |f3| {
                 let mut buf = [0u8; 10];
-                assert_eq!(f3.read(&mut buf).unwrap(), 10);
+                assert_eq!(f3.read(&mut buf[..4]).unwrap(), 4);
+                {
+                    let mut bus = bus.try_borrow_mut().unwrap();
+                    bus.select(SpiMode::DisplayWrite).fill(0, 16);
+                }
+                assert_eq!(f3.read(&mut buf[4..]).unwrap(), 6);
                 assert_eq!(&buf, b"VIA_SD_SPI");
             })
             .unwrap()

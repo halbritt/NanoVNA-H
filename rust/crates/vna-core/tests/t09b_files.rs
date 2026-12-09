@@ -881,11 +881,18 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
 }
 
 #[derive(Default)]
-struct QuietLines(Vec<Vec<u8>>);
+struct QuietLines {
+    lines: Vec<Vec<u8>>,
+    draws: usize,
+}
 
 impl script::ScriptExecutor for QuietLines {
-    fn execute_quiet(&mut self, line: &mut [u8]) {
-        self.0.push(line.to_vec());
+    fn execute_quiet(&mut self, line: &mut [u8], draw: &mut Scratch) {
+        self.lines.push(line.to_vec());
+        if line.starts_with(b"msg ") {
+            self.draws += 1;
+            draw.fill(self.draws as u8);
+        }
         line.fill(b'!');
     }
 }
@@ -896,20 +903,56 @@ fn compare_script(oracle: &Oracle, format: &str, data: &[u8]) {
         file: data.to_vec(),
         ..Default::default()
     };
-    let mut scratch: Scratch = [0; files::SCRATCH_BYTES];
+    let mut scratch: script::ScriptScratch = [0; script::SCRIPT_BYTES];
+    let mut draw: Scratch = [0; files::SCRATCH_BYTES];
     let mut lines = QuietLines::default();
     if format == "config" {
-        script::load_config(&mut fs, &mut scratch, &mut lines).unwrap();
+        script::load_config(&mut fs, &mut scratch, &mut draw, &mut lines).unwrap();
         assert_eq!(trace.one(b'E'), [0; 4]);
     } else {
         read_result(&mut fs, &mut |f, _| {
-            script::load_cmd(f, &mut scratch, &mut lines)
+            script::load_cmd(f, &mut scratch, &mut draw, &mut lines)
         })
         .unwrap();
         assert_eq!(trace.one(b'A'), b"");
     }
     assert_eq!(fs.log, trace.fatfs);
-    assert_eq!(lines.0, trace.values(b'Q').collect::<Vec<_>>());
+    assert_eq!(lines.lines, trace.values(b'Q').collect::<Vec<_>>());
+}
+
+#[test]
+fn script_can_draw_through_the_whole_first_half_with_fatfs_open() {
+    let mut disk = Fat12Disk::new();
+    let mut workspace = HWorkspace::new();
+    let lines = [
+        b"msg 0 0 hello".as_slice(),
+        b"freq 12000",
+        b"msg 50 32 goodbye",
+    ];
+    let script_bytes = lines.repeat(21).join(&b'\n');
+    for name in [b"DRAW.CMD".as_slice(), b"config.ini"] {
+        files::with_script_fatfs(&mut workspace.storage(), &mut disk, |fs, draw, scratch| {
+            files::create(fs, name, &mut |file| {
+                files::dump_firmware(file, &script_bytes)
+            })
+            .unwrap();
+            let mut executor = QuietLines::default();
+            if name == b"config.ini" {
+                script::load_config(fs, scratch, draw, &mut executor).unwrap();
+            } else {
+                let result = fs
+                    .with_file(name, Open::Read, &mut |f, _| {
+                        script::load_cmd(f, scratch, draw, &mut executor)
+                    })
+                    .unwrap();
+                result.io.unwrap();
+                result.close.unwrap();
+            }
+            assert_eq!(executor.lines, lines.repeat(21));
+            assert_eq!(executor.draws, 42);
+            assert!(draw.iter().all(|&b| b == 42));
+        });
+    }
 }
 
 #[test]
