@@ -37,6 +37,9 @@ const REGION: usize = (a24::END - a24::START) as usize;
 const PAGES: usize = REGION / PAGE;
 const RECORD: usize = a24::RECORD;
 const CONFIG: usize = a24::CONFIG;
+/// The C record: 208 B before the coefficients, then 4,040 B of them.
+const PREFIX: usize = 208;
+const COEFFICIENTS: usize = 4040;
 const PROPERTIES_MAGIC: u32 = 0x434f_4e54;
 const CONFIG_MAGIC: u32 = 0x434f_4e56;
 /// No operation of the layout needs this many flash events. More fails the test.
@@ -1054,10 +1057,11 @@ fn a24_sequence(flash: &Cells, page: usize) -> u32 {
     u32::from_le_bytes(flash.data[at..at + 4].try_into().unwrap())
 }
 
-/// The sequence numbers pass from 0xFFFFFFFE to 0: 0xFFFFFFFF is the mark of
-/// an empty entry. The page with 0 is then the newer one.
+/// The sequence numbers pass from 0xFFFFFFFF to 0, and the page with 0 is
+/// then the newer one. A slot whose transaction is 0xFFFFFFFF, the value of
+/// an erased word, is read as any other.
 #[test]
-fn the_sequence_number_wraps_past_the_mark_of_an_empty_entry() {
+fn the_sequence_number_wraps_to_zero() {
     let mut rng = Rng(0xa24_0008);
     let first = [
         Op::Slot(0, record(&mut rng)),
@@ -1065,8 +1069,8 @@ fn the_sequence_number_wraps_past_the_mark_of_an_empty_entry() {
         Op::Config(config(&mut rng)),
     ];
     let later = [
-        Op::Slot(2, record(&mut rng)),
         Op::Config(config(&mut rng)),
+        Op::Slot(2, record(&mut rng)),
         Op::Slot(0, record(&mut rng)),
         Op::Slot(3, record(&mut rng)),
         Op::Config(config(&mut rng)),
@@ -1111,7 +1115,86 @@ fn the_sequence_number_wraps_past_the_mark_of_an_empty_entry() {
         // The first operation here writes the second page, and so on in turn.
         newest.push(a24_sequence(&flash, (index + 1) % 2));
     }
-    assert_eq!(newest, [0xffff_fffe, 0, 1, 2, 3, 4]);
+    assert_eq!(newest, [0xffff_fffe, 0xffff_ffff, 0, 1, 2, 3]);
+}
+
+/// The CRC of a slot finds a change of the coefficients that the checksum of
+/// the C record does not find.
+#[test]
+fn the_crc_finds_a_change_that_the_c_checksum_misses() {
+    let mut rng = Rng(0xa24_000f);
+    let mut flash = Cells::erased(17);
+    let saved = record(&mut rng);
+    run(&mut flash, &Op::Slot(1, saved.clone())).unwrap();
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    // Two words of the coefficients change so that the C checksum of the
+    // record stays the same: the second one takes back what the first one
+    // adds to the sum.
+    let at = 1000;
+    let mut changed = saved.clone();
+    changed[at] ^= 1;
+    let drift = c_checksum(&changed[..at + 8]).wrapping_sub(c_checksum(&saved[..at + 8]));
+    let next = word(&saved, at + 4).wrapping_sub(drift);
+    changed[at + 4..at + 8].copy_from_slice(&next.to_le_bytes());
+    assert_eq!(c_checksum(&changed[..RECORD - 4]), word(&saved, RECORD - 4));
+    assert_ne!(changed, saved);
+    assert_eq!(changed[..PREFIX], saved[..PREFIX]);
+    // The flash holds the changed coefficients under the old tag.
+    let slot = 1;
+    let block = slot * 2 * PAGE;
+    flash.data[block..block + COEFFICIENTS].copy_from_slice(&changed[PREFIX..RECORD - 4]);
+    let mut output = vec![0; RECORD];
+    assert_eq!(
+        a24::recall_slot(&flash, 1, &mut output),
+        Err(Error::Image(ImageError::Checksum))
+    );
+    assert_eq!(a24::slot_label(&flash, 1), None);
+    // Control: with the saved coefficients the slot is read.
+    flash.data[block..block + COEFFICIENTS].copy_from_slice(&saved[PREFIX..RECORD - 4]);
+    assert_eq!(a24::recall_slot(&flash, 1, &mut output), Ok(()));
+    assert_eq!(output, saved);
+}
+
+/// A cut in the erase of the spare metadata page can leave a page that reads
+/// with a zero commit word and a larger sequence number, because bits of the
+/// number read as erased. The CRC covers the number: the page is not read.
+#[test]
+fn a_half_erased_page_with_a_larger_sequence_number_is_not_current() {
+    let mut rng = Rng(0xa24_000e);
+    let (flash, truth) = seeded(&mut rng, Cells::erased(16));
+    let before = observe(&flash);
+    let current = usize::from(a24_sequence(&flash, 1) > a24_sequence(&flash, 0));
+    let spare = SLOTS * 2 + (1 - current);
+    // The spare page holds an older state: its configuration is another.
+    let mut older = flash.clone();
+    older.data[(SLOTS * 2 + current) * PAGE..][..PAGE].fill(0xff);
+    assert_ne!(observe(&older).config, before.config);
+    for op in [
+        Op::Config(config(&mut rng)),
+        Op::Slot(3, record(&mut rng)),
+        Op::Clear,
+    ] {
+        let name = op.name();
+        // The second flash event of each operation is the erase of the spare
+        // page, after the second program of the current commit word.
+        let mut cut = flash.clone();
+        cut.budget = 1;
+        assert!(run(&mut cut, &op).is_err());
+        assert!(cut.half_erased[spare].is_some(), "{name}");
+        cut.restart(Decay::Programmed);
+        assert!(cut.data == flash.data, "{name}");
+        // One programmed bit of the sequence number reads as erased.
+        let at = spare * PAGE + 9;
+        assert_eq!(cut.data[at], 0);
+        cut.data[at] = 0x40;
+        assert!(a24_sequence(&cut, 1 - current) > a24_sequence(&cut, current));
+        assert_eq!(observe_with_labels(&cut), before, "{name}");
+        run(&mut cut, &op).unwrap();
+        truth
+            .clone()
+            .done(&op, &observe(&cut), &cut)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
 }
 
 /// A metadata page or a slot tag with a right CRC is still not read when it
@@ -1544,9 +1627,15 @@ mod storage_api {
         config.bandwidth = 7;
         store.save_config(&mut flash, &mut config).unwrap();
         ops.push(Op::Config(seal(config.encode().to_vec(), CONFIG_MAGIC)));
-        // The flash holds what the model of the split layout gives.
+        // The flash holds what the model of the split layout gives, also
+        // after a clear: the page of the empty snapshot stays.
+        ops.push(Op::Clear);
         let expected = model(&vec![0xff; REGION], &ops);
-        assert!(hex(&flash.data) == *expected.last().unwrap());
+        assert!(hex(&flash.data) == expected[ops.len() - 2]);
+        let mut cleared = flash.clone();
+        Storage::new(storage::H).clear(&mut cleared).unwrap();
+        assert!(hex(&cleared.data) == expected[ops.len() - 1]);
+        assert!(cleared.data.iter().any(|&byte| byte != 0xff));
 
         let (slot, record) = &mut records[2];
         let mut output = Box::<HProperties>::default();

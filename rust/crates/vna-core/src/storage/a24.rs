@@ -19,17 +19,20 @@
 //!
 //! A metadata page has a header of 32 B: magic, version 1 (16 bit), payload
 //! length (16 bit), sequence number, CRC-32 of the first 12 B and the payload,
-//! commit word, 14 B that stay erased. The payload is five entries of 216 B
-//! (transaction, the first 208 B of the C record, the C checksum) and the
-//! 116 B of the C configuration record. An entry with the transaction
-//! 0xFFFFFFFF is an empty slot.
+//! commit word, 14 B that stay erased. The payload is an entry of 216 B for
+//! each slot (transaction, the first 208 B of the C record, the C checksum)
+//! and the 116 B of the C configuration record. The entry of an empty slot
+//! is erased. The transaction of a slot is the sequence number of the
+//! metadata page that its save commits; the number wraps to zero.
 //!
 //! Rules that keep the other records through a loss of power:
 //!
 //! 1. Of the metadata pages, only the spare one is erased, never the current
 //!    one. The current page is the committed, intact page with the newer
 //!    sequence number. A new page becomes current with its commit word, the
-//!    last halfword that is programmed.
+//!    last halfword that is programmed. A spare page whose erase was cut can
+//!    read with a zero commit word and a larger sequence number; the CRC
+//!    covers the number, so that page is not current.
 //! 2. Before the spare page is erased, the commit word of the current page is
 //!    programmed to zero again. A cut inside that halfword can leave cells
 //!    that read as programmed now and as erased later; after the second
@@ -39,7 +42,9 @@
 //!    its tag. A save erases the spare metadata page first, then the two slot
 //!    pages. From there to the metadata commit the slot reads as empty.
 //! 4. Nothing is programmed into a page that was not erased by the same
-//!    operation, but for a commit word that already reads zero.
+//!    operation, but for a commit word that already reads zero. The flash
+//!    programs 0x0000 over a word that is not erased and reports no error
+//!    (RM0091 Rev 10, 3.2.2, main flash memory programming).
 //! 5. Clear commits an empty metadata page before it erases the slots and
 //!    the page that was current. The empty page stays (rule 1).
 //!
@@ -224,13 +229,7 @@ fn spare<F: Flash>(flash: &mut F) -> Result<Spare, Error<F::Error>> {
     let (page, sequence, source) = match current(flash) {
         Some((page, sequence)) => {
             commit(flash, page + COMMIT)?;
-            // 0xFFFFFFFF is not a sequence number: it marks an empty entry.
-            let next = sequence.wrapping_add(1);
-            (
-                page ^ PAGE_SIZE,
-                if next == ABSENT { 0 } else { next },
-                true,
-            )
+            (page ^ PAGE_SIZE, sequence.wrapping_add(1), true)
         }
         None => (METADATA, 1, false),
     };
@@ -405,8 +404,8 @@ fn image<F: Flash>(flash: &F, slot: u16) -> Result<Image<'_>, Error<F::Error>> {
         return Err(empty);
     };
     let transaction = le32(entry, 0);
-    if transaction == ABSENT
-        || le32(tag, 0) != TAG_MAGIC
+    // An empty entry is erased: it fails the test of the C magic.
+    if le32(tag, 0) != TAG_MAGIC
         || le32(tag, 4) != VERSION | u32::from(slot) << 16
         || le32(tag, 8) != transaction
         || le32(tag, TAG) as u16 != 0
