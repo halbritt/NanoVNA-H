@@ -15,6 +15,11 @@
 # Environment variables:
 #   HOST_SIM_HAL_PIN                 git commit/ref for rust/ workspace (default: 80f18a9)
 #   HOST_SIM_T12A_PIN                git commit/ref for tests/reference-app & sim-models
+#   HOST_SIM_VNA_APP_ABI             explicit vna-app interface ABI when crates/vna-app is
+#                                    present: "integration" (default, --features instrument;
+#                                    requires Audio::start, Hal::start_console, byte capture)
+#                                    or "legacy" (--features legacy-vna-app; pre-boot-hooks
+#                                    i16 capture, fails compilation if boot hooks exist)
 #   NANOVNA_C_BASELINE_REPOSITORY    git repo containing C baseline commit cb6427c9
 #                                    (exported automatically from the enclosing repo for
 #                                     staged archive builds; override only if needed)
@@ -49,6 +54,31 @@ if [ "$USE_TREE" != "1" ]; then
     HAL_SHA=$(git -C "$repo" rev-parse --verify "${HAL_PIN}^{commit}")
     T12A_SHA=$(git -C "$repo" rev-parse --verify "${T12A_PIN}^{commit}")
 fi
+HAS_VNA_APP=0
+if [ "$USE_TREE" = "1" ]; then
+    [ -d "$repo/rust/crates/vna-app" ] && HAS_VNA_APP=1
+else
+    git -C "$repo" cat-file -e "${HAL_SHA}:rust/crates/vna-app" 2>/dev/null && HAS_VNA_APP=1
+fi
+if [ "$HAS_VNA_APP" = "1" ]; then
+    VNA_APP_ABI=${HOST_SIM_VNA_APP_ABI:-integration}
+    case "$VNA_APP_ABI" in
+        integration|legacy) ;;
+        *) die "invalid HOST_SIM_VNA_APP_ABI=$VNA_APP_ABI (expected integration or legacy)" ;;
+    esac
+else
+    if [ -n "${HOST_SIM_VNA_APP_ABI:-}" ]; then
+        case "$HOST_SIM_VNA_APP_ABI" in
+            integration|legacy)
+                die "HOST_SIM_VNA_APP_ABI=$HOST_SIM_VNA_APP_ABI set, but pinned rust/ workspace has no crates/vna-app"
+                ;;
+            *)
+                die "invalid HOST_SIM_VNA_APP_ABI=$HOST_SIM_VNA_APP_ABI (expected integration or legacy)"
+                ;;
+        esac
+    fi
+    VNA_APP_ABI="none"
+fi
 
 OUT=$(realpath -m -- "${HOST_SIM_OUT:-$HOME/.cache/build/nanovna-rust-port/t11/$(basename "$repo")}")
 for t in /tmp /var/tmp; do
@@ -75,12 +105,13 @@ record_provenance() {
   "host_sim_head": "$HEAD_SHA",
   "use_tree": $use_tree_json,
   "hal_source": "$hal_src",
+  "vna_app_abi": "$VNA_APP_ABI",
   "sim_models_source": "$models_src",
   "si5351_decode_source": "working-tree:$HEAD_SHA",
   "c_oracle_source": "$oracle_src"
 }
 EOF
-    say "provenance: hal=$hal_src models=$models_src oracle=$oracle_src si5351=working-tree:${HEAD_SHA:0:8}"
+    say "provenance: hal=$hal_src vna_app_abi=$VNA_APP_ABI models=$models_src oracle=$oracle_src si5351=working-tree:${HEAD_SHA:0:8}"
 }
 
 run_si5351_tests() {
@@ -113,6 +144,7 @@ stage_models_dir() {
 }
 
 build_and_test_rust() {
+    local has_vna_app="$HAS_VNA_APP"
     local models_dir
     models_dir=$(stage_models_dir)
     local manifest target_dir bin
@@ -136,17 +168,13 @@ build_and_test_rust() {
         manifest="$st/rust/Cargo.toml"
         target_dir="$OUT/target-${HAL_SHA:0:12}"
     fi
-    local has_vna_app=0
-    if [ -d "$(dirname "$manifest")/crates/vna-app" ]; then
-        has_vna_app=1
-    fi
     python3 -I -B - "$(dirname "$manifest")" "$has_vna_app" <<'PY'
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
 has_app = sys.argv[2] == "1"
 hs = root / "host-sim" / "Cargo.toml"
 txt = hs.read_text("utf-8").replace("../../rust/crates/", "../crates/")
-if has_app and "vna-app" not in txt:
+if has_app and re.search(r'(?m)^vna-app\s*=', txt) is None:
     txt = txt.replace(
         'vna-sim = { path = "../crates/vna-sim" }\n',
         'vna-sim = { path = "../crates/vna-sim" }\nvna-core = { path = "../crates/vna-core" }\nvna-app = { path = "../crates/vna-app" }\n',
@@ -166,8 +194,13 @@ if 'name = "nanovna-host-sim"' not in lk.read_text("utf-8"):
 PY
     local feat_args=()
     if [ "$has_vna_app" = "1" ]; then
-        feat_args=(--features instrument)
-        say "detected crates/vna-app: building nanovna-host-sim with --features instrument"
+        if [ "$VNA_APP_ABI" = "legacy" ]; then
+            feat_args=(--features legacy-vna-app)
+            say "detected crates/vna-app: building nanovna-host-sim with --features legacy-vna-app (HOST_SIM_VNA_APP_ABI=legacy)"
+        else
+            feat_args=(--features instrument)
+            say "detected crates/vna-app: building nanovna-host-sim with --features instrument (HOST_SIM_VNA_APP_ABI=integration)"
+        fi
     fi
     CARGO_TARGET_DIR="$target_dir" \
     NANOVNA_C_BASELINE_REPOSITORY="${NANOVNA_C_BASELINE_REPOSITORY:-$repo}" \
@@ -181,6 +214,9 @@ PY
         cargo build --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim --bin nanovna-host-sim "${feat_args[@]}"
     bin="$target_dir/debug/nanovna-host-sim"
     echo "$bin" > "$OUT/host-sim-bin.path"
+    echo "$manifest" > "$OUT/host-sim-manifest.path"
+    echo "$has_vna_app" > "$OUT/host-sim-has-app"
+    echo "$models_dir" > "$OUT/host-sim-models.path"
 }
 
 prepare_t12a() {
@@ -304,6 +340,169 @@ verify_run_rust_wrapper() {
     fi
 }
 
+verify_vna_app_abi_fail_closed() {
+    local tree_flag=()
+    [ "$USE_TREE" = "1" ] && tree_flag=(--use-tree)
+    local rc_bad=0 log_bad="$OUT/abi-bad-val.log"
+    HOST_SIM_VNA_APP_ABI=bogus "$here/run" "${tree_flag[@]}" test >"$log_bad" 2>&1 || rc_bad=$?
+    [ "$rc_bad" -ne 0 ] || die "invalid HOST_SIM_VNA_APP_ABI=bogus unexpectedly succeeded"
+    grep -q 'invalid HOST_SIM_VNA_APP_ABI=bogus' "$log_bad" || die "invalid ABI diagnostic missing"
+
+    local has_app manifest models_dir
+    has_app=$(cat "$OUT/host-sim-has-app")
+    manifest=$(cat "$OUT/host-sim-manifest.path")
+    models_dir=$(cat "$OUT/host-sim-models.path")
+    if [ "$has_app" != "1" ]; then
+        local rc_noapp=0 log_noapp="$OUT/abi-no-app.log"
+        HOST_SIM_VNA_APP_ABI=legacy "$here/run" "${tree_flag[@]}" run-rust "$here/scenarios/S0_m1.scn" "$OUT/abi-no-app-out" >"$log_noapp" 2>&1 || rc_noapp=$?
+        [ "$rc_noapp" -ne 0 ] || die "HOST_SIM_VNA_APP_ABI=legacy unexpectedly succeeded without crates/vna-app"
+        grep -q 'has no crates/vna-app' "$log_noapp" || die "missing no-vna-app ABI diagnostic"
+        say "vna-app ABI controls verified (no crates/vna-app: invalid/explicit ABI rejected)"
+        return
+    fi
+
+    local stage_src abi_root abi_stage abi_target
+    stage_src=$(dirname "$(dirname "$manifest")")
+    abi_root="$OUT/abi-controls"
+    abi_stage="$abi_root/stage"
+    abi_target="$abi_root/target"
+    rm -rf "$abi_stage"
+    mkdir -p "$abi_root"
+    cp -a "$stage_src" "$abi_stage"
+
+    CARGO_TARGET_DIR="$abi_target" \
+    NANOVNA_C_BASELINE_REPOSITORY="${NANOVNA_C_BASELINE_REPOSITORY:-$repo}" \
+    SIM_MODELS_CANONICAL_DIR="$sim_models" \
+    SIM_MODELS_DIR="$models_dir" \
+        python3 -I -B - "$abi_stage/rust/Cargo.toml" "$VNA_APP_ABI" <<'PY'
+import pathlib, subprocess, sys
+
+manifest = pathlib.Path(sys.argv[1])
+abi = sys.argv[2]
+lib_rs = manifest.parent / "crates" / "vna-app" / "src" / "lib.rs"
+orig = lib_rs.read_text("utf-8")
+
+def run_cargo(*args):
+    return subprocess.run(
+        ["cargo", *args, "--manifest-path", str(manifest), "--offline"],
+        capture_output=True,
+        text=True,
+    )
+
+def expect_fail(name, args, needles):
+    p = run_cargo(*args)
+    if p.returncode == 0:
+        raise SystemExit(f"vna-app ABI control {name!r} unexpectedly compiled")
+    out = p.stdout + "\n" + p.stderr
+    if not any(n in out for n in needles):
+        raise SystemExit(f"vna-app ABI control {name!r} failed without expected {needles}:\n{out[-1200:]}")
+
+def expect_pass(name, args):
+    p = run_cargo(*args)
+    if p.returncode != 0:
+        out = p.stdout + "\n" + p.stderr
+        raise SystemExit(f"vna-app ABI control {name!r} failed unexpectedly:\n{out[-1200:]}")
+
+try:
+    if abi == "integration":
+        expect_fail(
+            "wrong-feature-legacy",
+            ["check", "-p", "nanovna-host-sim", "--features", "legacy-vna-app"],
+            ["E0034", "E0053"],
+        )
+
+        # R53e repro: adding a space in `fn start_console (` must keep boot hooks active.
+        spaced = orig.replace("fn start_console(", "fn start_console (", 1)
+        if spaced == orig:
+            raise SystemExit("integration vna-app/src/lib.rs missing 'fn start_console('")
+        lib_rs.write_text(spaced, "utf-8")
+        expect_pass(
+            "spaced-start-console-keeps-boot-hooks",
+            [
+                "test",
+                "--config",
+                'profile.dev.panic="unwind"',
+                "-p",
+                "nanovna-host-sim",
+                "--features",
+                "instrument",
+                "s0_m1_runs_deterministically_in_timed_and_zero_tick_modes",
+            ],
+        )
+
+        # Unsupported interface: Hal::start_console removed while vna-app itself compiles.
+        no_sc = orig.replace("fn start_console(", "fn start_console_renamed(", 1).replace(
+            "::start_console(", "::start_console_renamed(", 1
+        )
+        if no_sc == orig:
+            raise SystemExit("failed to synthesize missing start_console interface")
+        lib_rs.write_text(no_sc, "utf-8")
+        expect_pass("vna-app-compiles-without-start-console", ["check", "-p", "vna-app"])
+        expect_fail(
+            "missing-start-console-fails-compile",
+            ["check", "-p", "nanovna-host-sim", "--features", "instrument"],
+            ["E0407"],
+        )
+
+        # Unsupported interface: Audio::start removed while vna-app itself compiles.
+        no_as = orig.replace("fn start(&mut self)", "fn start_renamed(&mut self)", 1).replace(
+            ".audio.start()", ".audio.start_renamed()", 1
+        )
+        if no_as == orig:
+            raise SystemExit("failed to synthesize missing Audio::start interface")
+        lib_rs.write_text(no_as, "utf-8")
+        expect_pass("vna-app-compiles-without-audio-start", ["check", "-p", "vna-app"])
+        expect_fail(
+            "missing-audio-start-fails-compile",
+            ["check", "-p", "nanovna-host-sim", "--features", "instrument"],
+            ["E0407"],
+        )
+        print("vna-app ABI controls (integration): PASS (4/4: wrong-feature, spaced-start-console, missing-start-console E0407, missing-audio-start E0407)")
+    else:
+        expect_fail(
+            "wrong-feature-integration",
+            ["check", "-p", "nanovna-host-sim", "--features", "instrument"],
+            ["E0407", "E0053"],
+        )
+
+        # Legacy ABI must fail compile (E0034) if a pinned crate exposes Hal::start_console
+        # even when Audio::capture still uses [i16; 192].
+        add_sc = orig.replace(
+            "type Audio: Audio;",
+            "type Audio: Audio;\n    fn start_console(_clock: &Self::Clock) {}",
+            1,
+        )
+        if add_sc == orig:
+            raise SystemExit("legacy vna-app/src/lib.rs missing 'type Audio: Audio;'")
+        lib_rs.write_text(add_sc, "utf-8")
+        expect_pass("legacy-vna-app-compiles-with-added-start-console", ["check", "-p", "vna-app"])
+        expect_fail(
+            "legacy-forbids-hal-start-console",
+            ["check", "-p", "nanovna-host-sim", "--features", "legacy-vna-app"],
+            ["E0034"],
+        )
+
+        add_as = orig.replace(
+            "type Sums: sweep::Accumulator;",
+            "type Sums: sweep::Accumulator;\n    fn start(&mut self) {}",
+            1,
+        )
+        if add_as == orig:
+            raise SystemExit("legacy vna-app/src/lib.rs missing 'type Sums: sweep::Accumulator;'")
+        lib_rs.write_text(add_as, "utf-8")
+        expect_pass("legacy-vna-app-compiles-with-added-audio-start", ["check", "-p", "vna-app"])
+        expect_fail(
+            "legacy-forbids-audio-start",
+            ["check", "-p", "nanovna-host-sim", "--features", "legacy-vna-app"],
+            ["E0034"],
+        )
+        print("vna-app ABI controls (legacy): PASS (3/3: wrong-feature, forbid-start-console E0034, forbid-audio-start E0034)")
+finally:
+    lib_rs.write_text(orig, "utf-8")
+PY
+    rm -rf "$abi_stage"
+}
+
 case "${1:-}" in
     test)
         record_provenance
@@ -364,6 +563,7 @@ case "${1:-}" in
         record_provenance
         run_si5351_tests
         build_and_test_rust
+        verify_vna_app_abi_fail_closed
         verify_run_rust_wrapper
         run_c_oracle_s0_m1
         verify_si5351_on_c_trace
