@@ -53,7 +53,7 @@ fn lever_move_marker<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut sta
         app.set_marker_index(plot, marker, index);
         host.redraw_marker(marker);
         step = step.wrapping_add(1);
-        status = input::btn_wait_release(host);
+        status = input::btn_wait_step(host);
         if status == 0 {
             return;
         }
@@ -138,7 +138,7 @@ fn lever_frequency<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u
         (false, false) => (Stimulus::Span, span),
     };
     let target = lever_frequency_target(frequency, span, app.props.frequency_step, kind, status);
-    while input::btn_wait_release(host) != 0 {}
+    while input::btn_wait_step(host) != 0 {}
     if let Some(frequency) = target {
         let (app, plot) = host.app_plot();
         app.set_sweep_frequency(plot, kind, frequency);
@@ -184,7 +184,7 @@ fn lever_edelay<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u8) 
         }
     }
     app.set_electrical_delay(channel, value);
-    while input::btn_wait_release(host) != 0 {}
+    while input::btn_wait_step(host) != 0 {}
 }
 
 /// `ui_normal_lever`, ui.c:3969.
