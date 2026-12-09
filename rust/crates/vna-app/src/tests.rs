@@ -260,6 +260,28 @@ fn sweep_span_sets_width_and_cw_sets_both_endpoints() {
 }
 
 #[test]
+fn scans_drive_the_active_low_led_and_release_it_on_completion_or_break() {
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |app, port, io| {
+                app.set_sweep_points(port, 3);
+                assert!(!sweep::sweep(app, port, true, 0));
+                assert!(io.scan_led_levels.borrow().is_empty());
+                assert!(sweep::sweep(app, port, false, app::sweep_mask::CH0_MEASURE));
+                assert_eq!(&**io.scan_led_levels.borrow(), &[false, true]);
+                io.scan_led_levels.borrow_mut().clear();
+                port.command_break = true;
+                assert!(!sweep::sweep(app, port, true, app::sweep_mask::CH0_MEASURE));
+                assert_eq!(&**io.scan_led_levels.borrow(), &[false, true]);
+            },
+        );
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
 fn failed_rf_writes_preserve_the_sweep_and_a_paused_loop_can_idle() {
     with_board::<H, N>(
         |_, _| {},

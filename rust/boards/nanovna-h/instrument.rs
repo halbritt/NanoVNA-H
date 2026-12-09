@@ -58,6 +58,12 @@ impl vna_app::Hal<POINTS> for TargetHal {
         }
         unsafe { vna_rtc_on_crystal() }
     }
+    fn drive_scan_led(_: &mut Self::System, high: bool) {
+        unsafe extern "C" {
+            fn vna_drive_scan_led(high: bool);
+        }
+        unsafe { vna_drive_scan_led(high) }
+    }
     fn start_touch_timer(_: &mut Self::Adc) {
         unsafe { crate::vna_start_touch_timer() }
     }

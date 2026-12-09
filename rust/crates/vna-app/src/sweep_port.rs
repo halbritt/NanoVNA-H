@@ -97,8 +97,9 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
         let _ = Tlv320Aic3204::select(&mut self.i2c, channel);
     }
 
-    // The T01 pin set does not yet expose the scan LED.
-    fn scanning(&mut self, _: bool) {}
+    fn scanning(&mut self, active: bool) {
+        H::drive_scan_led(&mut self.system, !active);
+    }
     fn draw_progress(&mut self, from: u16, width: u16) {
         self.progress(from, width, self.sweep_color);
     }
