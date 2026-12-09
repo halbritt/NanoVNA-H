@@ -9,9 +9,9 @@ Explicitly versioned offline reference oracle for the five later-C carry-forward
 ## Commands
 
 ```sh
-tests/reference-c-h4-4837afc/run.sh check     # 2 clean deterministic runs + fixture/manifest check + 2 pos / 5 neg controls
+tests/reference-c-h4-4837afc/run.sh check     # 2 clean deterministic runs + fixture/manifest check + 2 pos / 15 neg controls
 tests/reference-c-h4-4837afc/run.sh regen     # rebuild fixtures/*.json and fixtures/MANIFEST.json
-tests/reference-c-h4-4837afc/run.sh controls  # run positive and 5 executable negative controls
+tests/reference-c-h4-4837afc/run.sh controls  # run positive and 15 executable negative controls
 python3 -B tests/reference-c-h4-4837afc/py/verify.py \
   --fixture tests/reference-c-h4-4837afc/fixtures/h4-4837afc-rf-dma-recovery.json \
   --candidate <candidate.json>
@@ -42,11 +42,11 @@ python3 -B tests/reference-c-h4-4837afc/py/verify.py \
 | Parameter | H4 (`NANOVNA_F303`) Value | F072 Comparison | Source at `4837afc` |
 |---|---|---|---|
 | `CH_CFG_ST_FREQUENCY` | `100,000 Hz` (`10 µs/tick`) | same | `chconf.h:51` |
-| `SWEEP_POINTS_MAX` / `POINTS_COUNT_DEFAULT` | `401` / `101` | `101` / `101` | `nanovna.h:144,295` |
-| `AUDIO_ADC_FREQ` / `AUDIO_SAMPLES_COUNT` | `192,000 Hz` / `48` | `96,000 Hz` / `48` | `nanovna.h:129,134` |
-| `DSP_BUFFER_TICKS` | **`25` ticks (`250 µs`)** | `50` ticks (`500 µs`) | `main.c:1318` |
-| `wait_sweep_dsp` deadline | `ready_time + dsp_wait_reset*25 + 2000` | `...*50 + 2000` | `main.c:1325` |
-| `DELAY_SWEEP_START` / `DELAY_BANDCHANGE` / `DELAY_CHANNEL_CHANGE` | `200` / `300` / `20` ticks | `50` / `500` / `20` ticks | `nanovna.h:441-443` |
+| `SWEEP_POINTS_MAX` / `POINTS_COUNT_DEFAULT` | `401` / `101` | `101` / `101` | `nanovna.h:144,165,283,295` |
+| `AUDIO_ADC_FREQ` / `AUDIO_SAMPLES_COUNT` | `192,000 Hz` / `48` | `192,000 Hz` / `48` (same at `4837afc`) | `nanovna.h:129,134,150,155` |
+| `DSP_BUFFER_TICKS` | `25` ticks (`250 µs`) | `25` ticks (`250 µs`, same at `4837afc`) | `main.c:1351` |
+| `wait_sweep_dsp` deadline | `ready_time + dsp_wait_reset*25 + 2000` | same expression (`ready_time` still differs via board settle delays below) | `main.c:1358` |
+| `DELAY_SWEEP_START` / `DELAY_BANDCHANGE` / `DELAY_CHANNEL_CHANGE` | `200` / `300` / `20` ticks | `50` / `500` / `20` ticks | `nanovna.h:441-443,451-453` |
 | `STM32_I2C1_CLOCK` / `STM32_I2C_SPEED` | `72 MHz` / `900 kHz` | `48 MHz` / `900 kHz` | `NANOVNA_STM32_F303/mcuconf.h:66`, `nanovna.h:205` |
 | `STM32_I2C_INIT_T` / `STM32_I2C_TIMINGR` | `0x01545064` / `0x00aa2841` | `0x50330309` / `0x00aa171e` | `hardware.h:70,76` |
 | I2Cv2 single shared deadline | `MS2ST(20)` = `2000` ticks | same | `i2c_v2.c:43` |
@@ -54,9 +54,10 @@ python3 -B tests/reference-c-h4-4837afc/py/verify.py \
 
 ## Fixtures & Executable Controls
 
-- `fixtures/h4-4837afc-i2c-v2.json`: **17 cases** (`tx_normal_wrap`, `rx_repeated_start`, `invalid_len_rejected`, 5 single-phase 20 ms timeouts, cumulative `shared_single_deadline_busy_then_txis`, 3 spurious `BERR` cases, 5 late final-byte `NACKF`/`ARLO`/`OVR`/`TC` fault+recovery cases).
+- `fixtures/h4-4837afc-i2c-v2.json`: **18 cases** (`tx_normal_wrap`, `rx_repeated_start`, `rx_only_single_start`, `invalid_len_rejected`, 5 single-phase 20 ms timeouts, cumulative `shared_single_deadline_busy_then_txis`, 3 spurious `BERR` cases, 5 late final-byte `NACKF`/`ARLO`/`OVR`/`TC` fault cases). Every case emits ordered `start_events` (`addr_7bit`, `dir`, `nbytes`, `autoend`), `tx_bytes`, `rx_bytes`, and (for all 12 `PE=0` fault/timeout cases) the structured post-`PE`-reset `recovery_retry` transfer.
 - `fixtures/h4-4837afc-rf-dma-recovery.json`: **9 end-to-end scenarios** covering `f091a82` (frozen S1P `bw=511` 15,050-tick retry, 401-pt CAL mid-grid stall & 802-sample recovery, partial CAL uncalibrated 101-pt fallback), `95247c4` (valid S2P under `RECOVERY_VERIFY_DMA` paused & resumed), `c373b72` + `0a0134a` (boot/band-change coordinated recovery & sleep skipping, paused 40/50 MHz + power-3 replay, mid-sweep `scan_bin` + `cal_collect` preservation), and `5e425ac` (paused CH0 export vs missing-CH1 / time-domain suppression, `power` `CMD_BREAK_SWEEP` zero-WFI preemption).
-- `py/controls.py`: **2 positive controls** + **5 negative controls**: `M1_abort_on_spurious_berr`, `M2_import_clears_dma_recovery`, `M3_skip_paused_generator_replay`, `M4_export_reacquires_during_recovery`, and `M5_judge_scalar_drift`.
+- `fixtures/MANIFEST.json`: strictly checked by `py/verify.py --manifest` against schema, target, pinned `4837afc` commit/tree/listing, and the fixed 16-file set covering pin, `pin-source.sh`, `run.sh`, all 4 H4 stubs, all 5 oracle C sources/headers, `py/verify.py`, `py/controls.py`, and both JSON fixtures.
+- `py/controls.py`: **2 positive controls** + **15 executable negative controls** (`M1`–`M4` + `M13` C overlays including `M13_repeated_start_wrong_addr`; `M5`–`M9` + `M14`–`M15` CLI judge controls covering scalar drift, `true->1`, `1->1.0`, duplicate JSON keys, missing fields, repeated-START address drift, and `recovery_retry` failure; `M10`–`M12` CLI manifest controls covering wrong target, false tree/listing, and empty `files`).
 
 ## Physical H4 Hardware Measurement Boundary
 
@@ -65,3 +66,20 @@ The offline C oracle proves state transitions, tick budgets, suppression rules, 
 1. **F303 `I2C_TIMINGR` electrical validity**: In `hardware.h:70`, `STM32_I2C_INIT_T = STM32_I2C_TIMINGS(0, 20, 20, 80, 100) = 0x01545064` overflows 4-bit `SCLDEL`/`SDADEL` fields into bits `[24:20]`; real STM32F303 I2C1 bus waveform, pull-up rise time, clock stretching, and ES0204 §2.5.7 spurious `BERR` occurrence require physical bus probing.
 2. **Real RF analog settling & codec startup**: Whether `MS2ST(1)+1` (`1.01 ms`) post-reset, `200 ms` codec startup, and `DELAY_SWEEP_START`/`DELAY_BANDCHANGE` (`2 ms`/`3 ms`) yield clean first samples and stable Si5351A CW output after a real bus fault + paused replay.
 3. **Real I2S DMA clock restart**: Actual `HTIF`/`TCIF` interrupt arrival latency after Si5351A stops and restarts the `AUDIO_CLOCK_REF` feed into TLV320AIC3204, and whether `20 ms` margin holds under live ChibiOS tickless TIM2 (`CH_CFG_ST_TIMEDELTA=2`) + USB/EXTI IRQ load.
+
+## Execution & Mock Boundaries
+
+- **`src/i2c_v2_oracle.c`**: compiles unmodified `4837afc:i2c_v2.c` against a host register struct (`CR1`, `CR2`, `TIMINGR`, `ISR`, `ICR`, `TXDR`, `RXDR`) with scripted ISR flags (`BUSY`, `TXIS`, `TC`, `RXNE`, `STOPF`, `NACKF`, `BERR`, `ARLO`, `OVR`), a deterministic 1-tick-per-poll synthetic clock (`oracle_now()`), and explicit `PE=0` APB read counting (`pe_low_apb_reads`). On `PE=0` reset before `run_clean_retry()`, `regs.ISR` is cleared to match RM0316 peripheral reset semantics.
+- **`src/rf_dma_recovery_oracle.c`**: compiles unmodified `4837afc` `common.c`, `chprintf.c`, `dsp.c`, `data_storage.c`, `si5351.c`, `tlv320aic3204.c`, `main.c`, `plot.c`, `ui.c` (and `vna_modules/vna_browser.c`) under `-DNANOVNA_F303`.
+  - **I2C boundary (`src/h4_mocks_rf.h`)**: injects transaction pass/fail above `i2c_v2.c` at `i2c_transfer()`, recording `i2c_set_timings()`, Si5351 register writes, codec reset-to-config tick delta, and real `tlv320aic3204_select()` channel writes (`page 1, reg 0x37`).
+  - **DMA / tick / IRQ boundary (`src/h4_mocks_rf.h`, `stubs/ch.h`)**: calls real `i2s_lld_serve_rx_interrupt(flags)` for callback gating (`0`, `HTIF`, `TCIF`) and half-buffer delivery (`g_deliver_dma`), injects deterministic DSP accumulators when `wait_count` drains, and advances `host_systime` deterministically in `chThdSleep(ticks)` / `chThdSleepMilliseconds(ms)` / `chThdSleepMicroseconds(us)` hooks.
+  - **Host substitutes (`src/h4_mocks_io.h`)**: FatFs (`f_mount`/`f_open`/`f_read`/`f_write`/`f_lseek`/`f_close`), LCD log/message-box capture, and stub `fft()` (deterministic `9.0f`/`-9.0f` output) substitute for physical peripherals.
+
+## Provenance & Inherited Sources
+
+- **Inherited host stubs & register/harness plumbing** (upstream `4837afc:tests/host/`, shared Git author `halbritt`; individual model attribution of upstream `tests/host/` commits is unverified):
+  - `stubs/{ch.h,chprintf.h,hal.h,halconf.h}` adapted from `4837afc:tests/host/stubs/` (modified by `agent-3641` / `gemini-4-neon-xhigh` for F303 `STM32_I2C1_CLOCK=72`, `BOARD_NAME="NanoVNA-H4"`, and `HOST_CUSTOM_SLEEP_HOOK`).
+  - Core register-model loop in `src/i2c_v2_oracle.c` adapted from `4837afc:tests/host/test_i2c_v2.c` (extended by `agent-3641` with F303 `hardware.h` 72 MHz timing constants, cumulative multi-phase deadline test, `pe_low_apb_reads`, RX-only case, ordered `start_events` / `tx_bytes` / `rx_bytes` / `recovery_retry` validation and JSON output).
+  - Firmware include/mock structure in `src/h4_includes.h`, `src/h4_mocks_io.h`, `src/h4_mocks_rf.h` adapted from `4837afc:tests/host/test_wi7_save_export_import.c` and `test_wi5_synth_ranges.c` (adapted by `agent-3641` for unified `-DNANOVNA_F303` compilation, exFAT `fs_file` 8-byte alignment, real `tlv320aic3204.c` channel sniff, and exact sleep-tick/ms logging).
+  - Read-only archive verification pattern in `pin-source.sh` modeled on `rust/checks/c-baseline` (`agent-3617`, `BASELINE-PIN`), specialized to `4837afc` by `agent-3641`.
+- **Newly authored by `agent-3641` (`gemini-4-neon-xhigh`)**: `src/rf_dma_recovery_oracle.c`, `py/verify.py`, `py/controls.py`, `run.sh`, `c-4837afc.pin`, `fixtures/*`, and `README.md` (with review fixes addressing `agent-3615` / `gpt-6.2-sol` review `a8394938` v1).
