@@ -32,6 +32,7 @@ sys.path[:0] = [HERE, os.path.join(ROOT, "arm")]
 import fixture as fx      # noqa: E402
 import models             # noqa: E402
 import refmath            # noqa: E402
+import verify             # noqa: E402
 from armexec import ArmImage, Elf32   # noqa: E402
 
 TARGETS = ("F072", "F303")
@@ -717,8 +718,10 @@ def gen_sincos(ctx, t):
     for b in (0x4F000000, 0xCF000000, 0x4F800000, 0xCF800000, 0x7149F2CA, 0x7F7FFFFF, 0xFF7FFFFF,
               0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001):
         cases.append(("ood", b))
+    vcvt_differs = ("0xcf800000",)    # named in the F303 note; checked against the images below
     f = fx.Fixture(f"math/sincos-{t}.vec", "math.sincos", t, "arm-image" if t == "F072" else "exact", seed,
-                   ["class:str", "angle:f32", "rule:str", "exact:f64[2]", "tol:f64[2]", "sin:f32", "cos:f32"],
+                   ["class:str", "angle:f32", "rule:str", "oracle:str", "exact:f64[2]", "tol:f64[2]",
+                    "sin:f32", "cos:f32"],
                    notes=["vna_sincosf(angle, &sin, &cos); angle in turns (1.0 = 360 degrees)",
                           "F303: both interpolations are contracted (vfma.f32): bit-exact needs fused multiply-add"
                           if t == "F303" else "F072: soft float, every operation rounded",
@@ -728,10 +731,21 @@ def gen_sincos(ctx, t):
                           "exact: the binary32 range reduction as compiled, then exact interpolation; "
                           "tol: 1.001*u*(|exact| + |frac*d|) + 2^-149 (VERIFICATION.md)"
                           + ("; informational on F072" if t == "F072" else ""),
-                          "rule nan_any (class ood: |angle| >= 2^31 or not finite): bit for bit as the image "
-                          "(saturating float-to-integer conversion); a NaN matches any NaN",
-                          "sin, cos: the production image"])
-    host_equal = model_equal = 0
+                          "rule nan_any (class ood: |angle| >= 2^31 or not finite): bit for bit as the oracle; "
+                          "a NaN matches any NaN",
+                          ("oracle image: H.elf; exact rows are judged by the image too"
+                           if t == "F072" else
+                           "oracle exact: rule bound; oracle image: H4.elf, for non-NaN angles above -2^31; "
+                           "oracle contract: NaN or angle <= -2^31, judged by H.elf, whose libgcc conversions "
+                           "(__aeabi_f2iz, __aeabi_f2uiz) the port uses on both boards (COMPAT.md, "
+                           f"\"F303 float-to-integer conversion\"); H4.elf's VCVT differs at angle "
+                           f"{', '.join(vcvt_differs)}"),
+                          "sin, cos: this target's image, except oracle contract (H.elf)"])
+    conv, fused = ("f072", False) if t == "F072" else ("vcvt", True)
+    host_equal = model_equal = conv_model_equal = 0
+    contract_rows, contract_differs = 0, []
+    same = lambda xs, ys: all(models.same_nan_any(models.value(x), models.value(y))   # noqa: E731
+                              for x, y in zip(xs, ys))
     for cls, b in cases:
         arm = ctx.arm[t].sincos(b)
         host = ctx.host[t].sincos(b)
@@ -739,6 +753,13 @@ def gen_sincos(ctx, t):
             host_equal += 1
         elif t == "F072" and cls != "ood":
             fail(f"sincos {t} angle 0x{b:08x}: host {host} != image {arm}")
+        # Every row: the model of the compiled code, with this image's
+        # float-to-integer conversions, reproduces the image.
+        m = models.sincosf_any(b, ctx.sin_table, fused, conv)
+        if not same([models.bits(x) for x in m], arm):
+            fail(f"sincos {t} angle 0x{b:08x}: the {conv} conversion model differs from the image")
+        conv_model_equal += 1
+        expected, oracle = arm, ("exact" if t == "F303" and cls != "ood" else "image")
         if cls != "ood":
             m = models.sincosf(models.value(b), ctx.sin_table, fused=(t == "F303"))
             if tuple(models.bits(x) for x in m) != tuple(arm):
@@ -754,8 +775,27 @@ def gen_sincos(ctx, t):
             exact, tol = [fx.tok_f64(float(es)), fx.tok_f64(float(ec))], [fx.tok_f64(x) for x in tols]
         else:
             rule, exact, tol = "nan_any", [fx.tok_f64(0.0)] * 2, [fx.tok_f64(0.0)] * 2
-        f.add(cls, fx.tok_f32(b), rule, exact, tol, fx.tok_f32(arm[0]), fx.tok_f32(arm[1]))
+            if t == "F303" and verify.outside_f303_sincos_domain(b):
+                # The contract (COMPAT.md): the F072 libgcc conversions on both
+                # boards.  The expected values come from H.elf; the model with
+                # the disassembled libgcc conversions must reproduce them fused
+                # and unfused, so the bit-exact rule does not depend on contraction.
+                expected, oracle = ctx.arm["F072"].sincos(b), "contract"
+                for fz in (False, True):
+                    mc = models.sincosf_any(b, ctx.sin_table, fz, "f072")
+                    if not same([models.bits(x) for x in mc], expected):
+                        fail(f"sincos F303 angle 0x{b:08x}: the F072 rule ({'fused' if fz else 'unfused'}) "
+                             "differs from H.elf")
+                contract_rows += 1
+                if not same(expected, arm):
+                    contract_differs.append(f"0x{b:08x}")
+        f.add(cls, fx.tok_f32(b), rule, oracle, exact, tol, fx.tok_f32(expected[0]), fx.tok_f32(expected[1]))
+    if t == "F303" and tuple(contract_differs) != vcvt_differs:
+        fail(f"sincos F303: the contract rows that differ from H4.elf are {contract_differs}, "
+             f"but the header note names {list(vcvt_differs)}")
     ctx.record(f.relpath, rows=len(cases), model_equal=model_equal, model_exempt_class="ood",
+               conversion_model_equal=conv_model_equal, conversion_model=conv,
+               contract_rows=contract_rows, contract_rows_differing_from_image=contract_differs,
                host_equal=host_equal,
                host_rule="F072: must equal except class ood" if t == "F072" else
                "F303: informational (the host does not contract)")

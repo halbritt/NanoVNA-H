@@ -26,3 +26,8 @@ columns hold an implementation's results. The candidate keeps the fixture's
 header lines and the exact token forms of every column. The exit status is 0
 when the candidate passes, 1 when a row fails or a file is malformed, and 2
 when the command is incomplete.
+
+Where a fixture has an `oracle` column, it names what judged each row: `exact`
+(an exact reference with a derived bound), `image` (that target's production
+image) or `contract` (the rule that COMPAT.md fixes for both boards, taken from
+reference C). Failure messages repeat it.

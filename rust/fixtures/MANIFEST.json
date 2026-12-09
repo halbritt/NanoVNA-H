@@ -279,8 +279,12 @@
    "target": "F303"
   },
   {
-   "bytes": 67011,
+   "bytes": 70345,
    "crosscheck": {
+    "contract_rows": 0,
+    "contract_rows_differing_from_image": [],
+    "conversion_model": "f072",
+    "conversion_model_equal": 544,
     "host_equal": 540,
     "host_rule": "F072: must equal except class ood",
     "model_equal": 532,
@@ -291,13 +295,19 @@
    "path": "math/sincos-F072.vec",
    "rows": 544,
    "seed": "0x9d4431e3220107e9",
-   "sha256": "2d6372ad7230e361a16aef25de5ae3d14b4001ba43629daf77a56f4b5c03fa5b",
+   "sha256": "9e6034242271978a0c87ef43ed08d67e35b71ddfe9610f392599ea20fbc6ed06",
    "subject": "math.sincos",
    "target": "F072"
   },
   {
-   "bytes": 66994,
+   "bytes": 70601,
    "crosscheck": {
+    "contract_rows": 7,
+    "contract_rows_differing_from_image": [
+     "0xcf800000"
+    ],
+    "conversion_model": "vcvt",
+    "conversion_model_equal": 544,
     "host_equal": 529,
     "host_rule": "F303: informational (the host does not contract)",
     "model_equal": 532,
@@ -308,7 +318,7 @@
    "path": "math/sincos-F303.vec",
    "rows": 544,
    "seed": "0x72dd17464cfab89c",
-   "sha256": "42283797706bbd540adf879f88c276aca5fe9802fbc061135511657f354e8bee",
+   "sha256": "e7eaf57e85ca03b3b7654caf82b2d51bf010af748de4dbb37f5f2a48cdb9308d",
    "subject": "math.sincos",
    "target": "F303"
   },
@@ -407,9 +417,9 @@
  "format": "nanovna-fixture 1",
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=8514a0b0f6879cfecaa84a1ed996f3b423008eda -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=114bbaea7f6fa11f9e20062dc75c6dac3bfae139 -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "8514a0b0f6879cfecaa84a1ed996f3b423008eda"
+  "tree": "114bbaea7f6fa11f9e20062dc75c6dac3bfae139"
  },
  "images": {
   "F072": {

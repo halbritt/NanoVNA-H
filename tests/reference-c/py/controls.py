@@ -397,6 +397,43 @@ def sincos_controls(c):
         c.run(f"sincos {t}: sin and cos swapped", rel, False,
               make(lambda a: models.sincosf(a, c.sin_table, False), swap=True))
         c.run(f"sincos {t}: out-of-domain result changed by one bit", rel, False, ood_changed)
+        if t == "F303":
+            sincos_contract_controls(c, rel)
+
+
+def sincos_contract_controls(c, rel):
+    """F303 rows outside the domain where COMPAT.md compares H4.elf take the
+    F072 libgcc conversions as their oracle (oracle contract)."""
+    def rule_on(oracles, fused, conv):
+        def mk(_h, cols, rows):
+            out = []
+            for row in rows:
+                v = fx.split_row(cols, row)
+                if v["oracle"] in oracles:
+                    s_, co = models.sincosf_any(int(v["angle"], 16), c.sin_table, fused, conv)
+                    row = c.replace(cols, row, "sin", fx.tok_f32(models.bits(s_)))
+                    row = c.replace(cols, row, "cos", fx.tok_f32(models.bits(co)))
+                out.append(row)
+            return out
+        return mk
+
+    # The port's rule: the F072 conversions on every row; contraction must not matter.
+    c.run("sincos F303: the F072 conversions on every row, unfused (the port's rule)", rel, True,
+          rule_on(("exact", "image", "contract"), False, "f072"))
+    c.run("sincos F303: the F072 conversions on every row, fused", rel, True,
+          rule_on(("exact", "image", "contract"), True, "f072"))
+    # The shipped H4 image's own conversion (VCVT clamps the negative table index to 0).
+    c.run("sincos F303: the H4 image's VCVT result on the contract rows", rel, False,
+          rule_on(("contract",), True, "vcvt"))
+    # The judge checks the fixture's marking against the angle, both ways.
+    header, cols, rows = c.load(rel)
+    for was, now in (("contract", "image"), ("image", "contract")):
+        bad = c.map_rows(cols, copy.deepcopy(rows), "oracle", lambda v, now=now: now,
+                         where=lambda v, was=was: v["oracle"] == was)
+        fails = verify.judge(header, cols, bad, bad)
+        ok = bool(fails) and all("malformed fixture row" in m for _i, m in fails)
+        c.results.append((ok, f"sincos F303: a fixture marking its {was} rows as {now} is rejected", "fail",
+                          f"fail ({len(fails)} rows)" if fails else "pass"))
 
 
 def layout_controls(c):

@@ -262,6 +262,168 @@ def sincosf(angle, table, fused):
     return s, c
 
 
+# -- float-to-integer conversions and vna_sincosf for every input ------------
+#
+# vna_sincosf converts twice: (int32_t)angle and (uint32_t)temp.  For angles
+# outside +-2^31 and for NaN the two images differ (COMPAT.md, "F303
+# float-to-integer conversion"): H.elf calls libgcc, H4.elf uses VCVT.
+
+def f2iz_f072(b):
+    """__aeabi_f2iz as linked in H.elf (0x0800143c), on binary32 bits b.
+    Truncation toward zero; |x| >= 2^31, infinities and NaN saturate by the
+    sign bit to 0x7fffffff or 0x80000000.  Returns the int32 bit pattern."""
+    s, e, m = (b >> 31) & 1, (b >> 23) & 0xFF, b & 0x7FFFFF
+    if e <= 126:
+        return 0
+    if e > 157:
+        return (s + 0x7FFFFFFF) & M32
+    m |= 0x800000
+    m = m >> (150 - e) if e <= 149 else m << (e - 150)
+    return (-m) & M32 if s else m
+
+
+def f2uiz_f072(b):
+    """__aeabi_f2uiz as linked in H.elf (0x08000614): if x >= 2^31
+    (__aeabi_fcmpge, false for NaN) it returns f2iz(x - 2^31) + 0x80000000,
+    otherwise f2iz(x) reinterpreted as unsigned, so a negative input or a
+    NaN gives the signed result's bit pattern."""
+    x = value(b)
+    if x >= 2.0 ** 31:
+        return (f2iz_f072(bits(add32(x, -(2.0 ** 31)))) + 0x80000000) & M32
+    return f2iz_f072(b)
+
+
+def vcvt_s32(x):
+    """VCVT.S32.F32 (H4.elf): truncation, saturating; NaN converts to 0."""
+    if x != x:
+        return 0
+    if x >= 2.0 ** 31:
+        return 0x7FFFFFFF
+    if x <= -(2.0 ** 31):
+        return 0x80000000
+    return int(x) & M32
+
+
+def vcvt_u32(x):
+    """VCVT.U32.F32 (H4.elf): truncation, saturating to [0, 2^32 - 1]; NaN
+    converts to 0."""
+    if x != x:
+        return 0
+    if x >= 2.0 ** 32:
+        return M32
+    return int(x) if x > 0.0 else 0
+
+
+def add32(a, b):
+    """binary32 a + b with IEEE special values and signed zeros; finite
+    results rounded once from the exact sum."""
+    from fractions import Fraction
+    if a != a or b != b:
+        return math.nan
+    if math.isinf(a) or math.isinf(b):
+        if math.isinf(a) and math.isinf(b) and (a > 0) != (b > 0):
+            return math.nan
+        return a if math.isinf(a) else b
+    r = Fraction(a) + Fraction(b)
+    if r == 0:
+        return -0.0 if math.copysign(1.0, a) < 0 and math.copysign(1.0, b) < 0 else 0.0
+    return frac_to_f32(r)
+
+
+def mul32(a, b):
+    """binary32 a * b with IEEE special values and signed zeros."""
+    from fractions import Fraction
+    if a != a or b != b:
+        return math.nan
+    neg = (math.copysign(1.0, a) < 0) != (math.copysign(1.0, b) < 0)
+    if math.isinf(a) or math.isinf(b):
+        if a == 0 or b == 0:
+            return math.nan
+        return -math.inf if neg else math.inf
+    r = Fraction(a) * Fraction(b)
+    if r == 0:
+        return -0.0 if neg else 0.0
+    v = frac_to_f32(r)
+    return math.copysign(0.0, -1.0 if neg else 1.0) if v == 0 else v
+
+
+def fma32_ieee(a, b, c):
+    """binary32 fused a * b + c with IEEE special values and signed zeros."""
+    from fractions import Fraction
+    if a != a or b != b or c != c:
+        return math.nan
+    pneg = (math.copysign(1.0, a) < 0) != (math.copysign(1.0, b) < 0)
+    if math.isinf(a) or math.isinf(b):
+        if a == 0 or b == 0:
+            return math.nan
+        p = -math.inf if pneg else math.inf
+        if math.isinf(c) and (c > 0) != (p > 0):
+            return math.nan
+        return p
+    if math.isinf(c):
+        return c
+    prod = Fraction(a) * Fraction(b)
+    r = prod + Fraction(c)
+    if r == 0:
+        if prod == 0:
+            return -0.0 if pneg and math.copysign(1.0, c) < 0 else 0.0
+        return 0.0
+    return frac_to_f32(r)
+
+
+def sincosf_any(angle_bits, table, fused, conv):
+    """vna_sincosf (vna_math.c:266-296) for any binary32 angle, as compiled.
+
+    conv selects the two float-to-integer conversions: "f072" is libgcc as
+    linked in H.elf (__aeabi_f2iz, __aeabi_f2uiz), "vcvt" is the F303 image's
+    VCVT.  The sector shift `1 << (table_index >> 7)` is a register shift on
+    both cores: the amount is the low byte, and 32 or more gives 0.  fused
+    contracts both interpolations as the F303 image does.  Returns
+    (sin, cos); a NaN is returned as NaN, its sign and payload not
+    modelled (rule nan_any)."""
+    a = value(angle_bits)
+    if conv == "f072":
+        i = f2iz_f072(angle_bits & M32)
+    elif conv == "vcvt":
+        i = vcvt_s32(a)
+    else:
+        raise ValueError(f"unknown conversion {conv!r}")
+    temp = add32(a, -int_to_f32(wrap32(i)))              # angle - (int32_t)angle
+    if temp != temp:
+        return math.nan, math.nan                        # frac is NaN, so are both results
+    if temp < 0.0:
+        temp = add32(temp, 1.0)
+    temp = mul32(temp, 512.0)                            # temp *= 1 << SIN_TABLE_N
+    idx = f2uiz_f072(bits(temp)) if conv == "f072" else vcvt_u32(temp)
+    frac = add32(temp, -int_to_f32(idx))
+    shift = (idx >> 7) & 0xFF
+    sector = (1 << shift) & M32 if shift < 32 else 0
+    sidx = idx & 127
+    cidx = 128 - sidx
+    ds = add32(table[sidx + 1], -table[sidx])
+    dc = add32(table[cidx - 1], -table[cidx])
+    if fused:
+        s = fma32_ieee(ds, frac, table[sidx])
+        c = fma32_ieee(dc, frac, table[cidx])
+    else:
+        s = add32(table[sidx], mul32(frac, ds))
+        c = add32(table[cidx], mul32(frac, dc))
+    if sector & 0b1010:
+        s, c = c, s
+    if sector & 0b0110:
+        c = -c
+    if sector & 0b1100:
+        s = -s
+    return s, c
+
+
+def same_nan_any(x, y):
+    """Bit equality of two binary32 values, except that a NaN matches any NaN."""
+    if x != x or y != y:
+        return x != x and y != y
+    return bits(x) == bits(y)
+
+
 def dsp_table(offset, table, fused, divide=False):
     """generate_DSP_Table(offset) as the images compute it: step =
     (float)offset * fl(1/192000) (GCC folds the division, -ffast-math),

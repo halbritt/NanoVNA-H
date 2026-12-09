@@ -13,7 +13,7 @@
 #   REFC_BUILD_DIR  build root  (default ~/.cache/build/nanovna-rust-port/reference-c/<worktree>)
 #   REFC_VENV       Python venv (default ~/.cache/nanovna-rust-port/reference-c/venv-<requirements hash>)
 #   ARM_GCC_BIN     GNU Arm Embedded 8-2018-q4-major bin directory
-#   REFC_JOBS       make -j value (default 6)
+#   REFC_JOBS       make -j value (default 3: the campaign host rule allows 3 parallel jobs per session)
 set -euo pipefail
 
 # --- pinned inputs ---------------------------------------------------------
@@ -32,7 +32,7 @@ build_root=${REFC_BUILD_DIR:-$HOME/.cache/build/nanovna-rust-port/reference-c/$(
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 req_hash=$(sha256sum "$here/requirements.txt" | cut -c1-12)
 venv=${REFC_VENV:-$HOME/.cache/nanovna-rust-port/reference-c/venv-$req_hash}
-jobs=${REFC_JOBS:-6}
+jobs=${REFC_JOBS:-3}
 host_cc=cc
 # -ffp-contract=off comes after -ffast-math, which would set it to fast; -funsigned-char
 # matches ARM's unsigned plain char (oracle_core.c fails to compile without either).

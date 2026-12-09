@@ -93,6 +93,10 @@ def judge(header, columns, fixture_rows, candidate_rows):
                   rule zero                 +0.0 +0.0 bit for bit
                   rule nan_any              bit for bit, except that a NaN matches any NaN
                   rule bound                finite, |out[k] - exact[k]| <= tol[k] (F303)
+      math.sincos, column oracle: exact (rule bound), image (this target's
+                  image) or contract (F303 rows outside the domain where COMPAT.md
+                  compares H4.elf); a fixture row whose marking does not fit its
+                  rule and angle is malformed, and failures name the oracle.
     """
     subject = header["subject"]
     if subject not in OUTPUTS:
@@ -116,13 +120,19 @@ def judge(header, columns, fixture_rows, candidate_rows):
         except ValueError as exc:
             fails.append((i, f"malformed row: {exc}"))
             continue
+        if subject == "math.sincos":
+            problem = sincos_oracle_problem(header.get("target"), f)
+            if problem:
+                fails.append((i, f"malformed fixture row: {problem}"))
+                continue
         for name, _typ in columns:
             if name not in outs and f[name] != c[name]:
                 fails.append((i, f"input column {name} changed"))
+        tag = f"[oracle {f['oracle']}] " if "oracle" in f else ""
         if subject == "dsp.gamma":
-            fails += [(i, m) for m in _judge_gamma(f, c)]
+            fails += [(i, tag + m) for m in _judge_gamma(f, c)]
         elif subject == "math.sincos":
-            fails += [(i, m) for m in _judge_sincos(f, c)]
+            fails += [(i, tag + m) for m in _judge_sincos(f, c)]
         else:
             for name in outs:
                 want, got = f[name], c[name]
@@ -179,6 +189,38 @@ def _judge_sincos(f, c):
     return _judge_rule(f["rule"], ("sin", "cos"), f, c, f["exact"], f["tol"])
 
 
+def outside_f303_sincos_domain(angle_bits):
+    """True where COMPAT.md ("F303 float-to-integer conversion") does not
+    compare the port with the shipped H4 image: a NaN angle, or an angle at
+    or below -2^31 (the infinity included).  There the port follows the F072
+    libgcc conversions, so the F072 image is the oracle (oracle contract)."""
+    a = angle_bits & 0xFFFFFFFF
+    if (a & 0x7FFFFFFF) > 0x7F800000:
+        return True
+    return bool(a & 0x80000000) and (a & 0x7FFFFFFF) >= 0x4F000000
+
+
+_SINCOS_ORACLES = {"F072": {"exact": ("image",), "nan_any": ("image",)},
+                   "F303": {"bound": ("exact",), "nan_any": ("image", "contract")}}
+
+
+def sincos_oracle_problem(target, f):
+    """Return why a math.sincos fixture row's oracle marking is invalid, or None."""
+    if "oracle" not in f:
+        return "math.sincos needs an oracle column"
+    allowed = _SINCOS_ORACLES.get(target, {}).get(f["rule"])
+    if allowed is None:
+        return f"rule {f['rule']} is not used for math.sincos on {target}"
+    if f["oracle"] not in allowed:
+        return f"oracle {f['oracle']} does not fit rule {f['rule']} on {target}"
+    if target == "F303":
+        outside = outside_f303_sincos_domain(int(f["angle"], 16))
+        if outside != (f["oracle"] == "contract"):
+            need = "oracle contract" if outside else "an oracle other than contract"
+            return f"oracle {f['oracle']}: angle {f['angle']} needs {need}"
+    return None
+
+
 def self_check(root):
     with open(os.path.join(root, "MANIFEST.json"), encoding="utf-8") as fh:
         manifest = json.load(fh)
@@ -223,6 +265,11 @@ def self_check(root):
             except ValueError as exc:
                 problems.append(f"{rel}: row {i}: {exc}")
                 break
+            if header["subject"] == "math.sincos":
+                problem = sincos_oracle_problem(header["target"], vals)
+                if problem:
+                    problems.append(f"{rel}: row {i}: {problem}")
+                    break
         rows_total += len(rows)
     return problems, len(present), rows_total
 

@@ -75,7 +75,7 @@ Build output goes under `~/.cache/build/nanovna-rust-port/reference-c/`, and
 `run.sh` refuses a build directory under `/tmp`.
 
 Results for this revision: `run.sh check` exits 0 in about 50 s. It writes 21
-fixture files (1,055,843 bytes, 4,434 rows), and 74 of 74 controls behave as
+fixture files (1,062,784 bytes, 4,434 rows), and 79 of 79 controls behave as
 designed.
 
 ## 2. Oracles and what each build proves
@@ -124,7 +124,7 @@ was found at the baseline, and what was done about each:
 | x87 excess precision | None: x86-64 SSE. `FLT_EVAL_METHOD == 0` is asserted at compile time (`oracle_core.c:24`). `gen.py` refuses an MXCSR with flush-to-zero, denormals-are-zero or non-nearest rounding. | — |
 | Plain `char` | Signed on x86-64, unsigned on ARM (`__CHAR_UNSIGNED__`; found in review R10). The covered sources use plain `char` only for ASCII strings and declarations. | The host is built with `-funsigned-char`, which later subjects (chprintf, console, Touchstone) need. |
 | libm | The covered subjects call no libm: `vna_sincosf` interpolates `sin_table_512`. | Later subjects that reach libm are governed by the image (newlib-nano). |
-| Undefined behaviour | The F072 per-block `int32` sums can overflow at full scale and wrap on ARM. `(int32_t)angle` in `vna_sincosf` saturates on ARM, while x86-64 returns `INT32_MIN`. | The host is built with `-fwrapv`. Out-of-range angles are governed by the image, with the host exempt (class `ood`). |
+| Undefined behaviour | The F072 per-block `int32` sums can overflow at full scale and wrap on ARM. `(int32_t)angle` in `vna_sincosf` saturates on ARM, while x86-64 returns `INT32_MIN`; the two images also differ from each other (H.elf calls libgcc, H4.elf uses `vcvt`, section 3.3). | The host is built with `-fwrapv`. Out-of-range angles are governed by the image, or on F303 outside the compared domain by the F072 rule (`oracle contract`), with the host exempt (class `ood`). |
 | Bit reversal | With `ARM_MATH_CM4` hidden, the host compiles `vna_math.c`'s table reversal, which is not RBIT (section 8). | The host `fft` is valid for neither target, and no fixture uses it. |
 
 ### Subjects in this milestone
@@ -140,8 +140,8 @@ was found at the baseline, and what was done about each:
 | DSP accumulation | `dsp/accumulate-{T}.vec` | image | host; Python model | exact |
 | Gamma F072 | `dsp/gamma-F072.vec` | F072 image | host; Python model; exact reference | exact |
 | Gamma F303 | `dsp/gamma-F303.vec` | exact reference | F303 image and host both within the bound | bound |
-| sincos F072 | `math/sincos-F072.vec` | F072 image | host; Python model; exact reference | exact |
-| sincos F303 | `math/sincos-F303.vec` | exact reference | F303 image within the bound; Python model of the image | bound |
+| sincos F072 | `math/sincos-F072.vec` | F072 image | host; Python model; conversion model (libgcc); exact reference | exact |
+| sincos F303 | `math/sincos-F303.vec` | exact reference; out-of-range angles: F303 image, or the F072 rule (`oracle contract`, section 3.3) | F303 image within the bound; Python model of the image; conversion model (VCVT, and libgcc on the contract rows) | bound; contract rows bit for bit |
 
 ## 3. Numerical acceptance policy
 
@@ -155,6 +155,18 @@ integers without leading zeros or a signed zero, and so on. A malformed file
 ends with exit status 1 and a message, never with a pass or a traceback; an
 incomplete command ends with exit status 2. Errors are evaluated in exact
 rational arithmetic.
+
+**Oracle per row.** Where a fixture has an `oracle` column, it names what
+judged each row, and the judge's failure messages repeat it:
+
+- `exact`: an exact reference with a derived bound;
+- `image`: that target's production image;
+- `contract`: a deliberate difference from the shipped C that COMPAT.md
+  records. The expected value follows the rule the port uses on both boards,
+  taken from reference C or an independent computation, never from Rust.
+
+The judge rejects a fixture whose marking does not fit the row's rule and
+inputs. At present only `math.sincos` on F303 has contract rows (section 3.3).
 
 ### 3.1 Exact: integers, bytes, decisions and single correctly rounded steps
 
@@ -210,7 +222,8 @@ unreachable from the DSP. They cover:
 
 For them, rule `nan_any` applies: bit for bit, except that a NaN matches any
 NaN. NaN payload propagation is not specified to agree between
-implementations.
+implementations. Their oracle is the image, except the F303 sincos rows that
+section 3.3 gives to the contract.
 
 ### 3.3 F303 float: bounds against exact references
 
@@ -297,9 +310,40 @@ specification. Then:
 - **tol = 1.001·u·(|exact| + |frac·d|) + 2⁻¹⁴⁹** per output, computed in exact
   rational arithmetic and rounded up to binary64 (`refmath.sincos_tolerance`).
 
-Out-of-range angles (|angle| ≥ 2³¹, or not finite) follow the image under
-`nan_any`. Both F303 evaluations, the fused image and the unfused order, are
-within the bound on every case.
+Both F303 evaluations, the fused image and the unfused order, are within the
+bound on every case.
+
+**Out-of-range angles** (|angle| ≥ 2³¹, or not finite; class `ood`) are judged
+bit for bit under `nan_any`. `vna_sincosf` converts twice, `(int32_t)angle` and
+`(uint32_t)temp`, and the images convert out-of-range values differently.
+H.elf calls libgcc: `__aeabi_f2iz` (0x0800143c) saturates by the sign bit,
+NaN included. `__aeabi_f2uiz` (0x08000614) returns `f2iz(x − 2³¹) +
+0x80000000` for x ≥ 2³¹, and otherwise `f2iz(x)`'s bit pattern, so a
+negative input stays negative. H4.elf uses `vcvt`, which gives 0 for NaN and
+clamps negative values to 0. The port uses the F072 conversions on both
+boards (COMPAT.md, "F303 float-to-integer conversion"). So on F303 the
+`oracle` column splits the 12 rows (lead disposition of the T12 M1 failure):
+
+- `image` (5 rows): non-NaN angles above −2³¹, where COMPAT compares the
+  shipped H4 image. Here H4.elf is the oracle.
+- `contract` (7 rows): NaN, or an angle at or below −2³¹. Here H.elf is the
+  oracle. Only −2³² (0xcf800000) differs from H4.elf: libgcc gives the table
+  index 0x80000000 and `vcvt` gives 0, so H.elf yields sin 0xd0497317, cos
+  0x4c9e2ef0, where H4.elf yields 0xd0490e90, 0x4c9de000.
+
+A Python model of the compiled code (`models.sincosf_any`) supports these
+values. It uses each image's conversions as read from the disassembly, and it
+reproduces both images on all 544 rows of each fixture. With the libgcc
+conversions it reproduces H.elf on the contract rows whether the
+interpolations are fused or not, so the bit-exact rule does not depend on
+contraction. The judge checks the marking: a row is `contract` exactly when
+its angle is NaN or at most −2³¹.
+
+The other subjects have no rows of this kind. Every DSP-table offset,
+INT32_MIN and INT32_MAX included, keeps the angles below 2³¹ turns (at most
+about 542,463), and `s·32700` stays within the `int16` range, so both
+conversion rules agree. Gamma, accumulation and storage convert no float to
+an integer.
 
 ### 3.4 The DSP table: exact, in the F072 compiled order, on both targets
 
@@ -512,11 +556,11 @@ The full provenance, including the console record, is in
 ## 5. Negative controls
 
 `tests/reference-c/py/controls.py` (run by `run.sh check` and `run.sh
-controls`) defines 74 controls:
+controls`) defines 79 controls:
 
-- 17 positive controls: correct independent implementations that the judge
+- 19 positive controls: correct independent implementations that the judge
   must accept, and an unchanged fixture copy passed through the command.
-- 57 negative controls: deliberate mutations that the judge must reject.
+- 60 negative controls: deliberate mutations that the judge must reject.
 
 The negative controls include:
 
@@ -540,6 +584,12 @@ The negative controls include:
 - **sincos:** libm `sin`/`cos` instead of the table interpolation; sin and cos
   swapped; one bit changed in an out-of-domain result; fused interpolation on
   F072. On F303 the fused version must pass.
+- **sincos contract rows (F303):**
+  - the H4 image's `vcvt` result on the contract rows must fail;
+  - the F072 conversions on every row must pass, unfused (the port's rule)
+    and fused;
+  - a fixture that marks its contract rows as `image`, or its `image` rows
+    as `contract`, must be rejected as malformed.
 - **Layout:** one offset moved by 4 bytes.
 - **Device:** one bit flipped in slot 0; `_sweep_points` read 2 bytes early.
 - **The judge as a command** (review R12), run as `python -I -B verify.py`, must
@@ -725,7 +775,8 @@ The full assessment is in the T02 notice to the lead.
 - **`vna_math` functions** (`vna_sqrtf`, `vna_cbrtf`, `vna_logf`,
   `vna_expf`, `vna_atan2f`, `vna_modff`): F072 exact where the image's order
   is derivable, after checking T04's reassociation report for `vna_cbrtf`
-  independently. F303 gets a derived bound.
+  independently. F303 gets a derived bound. The `vna_expf` NaN edges take the
+  contract oracle (the F072 image), as COMPAT's conversion entry requires.
 - **F072 FFT** (lead ruling compat-fft): `rev_nibble` at `vna_math.c:211`
   holds 3,B,5,D at indices 0xA–0xD where 5,D,3,B belongs, so the shipped H
   transform misplaces inputs. The F072 image is not the oracle. Acceptance
@@ -749,4 +800,4 @@ The full assessment is in the T02 notice to the lead.
   has run on a device.
 - Timing, interrupts and stack depth on hardware.
 - T04's offset count and its reassociation report.
-- Any Rust output: none exists in this tree, and none was read.
+- Any Rust output: none was read, and none decided an expected value.
