@@ -91,6 +91,7 @@ unsafe extern "C" {
     fn vna_start_console();
     fn vna_start_audio();
     fn vna_ticks() -> u32;
+    fn vna_start_touch_timer();
     fn vna_thread_sleep(ticks: u32);
     fn vna_stack_guards() -> bool;
     fn vna_audio_copy(flags: u32, dst: *mut u32) -> bool;
