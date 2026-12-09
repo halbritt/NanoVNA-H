@@ -2354,8 +2354,17 @@ fn brightness_click_ends_the_steps(
     // Without a way out C never ends. The port repeats until the first sample
     // with dt >= 500 ms (pass 3, ~620 ms), leaves the step loop back to the
     // outer loop, and closes on the click at 1100 ms with the stepped value.
+    // R47 LOW-2 (b): `button_down_ticks` is unchanged at the exit, so the
+    // outer loop's immediate `btn_check` after `IDLE_WAIT` takes zero `sleep 2`
+    // debounce waits (two consecutive `sleep 1` lines after the last `sleep 10`).
     let rust = port(&format!("{inputs}at 1100 buttons 2\nat 1200 buttons 0\n"));
     assert_eq!(shown(&rust), 3, "{target}: passes until dt >= 500 ms");
+    let last_sleep10 = rust.iter().rposition(|line| line == "sleep 10").unwrap();
+    assert_eq!(
+        &rust[last_sleep10 + 1..=last_sleep10 + 2],
+        ["sleep 1", "sleep 1"],
+        "{target}: no debounce waits in outer btn_check right after exit"
+    );
     closed(&rust, 45);
 
     // Push and up stay down for more than 500 ms (long push with push stored).
@@ -2366,6 +2375,20 @@ fn brightness_click_ends_the_steps(
         shown(&rust),
         5,
         "{target}: passes while held and at release"
+    );
+    closed(&rust, 55);
+
+    // R47 LOW-2 (a): push released while up stays down after 500 ms (no end
+    // in C). Must exit the step loop at the first read after 1500 ms when the
+    // push opens, not wait until up is released at 2500 ms.
+    let rust = port(
+        "at 300 buttons 6\nat 1500 buttons 4\nat 2500 buttons 0\n\
+         at 2900 buttons 2\nat 3000 buttons 0\n",
+    );
+    assert_eq!(
+        shown(&rust),
+        5,
+        "{target}: exits step loop on push release while direction stays down"
     );
     closed(&rust, 55);
 
@@ -2408,24 +2431,30 @@ fn field<'a>(state: &'a str, key: &str) -> &'a str {
 
 /// The one place where the port leaves ui.c on purpose (lead, 2026-12-08;
 /// COMPAT `compat-lever-rule-long-tick`): every step loop over the lever ends
-/// at the first click event with the push stored when `dt >= 500 ms`
+/// at the first click event with the push stored whose `dt`, counted from the
+/// lever sample that began the loop (`btn_check`, ui.c:272), is 500 ms or more
 /// (`input::btn_wait_step`).
 ///
 /// `btn_wait_release` gives the click event when the push differs from the
 /// stored lever state, and `DOWN_LONG` when the push is down at `dt >= 500 ms`,
 /// storing nothing in either case (ui.c:297-300). With the push in the stored
-/// state, C can return zero only while `dt < 500 ms` (push down again with a
-/// changed direction); once `dt >= 500 ms`, no caller acts on `CLICK` or
-/// `DOWN_LONG` and the loop never ends: the menu (ui.c:3091-3102), the keypad
-/// (ui.c:3778-3787), the marker lever (ui.c:3816-3823), and the waits of the
-/// frequency lever (ui.c:3865-3879) and of the delay lever (ui.c:3897).
+/// state, C can return zero only while `dt < 500 ms` (push down, kept or
+/// pressed again, with a changed direction); once `dt >= 500 ms`, no caller
+/// acts on `CLICK` or `DOWN_LONG` and the loop never ends: the menu
+/// (ui.c:3091-3102), the keypad (ui.c:3778-3787), the marker lever
+/// (ui.c:3816-3823), the waits of the frequency lever (ui.c:3865-3879) and of
+/// the delay lever (ui.c:3897), and the file browser
+/// (vna_modules/vna_browser.c:348-357).
 ///
-/// For each loop: plain step, way-out before 500 ms, and push-while-held are
-/// compared with C to the end; port-only scripts check the release without a
-/// way-out and a long push (700 ms) with the push stored, pinning step fields,
-/// `lb` (stored lever contacts), and exact `sleep 10` counts. Menu boundary
-/// cases at 455 ms (C ends) and 465 ms (C never ends) are checked on both
-/// boards.
+/// For each loop: plain step, way-out before 500 ms (push kept down or pressed
+/// again, including mid-pass 10 ms reads), and push-while-held are compared
+/// with C to the end; port-only scripts check the release without a way-out, a
+/// long push (700 ms) with the push stored, releasing the push while the
+/// direction stays down after 500 ms, and an immediate next `btn_check`
+/// confirming `button_down_ticks` is unchanged at the exit, pinning step
+/// fields, `lb` (stored lever contacts), and exact `sleep 10` / `sleep 2`
+/// counts. Menu boundary cases at 455 ms (C ends) and 465 ms (C never ends)
+/// are checked on both boards.
 #[test]
 fn step_loops_end_at_the_release_of_the_push() {
     use vna_core::app::{LM_EDELAY, LM_FREQ_0, LM_MARKER};
@@ -2435,6 +2464,7 @@ fn step_loops_end_at_the_release_of_the_push() {
     let released = "buttons 2\nprocess 1\nbuttons 0\nprocess 1\n";
     let held = "buttons 2\nprocess 1\n";
     let sleep10 = |record: &[String]| record.iter().filter(|line| *line == "sleep 10").count();
+    let sleep2 = |record: &[String]| record.iter().filter(|line| *line == "sleep 2").count();
     // The plot with a lever mode. The click on a selection past the last
     // item closes the menu (ui.c:3084).
     let plot = |mode: u8| {
@@ -2625,6 +2655,47 @@ fn step_loops_end_at_the_release_of_the_push() {
             }
             assert_eq!(field(state, "lb"), pushed.to_string(), "{label} long: lb");
             assert_eq!(sleep10(&long), *long_waits, "{label} long: waits");
+
+            // R47 LOW-2 (a): push released while the direction stays down
+            // after 500 ms (no end in C). Must exit at the first read after
+            // 700 ms when the push opens, not wait until 1200 ms.
+            let dir_kept = bench.rust_record(
+                &format!(
+                    "{with_push}buttons {pushed}\nat 700 buttons {direction}\n\
+                     at 1200 buttons 0\nprocess 1\nstate\n"
+                ),
+                Fault::None,
+            );
+            let state = dir_kept.last().unwrap();
+            for key in *fields {
+                assert_eq!(
+                    field(state, key),
+                    field(expected, key),
+                    "{label} dir kept: {key}"
+                );
+            }
+            assert_eq!(
+                field(state, "lb"),
+                pushed.to_string(),
+                "{label} dir kept: lb"
+            );
+            assert_eq!(sleep10(&dir_kept), *long_waits, "{label} dir kept: waits");
+
+            // R47 LOW-2 (b): `button_down_ticks` is unchanged at the port-only
+            // exit, so an immediate next `process 1` enters `btn_check` with
+            // `dt >= 500 ms > DEBOUNCE_TICKS` and emits zero `sleep 2` waits
+            // while updating `lb` to 0.
+            let after_exit = bench.rust_record(
+                &format!("{inputs}process 1\nprocess 1\nstate\n"),
+                Fault::None,
+            );
+            assert_eq!(
+                sleep2(&after_exit),
+                sleep2(&alone),
+                "{label} after exit: no debounce waits"
+            );
+            let state = after_exit.last().unwrap();
+            assert_eq!(field(state, "lb"), "0", "{label} after exit: lb");
 
             // Part 4: a push that comes while the direction is held leaves no
             // push in the stored state: C to the end.
