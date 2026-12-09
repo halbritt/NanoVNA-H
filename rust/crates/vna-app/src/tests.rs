@@ -244,6 +244,32 @@ fn console_touchcal_restores_the_screen_after_the_two_corner_presses() {
 }
 
 #[test]
+fn threshold_keypad_updates_the_next_sweep_and_console_query() {
+    use sweep::Instrument;
+    use vna_core::ui::{input, keypad};
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            let freq = 290_000_000;
+            let old_band = port.harmonic_level(freq);
+            keypad::mode_keypad(&mut Device::new(app, port), 21);
+            // 2, 7, 0, MHz on the H frequency keypad.
+            for (x, y) in [(120, 140), (40, 20), (40, 190), (280, 75)] {
+                let mut dev = Device::new(app, port);
+                dev.port.input_bits |= input::remote_touch_set(&mut dev, input::remote::TAP, x, y);
+                port.process_input(app);
+            }
+            assert_eq!(app.config.harmonic_threshold, 270_000_000);
+            assert_ne!(port.harmonic_level(freq), old_band);
+            port.set_frequency(freq, app.props.power);
+            assert_eq!(port.synth.harmonic_threshold(), 270_000_000);
+            let reply = shell(app, port, io, b"threshold");
+            assert!(reply.windows(9).any(|w| w == b"270000000"));
+        },
+    );
+}
+
+#[test]
 fn invalid_rtc_year_is_unavailable() {
     with_board::<H, N>(
         |_, _| {},

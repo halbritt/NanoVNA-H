@@ -30,6 +30,8 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
     pub(crate) fn process_input(&mut self, state: &mut AppState<N>) {
         self.latch_inputs();
         ui::process(&mut Device::new(state, self));
+        // The THRESHOLD keypad writes the shared configuration during this pass.
+        self.sync_threshold(state.config.harmonic_threshold);
     }
 }
 

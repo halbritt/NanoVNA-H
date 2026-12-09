@@ -50,6 +50,12 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
         self.console.filter(|_| !self.servicing_console)
     }
 
+    pub(crate) fn sync_threshold(&mut self, threshold: u32) {
+        if self.synth.harmonic_threshold() != threshold {
+            self.synth.set_harmonic_threshold(threshold);
+            self.synth.reset_cache();
+        }
+    }
     fn progress(&mut self, app: &mut AppState<N>, from: u16, width: u16, color: u16) {
         // OFFSETX + CELLOFFSETX, main.c:1366.
         self.fill(
