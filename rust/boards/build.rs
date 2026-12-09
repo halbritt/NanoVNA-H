@@ -184,7 +184,11 @@ fn main() {
     arg("_vectors");
     arg("-u");
     arg("spi_buffer");
-    arg("--defsym=__process_stack_size__=0x700");
+    arg(if h4 {
+        "--defsym=__process_stack_size__=0x900"
+    } else {
+        "--defsym=__process_stack_size__=0x700"
+    });
     arg("--defsym=__main_stack_size__=0x280");
     arg(&format!(
         "-L{}",
