@@ -4012,6 +4012,29 @@ fn browser_matches_c() {
         let c_opendirs = c_stale.iter().filter(|l| l.starts_with("opendir ")).count();
         assert_eq!((r_opendirs, c_opendirs), (5, 6), "{target} stale opendirs");
 
+        // MEDIUM-2: second page partly full (`files = per_page + 8`, buttons
+        // `4..=11`): turn to page 2 by touching `RIGHT` (leaving `selection =
+        // -1`), lever down from `-1` (wraps to last file button `11`), lever up
+        // from `11` (wraps to `0`), and touch on the first empty slot after the
+        // last file (button `12`, ignored). Kills `files` in place of
+        // `files % per_page` in `last_button`.
+        let mut partial = open(0, per_page + 8);
+        let [rx, ry, rw, rh, _] = browser::button_position(&board, 1);
+        tap(&mut partial, rx + rw / 2, ry + rh / 2);
+        partial += "state\n";
+        lever(&mut partial, 1);
+        partial += "state\n";
+        lever(&mut partial, 4);
+        partial += "state\n";
+        let [ex, ey, ew, eh, _] = browser::button_position(&board, 4 + 8);
+        tap(&mut partial, ex + ew / 2, ey + eh / 2);
+        partial += "state\n";
+        bench.check(
+            &format!("{target} browser partial page 2"),
+            &partial,
+            &mut reached,
+        );
+
         // `count < first` for 1 to 4 files short (`count - first` in `-4..=-1`,
         // vna_browser.c:253-259 with `browser_get_button_pos` :50): C indexes
         // `browser_btn[0..=3]` (defined) and fills those bottom button
@@ -4209,6 +4232,36 @@ fn save_file_matches_c() {
             &shot,
             &mut reached,
         );
+        // LOW-3 (a): save refused because the console holds measurement I/O,
+        // then the browser opens (`mode_browser` must preserve `SAVE_RETRY`),
+        // then the console finishes: the retry notice displays once, as in C.
+        let mut save_then_browse = String::from(
+            "poke vna_mode 1\npoke sweep_mode 0x05\npoke card 1\npoke card_files 3\n\
+             poke card_open 0\npoke card_save 0\npoke card_close 0\npoke capture 0\n\
+             poke direct 1\n",
+        );
+        save_then_browse += &menu_item(&menus, "menu_sdcard_cb", 0);
+        lever(&mut save_then_browse, 2);
+        save_then_browse += "state\n";
+        save_then_browse += &menu_item(&menus, "menu_sdcard_browse_cb", 0);
+        lever(&mut save_then_browse, 2);
+        save_then_browse += "state\npoke direct 0\nprocess 1\nstate\nprocess 1\nstate\n";
+        bench.check(
+            &format!("{target} save retry across mode_browser"),
+            &save_then_browse,
+            &mut reached,
+        );
+        let retry_rec = bench.rust_record(&save_then_browse, Fault::None);
+        let retry_hex = hex(b"Busy. Retry");
+        assert_eq!(
+            retry_rec
+                .iter()
+                .filter(|line| line.ends_with(&retry_hex))
+                .count(),
+            1,
+            "{target}: save retry notice must show once after mode_browser"
+        );
+
         assert_reached(
             target,
             &reached,
