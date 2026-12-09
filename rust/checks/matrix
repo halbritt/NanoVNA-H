@@ -1,0 +1,420 @@
+#!/usr/bin/env python3
+"""Check docs/rust-port/MATRIX.md against INVENTORY.md, git history, and Rust tests."""
+
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+CHECKS_DIR = Path(__file__).resolve().parent
+RUST_DIR = CHECKS_DIR.parent
+REPO_DIR = RUST_DIR.parent
+
+EVIDENCE_COLS = (
+    "H host test",
+    "H build or emulation",
+    "H simulation",
+    "H hardware",
+    "H4 host test",
+    "H4 build or emulation",
+    "H4 simulation",
+    "H4 hardware",
+)
+FEATURE_HEADER = ("Feature ID",) + EVIDENCE_COLS + ("Applicability reason",)
+COMPONENT_HEADER = ("Component ID", "C input and integration scope") + EVIDENCE_COLS
+VALID_STATES = frozenset({
+    "UNIMPLEMENTED",
+    "NOT APPLICABLE",
+    "PENDING",
+    "IMPLEMENTED, NOT VERIFIED",
+})
+REF_RE = re.compile(r"^([0-9a-f]{7,40}) (rust/[^\s:`]+)::([A-Za-z_][A-Za-z0-9_]*)$")
+SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
+INV_ID_RE = re.compile(r"^(?:CMD|UI|MEAS|ACQ|SD|P|BRD)-[A-Za-z0-9_-]+$")
+ATTR_TEST_RE = re.compile(r"^#\[\s*(?:core::prelude::v\d+::)?test\s*\]$")
+FN_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+class MatrixError(Exception):
+    """Structured check failure with an explicit reason code."""
+
+    def __init__(self, code: str, path: Path, line: int, detail: str):
+        super().__init__(f"{path}:{line}: [{code}] {detail}")
+        self.code = code
+        self.path = path
+        self.line = line
+        self.detail = detail
+
+
+def clear_caller_git_env() -> None:
+    """Forget inherited git environment variables (e.g. during git rebase --exec)."""
+    res = subprocess.run(("git", "rev-parse", "--local-env-vars"), capture_output=True, text=True)
+    if res.returncode == 0:
+        for name in res.stdout.split():
+            os.environ.pop(name, None)
+
+
+def run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(("git", "-C", str(repo), *args), capture_output=True, text=True)
+
+
+def strip_rust_comments(text: str) -> str:
+    """Blank Rust comments while preserving line breaks and string literals."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i : i + 2]
+        if block_depth:
+            if nxt == "/*":
+                block_depth += 1
+                out.append("  ")
+                i += 2
+            elif nxt == "*/":
+                block_depth -= 1
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if nxt == "//":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if nxt == "/*":
+            block_depth = 1
+            out.append("  ")
+            i += 2
+            continue
+        if nxt in ('r"', 'r#'):
+            j = i + 1
+            while j < n and text[j] == "#":
+                j += 1
+            if j < n and text[j] == '"':
+                hashes = "#" * (j - i - 1)
+                end_marker = '"' + hashes
+                end = text.find(end_marker, j + 1)
+                end = n if end < 0 else end + len(end_marker)
+                out.append(text[i:end])
+                i = end
+                continue
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                i += 1
+                if c == "\\" and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif c == '"':
+                    break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def index_rust_functions(source: str) -> dict[str, list[bool]]:
+    """Map each Rust `fn` name to whether `#[test]` is directly attached above it."""
+    cleaned = strip_rust_comments(source)
+    funcs: dict[str, list[bool]] = {}
+    pending_attrs: list[str] = []
+    current_attr: list[str] = []
+    bracket_depth = 0
+    for raw in cleaned.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if bracket_depth > 0:
+            current_attr.append(line)
+            bracket_depth += line.count("[") - line.count("]")
+            if bracket_depth <= 0:
+                pending_attrs.append(" ".join(current_attr))
+                current_attr, bracket_depth = [], 0
+            continue
+        if line.startswith("#["):
+            bracket_depth = line.count("[") - line.count("]")
+            if bracket_depth <= 0:
+                pending_attrs.append(line)
+                bracket_depth = 0
+            else:
+                current_attr = [line]
+            continue
+        m = FN_DECL_RE.match(line)
+        if m:
+            has_test = any(ATTR_TEST_RE.fullmatch(attr) for attr in pending_attrs)
+            funcs.setdefault(m.group(1), []).append(has_test)
+        pending_attrs.clear()
+    return funcs
+
+
+def split_row(line: str, path: Path, lineno: int) -> tuple[str, ...]:
+    """Split a Markdown table row, failing closed on broken pipe boundaries."""
+    stripped = line.strip()
+    if not stripped.startswith("|") or not stripped.endswith("|") or len(stripped) < 2:
+        raise MatrixError("unreadable-row", path, lineno, f"malformed table row: {stripped!r}")
+    return tuple(cell.strip() for cell in stripped[1:-1].split("|"))
+
+
+def load_inventory_ids(inv_path: Path) -> dict[str, int]:
+    """Parse Feature IDs from INVENTORY.md ID tables."""
+    if not inv_path.is_file():
+        raise MatrixError("missing-inventory", inv_path, 1, "INVENTORY.md not found")
+    ids: dict[str, int] = {}
+    lines = inv_path.read_text(encoding="utf-8").splitlines()
+    in_id_table, saw_sep = False, False
+    for lineno, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            in_id_table, saw_sep = False, False
+            continue
+        cells = split_row(stripped, inv_path, lineno)
+        if not in_id_table:
+            if cells and cells[0] == "ID":
+                in_id_table, saw_sep = True, False
+            continue
+        if not saw_sep:
+            if all(SEP_CELL_RE.fullmatch(c) for c in cells):
+                saw_sep = True
+                continue
+            raise MatrixError("unreadable-row", inv_path, lineno, "expected separator row in ID table")
+        if not cells[0] or not INV_ID_RE.fullmatch(cells[0]):
+            raise MatrixError("unreadable-row", inv_path, lineno, f"invalid ID {cells[0]!r}")
+        if cells[0] in ids:
+            raise MatrixError("duplicate-id", inv_path, lineno, f"duplicate ID {cells[0]}")
+        ids[cells[0]] = lineno
+    if not ids:
+        raise MatrixError("missing-inventory", inv_path, 1, "no feature IDs found in INVENTORY.md")
+    return ids
+
+
+@dataclass
+class CheckStats:
+    feature_rows: int = 0
+    component_rows: int = 0
+    cells_checked: int = 0
+    refs_checked: int = 0
+    git_skipped_message: str | None = None
+
+
+def check_evidence_cell(
+    cell: str,
+    matrix_path: Path,
+    lineno: int,
+    repo_dir: Path,
+    has_git: bool,
+    hash_cache: dict[str, bool],
+    head_files_cache: dict[str, bool],
+    rust_fn_cache: dict[str, dict[str, list[bool]]],
+) -> int:
+    """Validate one evidence cell; return number of HASH PATH::TEST references verified."""
+    if cell in VALID_STATES:
+        return 0
+    parts = [part.strip() for part in cell.split("<br>")]
+    if not parts or any(not part for part in parts):
+        raise MatrixError("invalid-cell", matrix_path, lineno, f"invalid cell text {cell!r}")
+    for ref in parts:
+        m = REF_RE.fullmatch(ref)
+        if not m:
+            raise MatrixError("invalid-cell", matrix_path, lineno, f"invalid cell text {cell!r}")
+        commit_hash, rel_path, test_fn = m.groups()
+        posix = PurePosixPath(rel_path)
+        if ".." in posix.parts or "." in posix.parts or posix.parts[0] != "rust":
+            raise MatrixError("invalid-path", matrix_path, lineno, f"path must stay under rust/: {rel_path}")
+        if has_git:
+            if commit_hash not in hash_cache:
+                anc = run_git(repo_dir, "merge-base", "--is-ancestor", commit_hash, "HEAD")
+                hash_cache[commit_hash] = anc.returncode == 0
+            if not hash_cache[commit_hash]:
+                raise MatrixError("hash-not-ancestor", matrix_path, lineno, f"hash {commit_hash} is not an ancestor of HEAD")
+            if rel_path not in head_files_cache:
+                ls = run_git(repo_dir, "ls-tree", "--name-only", "HEAD", "--", rel_path)
+                head_files_cache[rel_path] = ls.returncode == 0 and rel_path in ls.stdout.splitlines()
+            if not head_files_cache[rel_path]:
+                raise MatrixError("missing-path-at-head", matrix_path, lineno, f"{rel_path} does not exist at HEAD")
+        full_path = repo_dir / posix
+        if not full_path.is_file():
+            raise MatrixError("missing-path", matrix_path, lineno, f"{rel_path} not found on disk")
+        if rel_path not in rust_fn_cache:
+            rust_fn_cache[rel_path] = index_rust_functions(full_path.read_text(encoding="utf-8"))
+        attrs = rust_fn_cache[rel_path].get(test_fn)
+        if attrs is None:
+            raise MatrixError("missing-test", matrix_path, lineno, f"fn {test_fn} not found in {rel_path}")
+        if not any(attrs):
+            raise MatrixError("missing-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has no #[test] attribute")
+    return len(parts)
+
+
+def verify_matrix(repo_dir: Path, matrix_rel: str = "docs/rust-port/MATRIX.md", inv_rel: str = "docs/rust-port/INVENTORY.md") -> CheckStats:
+    """Validate MATRIX.md structure, cell syntax/references, and INVENTORY.md parity."""
+    matrix_path = repo_dir / matrix_rel
+    inv_path = repo_dir / inv_rel
+    if not matrix_path.is_file():
+        raise MatrixError("missing-matrix", matrix_path, 1, "MATRIX.md not found")
+    inventory_ids = load_inventory_ids(inv_path)
+    git_probe = run_git(repo_dir, "rev-parse", "--is-inside-work-tree")
+    head_probe = run_git(repo_dir, "rev-parse", "--verify", "HEAD") if git_probe.returncode == 0 else None
+    has_git = git_probe.returncode == 0 and git_probe.stdout.strip() == "true" and head_probe is not None and head_probe.returncode == 0
+    stats = CheckStats()
+    if not has_git:
+        stats.git_skipped_message = f"matrix: warning: {repo_dir} has no git repository/HEAD; skipped HASH ancestor and HEAD path checks"
+    hash_cache: dict[str, bool] = {}
+    head_files_cache: dict[str, bool] = {}
+    rust_fn_cache: dict[str, dict[str, list[bool]]] = {}
+    seen_ids: dict[str, int] = {}
+    feature_ids: dict[str, int] = {}
+    lines = matrix_path.read_text(encoding="utf-8").splitlines()
+    state: tuple[str, tuple[int, ...], int] | None = None
+    expect_sep = False
+    for lineno, raw in enumerate(lines, 1):
+        stripped = raw.strip()
+        if not stripped.startswith("|"):
+            if expect_sep:
+                raise MatrixError("unreadable-row", matrix_path, lineno, "expected Markdown table separator row")
+            state = None
+            continue
+        cells = split_row(stripped, matrix_path, lineno)
+        if state is None:
+            if cells == FEATURE_HEADER:
+                state, expect_sep = ("feature", tuple(range(1, 9)), len(FEATURE_HEADER)), True
+            elif cells == COMPONENT_HEADER:
+                state, expect_sep = ("component", tuple(range(2, 10)), len(COMPONENT_HEADER)), True
+            else:
+                missing = [col for col in EVIDENCE_COLS if col not in cells]
+                code = "missing-column" if missing or len(cells) < 10 else "unreadable-row"
+                raise MatrixError(code, matrix_path, lineno, f"invalid table header (missing columns: {missing})" if missing else f"unexpected header: {cells!r}")
+            continue
+        kind, ev_indices, expected_cols = state
+        if expect_sep:
+            if len(cells) != expected_cols or not all(SEP_CELL_RE.fullmatch(c) for c in cells):
+                raise MatrixError("unreadable-row", matrix_path, lineno, "expected valid table separator row")
+            expect_sep = False
+            continue
+        if len(cells) != expected_cols or not cells[0]:
+            raise MatrixError("unreadable-row", matrix_path, lineno, f"expected {expected_cols} columns with non-empty ID")
+        row_id = cells[0]
+        if row_id in seen_ids:
+            raise MatrixError("duplicate-id", matrix_path, lineno, f"duplicate row ID {row_id} (first at line {seen_ids[row_id]})")
+        seen_ids[row_id] = lineno
+        if kind == "feature":
+            feature_ids[row_id] = lineno
+            stats.feature_rows += 1
+        else:
+            stats.component_rows += 1
+        for idx in ev_indices:
+            stats.cells_checked += 1
+            stats.refs_checked += check_evidence_cell(cells[idx], matrix_path, lineno, repo_dir, has_git, hash_cache, head_files_cache, rust_fn_cache)
+    if expect_sep:
+        raise MatrixError("unreadable-row", matrix_path, len(lines), "table ended before separator row")
+    if stats.feature_rows == 0:
+        raise MatrixError("unreadable-row", matrix_path, 1, "no feature rows found in MATRIX.md")
+    unknown = sorted(set(feature_ids) - set(inventory_ids))
+    if unknown:
+        first = unknown[0]
+        raise MatrixError("unknown-feature-id", matrix_path, feature_ids[first], f"feature ID(s) not in INVENTORY.md: {', '.join(unknown)}")
+    missing_inv = sorted(set(inventory_ids) - set(feature_ids))
+    if missing_inv:
+        first = missing_inv[0]
+        raise MatrixError("missing-feature-id", inv_path, inventory_ids[first], f"INVENTORY.md ID(s) missing from MATRIX.md: {', '.join(missing_inv)}")
+    return stats
+
+
+def run_self_test(verbose: bool = False) -> list[str]:
+    """Run negative and positive controls in an isolated temporary git repository."""
+    reports: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="matrix-selftest-") as tmp:
+        root = Path(tmp)
+        (root / "docs/rust-port").mkdir(parents=True)
+        (root / "rust/tests").mkdir(parents=True)
+        inv = "# Inv\n\n| ID | Desc |\n|---|---|\n| CMD-ok | ok |\n"
+        rust_src = "#[test]\nfn real_test() {}\n// #[test]\nfn commented_test() {}\nfn plain_helper() {}\n"
+        (root / "docs/rust-port/INVENTORY.md").write_text(inv, encoding="utf-8")
+        (root / "rust/tests/sample.rs").write_text(rust_src, encoding="utf-8")
+        hdr = "| Feature ID | " + " | ".join(EVIDENCE_COLS) + " | Applicability reason |\n"
+        sep = "|" + "|".join(["---"] * 10) + "|\n"
+        def write_mat(cell: str, fid: str = "CMD-ok", custom_hdr: str = hdr, extra_col: str = "") -> None:
+            row = f"| {fid} | {cell} | UNIMPLEMENTED | PENDING | NOT APPLICABLE | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | reason |{extra_col}\n"
+            (root / "docs/rust-port/MATRIX.md").write_text("# M\n\n" + custom_hdr + sep + row, encoding="utf-8")
+
+        for args in (("init", "-b", "main"), ("config", "user.name", "test"), ("config", "user.email", "test@invalid")):
+            assert run_git(root, *args).returncode == 0
+        write_mat("UNIMPLEMENTED")
+        assert run_git(root, "add", ".").returncode == 0 and run_git(root, "commit", "-m", "base").returncode == 0
+        base_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
+        assert run_git(root, "checkout", "-b", "side").returncode == 0
+        (root / "rust/tests/side.txt").write_text("side\n", encoding="utf-8")
+        assert run_git(root, "add", ".").returncode == 0 and run_git(root, "commit", "-m", "side").returncode == 0
+        side_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
+        assert run_git(root, "checkout", "main").returncode == 0
+
+        write_mat(f"{base_hash[:7]} rust/tests/sample.rs::real_test<br>{base_hash} rust/tests/sample.rs::real_test")
+        st = verify_matrix(root)
+        assert st.refs_checked == 2 and st.git_skipped_message is None
+        reports.append("PASS valid-reference (checked 2 refs + states)")
+
+        controls: list[tuple[str, str, callable]] = [
+            ("wrong-test-name", "missing-test", lambda: write_mat(f"{base_hash[:7]} rust/tests/sample.rs::no_such_test")),
+            ("hash-not-on-master", "hash-not-ancestor", lambda: write_mat(f"{side_hash[:7]} rust/tests/sample.rs::real_test")),
+            ("unknown-feature-id", "unknown-feature-id", lambda: write_mat("UNIMPLEMENTED", fid="CMD-unknown")),
+            ("cell-free-text", "invalid-cell", lambda: write_mat("looks good to me")),
+            ("fn-without-test-attr", "missing-test-attr", lambda: write_mat(f"{base_hash[:7]} rust/tests/sample.rs::plain_helper")),
+            ("commented-test-attr", "missing-test-attr", lambda: write_mat(f"{base_hash[:7]} rust/tests/sample.rs::commented_test")),
+            ("missing-column", "missing-column", lambda: write_mat("UNIMPLEMENTED", custom_hdr="| Feature ID | H host test |\n")),
+            ("unreadable-row", "unreadable-row", lambda: write_mat("UNIMPLEMENTED", extra_col=" extra |")),
+            ("missing-path", "missing-path-at-head", lambda: write_mat(f"{base_hash[:7]} rust/tests/missing.rs::real_test")),
+        ]
+        for label, expected_code, mutate in controls:
+            mutate()
+            try:
+                verify_matrix(root)
+            except MatrixError as err:
+                if err.code != expected_code:
+                    sys.exit(f"matrix: self-test {label} failed with [{err.code}], expected [{expected_code}]: {err}")
+                reports.append(f"PASS {label} -> [{err.code}] {err.detail}")
+            else:
+                sys.exit(f"matrix: self-test {label} unexpectedly succeeded (expected [{expected_code}])")
+
+        # Verify no-.git copy emits explicit warning instead of passing silently.
+        write_mat(f"{base_hash[:7]} rust/tests/sample.rs::real_test")
+        for p in sorted((root / ".git").rglob("*"), reverse=True):
+            p.unlink() if p.is_file() or p.is_symlink() else p.rmdir()
+        (root / ".git").rmdir()
+        st_nogit = verify_matrix(root)
+        assert st_nogit.git_skipped_message is not None and "skipped HASH ancestor" in st_nogit.git_skipped_message
+        reports.append("PASS no-git-warning -> skipped HASH ancestor check cleanly")
+    if verbose:
+        for line in reports:
+            print(line)
+    else:
+        print(f"matrix: negative controls: {len(reports) - 2} faulty samples rejected by reason, 1 valid + 1 no-git clean")
+    return reports
+
+
+def main(argv: list[str]) -> int:
+    clear_caller_git_env()
+    if argv == ["--self-test"]:
+        run_self_test(verbose=True)
+        return 0
+    if argv:
+        sys.exit("usage: matrix [--self-test]")
+    run_self_test(verbose=False)
+    try:
+        stats = verify_matrix(REPO_DIR)
+    except MatrixError as err:
+        print(f"matrix: {err}", file=sys.stderr)
+        return 1
+    if stats.git_skipped_message:
+        print(stats.git_skipped_message, file=sys.stderr)
+    print(f"matrix: ok ({stats.feature_rows} features, {stats.component_rows} components, {stats.cells_checked} cells, {stats.refs_checked} references)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
