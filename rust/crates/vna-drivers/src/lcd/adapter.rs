@@ -208,8 +208,10 @@ where
     S: SpiBus,
     R: RemoteMirror,
 {
-    /// Reporting: delegates to `Lcd::stream_cells` (checks/clears `SpiBus::take_fault`) and
-    /// forwards each clean transmitted cell to `RemoteMirror::on_bulk`.
+    /// Reporting: converts yielded `Rect`s to `CellRect`s and calls `Lcd::stream_cells`,
+    /// returning `.is_ok()` (`true` iff every cell completed with no SPI bus fault;
+    /// `Error::BufferTooSmall` returns `false` while preserving any latched HAL fault).
+    /// Also forwards each cleanly transmitted cell to `RemoteMirror::on_bulk`.
     fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>) -> bool {
         self.port
             .lcd

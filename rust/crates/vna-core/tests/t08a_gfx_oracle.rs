@@ -10,8 +10,8 @@ use vna_core::gfx::{
     BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR, CTRL_FG_COLOR,
     CellPos, CellSurface, ColorId, ColorState, DisplayTarget, DrawCtx, FONT_5X7,
     FONT_6X10, FONT_7X11B, FontKind, FontSet, Gfx, MarkerSet, Pixel, REFERENCE_BITMAP,
-    REFERENCE_HEIGHT, REFERENCE_WIDTH, Rect, Screen, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W,
-    TextSink, VectorSegment, button_icon,
+    REFERENCE_HEIGHT, REFERENCE_WIDTH, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink,
+    VectorSegment, button_icon,
 };
 use vna_core::gfx::generated::{
     MARKER_BITMAP_SET1, MARKER_BITMAP_SET2, NUMFONT16X22, X5X7_BITS, X6X10_BITS, X7X11B_BITS,
@@ -990,8 +990,50 @@ fn cell_drawline_matches_c_linear_index_stop_for_far_endpoints() {
     let mut legacy = [0u8; CELL_BYTES];
     let mut legacy_cell = CellSurface::new(&mut legacy).unwrap();
     legacy_cell.clear(Pixel::BLACK);
-    legacy_cell.draw_line_coord_end_for_test(CellPos::new(-43, 9), CellPos::new(58, 6), fg);
+    cell_draw_line_coord_end(&mut legacy_cell, CellPos::new(-43, 9), CellPos::new(58, 6), fg);
     assert_ne!(legacy, [0u8; CELL_BYTES], "coord-end negative control must overdraw");
+}
+
+/// Legacy coordinate-end Bresenham loop kept strictly inside the test for negative-control checks.
+fn cell_draw_line_coord_end(cell: &mut CellSurface<'_>, p0: CellPos, p1: CellPos, color: Pixel) {
+    let (mut x0, mut y0, mut x1, mut y1) = (p0.x(), p0.y(), p1.x(), p1.y());
+    let cw = CELL_WIDTH as i32;
+    let ch = CELL_HEIGHT as i32;
+    if (x0 < 0 && x1 < 0) || (y0 < 0 && y1 < 0) || (x0 >= cw && x1 >= cw) || (y0 >= ch && y1 >= ch) {
+        return;
+    }
+    if y1 < y0 {
+        core::mem::swap(&mut x0, &mut x1);
+        core::mem::swap(&mut y0, &mut y1);
+    }
+    let mut dx = x0 - x1;
+    let mut sx = 1;
+    if dx > 0 {
+        dx = -dx;
+        sx = -1;
+    }
+    let dy = y1 - y0;
+    let mut err = (if dy + dx < 0 { -dx } else { -dy }) / 2;
+    loop {
+        if (x0 as u32) < (CELL_WIDTH as u32) && (y0 as u32) < (CELL_HEIGHT as u32) {
+            cell.put_pixel(x0 as usize, y0 as usize, color);
+        }
+        if x0 == x1 && y0 == y1 {
+            return;
+        }
+        let e2 = err;
+        if e2 > dx {
+            err -= dy;
+            x0 += sx;
+        }
+        if e2 < dy {
+            err -= dx;
+            y0 += 1;
+            if y0 >= ch {
+                return;
+            }
+        }
+    }
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -1208,7 +1250,8 @@ fn draw_line_100k_random_and_far_endpoints_match_cb6427c_and_negative_control_fa
             );
 
             cell.clear(Pixel::BLACK);
-            cell.draw_line_coord_end_for_test(
+            cell_draw_line_coord_end(
+                &mut cell,
                 CellPos::new(x0, y0),
                 CellPos::new(x1, y1),
                 Pixel(0xBEEF),
@@ -1224,48 +1267,323 @@ fn draw_line_100k_random_and_far_endpoints_match_cb6427c_and_negative_control_fa
     }
 }
 
-#[test]
-fn screen_stream_cells_returns_bool_for_complete_vs_stopped_pass() {
-    struct MockScreen {
-        max_cells: usize,
-        faulted: bool,
-    }
+#[derive(Clone, Copy)]
+struct CellOpCase {
+    op: u8,    // 0 = blit, 1 = shadow_blit, 2 = text_shadow, 3 = text_plain
+    small: u8, // 0 = normal, 1 = small
+    w: u8,
+    h: u8,
+    x: i16,
+    y: i16,
+    len: u8,
+    data: [u8; 63],
+}
 
-    impl Screen for MockScreen {
-        fn stream_cells(
-            &mut self,
-            next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>,
-        ) -> bool {
-            let mut buf = [0u8; CELL_BYTES];
-            let mut sent = 0usize;
-            while next(&mut buf).is_some() {
-                if self.faulted || sent >= self.max_cells {
-                    return false;
-                }
-                sent += 1;
-            }
-            !self.faulted
+fn generate_cell_op_cases(per_op: usize) -> Vec<CellOpCase> {
+    let mut cases = Vec::with_capacity(per_op * 4);
+    let mut rng = 0x51a7_9b3c_0f22_814du64;
+
+    // 1. blit_bitmap: wide far x/y and multi-byte widths (w up to 36 => 1..5 row bytes)
+    for idx in 0..per_op {
+        let r0 = splitmix64(&mut rng);
+        let r1 = splitmix64(&mut rng);
+        let w = if idx % 3 == 0 {
+            9 + ((r0 & 0xff) % 24) as u8 // ensure >= 2 row bytes frequently on top clip
+        } else {
+            1 + ((r0 & 0xff) % 36) as u8
+        };
+        let h = 1 + (((r0 >> 8) & 0xff) % 12) as u8;
+        let x = match idx % 6 {
+            0 => -((w as i16) + 2) + ((r1 & 0x0f) as i16), // left/off-left boundary
+            1 => 24 + ((r1 & 0x0f) as i16),                 // right boundary x around 24..39
+            _ => (((r1 & 0xffff) % 85) as i16) - 40,        // -40..44
+        };
+        let y = (((r0 >> 16) & 0xffff) % 64) as i16 - 24;   // -24..39
+        let row_bytes = ((w as usize) + 7) >> 3;
+        let len = (row_bytes * (h as usize)).min(63);
+        let mut data = [0u8; 63];
+        for (i, byte) in data[..len].iter_mut().enumerate() {
+            *byte = (splitmix64(&mut rng) ^ (i as u64 * 0x9e)) as u8;
         }
-
-        fn fill(&mut self, _rect: Rect, _color: Pixel) {}
-        fn small_text(&mut self, _x: u16, _y: u16, _text: &[u8], _color: Pixel, _bg: Pixel) {}
-        fn bitmap(&mut self, _rect: Rect, _bits: &[u8], _color: Pixel, _bg: Pixel) {}
+        cases.push(CellOpCase { op: 0, small: 0, w, h, x, y, len: len as u8, data });
     }
 
-    let mut remaining = 2usize;
-    let mut ok_screen = MockScreen { max_cells: 4, faulted: false };
-    assert!(ok_screen.stream_cells(&mut |_| {
-        remaining = remaining.checked_sub(1)?;
-        Some(Rect { x: 0, y: 0, w: 32, h: 32 })
-    }));
+    // 2. blit_bitmap_shadow: w in 1..=30, x in -(w+1)..=32
+    //    (x+w+2==0 hits 32-bit shift UB in C; x>32 hits negative `j = CELLWIDTH - x` loop in plot.c:304).
+    for idx in 0..per_op {
+        let r0 = splitmix64(&mut rng);
+        let r1 = splitmix64(&mut rng);
+        let w = 1 + ((r0 & 0xff) % 30) as u8;
+        let h = 1 + (((r0 >> 8) & 0xff) % 14) as u8;
+        let min_x = -(w as i16) - 1;
+        let span_x = (33 - min_x).max(1) as u64;
+        let x = match idx % 5 {
+            0 => min_x + ((r1 % 4) as i16).min(32 - min_x), // deep negative left clip
+            1 => 26 + (r1 % 7) as i16,                      // right edge 26..=32
+            _ => min_x + (r1 % span_x) as i16,
+        };
+        let y = (((r0 >> 16) & 0xffff) % 64) as i16 - 24;
+        let row_bytes = ((w as usize) + 7) >> 3;
+        let len = (row_bytes * (h as usize)).min(63);
+        let mut data = [0u8; 63];
+        for (i, byte) in data[..len].iter_mut().enumerate() {
+            *byte = (splitmix64(&mut rng) ^ (i as u64 * 0x55)) as u8;
+        }
+        cases.push(CellOpCase { op: 1, small: 0, w, h, x, y, len: len as u8, data });
+    }
 
-    let mut remaining = 2usize;
-    let mut stopped = MockScreen { max_cells: 1, faulted: false };
-    assert!(!stopped.stream_cells(&mut |_| {
-        remaining = remaining.checked_sub(1)?;
-        Some(Rect { x: 0, y: 0, w: 32, h: 32 })
-    }));
+    // 3 & 4. draw_text_shadow (op=2) and draw_text plain (op=3), pinning x == 32 & negative ranges
+    for op in [2u8, 3u8] {
+        for idx in 0..per_op {
+            let r0 = splitmix64(&mut rng);
+            let r1 = splitmix64(&mut rng);
+            let small = ((r0 >> 3) & 1) as u8;
+            let x = match idx % 6 {
+                0 => 32,
+                1 => 31,
+                2 => 33,
+                3 => -16 + (r1 % 16) as i16,
+                _ => (((r1 & 0xffff) % 66) as i16) - 24,
+            };
+            let y = (((r0 >> 16) & 0xffff) % 56) as i16 - 16;
+            let len = 1 + ((r0 >> 8) as usize % 10);
+            let mut data = [0u8; 63];
+            for byte in data[..len].iter_mut() {
+                *byte = 0x16 + (splitmix64(&mut rng) % (0x7f - 0x16)) as u8;
+            }
+            cases.push(CellOpCase { op, small, w: 0, h: 0, x, y, len: len as u8, data });
+        }
+    }
+    cases
+}
 
-    let mut faulted = MockScreen { max_cells: 4, faulted: true };
-    assert!(!faulted.stream_cells(&mut |_| Some(Rect { x: 0, y: 0, w: 32, h: 32 })));
+fn run_cb6427c_cell_ops_oracle(
+    archive_dir: &Path,
+    target: &str,
+    plot_slice: &str,
+    cases: &[CellOpCase],
+) -> Vec<u64> {
+    let target_dir = archive_dir.join(format!("cell-ops-{target}"));
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::write(target_dir.join("host_spi.h"), HOST_SPI_H).unwrap();
+
+    let preamble = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "ch.h"
+#include "hal.h"
+#include "chprintf.h"
+#include "nanovna.h"
+#include "host_spi.h"
+"#;
+
+    let plain_tu = format!(
+        r#"{preamble}
+extern config_t config;
+extern pixel_t foreground_color;
+static pixel_t *cell_buffer;
+#undef _USE_SHADOW_TEXT_
+extern const uint8_t x5x7_bits[];
+extern const uint8_t x6x10_bits[];
+extern const uint8_t x7x11b_bits[];
+{plot_slice}
+void c_cell_text_plain(pixel_t *buf, int small, int16_t x, int16_t y, const uint8_t *s, uint8_t len) {{
+  cell_buffer = buf;
+  cell_set_font(small ? FONT_SMALL : FONT_NORMAL);
+  int fh = small ? sFONT_GET_HEIGHT : FONT_GET_HEIGHT;
+  if ((uint32_t)(y + fh) < (uint32_t)(CELLHEIGHT + fh) && x < CELLWIDTH) {{
+    cellPrintStream ps = {{NULL, x, y}};
+    for (uint8_t i = 0; i < len; i++) cellPut(&ps, s[i]);
+  }}
+}}
+"#
+    );
+
+    let main_tu = format!(
+        r#"{preamble}
+config_t config = {{ ._lcd_palette = LCD_DEFAULT_PALETTE }};
+pixel_t foreground_color = 0x1234;
+static pixel_t *cell_buffer;
+static inline msg_t streamPut(void *ip, uint8_t b) {{ (void)ip; (void)b; return 0; }}
+int chvprintf_lcd(BaseSequentialStream *chp, const char *fmt, va_list ap) {{ (void)chp; (void)fmt; (void)ap; return 0; }}
+void c_cell_text_plain(pixel_t *buf, int small, int16_t x, int16_t y, const uint8_t *s, uint8_t len);
+#include "fonts/Font5x7.c"
+#include "fonts/Font6x10.c"
+#include "fonts/Font7x11b.c"
+{plot_slice}
+
+static uint64_t hash_cell(const void *buf, size_t len) {{
+  const uint8_t *p = (const uint8_t *)buf;
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (size_t i = 0; i + 8 <= len; i += 8) {{
+    uint64_t w;
+    memcpy(&w, p + i, 8);
+    h ^= w;
+    h *= 0x100000001b3ULL;
+  }}
+  return h;
+}}
+
+typedef struct {{
+  uint8_t op;
+  uint8_t small;
+  uint8_t w;
+  uint8_t h;
+  int16_t x;
+  int16_t y;
+  uint8_t len;
+  uint8_t data[63];
+}} op_case_t;
+
+int main(void) {{
+  pixel_t cell[CELLWIDTH * CELLHEIGHT];
+  cell_buffer = cell;
+  op_case_t c;
+  while (fread(&c, sizeof(c), 1, stdin) == 1) {{
+    memset(cell, 0, sizeof(cell));
+    if (c.op == 0) {{
+      cell_blit_bitmap(c.x, c.y, c.w, c.h, c.data);
+    }} else if (c.op == 1) {{
+      cell_blit_bitmap_shadow(c.x, c.y, c.w, c.h, c.data);
+    }} else if (c.op == 2) {{
+      cell_set_font(c.small ? FONT_SMALL : FONT_NORMAL);
+      int fh = c.small ? sFONT_GET_HEIGHT : FONT_GET_HEIGHT;
+      if ((uint32_t)(c.y + fh) < (uint32_t)(CELLHEIGHT + fh) && c.x < CELLWIDTH) {{
+        cellPrintStream ps = {{NULL, c.x, c.y}};
+        for (uint8_t i = 0; i < c.len; i++) cellPut(&ps, c.data[i]);
+      }}
+    }} else {{
+      c_cell_text_plain(cell, c.small, c.x, c.y, c.data, c.len);
+    }}
+    uint64_t h = hash_cell(cell, sizeof(cell));
+    fwrite(&h, sizeof(uint64_t), 1, stdout);
+  }}
+  return 0;
+}}
+"#
+    );
+    let src_c = target_dir.join("ops_oracle.c");
+    let plain_c = target_dir.join("ops_plain.c");
+    let exe = target_dir.join("ops_oracle");
+    fs::write(&src_c, main_tu).unwrap();
+    fs::write(&plain_c, plain_tu).unwrap();
+    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    cc.current_dir(archive_dir)
+        .args(["-std=c11", "-O2", "-I"])
+        .arg(&target_dir)
+        .args(["-Itests/host/stubs", "-I."])
+        .arg(format!("-INANOVNA_STM32_{target}"))
+        .arg(&src_c)
+        .arg(&plain_c)
+        .arg("-o")
+        .arg(&exe);
+    if target == "F303" {
+        cc.arg("-DNANOVNA_F303");
+    } else {
+        cc.arg("-DNANOVNA_F072");
+    }
+    let compiled = cc.output().unwrap();
+    assert!(compiled.status.success(), "cc failed ({target}): {}", String::from_utf8_lossy(&compiled.stderr));
+
+    let mut payload = Vec::with_capacity(cases.len() * 72);
+    for c in cases {
+        payload.push(c.op);
+        payload.push(c.small);
+        payload.push(c.w);
+        payload.push(c.h);
+        payload.extend_from_slice(&c.x.to_le_bytes());
+        payload.extend_from_slice(&c.y.to_le_bytes());
+        payload.push(c.len);
+        payload.extend_from_slice(&c.data);
+    }
+    let in_bin = target_dir.join("ops.bin");
+    fs::write(&in_bin, payload).unwrap();
+    let out = Command::new(&exe)
+        .stdin(Stdio::from(fs::File::open(&in_bin).unwrap()))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ops_oracle ({target}) failed: {:?} {}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout.len(), cases.len() * 8);
+    out.stdout
+        .chunks_exact(8)
+        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
+#[test]
+fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = crate_dir.join("../../..");
+    let scratch_path = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join(format!("t08a-cb6427c-ops-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&scratch_path);
+    fs::create_dir_all(&scratch_path).unwrap();
+    let scratch = Scratch(scratch_path);
+
+    let archive_out = Command::new("git")
+        .current_dir(&repo)
+        .args(["archive", "--format=tar", "cb6427c"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let untar = Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(&scratch.0)
+        .stdin(archive_out.stdout.unwrap())
+        .output()
+        .unwrap();
+    assert!(untar.status.success());
+
+    let plot_lines: Vec<String> = fs::read_to_string(scratch.0.join("plot.c"))
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    let raw_slice = format!(
+        "{}\n{}",
+        plot_lines[270..284].join("\n"),
+        plot_lines[286..375].join("\n"),
+    );
+    // Give plot.c:275 its exact 32-bit pointer meaning (`bmp - (uint32_t)(y * stride)`) on 64-bit hosts.
+    assert!(raw_slice.contains("if (y < 0) {bmp-= y*((w+7)>>3); y = 0;}"));
+    let plot_slice = raw_slice.replace(
+        "bmp-= y*((w+7)>>3);",
+        "bmp+= (size_t)(-(int64_t)y) * ((w+7)>>3);",
+    );
+
+    // 7,500 * 4 ops = 30,000 cases per board (F072 + F303).
+    let cases = generate_cell_op_cases(7_500);
+    let mut cell_buf = [0u8; CELL_BYTES];
+    let mut cell = CellSurface::new(&mut cell_buf).unwrap();
+    let shadow_px = ColorState::default().palette_color(ColorId::TxtShadow as u8);
+    cell.set_colors(Pixel(0x1234), shadow_px);
+
+    for (target, fonts) in [("F072", &FontSet::H), ("F303", &FontSet::H4)] {
+        let c_hashes = run_cb6427c_cell_ops_oracle(&scratch.0, target, &plot_slice, &cases);
+        for (idx, (c, &c_hash)) in cases.iter().zip(&c_hashes).enumerate() {
+            cell.clear(Pixel::BLACK);
+            let font = if c.small != 0 { &fonts.small } else { &fonts.normal };
+            cell.set_font(font);
+            match c.op {
+                0 => cell.blit_bitmap(i32::from(c.x), i32::from(c.y), u32::from(c.w), u32::from(c.h), &c.data[..usize::from(c.len)]),
+                1 => cell.blit_bitmap_shadow(i32::from(c.x), i32::from(c.y), u32::from(c.w), u32::from(c.h), &c.data[..usize::from(c.len)]),
+                2 => {
+                    cell.draw_text_shadow(CellPos::new(c.x, c.y), &c.data[..usize::from(c.len)]);
+                }
+                _ => {
+                    cell.draw_text(CellPos::new(c.x, c.y), &c.data[..usize::from(c.len)]);
+                }
+            }
+            let r_hash = hash_cell_bytes(cell.as_bytes());
+            assert_eq!(
+                r_hash, c_hash,
+                "cell op {} diverged from cb6427c ({target}) case #{idx}: x={}, y={}, w={}, h={}, small={}, len={}",
+                c.op, c.x, c.y, c.w, c.h, c.small, c.len
+            );
+        }
+    }
 }

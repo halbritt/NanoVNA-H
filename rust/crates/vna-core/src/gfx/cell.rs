@@ -116,23 +116,6 @@ impl<'a> CellSurface<'a> {
 
     /// Draw a clipped Bresenham line into the cell matching `cell_drawline` (`plot.c:236-268`).
     pub fn draw_line(&mut self, p0: CellPos, p1: CellPos, color: Pixel) {
-        self.draw_line_inner::<true>(p0, p1, color);
-    }
-
-    /// Test-only entry point using the legacy coordinate end test (`x0 == x1 && y0 == y1`)
-    /// so negative-control oracle checks can confirm that it fails against C `plot.c:262`.
-    #[doc(hidden)]
-    pub fn draw_line_coord_end_for_test(&mut self, p0: CellPos, p1: CellPos, color: Pixel) {
-        self.draw_line_inner::<false>(p0, p1, color);
-    }
-
-    #[inline(always)]
-    fn draw_line_inner<const LINEAR_END: bool>(
-        &mut self,
-        p0: CellPos,
-        p1: CellPos,
-        color: Pixel,
-    ) {
         let (mut x0, mut y0, mut x1, mut y1) = (p0.x(), p0.y(), p1.x(), p1.y());
         let cw = CELL_WIDTH as i32;
         let ch = CELL_HEIGHT as i32;
@@ -150,19 +133,14 @@ impl<'a> CellSurface<'a> {
             sx = -1;
         }
         let dy = y1 - y0;
-        let err = (if dy + dx < 0 { -dx } else { -dy }) / 2;
+        let mut err = (if dy + dx < 0 { -dx } else { -dy }) / 2;
         let px = color.to_wire_bytes();
         let end_idx = y1 * cw + x1;
-        let mut err = err;
         loop {
             if (x0 as u32) < (CELL_WIDTH as u32) && (y0 as u32) < (CELL_HEIGHT as u32) {
                 self.write_cell_px(x0 as usize, y0 as usize, px);
             }
-            if if LINEAR_END {
-                y0 >= 0 && y0 * cw + x0 == end_idx
-            } else {
-                x0 == x1 && y0 == y1
-            } {
+            if y0 >= 0 && y0 * cw + x0 == end_idx {
                 return;
             }
             let e2 = err;

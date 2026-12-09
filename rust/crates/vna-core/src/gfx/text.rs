@@ -86,18 +86,40 @@ pub struct Rect {
 }
 
 /// Plot-facing synchronous display seam (`T08b` / `T08d` / UI).
+///
+/// # Latched SPI fault contract
+///
+/// [`Screen::fill`], [`Screen::small_text`], and [`Screen::bitmap`] are **non-reporting**:
+/// they return `()` and leave any SPI bus fault latched in the HAL bus. Only
+/// [`Screen::stream_cells`] reports/clears the latch (returning `true` iff every cell
+/// transmitted cleanly and no bus fault occurred, so the plot redoes the pass on `false`).
 pub trait Screen {
     /// Stream dirty cells until `next` returns `None`.
     ///
-    /// Returns `true` iff every cell yielded by `next` was transmitted and no
-    /// bus fault occurred during the pass (including after the final cell).
+    /// **Reporting**: converts each yielded [`Rect`] to driver `CellRect` and returns
+    /// `is_ok()` (`true` iff every yielded cell finished transmitting and no SPI bus fault
+    /// occurred, including any pre-latched fault or fault on the final cell; `BufferTooSmall`
+    /// returns `false` without clearing a latched fault). On `false`, a partial cell or
+    /// spare pre-render may remain unsent, so callers must redo the full pass.
     fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>) -> bool;
+
+    /// **Non-reporting**: fills `rect` and leaves any SPI bus fault latched until the next
+    /// reporting call (`stream_cells`).
     fn fill(&mut self, rect: Rect, color: Pixel);
+
+    /// **Non-reporting**: draws small text and leaves any SPI bus fault latched until the next
+    /// reporting call (`stream_cells`).
     fn small_text(&mut self, x: u16, y: u16, text: &[u8], color: Pixel, background: Pixel);
+
+    /// **Non-reporting**: blits a 1bpp bitmap and leaves any SPI bus fault latched until the
+    /// next reporting call (`stream_cells`).
     fn bitmap(&mut self, rect: Rect, bits: &[u8], color: Pixel, background: Pixel);
 }
 
 /// Abstract display backend implemented by LCD drivers and host test mocks.
+///
+/// `fill`, `bulk`, `fill_hline`, and `set_rotation` are **non-reporting** and leave any
+/// SPI bus fault latched in the HAL bus until the next reporting driver call.
 pub trait DisplayTarget {
     fn width(&self) -> u16;
     fn height(&self) -> u16;

@@ -1204,6 +1204,104 @@ fn sleep_inversion_brightness_and_error_guards() {
     assert_eq!(err, Err(Error::SpiFault));
     assert_eq!(calls, 1, "fault during RAMWR window cmd stops before start_write pre-render");
     assert!(!spi.take_fault());
+
+    // Run the full fault-stop and BufferTooSmall contract through production LcdDisplay::stream_cells.
+    let mut no_remote = NoRemote;
+    let rect4 = Some(Rect { x: 0, y: 0, w: 4, h: 4 });
+
+    // Clean pass -> true
+    {
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, &FontSet::H, &mut no_remote);
+        let mut c = 0usize;
+        assert!(Screen::stream_cells(&mut screen, &mut |_| {
+            c += 1;
+            if c <= 2 { rect4 } else { None }
+        }));
+    }
+
+    // Held fault -> false, 0 wire traffic, latch cleared
+    model.borrow_mut().fault_latched = true;
+    let wire_before = model.borrow().trace.len();
+    {
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, &FontSet::H, &mut no_remote);
+        let mut c = 0usize;
+        assert!(!Screen::stream_cells(&mut screen, &mut |_| {
+            c += 1;
+            rect4
+        }));
+        assert_eq!(c, 1);
+    }
+    assert_eq!(model.borrow().trace.len(), wire_before);
+    assert!(!model.borrow().fault_latched);
+
+    // Mid-pass cell-0 DMA fault -> false, 2 pre-renders, 1 RAMWR, latch cleared
+    {
+        let mut dma_spi = MockSpi { model: &model, defer_start_write: true };
+        model.borrow_mut().fault_after_start_write = Some(0);
+        let before = model.borrow().trace.len();
+        let mut c = 0usize;
+        {
+            let mut screen = LcdDisplay::new(&mut lcd, &mut dma_spi, &mut ws, &FontSet::H, &mut no_remote);
+            assert!(!Screen::stream_cells(&mut screen, &mut |_| {
+                c += 1;
+                if c <= 3 { rect4 } else { None }
+            }));
+        }
+        assert_eq!(c, 2);
+        let ramwr = model.borrow().trace[before..].iter().filter(|t| t.dc == 0 && t.byte == 0x2C).count();
+        assert_eq!(ramwr, 1);
+        assert!(!dma_spi.take_fault());
+    }
+
+    // Last-cell fault (both tx_only modes) -> false, latch cleared
+    for tx_only in [false, true] {
+        let mut dma_spi = MockSpi { model: &model, defer_start_write: true };
+        let mut c = 0usize;
+        {
+            let mut screen = LcdDisplay::new(&mut lcd, &mut dma_spi, &mut ws, &FontSet::H, &mut no_remote);
+            assert!(!Screen::stream_cells(&mut screen, &mut |_| {
+                c += 1;
+                match c {
+                    1 | 2 => rect4,
+                    _ => {
+                        if tx_only {
+                            model.borrow_mut().tx_only_fault = true;
+                        } else {
+                            model.borrow_mut().fault_after_start_write = Some(0);
+                        }
+                        None
+                    }
+                }
+            }));
+        }
+        assert_eq!(c, 3);
+        model.borrow_mut().tx_only_fault = false;
+        assert!(!dma_spi.take_fault());
+    }
+
+    // RAMWR cmd fault -> false, 1 render, latch cleared
+    model.borrow_mut().fault_after_cmd = Some(0x2C);
+    {
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, &FontSet::H, &mut no_remote);
+        let mut c = 0usize;
+        assert!(!Screen::stream_cells(&mut screen, &mut |_| {
+            c += 1;
+            rect4
+        }));
+        assert_eq!(c, 1);
+    }
+    assert!(!model.borrow().fault_latched);
+
+    // BufferTooSmall via Screen::stream_cells -> false, leaving prior fault latched
+    model.borrow_mut().fault_latched = true;
+    {
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, &FontSet::H, &mut no_remote);
+        assert!(!Screen::stream_cells(&mut screen, &mut |_| {
+            Some(Rect { x: 0, y: 0, w: 64, h: 32 })
+        }));
+    }
+    assert!(model.borrow().fault_latched);
+    model.borrow_mut().fault_latched = false;
 }
 
 #[test]
