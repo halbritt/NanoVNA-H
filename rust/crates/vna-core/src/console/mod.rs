@@ -13,8 +13,8 @@ use vna_hal::board::Capabilities;
 use crate::fmt::Arg;
 
 use self::{
-    backend::{Backend, Connection},
-    dispatch::{Activity, Admission, CommandSpec, SCRIPT, lookup},
+    backend::{Backend, Connection, Region},
+    dispatch::{Activity, Admission, Command, CommandSpec, SCRIPT, lookup},
     handlers::Context,
     input::{Echo, LINE_BYTES, Line, Tokens},
     wire::{BUSY, ERASE, Error, GREETING, NEWLINE, PROMPT, Wire},
@@ -55,6 +55,10 @@ impl Console {
             wire.begin_reply_for(generation);
             wire.write(GREETING)?;
             wire.write(PROMPT)?;
+            if !self.same_session(backend, wire) {
+                self.clear_connection();
+                return Ok(());
+            }
         }
         if self.pending.is_some() {
             if blocked(backend.activity()) {
@@ -85,6 +89,19 @@ impl Console {
                 self.clear_connection();
                 break;
             }
+        }
+        Ok(())
+    }
+
+    /// Stream a remote frame after the console has greeted the current USB session.
+    pub fn send_region(&self, wire: &mut Wire<'_>, region: Region<'_>) -> Result<(), Error> {
+        if self.connected == Some(Connection::Usb)
+            && wire.connection() == Connection::Usb
+            && self.generation == wire.session_generation()
+            && wire.connected()
+        {
+            wire.begin_reply_for(self.generation);
+            wire::send_region(wire, region)?;
         }
         Ok(())
     }
@@ -181,11 +198,10 @@ impl Console {
     ) -> Result<(), Error> {
         self.pending = None;
         self.line.reset();
-        result?;
         if self.same_session(backend, wire) {
-            wire.write(PROMPT)?;
+            return result.and(wire.write(PROMPT));
         }
-        Ok(())
+        result
     }
 
     fn same_session(&self, backend: &dyn Backend, wire: &Wire<'_>) -> bool {
@@ -281,11 +297,17 @@ pub fn script_command<'a>(bytes: &'a [u8], words: &mut Tokens<'a>) -> Option<&'s
     (command.flags & SCRIPT != 0).then_some(command)
 }
 
-/// The UI owner holds the workspace for the script. Only the script's shell
-/// replies are suppressed, so interactive transport state stays available.
+pub type ScriptOperation<'a> = dyn FnMut(&mut dyn Backend, &mut Wire<'_>) -> Result<(), Error> + 'a;
+
+pub trait ScriptHost: Backend {
+    /// Borrow the live wire for a script command that cannot enter a UI wait.
+    fn with_script_wire(&mut self, operation: &mut ScriptOperation<'_>) -> Result<(), Error>;
+}
+
+/// The UI owns the workspace. A message wait leaves the console available
+/// for interactive commands, while other script handlers suppress their replies.
 pub fn execute_script(
-    backend: &mut dyn Backend,
-    wire: &mut Wire<'_>,
+    host: &mut dyn ScriptHost,
     board: &Capabilities,
     input: &[u8],
 ) -> Result<(), Error> {
@@ -293,15 +315,21 @@ pub fn execute_script(
     let Some(command) = script_command(input, &mut words) else {
         return Ok(());
     };
-    let quiet = wire.set_quiet(true);
-    let result = command.run(
-        &mut Context {
-            backend,
-            wire,
-            board,
-        },
-        words.args(),
-    );
-    wire.set_quiet(quiet);
-    result
+    if command.command == Command::Msg {
+        handlers::show_message(host, words.args());
+        return Ok(());
+    }
+    host.with_script_wire(&mut |backend, wire| {
+        let quiet = wire.set_quiet(true);
+        let result = command.run(
+            &mut Context {
+                backend,
+                wire,
+                board,
+            },
+            words.args(),
+        );
+        wire.set_quiet(quiet);
+        result
+    })
 }

@@ -29,6 +29,11 @@ int main(void) {
         memset(&host_rtc, 0, sizeof(host_rtc));
         memset(spi_buffer, 0, sizeof(spi_buffer));
         memset(config._lcd_palette, 0, sizeof(config._lcd_palette));
+        if (strcmp(line, "capture compressed") == 0) {
+            for (size_t i = 0; i < MAX_PALETTE; ++i)
+                config._lcd_palette[i] = (uint16_t)(0x1234u + i);
+            config._lcd_palette[2] = config._lcd_palette[3] = 0xffff;
+        }
         config._vbat_offset = 450;
         config._xtal_freq = XTALFREQ;
         config._serial_speed = 115200;

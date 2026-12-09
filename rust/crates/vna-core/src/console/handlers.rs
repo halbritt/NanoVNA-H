@@ -334,13 +334,19 @@ pub(super) fn msg(
     _cmd: Command,
     args: &[&[u8]],
 ) -> Result<(), Error> {
-    let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    if show_message(context.backend, args) {
+        Ok(())
+    } else {
+        context.wire.write(b"usage: msg delay [text] [header]\r\n")
+    }
+}
+
+pub(super) fn show_message(backend: &mut dyn Backend, args: &[&[u8]]) -> bool {
     let [delay, rest @ ..] = args else {
-        return wire.write(b"usage: msg delay [text] [header]\r\n");
+        return false;
     };
     backend.message(unsigned(delay), rest.first().copied(), rest.get(1).copied());
-    Ok(())
+    true
 }
 
 pub(super) fn cal(

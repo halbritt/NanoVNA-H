@@ -11,7 +11,7 @@ use vna_core::console::{
     backend::*,
     dispatch::{Activity, Admission, COMMANDS, lookup},
     input::{Echo, Line, Tokens},
-    wire::{Wire, send_region},
+    wire::{Error as WireError, Wire},
 };
 use vna_hal::{
     Cdc, Monotonic, Ticks, Uart,
@@ -105,7 +105,7 @@ impl Uart for SerialPort {
     }
 }
 
-struct Fixture {
+struct Fixture<'io> {
     activity: Activity,
     breaks: u8,
     file_offset: usize,
@@ -115,8 +115,11 @@ struct Fixture {
     baud: Cell<u32>,
     capture: Capture,
     message_active: Option<bool>,
+    script_console: Option<(console::Console, Wire<'io>)>,
+    remote_events: Vec<bool>,
+    fail_capture: bool,
 }
-impl Fixture {
+impl Fixture<'_> {
     fn new(mode: u8, compressed: bool) -> Self {
         let activity = match mode {
             1 => Activity {
@@ -148,17 +151,36 @@ impl Fixture {
             mutations: Cell::new(0),
             baud: Cell::new(115200),
             capture: Capture {
-                pixels: [0; 640],
+                pixels: [0; 960],
+                dimensions: H.lcd_size,
+                all_literals: false,
                 compressed,
             },
             message_active: None,
+            script_console: None,
+            remote_events: Vec::new(),
+            fail_capture: false,
         }
     }
     fn change(&self) {
         self.mutations.set(self.mutations.get() + 1);
     }
 }
-impl DispatchControl for Fixture {
+impl console::ScriptHost for Fixture<'_> {
+    fn with_script_wire(
+        &mut self,
+        operation: &mut console::ScriptOperation<'_>,
+    ) -> Result<(), WireError> {
+        let Some((console, mut wire)) = self.script_console.take() else {
+            return Err(WireError::InvalidTransfer);
+        };
+        let result = operation(self, &mut wire);
+        self.script_console = Some((console, wire));
+        result
+    }
+}
+
+impl DispatchControl for Fixture<'_> {
     fn activity(&self) -> Activity {
         self.activity
     }
@@ -169,7 +191,7 @@ impl DispatchControl for Fixture {
         self.activity.console_command_active = active;
     }
 }
-impl SweepControl for Fixture {
+impl SweepControl for Fixture<'_> {
     fn grid(&self) -> SweepGrid {
         self.grid.get()
     }
@@ -225,7 +247,7 @@ impl SweepControl for Fixture {
         samples.fill(0);
     }
 }
-impl StorageControl for Fixture {
+impl StorageControl for Fixture<'_> {
     fn cal_flags(&self) -> u16 {
         0
     }
@@ -245,7 +267,7 @@ impl StorageControl for Fixture {
         false
     }
 }
-impl UiControl for Fixture {
+impl UiControl for Fixture<'_> {
     fn trace(&self, _: u8) -> Trace {
         Trace {
             enabled: false,
@@ -274,18 +296,30 @@ impl UiControl for Fixture {
     fn touch_test(&mut self) {
         self.change();
     }
-    fn message(&mut self, _: u32, _: Option<&[u8]>, _: Option<&[u8]>) {
+    fn message(&mut self, delay: u32, _: Option<&[u8]>, _: Option<&[u8]>) {
         self.message_active = Some(self.activity.console_command_active);
         self.change();
+        if delay == 0
+            && let Some((mut console, mut wire)) = self.script_console.take()
+        {
+            let remote = self.activity.remote_modal;
+            self.activity.remote_modal = true;
+            for _ in 0..3 {
+                assert!(console.poll(self, &mut wire, &H).is_ok());
+            }
+            self.activity.remote_modal = remote;
+            self.script_console = Some((console, wire));
+        }
     }
     fn refresh(&mut self, _: Option<bool>) {
         self.change();
     }
-    fn remote_touch(&mut self, _: bool, _: i16, _: i16) {
+    fn remote_touch(&mut self, pressed: bool, _: i16, _: i16) {
+        self.remote_events.push(pressed);
         self.change();
     }
 }
-impl SynthControl for Fixture {
+impl SynthControl for Fixture<'_> {
     fn offset(&self) -> i32 {
         12000
     }
@@ -308,7 +342,7 @@ impl SynthControl for Fixture {
         self.change();
     }
 }
-impl System for Fixture {
+impl System for Fixture<'_> {
     fn connection(&self) -> Connection {
         Connection::Usb
     }
@@ -350,7 +384,7 @@ impl System for Fixture {
     }
 }
 
-impl SdFiles for Fixture {
+impl SdFiles for Fixture<'_> {
     fn check_mount(&mut self) -> Result<(), SdError> {
         Ok(())
     }
@@ -377,30 +411,45 @@ impl SdFiles for Fixture {
 }
 
 struct Capture {
-    pixels: [u8; 640],
+    pixels: [u8; 960],
+    dimensions: (u16, u16),
+    all_literals: bool,
     compressed: bool,
 }
+
 impl ScreenRead for Capture {
     fn dimensions(&self) -> (u16, u16) {
-        H.lcd_size
+        self.dimensions
     }
+
     fn palette(&self) -> [u16; 32] {
-        [0; 32]
+        let mut palette = core::array::from_fn(|i| 0x1234 + i as u16);
+        if !self.all_literals {
+            // Two consecutive unmatched pixels become two zero indices.
+            palette[2..4].fill(0xffff);
+        }
+        palette
     }
+
     fn row(&mut self, y: u16) -> Result<&[u8], FrameError> {
+        let row = &mut self.pixels[..usize::from(self.dimensions.0) * 2];
         // The C fixture fills only the first row of a two-row raw read.
         if self.compressed || y % 2 == 0 {
-            for (i, pixel) in self.pixels.chunks_exact_mut(2).enumerate() {
-                pixel.copy_from_slice(&(0x1234 + i as u16).to_le_bytes());
+            for (i, pixel) in row.chunks_exact_mut(2).enumerate() {
+                let color = if self.all_literals { i % 32 } else { i };
+                pixel.copy_from_slice(&(0x1234 + color as u16).to_le_bytes());
             }
         } else {
-            self.pixels.fill(0);
+            row.fill(0);
         }
-        Ok(&self.pixels)
+        Ok(row)
     }
 }
-impl DisplayRead for Fixture {
+impl DisplayRead for Fixture<'_> {
     fn capture(&mut self) -> Result<&mut dyn ScreenRead, FrameError> {
+        if self.fail_capture {
+            return Err(FrameError);
+        }
         Ok(&mut self.capture)
     }
 }
@@ -483,6 +532,14 @@ fn command_bytes(mode: u8, line: &[u8]) -> Vec<u8> {
 
 fn command_bytes_for(board: &vna_hal::board::Capabilities, mode: u8, line: &[u8]) -> Vec<u8> {
     let mut fixture = Fixture::new(mode, line == b"capture compressed");
+    command_bytes_with_fixture(&mut fixture, board, line)
+}
+
+fn command_bytes_with_fixture(
+    fixture: &mut Fixture<'_>,
+    board: &vna_hal::board::Capabilities,
+    line: &[u8],
+) -> Vec<u8> {
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
         input: VecDeque::new(),
@@ -494,7 +551,10 @@ fn command_bytes_for(board: &vna_hal::board::Capabilities, mode: u8, line: &[u8]
     let clock = TestClock::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let result = if line == b"@region" {
-        send_region(
+        let mut console = console::Console::default();
+        assert!(console.poll(fixture, &mut wire, board).is_ok());
+        output.borrow_mut().clear();
+        console.send_region(
             &mut wire,
             Region {
                 x: -1,
@@ -506,7 +566,7 @@ fn command_bytes_for(board: &vna_hal::board::Capabilities, mode: u8, line: &[u8]
             },
         )
     } else {
-        console::execute(&mut fixture, &mut wire, board, line)
+        console::execute(fixture, &mut wire, board, line)
     };
     assert!(
         result.is_ok(),
@@ -514,6 +574,24 @@ fn command_bytes_for(board: &vna_hal::board::Capabilities, mode: u8, line: &[u8]
         String::from_utf8_lossy(line)
     );
     output.into_inner()
+}
+
+#[test]
+fn compressed_h4_literal_row_uses_the_full_c_capacity() {
+    let mut fixture = Fixture::new(0, true);
+    fixture.capture.dimensions = (H4.lcd_size.0, 1);
+    fixture.capture.all_literals = true;
+    let bytes = command_bytes_with_fixture(&mut fixture, &H4, b"capture compressed");
+    assert_eq!(&bytes[..10], b"BM\xe0\x01\x01\0\x08\x01\x40\0");
+    assert_eq!(&bytes[74..76], &485u16.to_le_bytes());
+    // C emits the first literal alone and then at most 128 per packet.
+    let mut expected = vec![0, 0];
+    for start in [1, 129, 257, 385] {
+        let end = (start + 128).min(480);
+        expected.push((end - start - 1) as u8);
+        expected.extend((start..end).map(|i| (i % 32) as u8));
+    }
+    assert_eq!(&bytes[76..], expected);
 }
 
 #[test]
@@ -711,13 +789,33 @@ fn a_wait_during_an_interactive_command_has_no_service_point() {
     assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
     assert_eq!(fixture.message_active, Some(true));
     assert!(!fixture.activity.console_command_active);
-    output.borrow_mut().clear();
+}
 
-    fixture.activity.ui = true;
-    fixture.activity.workspace_busy = true;
-    assert!(console::execute_script(&mut fixture, &mut wire, &H, b"msg 0 hello").is_ok());
+#[test]
+fn script_message_polls_touch_release_and_rejects_config() {
+    let output = RefCell::new(Vec::new());
+    let mut usb = CdcPort {
+        input: b"touch 10 20\rconfig flip 1\rrelease\r"
+            .iter()
+            .copied()
+            .collect(),
+        output: &output,
+        cap: 16,
+        scan_input: None,
+    };
+    let mut uart = SerialPort::default();
+    let clock = TestClock::default();
+    let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    let mut fixture = Fixture::new(1, false);
+    fixture.script_console = Some((console::Console::default(), wire));
+    assert!(console::execute_script(&mut fixture, &H, b"msg 0 hello").is_ok());
     assert_eq!(fixture.message_active, Some(false));
-    assert!(output.borrow().is_empty());
+    assert_eq!(fixture.remote_events, [true, false]);
+    assert_eq!(fixture.mutations.get(), 3);
+    assert_eq!(
+        *output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> touch 10 20\r\nch> config flip 1\r\nerr: busy\r\nch> release\r\nch> "
+    );
 }
 
 #[test]
@@ -889,7 +987,6 @@ fn sd_chunks_and_serial_bridge_do_not_drop_short_writes() {
 
 #[test]
 fn script_uses_the_ui_reservation_and_suppresses_shell_text() {
-    let mut fixture = Fixture::new(1, false);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
         input: VecDeque::new(),
@@ -899,12 +996,15 @@ fn script_uses_the_ui_reservation_and_suppresses_shell_text() {
     };
     let mut uart = SerialPort::default();
     let clock = TestClock::default();
-    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    assert!(console::execute_script(&mut fixture, &mut wire, &H, b"config flip 1").is_ok());
-    assert!(console::execute_script(&mut fixture, &mut wire, &H, b"bandwidth").is_ok());
-    assert!(console::execute_script(&mut fixture, &mut wire, &H, b"scan 1 20").is_ok());
+    let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    let mut fixture = Fixture::new(1, false);
+    fixture.script_console = Some((console::Console::default(), wire));
+    assert!(console::execute_script(&mut fixture, &H, b"config flip 1").is_ok());
+    assert!(console::execute_script(&mut fixture, &H, b"bandwidth").is_ok());
+    assert!(console::execute_script(&mut fixture, &H, b"scan 1 20").is_ok());
     assert_eq!(fixture.mutations.get(), 1);
     assert!(output.borrow().is_empty());
+    let (_, mut wire) = fixture.script_console.take().unwrap();
     assert!(console::execute(&mut fixture, &mut wire, &H, b"config flip 1").is_ok());
     assert_eq!(*output.borrow(), b"err: busy\r\n");
     assert_eq!(fixture.mutations.get(), 1);
@@ -917,6 +1017,7 @@ struct UsbHost {
     room: Cell<usize>,
     generation: Cell<u32>,
     reconfigure_on_read: Cell<bool>,
+    reconfigure_on_write: Cell<bool>,
     connected: Cell<bool>,
     timeouts: Cell<usize>,
 }
@@ -930,6 +1031,7 @@ impl UsbHost {
             room: Cell::new(usize::MAX),
             generation: Cell::new(0),
             reconfigure_on_read: Cell::new(false),
+            reconfigure_on_write: Cell::new(false),
             connected: Cell::new(true),
             timeouts: Cell::new(0),
         }
@@ -964,6 +1066,10 @@ impl Cdc for TimedCdc<'_> {
     }
 
     fn write(&mut self, src: &[u8], timeout: Ticks) -> usize {
+        if self.0.reconfigure_on_write.replace(false) {
+            self.0.generation.set(self.0.generation.get() + 1);
+            return 0;
+        }
         let now = self.1.now();
         let wait = self.0.ready_at.get().map(|ready| {
             if now.reached(ready) {
@@ -990,6 +1096,81 @@ impl Cdc for TimedCdc<'_> {
         self.0.output.borrow_mut().extend_from_slice(&src[..count]);
         count
     }
+}
+
+#[test]
+fn recoverable_capture_error_keeps_the_prompt() {
+    let clock = TestClock::default();
+    let host = UsbHost::new();
+    host.input.borrow_mut().extend(b"capture\r");
+    let mut usb = TimedCdc(&host, &clock);
+    let mut uart = SerialPort::default();
+    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    let mut fixture = Fixture::new(0, false);
+    fixture.fail_capture = true;
+    let mut console = console::Console::default();
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    assert!(matches!(
+        console.dispatch(&mut fixture, &mut wire, &H),
+        Err(WireError::Display)
+    ));
+    assert_eq!(
+        *host.output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> capture\r\nch> "
+    );
+}
+
+#[test]
+fn reconfiguration_during_greeting_preserves_the_new_session_input() {
+    let clock = TestClock::default();
+    let host = UsbHost::new();
+    host.input.borrow_mut().extend(b"version\r");
+    host.reconfigure_on_write.set(true);
+    let mut usb = TimedCdc(&host, &clock);
+    let mut uart = SerialPort::default();
+    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    let mut fixture = Fixture::new(0, false);
+    let mut console = console::Console::default();
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    assert!(host.output.borrow().is_empty());
+    assert_eq!(host.input.borrow().front().copied(), Some(b'v'));
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    assert_eq!(
+        *host.output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> version\r\n1.2.50\r\nch> "
+    );
+}
+
+#[test]
+fn remote_region_waits_for_the_usb_greeting() {
+    let clock = TestClock::default();
+    let host = UsbHost::new();
+    let mut usb = TimedCdc(&host, &clock);
+    let mut uart = SerialPort::default();
+    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    let mut fixture = Fixture::new(0, false);
+    let mut console = console::Console::default();
+    let region = || Region {
+        x: 1,
+        y: 2,
+        width: 1,
+        height: 1,
+        fill: true,
+        pixels: &[0x12, 0x34],
+    };
+    assert!(console.send_region(&mut wire, region()).is_ok());
+    assert!(host.output.borrow().is_empty());
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    host.output.borrow_mut().clear();
+    host.generation.set(1);
+    assert!(console.send_region(&mut wire, region()).is_ok());
+    assert!(host.output.borrow().is_empty());
+    assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+    assert!(console.send_region(&mut wire, region()).is_ok());
+    assert_eq!(
+        *host.output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> fill\r\n\x01\0\x02\0\x01\0\x01\0\x12\x34ch> \r\n"
+    );
 }
 
 #[test]

@@ -290,11 +290,7 @@ impl Sink for FormatWriter<'_, '_> {
     }
 }
 
-pub fn send_region(wire: &mut Wire<'_>, region: Region<'_>) -> Result<(), Error> {
-    if wire.connection() != Connection::Usb {
-        return Ok(());
-    }
-    wire.begin_reply();
+pub(super) fn send_region(wire: &mut Wire<'_>, region: Region<'_>) -> Result<(), Error> {
     let [a, b, c, d, end, lf] = *if region.fill {
         b"fill\r\n"
     } else {
