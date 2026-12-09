@@ -965,6 +965,20 @@ fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
     assert_eq!(c1.as_bytes(), c2.as_bytes());
     assert_ne!(c2.as_bytes(), shadow_bytes.as_slice(), "plain draw_printf must differ from shadow");
 
+    // R32k: a fresh CellSurface (no set_decimal call) formats %.1f with Decimal::Dot.
+    let mut fresh_b1 = [0u8; CELL_BYTES];
+    let mut fresh_b2 = [0u8; CELL_BYTES];
+    let mut fresh1 = CellSurface::new(&mut fresh_b1).unwrap();
+    let mut fresh2 = CellSurface::new(&mut fresh_b2).unwrap();
+    fresh1.draw_text(CellPos::new(1, 2), b"1.5");
+    let n_fresh = fresh2.draw_printf(CellPos::new(1, 2), b"%.1f", &[Arg::Float(1.5)]);
+    assert_eq!(n_fresh, 3);
+    assert_eq!(
+        fresh2.as_bytes(),
+        fresh1.as_bytes(),
+        "fresh CellSurface must format %.1f of 1.5 as 1.5"
+    );
+
     c1.clear(Pixel::BLACK);
     c2.clear(Pixel::BLACK);
     c2.set_decimal(Decimal::Comma);
@@ -973,13 +987,17 @@ fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
     assert_eq!(n_dec, 3);
     assert_eq!(c1.as_bytes(), c2.as_bytes());
     assert_eq!(c2.draw_printf(CellPos::new(1, 2), b"a%d", &[]), 0, "fmt::Error must return 0");
-    // R32b item 3: cell printf y guard (both top and bottom, matching plot.c:364) returns 0 and draws nothing.
+    // R32b item 3 & addendum 547bcc22: cell y guard checks selected font height (normal 10, small 7 on H) and draws nothing.
     c2.clear(Pixel::BLACK);
     let y_top = -(c2.font.height as i16) - 1;
     assert_eq!(c2.draw_printf(CellPos::new(1, y_top), b"A", &[]), 0);
     assert_eq!(c2.draw_printf(CellPos::new(1, CELL_HEIGHT as i16), b"A", &[]), 0);
     assert_eq!(c2.draw_printf_shadow(CellPos::new(1, y_top), b"A", &[]), 0);
     assert_eq!(c2.draw_printf_shadow(CellPos::new(1, CELL_HEIGHT as i16), b"A", &[]), 0);
+    c2.set_font(&FontSet::H.small);
+    assert_eq!(c2.draw_text(CellPos::new(1, -8), b"AB"), 0);
+    assert_eq!(c2.draw_printf(CellPos::new(1, -8), b"AB", &[]), 0);
+    assert_eq!(c2.draw_printf_shadow(CellPos::new(1, -8), b"AB", &[]), 0);
     assert_eq!(c2.as_bytes(), &[0u8; CELL_BYTES], "y-guarded cell printf must not mutate cell");
     assert_eq!(c2.draw_printf_shadow(CellPos::new(32, 0), b"A", &[]), 0);
 }
