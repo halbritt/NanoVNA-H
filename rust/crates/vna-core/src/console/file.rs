@@ -68,7 +68,7 @@ pub(super) fn capture(
         if wire.reply_discarded() {
             break;
         }
-        let row = view.row(y).map_err(|_| Error::Display)?;
+        let (row, _) = view.row(y).map_err(|_| Error::Display)?;
         if row.len() != usize::from(width) * 2 {
             return Err(Error::Display);
         }
@@ -109,21 +109,19 @@ fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<
         bytes = rest;
     }
     wire.write(&palette_bytes)?;
-    // Keep the unread palette indices beyond the largest possible output.
-    let mut packed = [0u8; PACKED_CAPACITY + MAX_WIDTH];
     let source_end = PACKED_CAPACITY + usize::from(width);
     for y in 0..height {
         if wire.reply_discarded() {
             break;
         }
-        let row = view.row(y).map_err(|_| Error::Display)?;
+        let (row, scratch) = view.row(y).map_err(|_| Error::Display)?;
         let width = usize::from(width);
         if row.len() != width * 2 {
             return Err(Error::Display);
         }
-        let indices = packed
-            .get_mut(PACKED_CAPACITY..source_end)
-            .ok_or(Error::Display)?;
+        let packed = scratch.get_mut(..source_end).ok_or(Error::Display)?;
+        // Leave the unread indices beyond the largest possible output.
+        let indices = packed.get_mut(PACKED_CAPACITY..).ok_or(Error::Display)?;
         for (slot, pair) in indices.iter_mut().zip(row.as_chunks::<2>().0) {
             let pixel = u16::from_le_bytes(*pair);
             *slot = palette
@@ -131,7 +129,7 @@ fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<
                 .position(|&color| color == pixel)
                 .unwrap_or(0) as u8;
         }
-        let size = packbits::encode(&mut packed, PACKED_CAPACITY..source_end)
+        let size = packbits::encode(packed, PACKED_CAPACITY..source_end)
             .map_err(|_| Error::Display)?;
         wire.write(&(size as u16).to_le_bytes())?;
         wire.write(packed.get(..size).ok_or(Error::Display)?)?;

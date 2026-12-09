@@ -118,6 +118,7 @@ struct Fixture<'io> {
     script_console: Option<(console::Console, Wire<'io>)>,
     remote_events: Vec<bool>,
     fail_capture: bool,
+    dump_samples: [[u8; 2]; 192],
 }
 impl Fixture<'_> {
     fn new(mode: u8, compressed: bool) -> Self {
@@ -140,7 +141,7 @@ impl Fixture<'_> {
             mutations: Cell::new(0),
             baud: Cell::new(115200),
             capture: Capture {
-                pixels: [0; 960],
+                workspace: vna_hal::workspace::HWorkspace::new(),
                 dimensions: H.lcd_size,
                 all_literals: false,
                 compressed,
@@ -149,6 +150,7 @@ impl Fixture<'_> {
             script_console: None,
             remote_events: Vec::new(),
             fail_capture: false,
+            dump_samples: [[0; 2]; 192],
         }
     }
     fn change(&self) {
@@ -232,8 +234,8 @@ impl SweepControl for Fixture<'_> {
             points: scan.points,
         });
     }
-    fn dump(&mut self, _: Option<bool>, samples: &mut [i16; 192]) {
-        samples.fill(0);
+    fn dump(&mut self, _: Option<bool>) -> Option<&[[u8; 2]; 192]> {
+        Some(&self.dump_samples)
     }
 }
 impl StorageControl for Fixture<'_> {
@@ -400,7 +402,7 @@ impl SdFiles for Fixture<'_> {
 }
 
 struct Capture {
-    pixels: [u8; 960],
+    workspace: vna_hal::workspace::HWorkspace,
     dimensions: (u16, u16),
     all_literals: bool,
     compressed: bool,
@@ -420,8 +422,9 @@ impl ScreenRead for Capture {
         palette
     }
 
-    fn row(&mut self, y: u16) -> Result<&[u8], FrameError> {
-        let row = &mut self.pixels[..usize::from(self.dimensions.0) * 2];
+    fn row(&mut self, y: u16) -> Result<(&[u8], &mut [u8]), FrameError> {
+        let (pixels, scratch) = self.workspace.cells();
+        let row = &mut pixels[..usize::from(self.dimensions.0) * 2];
         // The C fixture fills only the first row of a two-row raw read.
         if self.compressed || y % 2 == 0 {
             for (i, pixel) in row.chunks_exact_mut(2).enumerate() {
@@ -431,7 +434,7 @@ impl ScreenRead for Capture {
         } else {
             row.fill(0);
         }
-        Ok(row)
+        Ok((row, scratch))
     }
 }
 impl DisplayRead for Fixture<'_> {
@@ -570,6 +573,7 @@ fn compressed_h4_literal_row_uses_the_full_c_capacity() {
     let mut fixture = Fixture::new(0, true);
     fixture.capture.dimensions = (H4.lcd_size.0, 1);
     fixture.capture.all_literals = true;
+    fixture.capture.workspace.cells().1.fill(0xff);
     let bytes = command_bytes_with_fixture(&mut fixture, &H4, b"capture compressed");
     assert_eq!(&bytes[..10], b"BM\xe0\x01\x01\0\x08\x01\x40\0");
     assert_eq!(&bytes[74..76], &485u16.to_le_bytes());
