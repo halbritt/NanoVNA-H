@@ -5,7 +5,8 @@ use core::f32::consts::TAU;
 
 use super::cell::Cell;
 use super::search::{LEFT, RIGHT, search_peak, search_value};
-use super::{Arg, Board, CellText, Instrument, Mode, Redraw};
+use super::{Board, CellText, Instrument, Mode, Redraw};
+use crate::fmt::Arg;
 
 /// `s21_analysis_t`.
 #[derive(Clone, Copy, Default)]
@@ -159,7 +160,7 @@ impl Series {
     }
 
     /// `draw_serial_result`.
-    pub(super) fn draw<T: CellText>(&self, cell: &mut Cell<'_, T>) {
+    pub(super) fn draw<T: CellText + ?Sized>(&self, cell: &mut Cell<'_, T>) {
         cell.text(self.header());
         if self.freq == 0 && self.freq1 == 0 {
             cell.text(b"Not found");

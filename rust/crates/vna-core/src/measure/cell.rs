@@ -4,9 +4,10 @@
 //! most of its `cell_printf` calls, so call sites carry no position. The helpers
 //! are not inlined: each builds its argument array once.
 
-use super::{Arg, CellText};
+use super::CellText;
+use crate::fmt::Arg;
 
-pub(super) struct Cell<'a, T> {
+pub(super) struct Cell<'a, T: ?Sized> {
     pub text: &'a mut T,
     pub x: i32,
     pub y: i32,
@@ -14,14 +15,14 @@ pub(super) struct Cell<'a, T> {
     pub height: i32,
 }
 
-impl<T: CellText> Cell<'_, T> {
+impl<T: CellText + ?Sized> Cell<'_, T> {
     /// Leave a line empty.
     pub fn down(&mut self) {
         self.y += self.height;
     }
 
     #[inline(never)]
-    pub fn print(&mut self, pattern: &[u8], args: &[Arg]) {
+    pub fn print(&mut self, pattern: &[u8], args: &[Arg<'_>]) {
         self.text.print(self.x, self.y, pattern, args);
         self.down();
     }

@@ -3,9 +3,10 @@
 use super::cell::Cell;
 use super::search::{RIGHT, parabolic_regression, sample_at, search_value};
 use super::{
-    Arg, Board, CellText, Instrument, MARKERS, Redraw, UPDATE_FREQUENCY, UPDATE_SWEEP,
-    marker_point, values,
+    Board, CellText, Instrument, MARKERS, Redraw, UPDATE_FREQUENCY, UPDATE_SWEEP, marker_point,
+    values,
 };
+use crate::fmt::Arg;
 
 /// `SPEED_OF_LIGHT` in m/s.
 const SPEED_OF_LIGHT: f32 = 299_792_458.0;
@@ -88,7 +89,7 @@ impl Cable {
     }
 
     /// `draw_s11_cable`.
-    pub(super) fn draw<T: CellText>(
+    pub(super) fn draw<T: CellText + ?Sized>(
         &self,
         cell: &mut Cell<'_, T>,
         cable_length: f32,

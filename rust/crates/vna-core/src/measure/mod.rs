@@ -29,6 +29,7 @@ pub use search::{
 };
 pub use series::Series;
 
+use crate::fmt::Arg;
 use crate::math;
 use cell::Cell;
 
@@ -74,23 +75,13 @@ pub trait Instrument {
     fn velocity_factor(&self) -> u8;
 }
 
-/// The arguments `measure.c` passes to `cell_printf`. The variant names are
-/// those of the formatter's argument type (`vna_core::fmt::Arg`, T07), which
-/// replaces this type once it lands.
-#[derive(Clone, Copy)]
-pub enum Arg {
-    Signed(i32),
-    Unsigned(u32),
-    Float(f32),
-    Char(u8),
-}
-
-/// `cell_printf` (plot.c:359), implemented by the plot.
+/// `cell_printf` (plot.c:359), implemented by the plot. This is the signature of
+/// the plot's own `CellText`, which replaces it once the plot is on master.
 pub trait CellText {
     /// Format `pattern` with the firmware formatter and draw it at (`x`, `y`)
     /// in the current cell, with `cell_printf`'s clip test. `pattern` can hold
     /// firmware glyph bytes.
-    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]);
+    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg<'_>]);
 }
 
 /// The point of the sweep that `marker` is on. The stored index is saved device
@@ -365,7 +356,7 @@ impl Measure {
 
     /// `cell_draw_measure`: print the active module's annotation into the cell
     /// whose origin is (`x0`, `y0`).
-    pub fn draw<I: Instrument, T: CellText>(
+    pub fn draw<I: Instrument, T: CellText + ?Sized>(
         &self,
         instrument: &I,
         text: &mut T,
@@ -403,7 +394,7 @@ impl Measure {
 /// The `draw_*` function of the result at hand. Not inlined, so that choosing the
 /// result does not copy it into every arm.
 #[inline(never)]
-fn annotate<T: CellText>(
+fn annotate<T: CellText + ?Sized>(
     results: &Results,
     cell: &mut Cell<'_, T>,
     layout: &Layout,

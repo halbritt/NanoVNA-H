@@ -2,7 +2,8 @@
 
 use super::cell::Cell;
 use super::search::quadratic;
-use super::{Arg, Board, CellText, Instrument, Layout, Redraw, marker_point, values};
+use super::{Board, CellText, Instrument, Layout, Redraw, marker_point, values};
+use crate::fmt::Arg;
 
 /// One L network, as reactances in ohms (`t_lc_match`).
 #[derive(Clone, Copy, Default)]
@@ -79,7 +80,7 @@ impl LcMatch {
     }
 
     /// `draw_lc_match`.
-    pub(super) fn draw<T: CellText>(&self, cell: &mut Cell<'_, T>, layout: &Layout) {
+    pub(super) fn draw<T: CellText + ?Sized>(&self, cell: &mut Cell<'_, T>, layout: &Layout) {
         let (width, bottom) = (layout.width, layout.cell_height);
         let left = cell.x;
         cell.float(b"L/C match for source Z0 = %0.1f\x1E", self.r0);
@@ -143,7 +144,7 @@ fn low_impedance(r0: f32, rl: f32, xl: f32, sqrtf: fn(f32) -> f32, out: &mut [Lc
 }
 
 /// `lc_match_x_str`: the capacitor or inductor with reactance `x` at `hz`.
-fn component<T: CellText>(cell: &mut Cell<'_, T>, hz: u32, mut x: f32) {
+fn component<T: CellText + ?Sized>(cell: &mut Cell<'_, T>, hz: u32, mut x: f32) {
     if x.is_nan() || x == 0.0 {
         return;
     }

@@ -14,7 +14,8 @@ mod world;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use vna_core::measure::{Arg, Mode, linear_interpolation, linear_regression};
+use vna_core::fmt::Arg;
+use vna_core::measure::{Mode, linear_interpolation, linear_regression};
 use world::{Bench, Log, Op, Setup, Word};
 
 const VECTORS: &str = include_str!("t08d_vectors.txt");
@@ -77,7 +78,7 @@ impl Log for Lines {
         }
         self.push(line);
     }
-    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]) {
+    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg<'_>]) {
         let mut line = format!("print {x} {y} {}", quoted(pattern));
         for arg in args {
             match *arg {
@@ -85,6 +86,7 @@ impl Log for Lines {
                 Arg::Signed(v) => write!(line, " d{:08x}", v as u32).unwrap(),
                 Arg::Unsigned(v) => write!(line, " u{v:08x}").unwrap(),
                 Arg::Char(v) => write!(line, " c{v:02x}").unwrap(),
+                Arg::Str(_) | Arg::NullStr => panic!("measure.c passes no string argument"),
             }
         }
         self.push(line);

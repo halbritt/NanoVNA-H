@@ -7,7 +7,7 @@
 mod world;
 
 use core::panic::PanicInfo;
-use vna_core::measure::Arg;
+use vna_core::fmt::Arg;
 use world::{Bench, Log, Op, Setup, Word};
 
 #[unsafe(no_mangle)]
@@ -84,7 +84,7 @@ impl Log for Writer {
             self.word(value);
         }
     }
-    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]) {
+    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg<'_>]) {
         self.word(6);
         self.word(x as u32);
         self.word(y as u32);
@@ -96,6 +96,8 @@ impl Log for Writer {
                 Arg::Signed(v) => (1, v as u32),
                 Arg::Unsigned(v) => (2, v),
                 Arg::Char(v) => (3, u32::from(v)),
+                // measure.c passes no string: check.py rejects the kind.
+                Arg::Str(_) | Arg::NullStr => (4, 0),
             };
             self.word(kind);
             self.word(value);

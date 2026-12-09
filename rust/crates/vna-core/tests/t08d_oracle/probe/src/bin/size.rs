@@ -6,7 +6,8 @@
 
 use core::hint::black_box;
 use core::panic::PanicInfo;
-use vna_core::measure::{Arg, Board, CellText, Instrument, Measure};
+use vna_core::fmt::Arg;
+use vna_core::measure::{Board, CellText, Instrument, Measure};
 
 #[panic_handler]
 fn panic(_: &PanicInfo<'_>) -> ! {
@@ -64,7 +65,7 @@ struct Printer;
 
 impl CellText for Printer {
     #[inline(never)]
-    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]) {
+    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg<'_>]) {
         black_box((x, y, pattern, args));
     }
 }
@@ -95,5 +96,7 @@ pub extern "C" fn sz_prepare() {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn sz_draw(x0: i32, y0: i32) {
-    measure().draw(&Stub, &mut Printer, &BOARD, x0, y0);
+    // The plot passes its printer as a trait object.
+    let printer: &mut dyn CellText = &mut Printer;
+    measure().draw(&Stub, black_box(printer), &BOARD, x0, y0);
 }

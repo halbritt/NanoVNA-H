@@ -2,7 +2,8 @@
 
 use super::cell::Cell;
 use super::search::{RIGHT, sample_at, search_peak, search_value};
-use super::{Arg, Board, CellText, Instrument, Redraw, UPDATE_SWEEP, values};
+use super::{Board, CellText, Instrument, Redraw, UPDATE_SWEEP, values};
+use crate::fmt::Arg;
 
 /// `MEASURE_RESONANCE_COUNT`.
 const COUNT: usize = 6;
@@ -85,7 +86,7 @@ impl Resonances {
     }
 
     /// `draw_s11_resonance`.
-    pub(super) fn draw<T: CellText>(&self, cell: &mut Cell<'_, T>) {
+    pub(super) fn draw<T: CellText + ?Sized>(&self, cell: &mut Cell<'_, T>) {
         cell.text(b"S11 RESONANCE");
         if self.count == 0 {
             cell.text(b"Not found");

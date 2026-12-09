@@ -2,7 +2,8 @@
 
 use super::cell::Cell;
 use super::search::{LEFT, RIGHT, search_peak, search_value};
-use super::{Arg, Board, CellText, Instrument, Redraw, values};
+use super::{Board, CellText, Instrument, Redraw, values};
+use crate::fmt::Arg;
 use crate::math;
 
 /// The attenuations below the maximum that are searched for: `filter_att`.
@@ -95,7 +96,7 @@ impl Filter {
     }
 
     /// `draw_filter_result`. `width` is a third of the text area.
-    pub(super) fn draw<T: CellText>(&self, cell: &mut Cell<'_, T>, width: i32) {
+    pub(super) fn draw<T: CellText + ?Sized>(&self, cell: &mut Cell<'_, T>, width: i32) {
         cell.text(b"S21 FILTER");
         if self.vmax < THRESHOLD {
             return;
@@ -139,7 +140,7 @@ impl Filter {
 }
 
 /// `draw_s21_pass`: one column of the edge table.
-fn draw_pass<T: CellText>(cell: &mut Cell<'_, T>, pass: &Pass, name: &[u8]) {
+fn draw_pass<T: CellText + ?Sized>(cell: &mut Cell<'_, T>, pass: &Pass, name: &[u8]) {
     cell.text(name);
     for &f in &[pass.f[0], pass.f[1]] {
         if f != 0.0 {

@@ -5,7 +5,8 @@
 // It mirrors main.c where the modules depend on it: the frequency grid
 // (set_frequencies, getFrequency) and set_marker_index.
 
-use vna_core::measure::{Arg, Board, CellText, Instrument, Measure, Mode, Results, active_mode};
+use vna_core::fmt::Arg;
+use vna_core::measure::{Board, CellText, Instrument, Measure, Mode, Results, active_mode};
 
 /// One word of a result, in the order C keeps it in `measure_memory`.
 #[derive(Clone, Copy)]
@@ -22,7 +23,7 @@ pub trait Log {
     fn rect(&mut self, cells: [i32; 4]);
     fn markmap(&mut self);
     fn memory(&mut self, mode: u8, header: Option<&[u8]>, words: &[Word]);
-    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]);
+    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg<'_>]);
 }
 
 #[derive(Clone, Copy)]
@@ -128,7 +129,7 @@ impl Instrument for World<'_> {
 struct Printer<'a, L>(&'a mut L);
 
 impl<L: Log> CellText for Printer<'_, L> {
-    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]) {
+    fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg<'_>]) {
         self.0.print(x, y, pattern, args);
     }
 }
@@ -178,8 +179,9 @@ impl<'a> Bench<'a> {
                 self.memory(log);
             }
             Op::Draw(x0, y0) => {
-                self.measure
-                    .draw(&self.world, &mut Printer(log), &self.board, x0, y0);
+                // As the plot passes its printer: a trait object.
+                let printer: &mut dyn CellText = &mut Printer(log);
+                self.measure.draw(&self.world, printer, &self.board, x0, y0);
             }
             Op::Marker(index, frequency) => {
                 let active = self.world.setup.active as usize;
