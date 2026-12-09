@@ -49,6 +49,9 @@ impl vna_app::Hal<POINTS> for TargetHal {
     }
     type Clock = crate::BoardClock;
     type Audio = audio::BoardAudio;
+    fn start_console(_: &Self::Clock) {
+        unsafe { crate::vna_start_console() }
+    }
 }
 
 type State = AppState<POINTS>;

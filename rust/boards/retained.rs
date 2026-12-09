@@ -88,6 +88,8 @@ impl Board {
 }
 
 unsafe extern "C" {
+    fn vna_start_console();
+    fn vna_start_audio();
     fn vna_ticks() -> u32;
     fn vna_thread_sleep(ticks: u32);
     fn vna_stack_guards() -> bool;

@@ -118,6 +118,9 @@ pub(super) fn update_reference(hz: i32) {
 pub(super) struct BoardAudio;
 impl vna_app::Audio for BoardAudio {
     type Sums = Sums;
+    fn start(&mut self) {
+        unsafe { crate::vna_start_audio() }
+    }
     fn gate(&self) -> &Acquisition<Sums> {
         &GATE
     }

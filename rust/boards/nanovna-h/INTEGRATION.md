@@ -112,3 +112,25 @@ The instrument streams one root entry at a time. The directory borrows its 96-by
 | H4 ELF | 100,348 | 37,148 | 896 → 432 | 256 → 256 | 176 → 184 |
 
 Run `checks/instrument_stack.py ELF --h4 --scenario sd-list` for the linked console and FAT12 test. A wildcard returns two files in directory order, a second wildcard returns no matches, then `version` replies. All 107 USB bytes match the preceding firmware. The model observes four sector reads and zero writes. On the preceding H4 firmware at `d763f37`, that transcript completed on an isolated diagnostic stack and used 1,936 bytes. The production-size stack reached a panic after transmitting the bytes. The revised H4 firmware completes the same run with both guards intact, using 1,480 of 1,792 PSP bytes and 284 of 640 MSP bytes. The normal H link is 2,896 bytes over its flash region.
+
+### Boot display and Flip Display
+
+After DISPON the instrument writes black to every pixel, then draws the board name and `Starting...` in the configured colors. The H4 backlight comes on after the text. The 100 ms USB disconnect now follows synthesizer startup. The text remains on screen throughout that wait and the 200 ms codec delay. Audio DMA starts next, followed by the saved orientation and the initial plot.
+
+| Increment from `58405c5` | H flash bytes (normal map) | H4 flash bytes (linked ELF) |
+|---|---:|---:|
+| Starting point | 101,200 | 100,348 |
+| Repaint the open menu after a deferred flip | 101,232 | 100,380 |
+| Clear the full panel at LCD startup | 101,256 | 100,384 |
+| Draw the title and startup message | 101,360 | 100,476 |
+| Move USB and audio initialization into C's order | 101,380 | 100,488 |
+
+Aligned static SRAM stays at 13,500 bytes on H and 37,148 bytes on H4, leaving 436 and 1,376 bytes respectively. The final H map exceeds the 98,304-byte code region by 3,076 bytes. The boot changes alone add 148 bytes on H and 108 on H4. The menu repair adds 32 bytes on each board.
+
+| Flip implementation with the same boot changes | H PSP bound (1,792 bytes reserved) | H flash bytes | H4 flash bytes |
+|---|---:|---:|---:|
+| Deferred redraw, repaint an open menu | 1,716 | 101,380 | 100,488 |
+| Inline menu redraw, deferred console redraw | 1,884 | 101,428 | 100,632 |
+| Original inline redraw from `67cfd13` | 1,868 | 101,340 | 100,596 |
+
+The H bound uses the normal machine code with the `h-58405c5.toml` call assumptions. All three variants resolve 152 indirect calls and yield a 388-byte MSP bound against the 640-byte reservation. From `58405c5` to the selected build, the H boot frame grows from 152 to 248 bytes and main from 336 to 344. The H4 boot frame grows from 136 to 224 bytes. The drawing frames remain 232 bytes on H and 272 on H4. The hardware startup display can be checked against C at both waits. With the default palette, the H image has 1,404 cyan and 119 white pixels. The H4 image has 2,763 cyan and 201 white pixels.

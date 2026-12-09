@@ -137,11 +137,11 @@ def run(path, h4, *, stop_at_instrument=False):
         "rtc_init",
         "vna_spi_init",
         "adc_init",
-        "sduStart",
-        "usbStart",
-        "initI2S",
         "vna_rust_main",
     )
+    if not stop_at_instrument:
+        # The instrument fixture checks these later, with its peripheral models active.
+        expected += ("sduStart", "usbStart", "initI2S")
     markers = {syms[n]: n for n in expected}
     sleeps = []
     stopped = []
@@ -159,7 +159,7 @@ def run(path, h4, *, stop_at_instrument=False):
             assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
             delta = uc.reg_read(UC_ARM_REG_R0)
             sleeps.append(delta)
-            if "vna_rust_main" in seen:
+            if "initI2S" in seen and "vna_rust_main" in seen:
                 assert delta == 100  # one paused instrument pass, 1 ms on TIM2
                 stopped.append(a)
                 uc.emu_stop()
