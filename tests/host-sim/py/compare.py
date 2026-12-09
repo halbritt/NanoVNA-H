@@ -8,12 +8,12 @@ Comparison tiers (per accepted T11 M0 plan, lead Decision 6, R33 F1/F2, R53/b/c)
      - SHA256SUMS: each bundle is verified against its own hashes (no malformed
        lines, missing targets, tampered files, or unhashed files), and both
        bundles must contain the same set of hashed file names.
-     - manifest.json: exit_status == 0 on both sides, scenario SHA-256 matches
-       --scenario on both sides, and non-C-oracle manifests on the Rust side
-       must carry `schema == "nanovna-host-sim/1"` and matching
-       `--expected-spi-timing` (default "zero-tick"; the C-fixture exception
-       requires the recognized `nanovna-reference-app-manifest 1` shape with
-       dict `scenario.sha256` and no Rust markers).
+     - manifest.json: integer exit_status == 0 (rejecting booleans) on both
+       sides, scenario SHA-256 matches --scenario on both sides, and the Rust
+       side must carry `schema == "nanovna-host-sim/1"` and matching
+       `--expected-spi-timing` (default "zero-tick"); the surrogate C-vs-C
+       exception requires BOTH the explicit `--allow-c-candidate` CLI flag AND
+       the recognized `nanovna-reference-app-manifest 1` shape.
      - events.log: numeric tick prefix on every line, zero FAIL or "-> FAIL"
        lines on either side, ordered `expect-flash` `-> pass` sequence matching
        the scenario's `expect-flash` directives, and equal bus-level flash
@@ -51,6 +51,7 @@ Comparison tiers (per accepted T11 M0 plan, lead Decision 6, R33 F1/F2, R53/b/c)
 """
 
 import argparse
+from decimal import Decimal, InvalidOperation, localcontext
 import hashlib
 import json
 import math
@@ -132,16 +133,56 @@ def _parse_strict_float(
     return val, None, False
 
 
-def _validate_data_tol(data_tol: float | str) -> tuple[float, str | None]:
+def _validate_data_tol(data_tol: float | str) -> tuple[float, Decimal, str | None]:
     if isinstance(data_tol, str):
         val, err, _ = _parse_strict_float(data_tol, non_negative=True)
-        return (val, None) if err is None else (0.0, err)
+        if err is not None:
+            return 0.0, Decimal(0), err
+        try:
+            dec = Decimal(data_tol)
+        except InvalidOperation:
+            return 0.0, Decimal(0), f"{data_tol!r} (invalid decimal)"
+        return val, dec, None
     if isinstance(data_tol, bool) or not isinstance(data_tol, (int, float)):
-        return 0.0, f"{data_tol!r} (must be finite and >= 0)"
+        return 0.0, Decimal(0), f"{data_tol!r} (must be finite and >= 0)"
     val = float(data_tol)
     if not math.isfinite(val) or val < 0.0:
-        return 0.0, f"{data_tol!r} (must be finite and >= 0)"
-    return val, None
+        return 0.0, Decimal(0), f"{data_tol!r} (must be finite and >= 0)"
+    return val, Decimal(str(val)), None
+
+
+def _complex_pair_diff(
+    c0_b: bytes,
+    c1_b: bytes,
+    r0_b: bytes,
+    r1_b: bytes,
+    c0: float,
+    c1: float,
+    r0: float,
+    r1: float,
+    data_tol: float,
+    tol_dec: Decimal,
+) -> tuple[float, bool]:
+    """Normwise complex difference, using exact Decimal arithmetic whenever float rounding could mask > tol."""
+    if c0_b == r0_b and c1_b == r1_b:
+        return 0.0, False
+    diff = math.hypot(r0 - c0, r1 - c1)
+    if (
+        not math.isfinite(diff)
+        or diff <= data_tol
+        or max(abs(c0), abs(c1), abs(r0), abs(r1)) >= 1e9
+    ):
+        prec = max(64, len(c0_b) + len(r0_b) + len(c1_b) + len(r1_b) + 16)
+        with localcontext() as ctx:
+            ctx.prec = prec
+            d0 = Decimal(r0_b.decode("ascii")) - Decimal(c0_b.decode("ascii"))
+            d1 = Decimal(r1_b.decode("ascii")) - Decimal(c1_b.decode("ascii"))
+            dist_sq = d0 * d0 + d1 * d1
+            tol_sq = tol_dec * tol_dec
+            exceeds = dist_sq > tol_sq
+            exact_diff = float(dist_sq.sqrt()) if dist_sq > 0 else 0.0
+        return exact_diff, exceeds
+    return diff, diff > data_tol
 
 
 def _parse_strict_uint(
@@ -157,11 +198,17 @@ def _parse_strict_uint(
         digits = text[2:]
         if not digits or not all(c in "0123456789abcdefABCDEF" for c in digits):
             return None
-        val = int(digits, 16)
+        norm = digits.lstrip("0") or "0"
+        if len(norm) > 64:
+            return None
+        val = int(norm, 16)
     else:
         if not all("0" <= c <= "9" for c in text):
             return None
-        val = int(text, 10)
+        norm = text.lstrip("0") or "0"
+        if len(norm) > 64:
+            return None
+        val = int(norm, 10)
     if val < min_val or (max_val is not None and val > max_val):
         return None
     return val
@@ -308,6 +355,7 @@ def compare_manifest(
     errors: list[str],
     summary: dict,
     expected_spi_timing: str = "zero-tick",
+    allow_c_candidate: bool = False,
 ) -> None:
     cm = c_dir / "manifest.json"
     rm = r_dir / "manifest.json"
@@ -334,7 +382,7 @@ def compare_manifest(
             c_exit, c_sha = ex, scn_sha
         else:
             r_exit, r_sha = ex, scn_sha
-            if not _is_c_oracle_manifest(data):
+            if not (allow_c_candidate and _is_c_oracle_manifest(data)):
                 r_schema = data.get("schema")
                 if r_schema != "nanovna-host-sim/1":
                     errors.append(
@@ -345,8 +393,8 @@ def compare_manifest(
                     errors.append(
                         f"manifest.json spi_timing mismatch (Rust): got {r_spi_timing!r} want {expected_spi_timing!r}"
                     )
-        if ex != 0:
-            errors.append(f"manifest.json exit_status: {label} exit_status={ex} (must be 0)")
+        if isinstance(ex, bool) or not isinstance(ex, int) or ex != 0:
+            errors.append(f"manifest.json exit_status: {label} exit_status={ex!r} (must be integer 0)")
         if want_sha is not None and scn_sha != want_sha:
             errors.append(
                 f"manifest.json scenario sha256 mismatch ({label}): got {scn_sha!r} want {want_sha}"
@@ -743,19 +791,20 @@ def tokenize_scenario_line(raw_line: bytes, lineno: int) -> tuple[list[tuple[str
 
 
 def _parse_duration_ticks(tok: str, lineno: int) -> tuple[int | None, str | None]:
+    disp = tok if len(tok) <= 48 else f"{tok[:24]}...({len(tok)} chars)"
     for suffix, mult, div in (("us", 1, 10), ("ms", 100, 1), ("s", 100_000, 1)):
         if tok.endswith(suffix):
             num_s = tok[: -len(suffix)]
             v = _parse_strict_uint(num_s, min_val=1)
             if v is None:
-                return None, f"scenario line {lineno}: bad duration {tok!r}"
+                return None, f"scenario line {lineno}: bad duration {disp!r}"
             if div == 10 and v % 10 != 0:
-                return None, f"scenario line {lineno}: duration {tok!r} is not a whole number of 10 us ticks"
+                return None, f"scenario line {lineno}: duration {disp!r} is not a whole number of 10 us ticks"
             ticks = (v // div) * mult
             if ticks == 0 or ticks > MAX_WAIT_LIMIT_TICKS:
-                return None, f"scenario line {lineno}: duration {tok!r} out of bounds"
+                return None, f"scenario line {lineno}: duration {disp!r} out of bounds"
             return ticks, None
-    return None, f"scenario line {lineno}: duration {tok!r} missing us/ms/s suffix"
+    return None, f"scenario line {lineno}: duration {disp!r} missing us/ms/s suffix"
 
 
 def _parse_kv_float(tok: str, key: str, lineno: int) -> tuple[float | None, str | None]:
@@ -1150,6 +1199,7 @@ def _compare_numeric_reply(
     crep: bytes,
     rrep: bytes,
     data_tol: float,
+    tol_dec: Decimal,
     board: str,
     expected_data_points: int | None,
     bound_exps: list[dict],
@@ -1281,9 +1331,9 @@ def _compare_numeric_reply(
                 continue
             c0, c1 = cvals[r_i][0], cvals[r_i][1]
             r0, r1 = rvals[r_i][0], rvals[r_i][1]
-            diff = math.hypot(r0 - c0, r1 - c1)
+            diff, exceeds = _complex_pair_diff(cr[0], cr[1], rr[0], rr[1], c0, c1, r0, r1, data_tol, tol_dec)
             max_diff = max(max_diff, diff) if math.isfinite(diff) else diff
-            if not math.isfinite(diff) or diff > data_tol:
+            if exceeds:
                 errors.append(
                     f"console cmd #{idx} (data) row {r_i}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
                 )
@@ -1297,9 +1347,12 @@ def _compare_numeric_reply(
             for p_start in range(first_float, len(cr), 2):
                 c0, c1 = cvals[r_i][p_start], cvals[r_i][p_start + 1]
                 r0, r1 = rvals[r_i][p_start], rvals[r_i][p_start + 1]
-                diff = math.hypot(r0 - c0, r1 - c1)
+                diff, exceeds = _complex_pair_diff(
+                    cr[p_start], cr[p_start + 1], rr[p_start], rr[p_start + 1],
+                    c0, c1, r0, r1, data_tol, tol_dec,
+                )
                 max_diff = max(max_diff, diff) if math.isfinite(diff) else diff
-                if not math.isfinite(diff) or diff > data_tol:
+                if exceeds:
                     errors.append(
                         f"console cmd #{idx} (scan) row {r_i} cols {p_start}:{p_start+1}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
                     )
@@ -1397,6 +1450,7 @@ def compare_console(
     c_dir: Path,
     r_dir: Path,
     data_tol: float,
+    tol_dec: Decimal,
     allow_build_time_diff: bool,
     scenario_spec: dict,
     errors: list[str],
@@ -1468,7 +1522,7 @@ def compare_console(
                 remaining.append(b)
         if name in ("data", "scan", "scan_bin"):
             d_diff, d_dev = _compare_numeric_reply(
-                idx, name, verb, crep, rrep, data_tol, board, current_points, remaining, evaluated, errors
+                idx, name, verb, crep, rrep, data_tol, tol_dec, board, current_points, remaining, evaluated, errors
             )
             max_float_diff = max(max_float_diff, d_diff)
             max_dut_dev = max(max_dut_dev, d_dev)
@@ -1635,17 +1689,26 @@ def compare_records(
     data_tol: float | str = 1e-5,
     allow_build_time_diff: bool = False,
     expected_spi_timing: str = "zero-tick",
+    allow_c_candidate: bool = False,
 ) -> tuple[bool, list[str], dict]:
     errors: list[str] = []
     summary: dict = {}
-    tol_val, tol_err = _validate_data_tol(data_tol)
+    tol_val, tol_dec, tol_err = _validate_data_tol(data_tol)
     if tol_err is not None:
         errors.append(f"invalid data_tol: {tol_err}")
 
     c_files = verify_sha256sums(c_dir, "C", errors)
     r_files = verify_sha256sums(r_dir, "Rust", errors)
     compare_file_sets(c_files, r_files, errors)
-    compare_manifest(c_dir, r_dir, scenario, errors, summary, expected_spi_timing=expected_spi_timing)
+    compare_manifest(
+        c_dir,
+        r_dir,
+        scenario,
+        errors,
+        summary,
+        expected_spi_timing=expected_spi_timing,
+        allow_c_candidate=allow_c_candidate,
+    )
     scenario_spec = parse_scenario(scenario, errors)
     exp_flash = scenario_spec["flash_expects"] if scenario_spec["valid"] else None
     exp_frames = scenario_spec["frames"] if scenario_spec["valid"] else None
@@ -1653,7 +1716,7 @@ def compare_records(
     c_flash_counts, r_flash_counts = compare_events_log(c_dir, r_dir, exp_flash, errors, summary)
     compare_framebuffers(c_dir, r_dir, exp_frames, board, errors, summary)
     if (c_dir / "console.bin").is_file() and (r_dir / "console.bin").is_file():
-        compare_console(c_dir, r_dir, tol_val, allow_build_time_diff, scenario_spec, errors, summary)
+        compare_console(c_dir, r_dir, tol_val, tol_dec, allow_build_time_diff, scenario_spec, errors, summary)
     else:
         errors.append("missing console.bin in C or Rust record")
     compare_i2c_trace(c_dir, r_dir, errors, summary)
@@ -1729,17 +1792,17 @@ def build_self_check_cases(
     (base_copy / "i2c.trace").write_text("\n".join(shifted) + "\n", encoding="utf-8")
     _bind_manifest_scenario(base_copy, scenario, rust_schema=True)
     _resign_sums(base_copy)
-    pos_cases.append(("baseline synthetic copy (tick-shifted, Rust manifest schema)", c_dir, base_copy, scenario, False))
+    pos_cases.append(("baseline synthetic copy (tick-shifted, Rust manifest schema)", c_dir, base_copy, scenario, False, False))
 
     # Positive control: info Build Time line difference accepted under --allow-build-time-diff
-    # (also acts as a C-vs-C fixture without Rust schema/spi_timing).
+    # (also acts as the explicit --allow-c-candidate C-vs-C surrogate control).
     bt_copy = _make_copy(c_dir, work_dir / "ctrl-info-bt-ok")
     raw_bt = (bt_copy / "console.bin").read_bytes()
     bt_idx = raw_bt.index(b"Build Time: ")
     bt_eol = raw_bt.index(b"\r\n", bt_idx)
     (bt_copy / "console.bin").write_bytes(raw_bt[:bt_idx] + b"Build Time: Dec 31 2099 - 23:59:59" + raw_bt[bt_eol:])
     _resign_sums(bt_copy)
-    pos_cases.append(("allow-build-time-diff positive control (C-vs-C schema)", c_dir, bt_copy, scenario, True))
+    pos_cases.append(("allow-build-time-diff positive control (explicit C-vs-C surrogate)", c_dir, bt_copy, scenario, True, True))
 
     def check_neg(
         name: str,
@@ -1751,10 +1814,14 @@ def build_self_check_cases(
         resign: bool = True,
         allow_build_time_diff: bool = False,
         data_tol: float | str = 1e-5,
+        expected_spi_timing: str = "zero-tick",
+        allow_c_candidate: bool = True,
     ) -> None:
         if resign:
             _resign_sums(rec)
-        neg_cases.append((name, ref_dir, rec, scn, expected_substr, allow_build_time_diff, data_tol))
+        neg_cases.append(
+            (name, ref_dir, rec, scn, expected_substr, allow_build_time_diff, data_tol, expected_spi_timing, allow_c_candidate)
+        )
 
     # 1. SHA256SUMS integrity (tampered file + unhashed extra file; R33b B:77).
     c_sha = _make_copy(c_dir, work_dir / "ctrl-sha256")
@@ -2648,15 +2715,16 @@ def build_self_check_cases(
     check_neg("manifest-non-object-json", c_marr, "Rust: malformed manifest.json: expected JSON object")
 
     # 26. R53c POSITIVE & NEGATIVE CONTROLS (A-E):
-    # (A) Positive: tab-separated `send\t"sweep\r"` (C vs C MUST PASS).
+    # (A) Positive: tab-separated `send\t"sweep\r"` (Rust schema candidate MUST PASS).
     scn_tab_pos = work_dir / "ctrl-tab-send-pos.scn"
     scn_tab_pos.write_text(scenario.read_text("utf-8").replace('send "sweep', 'send\t"sweep'), encoding="utf-8")
     tab_pos_ref = _make_copy(c_dir, work_dir / "ctrl-tab-send-pos-ref")
     tab_pos_cand = _make_copy(c_dir, work_dir / "ctrl-tab-send-pos-cand")
+    _bind_manifest_scenario(tab_pos_ref, scn_tab_pos)
+    _bind_manifest_scenario(tab_pos_cand, scn_tab_pos, rust_schema=True)
     for d in (tab_pos_ref, tab_pos_cand):
-        _bind_manifest_scenario(d, scn_tab_pos)
         _resign_sums(d)
-    pos_cases.append(("tab-separated send positive control (A)", tab_pos_ref, tab_pos_cand, scn_tab_pos, False))
+    pos_cases.append(("tab-separated send positive control (A)", tab_pos_ref, tab_pos_cand, scn_tab_pos, False, False))
 
     # (A) Negative: bad hex escape, unknown escape, glued text after quote, unsupported directive.
     for tag, bad_line, want_msg in (
@@ -2690,11 +2758,11 @@ def build_self_check_cases(
     bp_console = bp_raw[:bp_data_pos] + bp_bin_seg + bp_one_data
     bp_ref = _make_copy(c_dir, work_dir / "ctrl-bin-prompt-pos-ref")
     bp_cand = _make_copy(c_dir, work_dir / "ctrl-bin-prompt-pos-cand")
-    for d in (bp_ref, bp_cand):
+    for d, is_r in ((bp_ref, False), (bp_cand, True)):
         (d / "console.bin").write_bytes(bp_console)
-        _bind_manifest_scenario(d, scn_bin_prompt)
+        _bind_manifest_scenario(d, scn_bin_prompt, rust_schema=is_r)
         _resign_sums(d)
-    pos_cases.append(("binary scan prompt-bytes frequency positive control (B)", bp_ref, bp_cand, scn_bin_prompt, False))
+    pos_cases.append(("binary scan prompt-bytes frequency positive control (B)", bp_ref, bp_cand, scn_bin_prompt, False, False))
 
     # (B) Negative: symmetrically truncated binary scan payload MUST fail wire format check.
     sb_trunc_ref = _make_copy(sbin_ref, work_dir / "ctrl-sbin-trunc-ref")
@@ -2748,13 +2816,13 @@ def build_self_check_cases(
     )
     bo_ref = _make_copy(c_dir, work_dir / "ctrl-boot-only-ref")
     bo_cand = _make_copy(c_dir, work_dir / "ctrl-boot-only-cand")
-    for d in (bo_ref, bo_cand):
+    for d, is_r in ((bo_ref, False), (bo_cand, True)):
         (d / "main.rgb565").unlink()
         (d / "main.ppm").unlink()
         (d / "console.bin").write_bytes(b"")
-        _bind_manifest_scenario(d, scn_boot_only)
+        _bind_manifest_scenario(d, scn_boot_only, rust_schema=is_r)
         _resign_sums(d)
-    pos_cases.append(("boot-only no-prompt positive control (D)", bo_ref, bo_cand, scn_boot_only, False))
+    pos_cases.append(("boot-only no-prompt positive control (D)", bo_ref, bo_cand, scn_boot_only, False, False))
 
     scn_tail = work_dir / "ctrl-interrupted-tail-pos.scn"
     scn_tail.write_text(
@@ -2767,11 +2835,11 @@ def build_self_check_cases(
     tl_ref = _make_copy(c_dir, work_dir / "ctrl-tail-ref")
     tl_cand = _make_copy(c_dir, work_dir / "ctrl-tail-cand")
     tl_raw = (c_dir / "console.bin").read_bytes()[:-len(PROMPT)]
-    for d in (tl_ref, tl_cand):
+    for d, is_r in ((tl_ref, False), (tl_cand, True)):
         (d / "console.bin").write_bytes(tl_raw)
-        _bind_manifest_scenario(d, scn_tail)
+        _bind_manifest_scenario(d, scn_tail, rust_schema=is_r)
         _resign_sums(d)
-    pos_cases.append(("unwaited tail missing final prompt positive control (D)", tl_ref, tl_cand, scn_tail, False))
+    pos_cases.append(("unwaited tail missing final prompt positive control (D)", tl_ref, tl_cand, scn_tail, False, False))
 
     # (D) Negative: truncated 2-point text scan, symmetric empty console, symmetric missing final prompt,
     #     symmetric wrong command echo, missing expect-flash outcome in events.log, symmetric missing frame.
@@ -2991,11 +3059,11 @@ def build_self_check_cases(
         sb_c_bin = bp_raw[:bp_data_pos] + scan_wire_cmd + b"\r\n" + struct.pack("<HHI", 129, 1, 540960867) + PROMPT + bp_one_data
         sb_p_ref = _make_copy(c_dir, work_dir / f"ctrl-r53d-{tag}-ref")
         sb_p_cand = _make_copy(c_dir, work_dir / f"ctrl-r53d-{tag}-cand")
-        for d in (sb_p_ref, sb_p_cand):
+        for d, is_r in ((sb_p_ref, False), (sb_p_cand, True)):
             (d / "console.bin").write_bytes(sb_c_bin)
-            _bind_manifest_scenario(d, scn_sb)
+            _bind_manifest_scenario(d, scn_sb, rust_schema=is_r)
             _resign_sums(d)
-        pos_cases.append((f"{tag} positive control (R53d-4)", sb_p_ref, sb_p_cand, scn_sb, False))
+        pos_cases.append((f"{tag} positive control (R53d-4)", sb_p_ref, sb_p_cand, scn_sb, False, False))
 
     # Positive: terminal backspace (`sweeX\x08p\r`) and high-bit echo (`a\x80b\r`) + CRLF scenario.
     scn_term = work_dir / "ctrl-r53d-term-echo.scn"
@@ -3014,11 +3082,11 @@ def build_self_check_cases(
     )
     term_ref = _make_copy(c_dir, work_dir / "ctrl-r53d-term-ref")
     term_cand = _make_copy(c_dir, work_dir / "ctrl-r53d-term-cand")
-    for d in (term_ref, term_cand):
+    for d, is_r in ((term_ref, False), (term_cand, True)):
         (d / "console.bin").write_bytes(term_raw)
-        _bind_manifest_scenario(d, scn_term)
+        _bind_manifest_scenario(d, scn_term, rust_schema=is_r)
         _resign_sums(d)
-    pos_cases.append(("terminal backspace, high-bit echo, and CRLF positive control (R53d-4)", term_ref, term_cand, scn_term, False))
+    pos_cases.append(("terminal backspace, high-bit echo, and CRLF positive control (R53d-4)", term_ref, term_cand, scn_term, False, False))
 
     # Negative: interior CR inside scenario line, leading '+' on duration and points=.
     for tag, bad_bytes, want_msg in (
@@ -3034,6 +3102,48 @@ def build_self_check_cases(
             _bind_manifest_scenario(d, scn_f4)
         _resign_sums(f4_ref)
         check_neg(f"scenario-{tag}", f4_cand, want_msg, ref_dir=f4_ref, scn=scn_f4)
+
+    # 30. R53d LOW CONTROLS: 5,000-digit duration, boolean exit_status, decimals > 2^53, explicit --allow-c-candidate.
+    scn_huge = work_dir / "ctrl-r53d-huge-dur.scn"
+    scn_huge.write_text(scenario.read_text("utf-8").replace("run for 300ms", "run for " + "1" * 5000 + "ms", 1), encoding="utf-8")
+    hd_ref = _make_copy(c_dir, work_dir / "ctrl-r53d-huge-dur-ref")
+    hd_cand = _make_copy(c_dir, work_dir / "ctrl-r53d-huge-dur-cand")
+    for d in (hd_ref, hd_cand):
+        _bind_manifest_scenario(d, scn_huge)
+    _resign_sums(hd_ref)
+    check_neg("scenario-huge-5000-digit-duration", hd_cand, "scenario line 9: bad duration", ref_dir=hd_ref, scn=scn_huge)
+
+    c_bexit = _make_copy(c_dir, work_dir / "ctrl-r53d-bool-exit")
+    mf_b = json.loads((c_bexit / "manifest.json").read_text("utf-8"))
+    mf_b["exit_status"] = False
+    (c_bexit / "manifest.json").write_text(json.dumps(mf_b, indent=2) + "\n", encoding="utf-8")
+    check_neg("manifest-exit-status-bool-false", c_bexit, "manifest.json exit_status: Rust exit_status=False")
+
+    big_ref = _make_copy(c_dir, work_dir / "ctrl-r53d-bigdec-ref")
+    big_cand = _make_copy(c_dir, work_dir / "ctrl-r53d-bigdec-cand")
+    big_tail = b"0.500000000 0.000000000\r\n" * 100
+    (big_ref / "console.bin").write_bytes(raw_dc[:dcp] + b"9007199254740992.0 0.0\r\n" + big_tail + PROMPT)
+    (big_cand / "console.bin").write_bytes(raw_dc[:dcp] + b"9007199254740993.0 0.0\r\n" + big_tail + PROMPT)
+    for d in (big_ref, big_cand):
+        _bind_manifest_scenario(d, scn_no_mag)
+    _resign_sums(big_ref)
+    check_neg(
+        "data-decimals-above-2p53-zero-tol",
+        big_cand,
+        "console cmd #2 (data) row 0: |Rust-C|=1.000e+00 > tol 0.000e+00",
+        ref_dir=big_ref,
+        scn=scn_no_mag,
+        data_tol="0",
+    )
+
+    c_retype = _make_copy(c_dir, work_dir / "ctrl-r53d-retyped-c-manifest")
+    check_neg(
+        "manifest-c-shape-rejected-without-flag",
+        c_retype,
+        "manifest.json spi_timing mismatch (Rust): got None want 'timed'",
+        expected_spi_timing="timed",
+        allow_c_candidate=False,
+    )
 
     return pos_cases, neg_cases
 
@@ -3073,6 +3183,7 @@ def _run_scenario_parser_parity(host_sim_bin: Path, work_dir: Path) -> tuple[boo
         "plus_duration": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for +10ms\nend\n",
         "plus_points": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-magnitude data s=0.5 points=+1 tol=1e-4\nend\n",
         "plus_flash_size": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-flash erased at=0x08018000 size=+32768\nend\n",
+        "huge_duration": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for " + "1" * 5000 + "ms\nend\n",
     }
     for name, txt in valid_cases.items():
         p = parity_dir / f"valid_{name}.scn"
@@ -3103,8 +3214,14 @@ def run_self_check_cases(
     run_cap_control: bool = True,
     work_dir: Path | None = None,
 ) -> int:
-    for label, ref_dir, rec_dir, scn, allow_bt in pos_cases:
-        ok, errs, _ = compare_records(ref_dir, rec_dir, scenario=scn, allow_build_time_diff=allow_bt)
+    for label, ref_dir, rec_dir, scn, allow_bt, allow_c_cand in pos_cases:
+        ok, errs, _ = compare_records(
+            ref_dir,
+            rec_dir,
+            scenario=scn,
+            allow_build_time_diff=allow_bt,
+            allow_c_candidate=allow_c_cand,
+        )
         if not ok:
             print(f"[self-check FAIL] {label} failed: {errs}", file=sys.stderr)
             return 1
@@ -3112,10 +3229,16 @@ def run_self_check_cases(
 
     all_ok = True
     ctrl_count = 0
-    for name, ref_dir, rec_dir, scn, expected_substr, allow_bt, dtol in neg_cases:
+    for name, ref_dir, rec_dir, scn, expected_substr, allow_bt, dtol, exp_spi, allow_c_cand in neg_cases:
         ctrl_count += 1
         ok_n, errs_n, _ = compare_records(
-            ref_dir, rec_dir, scenario=scn, data_tol=dtol, allow_build_time_diff=allow_bt
+            ref_dir,
+            rec_dir,
+            scenario=scn,
+            data_tol=dtol,
+            allow_build_time_diff=allow_bt,
+            expected_spi_timing=exp_spi,
+            allow_c_candidate=allow_c_cand,
         )
         matched = (not ok_n) and any(expected_substr in e for e in errs_n)
         tag = "OK-FAIL" if matched else "UNEXPECTED-PASS"
@@ -3179,6 +3302,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--scenario", type=Path, required=True, help="Scenario file (.scn) for inline expectations (required)")
     ap.add_argument("--data-tol", type=str, default="1e-5", help="Max normwise float diff vs C oracle (finite >= 0)")
     ap.add_argument("--expected-spi-timing", choices=("zero-tick", "timed"), default="zero-tick", help="Expected spi_timing for production Rust records")
+    ap.add_argument("--allow-c-candidate", action="store_true", help="Explicitly allow a C-oracle manifest on --rust-dir (for C-vs-C surrogate comparisons only)")
     ap.add_argument("--allow-build-time-diff", action="store_true", help="Normalize only the info Build Time line (preserves all scenario assertions)")
     ap.add_argument("--json-out", type=Path, help="Optional JSON summary output path")
     ap.add_argument("--self-check", action="store_true", help="Run baseline + per-rule negative controls on synthetic records")
@@ -3200,6 +3324,7 @@ def main(argv: list[str]) -> int:
         data_tol=args.data_tol,
         allow_build_time_diff=args.allow_build_time_diff,
         expected_spi_timing=args.expected_spi_timing,
+        allow_c_candidate=args.allow_c_candidate,
     )
     if args.json_out:
         args.json_out.write_text(
