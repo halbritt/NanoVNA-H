@@ -316,12 +316,14 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (strncmp(format, "writer_", 7) == 0) {
-        if (!strcmp(format, "writer_full"))
+        if (!strcmp(format, "writer_full") || !strcmp(format, "writer_full_and_close"))
             short_write = true;
         if (!strcmp(format, "writer_write_protected"))
             open_result = FR_WRITE_PROTECTED;
         if (!strcmp(format, "writer_removed"))
             write_result = FR_DISK_ERR;
+        if (!strcmp(format, "writer_close") || !strcmp(format, "writer_full_and_close"))
+            close_result = FR_DISK_ERR;
         FRESULT result = ui_create_file("TEST");
         if (result == FR_OK) {
             FRESULT write_status = save_bin(fs_file, 0);

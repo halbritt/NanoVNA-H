@@ -975,7 +975,7 @@ fn scripts_and_firmware_dump_match_c_calls_and_bytes() {
 }
 
 #[test]
-fn write_protection_full_media_and_card_removal_match_c_calls() {
+fn save_open_write_and_close_errors_match_c_calls() {
     let flash: Vec<_> = (0..=255).map(|byte| byte ^ 0x93).collect();
     for (chip, _) in BOARDS {
         let oracle = Oracle::new(chip);
@@ -983,11 +983,15 @@ fn write_protection_full_media_and_card_removal_match_c_calls() {
             ("writer_full", Error::Write),
             ("writer_write_protected", Error::Fs(FsError::WriteProtected)),
             ("writer_removed", Error::Fs(FsError::Io)),
+            ("writer_close", Error::Fs(FsError::Io)),
+            ("writer_full_and_close", Error::Write),
         ] {
             let mut fs = Mock {
-                short_write: mode == "writer_full",
+                short_write: matches!(mode, "writer_full" | "writer_full_and_close"),
                 open_error: (mode == "writer_write_protected").then_some(FsError::WriteProtected),
                 write_error: (mode == "writer_removed").then_some(FsError::Io),
+                close_error: matches!(mode, "writer_close" | "writer_full_and_close")
+                    .then_some(FsError::Io),
                 ..Default::default()
             };
             let result = files::create(&mut fs, b"TEST", &mut |file| {
