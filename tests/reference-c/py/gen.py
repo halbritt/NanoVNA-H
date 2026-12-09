@@ -1,7 +1,7 @@
 """T02 fixture generator: run the C reference oracles, write rust/fixtures.
 
 Called by run.sh with a build directory that holds
-  src/                        the C baseline tree (git archive + ChibiOS)
+  src/                        the C baseline tree (a copy of rust/checks/c-baseline + ChibiOS)
   arm-F072/H.elf, H.bin       production images (H.bin hash-checked by run.sh)
   arm-F303/H4.elf, H4.bin
   arm-<T>/layout.o            arm/layout.c compiled like main.c

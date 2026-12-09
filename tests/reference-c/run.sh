@@ -17,6 +17,8 @@
 set -euo pipefail
 
 # --- pinned inputs ---------------------------------------------------------
+# The baseline commit is the one rust/checks/c-baseline.pin names; the facts
+# below were recorded for this commit, and run.sh stops if the pin names another.
 C_BASELINE=cb6427c9c20002ebe26efd55808e50daee837bce
 C_VERSION=1.2.50-37-gcb6427c            # VERSION string of the baseline images
 SOURCE_DATE_EPOCH=1796754994            # committer time of C_BASELINE (images embed __DATE__/__TIME__)
@@ -45,6 +47,13 @@ die() { echo "run.sh: $*" >&2; exit 1; }
 
 case "$build_root" in /tmp/*) die "build directory must not be under /tmp: $build_root" ;; esac
 
+# The C firmware sources come from the pinned copy that rust/checks/c-baseline
+# prints, never from the working tree or from a private archive.
+c_baseline_helper=$repo/rust/checks/c-baseline
+pin_commit=$(awk '$1 == "commit" { print $2 }' "$repo/rust/checks/c-baseline.pin")
+[ "$pin_commit" = "$C_BASELINE" ] \
+  || die "rust/checks/c-baseline.pin names ${pin_commit:-no commit}, but the facts in run.sh (VERSION string, SOURCE_DATE_EPOCH, image hashes) are for $C_BASELINE: re-baseline tests/reference-c"
+
 check_tools() {
   [ -x "$arm_bin/arm-none-eabi-gcc" ] || die "missing $arm_bin/arm-none-eabi-gcc (set ARM_GCC_BIN)"
   local v
@@ -66,11 +75,17 @@ setup_venv() {
 
 py() { "$venv/bin/python" -I -B "$@"; }
 
-# Materialize the C baseline tree (read-only sources) with ChibiOS extracted.
+# Materialize the C baseline tree with ChibiOS extracted: a writable copy of
+# the pinned copy, because make writes beside the sources.  ChibiOS is an
+# empty submodule directory there; its sources come from the pinned copy's
+# ChibiOS.7z until the helper offers them.
 materialize() {
-  local src=$1
+  local src=$1 base
+  base=$("$c_baseline_helper") || die "rust/checks/c-baseline failed"
+  [ -f "$base/vna_math.c" ] || die "rust/checks/c-baseline printed $base, which holds no vna_math.c"
   mkdir -p "$src"
-  git -C "$repo" archive --format=tar "$C_BASELINE" | tar -x -C "$src"
+  cp -R "$base/." "$src/"
+  chmod -R u+w "$src"
   echo "$CHIBIOS_7Z_SHA256  $src/ChibiOS.7z" | sha256sum --check --quiet - \
     || die "ChibiOS.7z does not match its pinned hash"
   rmdir "$src/ChibiOS" 2>/dev/null || true

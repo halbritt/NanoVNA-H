@@ -2,8 +2,9 @@
  * T02 host reference oracle, core library: DSP, vna_math and the storage
  * checksum, built from the unmodified C baseline sources.
  *
- * run.sh materializes the baseline tree (git archive of the C baseline
- * commit) and compiles this file once per board configuration:
+ * run.sh copies the baseline tree from rust/checks/c-baseline (the pinned
+ * copy of the C baseline commit) and compiles this file once per board
+ * configuration:
  *   F072: -DARM_MATH_CM0                  (101 points, float accumulators)
  *   F303: -DARM_MATH_CM4 -DNANOVNA_F303   (401 points, int64 accumulators)
  * with the production optimisation and float flags.  The production sources

@@ -58,10 +58,14 @@ fixtures from each. It fails unless all of the following hold:
 
 Each build does the following:
 
-- Extracts the baseline with `git archive cb6427c` (`run.sh:73`) and checks
-  ChibiOS.7z against its pinned sha256. The C sources never come from a
-  working tree (baseline ruling). When the shared baseline helper from
-  agent-3617 lands, `run.sh` uses it and this section names it.
+- Copies the baseline from the directory that `rust/checks/c-baseline`
+  prints: the pinned, read-only copy of the commit that
+  `rust/checks/c-baseline.pin` names. The copy is needed because `make`
+  writes beside the sources. `run.sh` stops if the pin names a commit other
+  than `cb6427c`, the commit its image facts were recorded for. The C sources
+  never come from a working tree or a private archive (baseline ruling).
+  ChibiOS comes from the copy's ChibiOS.7z, checked against its pinned
+  sha256, until the helper offers ChibiOS sources.
 - Builds both production images with GNU Arm Embedded 8-2018-q4-major and
   `SOURCE_DATE_EPOCH=1796754994`, because the images embed
   `__DATE__`/`__TIME__`.
