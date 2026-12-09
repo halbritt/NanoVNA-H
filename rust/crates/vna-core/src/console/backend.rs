@@ -159,22 +159,20 @@ pub enum SdError {
     Io,
 }
 
-pub struct DirectoryEntry {
-    pub name: [u8; 32],
-    pub size: u32,
-}
-
-/// One owner for the active FatFs directory or file. A successful open
-/// requires a matching close, including on output failure.
+/// Each operation owns its FatFs handle and workspace until it returns.
 pub trait SdFiles {
     fn check_mount(&mut self) -> Result<(), SdError>;
-    fn open_directory(&mut self, pattern: &[u8]) -> Result<(), SdError>;
-    fn read_directory(&mut self, entry: &mut DirectoryEntry) -> Result<bool, SdError>;
-    fn close_directory(&mut self) -> Result<(), SdError>;
-    fn open_file(&mut self, name: &[u8]) -> Result<u32, SdError>;
-    fn read_file(&mut self, bytes: &mut [u8]) -> Result<usize, SdError>;
-    /// Detach on close failure before making the shared workspace available.
-    fn close_file(&mut self) -> Result<(), SdError>;
+    /// Visit entries in FatFs order. Stop on a false callback and close the directory.
+    /// Use NoCard for a missing card and NoFile for a failed directory open.
+    fn list(
+        &mut self,
+        pattern: &[u8],
+        emit: &mut dyn FnMut(&[u8], u32) -> bool,
+    ) -> Result<(), SdError>;
+    /// Emit the little-endian length and payload chunks. Stop on a false
+    /// callback, close the file, and detach if close fails.
+    /// Reserve NoCard and NoFile for failures before emitting the length.
+    fn read(&mut self, name: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), SdError>;
     fn remove(&mut self, name: &[u8]) -> Result<(), SdError>;
 }
 
