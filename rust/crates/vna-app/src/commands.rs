@@ -339,6 +339,9 @@ impl<H: Hal<N>, const N: usize> UiControl for Device<'_, '_, H, N> {
                     7 => (TD_WINDOW, TD_WINDOW_MAXIMUM),
                     _ => return,
                 };
+                if bits == DOMAIN_MODE && self.state.props.mode & DOMAIN_MODE != value {
+                    self.state.config.lever_mode = vna_core::app::LM_MARKER;
+                }
                 self.state.props.mode = (self.state.props.mode & !bits) | value;
             }
         }
