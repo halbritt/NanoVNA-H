@@ -272,9 +272,10 @@ def follow(unit, start, place):
 
 
 def assigned(unit, rust):
-    """The variable that a statement assigns, or None."""
+    """The variable that a statement assigns, or None. `_` holds nothing."""
     target = (RUST_LET if rust else ASSIGN).search(unit)
-    return target and (target.group(1) or target.group(target.lastindex))
+    name = target and (target.group(1) or target.group(target.lastindex))
+    return None if name == "_" else name
 
 
 def uses(unit, names):
@@ -567,6 +568,20 @@ CONTROLS = [  # (the rules that must report the sample, or None; path; text; Non
         'cc -c "$repo/main.c" -o "$out/baseline-oracle.o"  # $baseline',
     ),
     ("unpinned", T, 'fn read(root: &Path) -> String { let baseline_text = text(root.join("main.c")); }'),
+    (
+        # `_` is not a variable. A discarded result of the helper pins nothing.
+        "unpinned",
+        T,
+        'let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");\n'
+        "let _ = Command::new(helper).status();\n"
+        'let _ = fs::read_to_string(root.join("main.c"));',
+    ),
+    (
+        "unpinned",
+        "rust/checks/probe.py",
+        'HELPER = os.path.join(RUST, "checks", "c-baseline")\n_ = subprocess.run([HELPER])\n'
+        '_ = open(os.path.join(root, "main.c")).read()',
+    ),
     (
         # A private copy in the cache is not the verified one.
         "unpinned",

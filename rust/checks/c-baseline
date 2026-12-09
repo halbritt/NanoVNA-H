@@ -16,11 +16,27 @@
 # the directory first. ChibiOS is a submodule link in the baseline, so it is an
 # empty directory here; the ChibiOS sources are in ChibiOS.7z.
 #
-# NANOVNA_C_BASELINE_CACHE names another parent directory for the copy.
+#   chibios=$(rust/checks/c-baseline chibios)
+#   make -C "$dir" TARGET=F072 CHIBIOS="$chibios" BUILDDIR="$out" \
+#       VERSION=1.2.50-37-gcb6427c
+#
+# With `chibios` the script prints the directory that holds the ChibiOS sources
+# of the baseline: the files of ChibiOS.7z of the verified copy, unpacked
+# beside it. The submodule link is another ChibiOS, which does not build the
+# F072 image. c-baseline.pin names the SHA-256 of the listing of the unpacked
+# files (one line for each file with its content, one for each directory), so
+# the result does not depend on the program that unpacks. Every call checks
+# the directory against it, with the same rules as for the sources. The
+# firmware makefile writes only under BUILDDIR; it needs VERSION because the
+# copy is not a repository (the value is `git describe --tags` of the
+# baseline, docs/rust-port/BASELINE.md).
+#
+# NANOVNA_C_BASELINE_CACHE names another parent directory for the copies.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 die() { echo "c-baseline: $*" >&2; exit 1; }
+[ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = chibios ]; } || die "usage: c-baseline [chibios]"
 
 # A caller such as `git rebase --exec` exports the place of its own repository
 # and index. The pin belongs to the repository that holds this file.
@@ -92,18 +108,78 @@ verify() {
     die "$1 does not hold tree $tree ('<' is wanted, '>' is found). Remove it (chmod -R u+w first) and run again."
 }
 
+# The directory that is being filled. It is removed when the script fails and
+# when another build was first.
+new=
+discard() {
+    [ -z "$new" ] || [ ! -e "$new" ] || { chmod -R u+w "$new" 2>/dev/null || true; rm -rf "$new"; }
+    new=
+}
+trap discard EXIT
+
+# A rename cannot replace a directory that has files. When two builds extract
+# at once, one rename wins and the other build uses that directory.
+place() {
+    mv -T "$new" "$1" 2>/dev/null || [ -d "$1" ] || die "cannot create $1"
+    discard
+}
+
 if [ ! -d "$dir" ]; then
     mkdir -p "$parent"
     new=$(mktemp -d "$parent/$commit.new.XXXXXXXX")
-    # After the rename there is nothing left to remove.
-    trap 'chmod -R u+w "$new" 2>/dev/null || true; rm -rf "$new"' EXIT
     git --git-dir="$repository" archive --format=tar "$commit" | tar -x -C "$new"
     # The same modes under every umask.
     chmod -R a+rX,a-w "$new"
     verify "$new"
-    # A rename cannot replace a directory that has files. When two builds
-    # extract at once, one rename wins and the other build uses that directory.
-    mv -T "$new" "$dir" 2>/dev/null || [ -d "$dir" ] || die "cannot create $dir"
+    place "$dir"
 fi
 verify "$dir"
-printf '%s\n' "$dir"
+[ $# -eq 1 ] || { printf '%s\n' "$dir"; exit 0; }
+
+# ChibiOS. The archive is a file of the verified copy.
+listing=$(awk '$1 == "chibios" { print $2 }' "$here/c-baseline.pin")
+[[ $listing =~ ^[0-9a-f]{64}$ ]] || die "c-baseline.pin must name the SHA-256 of the ChibiOS listing"
+archive=$dir/ChibiOS.7z
+chibios=$parent/$commit.chibios
+[ ! -L "$chibios" ] || die "$chibios is a symbolic link. Remove it and run again."
+
+# A reader of 7z archives: 7-Zip under one of its names, bsdtar of libarchive,
+# or py7zr, which unpacked the baseline of docs/rust-port/BASELINE.md.
+unpack() {
+    local tool
+    for tool in 7z 7zz 7za 7zr; do
+        if command -v "$tool" >/dev/null; then
+            "$tool" x -bd -y -o"$1" "$archive" >/dev/null
+            return
+        fi
+    done
+    if command -v bsdtar >/dev/null; then
+        bsdtar -x -f "$archive" -C "$1"
+    elif python3 -c 'import py7zr' 2>/dev/null; then
+        python3 -m py7zr x "$archive" "$1" >/dev/null
+    elif command -v uvx >/dev/null; then
+        uvx --quiet py7zr@1.1.4 x "$archive" "$1" >/dev/null
+    else
+        die "no program to unpack $archive: install 7zip, libarchive-tools or py7zr"
+    fi
+}
+
+verify_chibios() { # directory advice
+    local have
+    have=$(found "$1" | sha256sum | cut -d' ' -f1)
+    [ "$have" = "$listing" ] \
+        || die "$1 does not hold the files of ChibiOS.7z: its listing is $have, c-baseline.pin names $listing. $2"
+}
+
+if [ ! -d "$chibios" ]; then
+    new=$(mktemp -d "$parent/$commit.chibios.new.XXXXXXXX")
+    unpack "$new"
+    # An archive mode depends on the program that unpacks. No ChibiOS file is run.
+    find "$new" -type f -exec chmod 444 {} +
+    find "$new" -type d -exec chmod 555 {} +
+    verify_chibios "$new" "The program that unpacked it gave other files."
+    place "$chibios"
+fi
+verify_chibios "$chibios" "Remove it (chmod -R u+w first) and run again."
+[ -f "$chibios/ChibiOS/os/hal/hal.mk" ] || die "$chibios/ChibiOS is not a ChibiOS source directory"
+printf '%s\n' "$chibios/ChibiOS"
