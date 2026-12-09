@@ -263,16 +263,15 @@ pub(super) fn dump(
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
     let wire = &mut *context.wire;
-    let mut samples = [0; 192];
     let lane = if let [lane] = args {
         Some(signed(lane) != 1)
     } else {
         None
     };
-    backend.dump(lane, &mut samples);
+    let samples = backend.dump(lane).ok_or(Error::InvalidTransfer)?;
     for row in samples.chunks_exact(12) {
         for &sample in row {
-            wire.print(b"%6d ", &[Signed(i32::from(sample))])?;
+            wire.print(b"%6d ", &[Signed(i32::from(i16::from_le_bytes(sample)))])?;
         }
         wire.write(NEWLINE)?;
     }
