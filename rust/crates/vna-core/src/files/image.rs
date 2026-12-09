@@ -1,6 +1,6 @@
 //! NanoVNA BMP V4 and one-strip TIFF screenshots.
 
-use super::{Error, FileSystem, Kind, OpenFile, Scratch, create, read_full, write_full};
+use super::{Error, FileSystem, Kind, OpenFile, Scratch, create, packbits, read_full, write_full};
 
 const BMP_HEADER: usize = 122;
 const TIFF_HEADER: usize = 104;
@@ -146,7 +146,6 @@ pub fn save(
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
     let writer = codec(kind)?.save;
-    screen.prepare_save();
     create(fs, name, &mut |fs| writer(fs, panel, scratch, screen))
 }
 
@@ -163,6 +162,7 @@ fn save_bmp(
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
     write_full(fs, panel.bmp)?;
+    screen.prepare_save();
     let row = scratch
         .get_mut(..usize::from(panel.width) * 2)
         .ok_or(Error::Scratch)?;
@@ -184,6 +184,7 @@ fn save_tiff(
 ) -> Result<(), Error> {
     let width = usize::from(panel.width);
     write_full(fs, panel.tiff)?;
+    screen.prepare_save();
     for y in 0..panel.height {
         screen.read_row(y, scratch.get_mut(..width * 2).ok_or(Error::Scratch)?)?;
         for x in (0..width).rev() {
@@ -203,54 +204,12 @@ fn save_tiff(
                 (color << 3) as u8 & 0xf8,
             ];
         }
-        let len = packbits(scratch, width * 3)?;
+        let len = packbits::encode(scratch, RGB_START..RGB_START + width * 3)?;
         let result = write_full(fs, scratch.get(..len).ok_or(Error::Scratch)?);
         screen.progress(y);
         result?;
     }
     Ok(())
-}
-
-/// C common.c:207 uses zero as the literal-packet sentinel. As a result the
-/// first packet, whose header is also at zero, completes after its first byte.
-fn packbits(scratch: &mut Scratch, bytes: usize) -> Result<usize, Error> {
-    let mut input = RGB_START;
-    let end = input + bytes;
-    let mut output = 0;
-    let mut header = 0;
-    while input < end {
-        let (byte, suffix) = scratch
-            .get(input..end)
-            .and_then(<[u8]>::split_first)
-            .ok_or(Error::Scratch)?;
-        let byte = *byte;
-        input += 1;
-        let mut repeats = suffix
-            .iter()
-            .take(127)
-            .take_while(|&&next| next == byte)
-            .count();
-        if header != 0 && repeats < 2 {
-            repeats = 0;
-        } else if header == 0 || repeats != 0 {
-            header = output;
-            output += 1;
-        }
-        *scratch.get_mut(output).ok_or(Error::Scratch)? = byte;
-        output += 1;
-        let size = scratch.get_mut(header).ok_or(Error::Scratch)?;
-        if repeats != 0 {
-            input += repeats;
-            *size = 0u8.wrapping_sub(repeats as u8);
-        } else {
-            *size = (output - header - 2) as u8;
-            if *size < 127 {
-                continue;
-            }
-        }
-        header = 0;
-    }
-    Ok(output)
 }
 
 pub fn load(
