@@ -55,6 +55,16 @@ pub fn unsigned(input: &[u8]) -> u32 {
     result
 }
 
+/// Convert a C shell decimal in the F072 operation order on both boards.
+///
+/// F303 C contracts `x + place * digit` into one FMA. For finite normal
+/// intermediates, the absolute difference at each digit is bounded by the
+/// prior difference plus half an ULP of the separately rounded product and
+/// half an ULP of each sum. The place calculation is the same on both paths.
+/// For `-0.999999`, the second separate addition ties at the lower even
+/// result. The exact product moves the fused addition 3/64 of an ULP above
+/// that midpoint. Each subsequent addition keeps that one-ULP distance in
+/// the same binade, yielding F072/Rust `0xbf7fffef` and F303 C `0xbf7ffff0`.
 pub fn float(input: &[u8]) -> f32 {
     let (negative, mut rest) = sign(input);
     let mut result = signed(rest) as f32;

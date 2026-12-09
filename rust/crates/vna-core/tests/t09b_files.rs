@@ -356,6 +356,7 @@ impl Oracle {
                 "-std=c11",
                 "-O2",
                 "-ffast-math",
+                "-fno-associative-math",
                 "-ffp-contract=off",
                 "-Itests/host/stubs",
                 "-I.",
@@ -737,19 +738,9 @@ fn compare_touchstone(
     let (c_metadata, c_samples) = c_state.split_at(32);
     let (rust_metadata, rust_samples) = rust_state.split_at(32);
     assert_eq!(rust_metadata, c_metadata);
-    // The C host compiler's fast-math reassociation can change rounding.
-    for (a, b) in rust_samples
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(c_samples.as_chunks::<4>().0)
-    {
-        let (a, b) = (f32::from_le_bytes(*a), f32::from_le_bytes(*b));
-        assert!(
-            (a - b).abs() <= b.abs() * (2.0 * f32::EPSILON),
-            "{a} vs {b}"
-        );
-    }
+    // The C host oracle disables contraction and reassociation to model the
+    // F072 instruction order. Both Rust targets use that same order.
+    assert_eq!(rust_samples, c_samples, "{format} S-parameter bits");
 }
 
 #[test]
@@ -788,6 +779,23 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 &oracle,
                 format,
                 alternate.as_bytes(),
+                points,
+                None,
+                None,
+                Some(b""),
+            );
+
+            let mut decimals = String::new();
+            for row in 0..21u32 {
+                let frequency = START + STEP * row;
+                decimals.push_str(&format!(
+                    "{frequency} 0.123456 -0.815679 0.050001 -0.999999\n"
+                ));
+            }
+            compare_touchstone(
+                &oracle,
+                format,
+                decimals.as_bytes(),
                 points,
                 None,
                 None,
