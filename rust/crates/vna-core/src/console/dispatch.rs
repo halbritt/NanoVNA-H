@@ -106,12 +106,39 @@ pub fn lookup(name: &[u8]) -> Option<&'static CommandSpec> {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct Activity {
-    pub ui: bool,
-    pub workspace_busy: bool,
-    pub remote_modal: bool,
-    pub measurement_io: bool,
-    pub console_command_active: bool,
+pub struct Activity(u8);
+
+impl Activity {
+    pub const UI: Self = Self(crate::app::sweep_mode::UI_MODE);
+    pub const WORKSPACE_BUSY: Self = Self(crate::app::sweep_mode::UI_BUSY);
+    pub const REMOTE_MODAL: Self = Self(crate::app::sweep_mode::REMOTE_MODAL);
+    pub const MEASUREMENT_IO: Self = Self(1);
+    pub const CONSOLE_COMMAND_ACTIVE: Self = Self(2);
+
+    pub fn from_sweep_mode(mode: u8, measurement_io: bool, command_active: bool) -> Self {
+        let ui = Self::UI | Self::WORKSPACE_BUSY | Self::REMOTE_MODAL;
+        Self((mode & ui.0) | u8::from(measurement_io) | (u8::from(command_active) << 1))
+    }
+
+    pub fn intersects(self, flags: Self) -> bool {
+        self.0 & flags.0 != 0
+    }
+
+    pub fn set(&mut self, flags: Self, enabled: bool) {
+        if enabled {
+            self.0 |= flags.0;
+        } else {
+            self.0 &= !flags.0;
+        }
+    }
+}
+
+impl core::ops::BitOr for Activity {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -134,14 +161,16 @@ impl CommandSpec {
 
     pub fn admission(&self, activity: Activity) -> Admission {
         let f = self.flags;
-        let bypass =
-            f & UI != 0 && activity.ui && (!activity.workspace_busy || f & UI_ANYTIME != 0);
+        let bypass = f & UI != 0
+            && activity.intersects(Activity::UI)
+            && (!activity.intersects(Activity::WORKSPACE_BUSY) || f & UI_ANYTIME != 0);
         let wait = f & WAIT != 0 && !bypass;
         let break_sweep = f & BREAK != 0;
-        if activity.measurement_io
+        if activity.intersects(Activity::MEASUREMENT_IO)
             || (wait
-                && (activity.workspace_busy
-                    || (activity.ui && (f & WORKSPACE != 0 || activity.remote_modal))))
+                && (activity.intersects(Activity::WORKSPACE_BUSY)
+                    || (activity.intersects(Activity::UI)
+                        && (f & WORKSPACE != 0 || activity.intersects(Activity::REMOTE_MODAL)))))
         {
             Admission::Busy
         } else if wait {
