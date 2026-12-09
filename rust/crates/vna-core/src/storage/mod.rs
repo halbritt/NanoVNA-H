@@ -19,6 +19,9 @@ pub const NO_SAVE_SLOT: u16 = u16::MAX;
 pub const H_POINTS: usize = board::H.max_points;
 pub const H4_POINTS: usize = board::H4.max_points;
 pub const MIN_SWEEP_POINTS: u16 = 21;
+/// Smallest calibration point count for which C's `cal_interpolate` is defined
+/// (`main.c:2208-2258` divides by `cal_sweep_points - 1` and indexes `0..cal_sweep_points`).
+pub const MIN_CAL_POINTS: u16 = 2;
 
 pub type HProperties = Properties<H_POINTS>;
 pub type H4Properties = Properties<H4_POINTS>;
@@ -176,9 +179,9 @@ impl<const POINTS: usize> Storage<POINTS> {
         result
     }
 
-    /// Recall into existing storage. Image and sweep-point validation finish
-    /// before any fields are replaced. Both success variants release any
-    /// temporary host scan grid held by the caller.
+    /// Recall into existing storage. Image, sweep-point, and calibration-point
+    /// validation finish before any fields are replaced. Both success variants
+    /// release any temporary host scan grid held by the caller.
     pub fn recall_slot<F: Flash>(
         &mut self,
         flash: &F,
