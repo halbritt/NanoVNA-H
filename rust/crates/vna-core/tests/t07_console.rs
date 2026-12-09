@@ -1540,11 +1540,14 @@ fn nested_service_preserves_split_input_and_cancels_a_waiter_on_reconnect() {
         assert_eq!(fixture.mutations.get(), 1);
 
         fixture.activity = Activity::UI;
+        host.output.borrow_mut().clear();
         host.input.borrow_mut().extend(b"power 3\r");
         console
             .poll_nested(&mut fixture, &wire, caps)
             .ok()
             .expect("console transfer");
+        assert!(console.has_pending());
+        assert_eq!(&*host.output.borrow(), b"power 3\r\n");
         host.generation.set(1);
         console
             .poll_nested(&mut fixture, &wire, caps)
@@ -1557,6 +1560,10 @@ fn nested_service_preserves_split_input_and_cancels_a_waiter_on_reconnect() {
             .expect("console transfer");
         assert_eq!(fixture.mutations.get(), 1);
         assert!(!console.has_pending());
+        assert_eq!(
+            &*host.output.borrow(),
+            b"power 3\r\n\r\nNanoVNA Shell\r\nch> "
+        );
 
         fixture.activity = Activity::UI | Activity::WORKSPACE_BUSY;
         host.input
