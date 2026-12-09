@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Thumb code and read-only data of the storage of the F072 board: the C
+# functions in the baseline image, the Rust code for the C layout and the Rust
+# code for storage layout A24 (feature a24-storage). Usage: measure [--symbols]
+#
+# The Rust side is counted by section of the probe object (one per function or
+# constant). The flash driver is outside on both sides: flash.c in C, the three
+# calls of the probe in Rust. `Storage::slot_label` has no C function of its
+# own; ui_set_slot_label (ui.c:829) calls get_properties for it.
+set -euo pipefail
+
+cd "$(dirname "$0")"
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$cache/a24-size}
+c_h=${C_ELF_H:-$cache/t03-cb6427c/f072/H.elf}
+target=thumbv6m-none-eabi
+
+# data_storage.c at the C baseline.
+c_symbols='config_save config_recall caldata_save caldata_recall get_properties
+clear_all_config_prop_data properties_checksum_step'
+
+probe() { # name [feature]
+    cargo build --locked --release --target "$target" ${2:+--features "$2"} >&2
+    archive=$CARGO_TARGET_DIR/$target/release/liba24_size.a
+    work=$(mktemp -d "$CARGO_TARGET_DIR/probe.XXXXXXXX")
+    object=$("$arm_bin/arm-none-eabi-ar" t "$archive" | grep '^a24_size')
+    (cd "$work" && "$arm_bin/arm-none-eabi-ar" x "$archive" "$object")
+    "$arm_bin/arm-none-eabi-size" -A "$work/$object" | awk -v name="$1" '
+        $1 ~ /^\.text/ { text += $2 } $1 ~ /^\.rodata/ { rodata += $2 }
+        $1 ~ /^\.data/ { data += $2 } $1 ~ /^\.bss/ { bss += $2 }
+        END { printf "%s: text %d, rodata %d, total %d, .data %d, .bss %d\n", name, text, rodata, text + rodata, data, bss }'
+    "$arm_bin/arm-none-eabi-size" -A "$work/$object" |
+        awk -v name="$1" '$1 ~ /^[.](rodata|data|bss)/ && $2 > 64 { list = list sprintf("\n  %6d %s", $2, $1) }
+            END { printf "%s statics above 64 B:%s\n", name, list ? list : " none" }'
+    if "$arm_bin/arm-none-eabi-nm" "$work/$object" | grep -Eq 'panic|4core3fmt'; then
+        echo "$1 contains panic or formatting code" >&2
+        exit 1
+    fi
+    "$arm_bin/arm-none-eabi-nm" -u "$work/$object" |
+        awk -v name="$1" '$2 !~ /^flash_/ { list = list " " $2 } END { printf "%s calls outside the probe:%s\n", name, list }'
+    if [ "${symbols:-}" ]; then
+        "$arm_bin/arm-none-eabi-nm" --size-sort --print-size -C "$work/$object" |
+            awk '{ printf "  %5d %s\n", strtonum("0x" $2), $4 }'
+    fi
+    rm -r "$work"
+}
+
+[ "${1:-}" = --symbols ] && symbols=1
+"$arm_bin/arm-none-eabi-nm" --print-size "$c_h" | awk -v wanted="$c_symbols" -v show="${symbols:-}" '
+    BEGIN { count = split(wanted, names, /[ \n]+/); for (i = 1; i <= count; i++) want[names[i]] = 1 }
+    NF == 4 && ($4 in want) { size = strtonum("0x" $2); total += size; found++; delete want[$4]
+        if (show) printf "  %5d %s\n", size, $4 }
+    END { for (name in want) missing = missing " " name
+        printf "C baseline H.elf, data_storage.c: total %d in %d symbols%s\n", total, found, missing ? "; not in image:" missing : "" }'
+probe "Rust, C layout"
+probe "Rust, layout A24" a24

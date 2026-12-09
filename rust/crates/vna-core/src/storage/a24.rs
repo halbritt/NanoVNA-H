@@ -75,6 +75,9 @@ const MAX_SWEEP_POINTS: u16 = 101;
 
 const TAG_MAGIC: u32 = u32::from_le_bytes(*b"E8CF");
 const TAG: usize = 16;
+/// What a read takes of a slot: coefficients, tag, commit word and the
+/// erased halfword after it.
+const BLOCK: usize = COEFFICIENTS + TAG + 4;
 const META_MAGIC: u32 = u32::from_le_bytes(*b"E8MD");
 const HEADER: usize = 32;
 /// The offset of the commit word in a metadata page.
@@ -96,7 +99,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Record, sweep_points) == SWEEP_POINTS);
     assert!(super::H_POINTS == MAX_SWEEP_POINTS as usize);
     assert!(super::CONFIG_SIZE == CONFIG);
-    assert!(COEFFICIENTS + TAG + 4 <= SLOT_BYTES as usize);
+    assert!(BLOCK <= SLOT_BYTES as usize);
     assert!(HEADER + PAYLOAD <= PAGE_SIZE as usize);
     assert!(PAYLOAD.is_multiple_of(4) && ENTRY.is_multiple_of(4));
     // The two metadata pages differ in the address bit of the page size.
@@ -186,8 +189,9 @@ fn copy<F: Flash>(
 
 /// The sequence number of a metadata page that is committed and intact.
 fn sequence<F: Flash>(flash: &F, page: u32) -> Option<u32> {
-    let image = flash.view(page, HEADER + PAYLOAD).ok()?;
-    let (header, payload) = image.split_at_checked(HEADER)?;
+    let image: &[u8; HEADER + PAYLOAD] =
+        flash.view(page, HEADER + PAYLOAD).ok()?.try_into().ok()?;
+    let (header, payload) = image.split_first_chunk::<HEADER>()?;
     (le32(header, 0) == META_MAGIC
         && le32(header, 4) == VERSION_AND_LENGTH
         && le32(header, COMMIT as usize) as u16 == 0
@@ -386,14 +390,17 @@ fn image<F: Flash>(flash: &F, slot: u16) -> Result<Image<'_>, Error<F::Error>> {
         .view(page + (HEADER + usize::from(slot) * ENTRY) as u32, ENTRY)
         .map_err(Error::Flash)?;
     // The commit word and the erased halfword after it are one word here.
-    let block = flash
-        .view(address, COEFFICIENTS + TAG + 4)
-        .map_err(Error::Flash)?;
+    let block = flash.view(address, BLOCK).map_err(Error::Flash)?;
+    // Arrays, so that the reads below need no length checks.
+    let (Ok(entry), Ok(block)) = (
+        <&[u8; ENTRY]>::try_from(entry),
+        <&[u8; BLOCK]>::try_from(block),
+    ) else {
+        return Err(empty);
+    };
     let (Some((coefficients, tag)), Some((prefix, checksum))) = (
-        block.split_at_checked(COEFFICIENTS),
-        entry
-            .get(4..)
-            .and_then(|rest| rest.split_at_checked(PREFIX)),
+        block.split_first_chunk::<COEFFICIENTS>(),
+        entry.get(4..).and_then(<[u8]>::split_first_chunk::<PREFIX>),
     ) else {
         return Err(empty);
     };
