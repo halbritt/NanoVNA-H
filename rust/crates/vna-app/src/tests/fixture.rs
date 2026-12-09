@@ -32,6 +32,9 @@ pub struct Signals {
     pub display_writes: Cell<usize>,
     screen_pixels: usize,
     pub full_screen_fills: Cell<usize>,
+    pub fills: RefCell<Vec<(u16, usize)>>,
+    pub output_at_clear: Cell<usize>,
+    pub buttons: Cell<u8>,
     pub lcd_commands: RefCell<Vec<u8>>,
     pub input: RefCell<VecDeque<u8>>,
     pub output: RefCell<Vec<u8>>,
@@ -53,6 +56,9 @@ impl Model {
             display_writes: Cell::new(0),
             screen_pixels,
             full_screen_fills: Cell::new(0),
+            fills: RefCell::default(),
+            output_at_clear: Cell::new(0),
+            buttons: Cell::new(0),
             lcd_commands: RefCell::default(),
             input: RefCell::default(),
             output: RefCell::default(),
@@ -116,10 +122,12 @@ impl SpiTransaction for Selected<'_> {
     fn read(&mut self, dst: &mut [u8]) {
         dst.fill(0xff);
     }
-    fn fill(&mut self, _: u16, count: usize) {
+    fn fill(&mut self, color: u16, count: usize) {
         let io = &self.model.0;
+        io.fills.borrow_mut().push((color, count));
         if count == io.screen_pixels {
             io.full_screen_fills.set(io.full_screen_fills.get() + 1);
+            io.output_at_clear.set(io.output.borrow().len());
         }
         self.model
             .0
@@ -332,8 +340,8 @@ impl<B: Profile<N>, const N: usize> Hal<N> for TestHal<B> {
     fn input_request(i: u8) -> u8 {
         i
     }
-    fn buttons(_: &Model) -> u8 {
-        0
+    fn buttons(inputs: &Model) -> u8 {
+        inputs.0.buttons.get()
     }
     fn touch_channel(_: vna_core::ui::TouchAxis) -> u8 {
         0

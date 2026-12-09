@@ -242,36 +242,117 @@ fn mode_commands_apply_grid_backup_and_transport_changes() {
 }
 
 #[test]
-fn flip_redraws_once_at_the_next_free_draw_point() {
+fn two_console_flips_coalesce_at_the_next_draw_point() {
     with_board::<H, N>(
         |_, _| {},
         |app, port, io| {
             app.pause_sweep();
-            for busy in [false, true] {
-                let previous = io.full_screen_fills.get();
-                let flipped = port.panel.is_flipped();
+            let initial = port.panel.is_flipped();
+            let previous = io.full_screen_fills.get();
+            for flipped in [!initial, initial] {
                 assert_eq!(
                     shell(app, port, io, b"config flip 2"),
                     b"config flip 2\r\nch> "
                 );
-                assert_eq!(port.panel.is_flipped(), !flipped);
-                assert_eq!(app.redraw_requests() & redraw::ALL, redraw::ALL);
+                assert_eq!(port.panel.is_flipped(), flipped);
                 assert_eq!(io.full_screen_fills.get(), previous);
-                port.process_input(app);
-                assert_eq!(io.full_screen_fills.get(), previous);
-                if busy {
-                    app.set_sweep_mode(sweep_mode::UI_BUSY);
-                    step(app, port);
-                    assert_eq!(io.full_screen_fills.get(), previous);
-                    assert_eq!(app.redraw_requests() & redraw::ALL, redraw::ALL);
-                    app.clear_sweep_mode(sweep_mode::UI_BUSY);
-                }
-                step(app, port);
-                assert_eq!(io.full_screen_fills.get(), previous + 1);
-                assert_eq!(app.redraw_requests() & redraw::ALL, 0);
-                step(app, port);
-                assert_eq!(io.full_screen_fills.get(), previous + 1);
             }
+            step(app, port);
+            assert_eq!(io.full_screen_fills.get(), previous + 1);
+            assert_eq!(app.redraw_requests() & redraw::ALL, 0);
+        },
+    );
+}
+
+#[test]
+fn a_script_flip_waits_for_its_workspace_and_does_not_block_a_later_draw() {
+    use vna_core::{console, sweep::Frontend, ui::Host};
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            let previous = io.full_screen_fills.get();
+            let flipped = port.panel.is_flipped();
+            let mut dev = Device { state: app, port };
+            dev.ui_claim(sweep_mode::UI_BUSY);
+            let pair = dev.port.console.take().unwrap();
+            assert!(console::execute_script(&mut dev, &mut pair.1, H::CAPS, b"config flip 2").is_ok());
+            dev.port.console = Some(pair);
+            assert_ne!(dev.state.sweep_mode() & sweep_mode::UI_BUSY, 0);
+            assert_ne!(dev.port.panel.is_flipped(), flipped);
+            dev.port.draw_all(dev.state);
+            assert_eq!(io.full_screen_fills.get(), previous);
+            dev.state.clear_sweep_mode(sweep_mode::UI_BUSY);
+            dev.port.draw_all(dev.state);
+            assert_eq!(io.full_screen_fills.get(), previous + 1);
+            // An unrelated redraw during the next reservation must still run.
+            dev.ui_claim(sweep_mode::UI_BUSY);
+            dev.state.request_to_redraw(redraw::CLRSCR);
+            dev.port.draw_all(dev.state);
+            assert_eq!(io.full_screen_fills.get(), previous + 2);
+        },
+    );
+}
+
+fn assert_menu_painted_after_clear(
+    app: &mut AppState<N>,
+    port: &mut Port<'_, TestHal<H>, N>,
+    io: &Signals,
+) {
+    use vna_core::ui::{menu, mode};
+    assert_eq!(port.ui.mode(), mode::MENU);
+    let painted = core::mem::take(&mut *io.fills.borrow_mut());
+    let clear = painted.iter().rposition(|&(_, n)| n == 320 * 240).unwrap();
+    menu::draw(&mut Device { state: app, port }, u32::MAX);
+    let menu = io.fills.borrow();
+    assert!(!menu.is_empty());
+    assert!(
+        painted[clear + 1..]
+            .windows(menu.len())
+            .any(|part| part == menu.as_slice()),
+        "active menu's {} fills missing after last clear ({} later fills)",
+        menu.len(),
+        painted.len() - clear - 1
+    );
+}
+
+#[test]
+fn menu_flip_leaves_the_expert_settings_menu_painted() {
+    use vna_core::{
+        sweep::Frontend,
+        ui::{menu, menu_data},
+    };
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            let flipped = port.panel.is_flipped();
+            let mut dev = Device { state: app, port };
+            menu::mode_menu(&mut dev);
+            menu::set_submenu(&mut dev, menu_data::menu::DEVICE);
+            io.fills.borrow_mut().clear();
+            menu::invoke(&mut dev, 5);
+            assert_ne!(dev.port.panel.is_flipped(), flipped);
+            dev.port.draw_all(dev.state);
+            assert_menu_painted_after_clear(app, port, io);
+        },
+    );
+}
+
+#[test]
+fn console_flip_and_menu_input_in_one_pass_leave_the_open_menu_painted() {
+    use vna_core::{app::op, ui::input::button};
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            app.pause_sweep();
+            port.service(app, false);
+            let flipped = port.panel.is_flipped();
+            io.input.borrow_mut().extend(b"config flip 2\r");
+            io.buttons.set(button::PUSH);
+            port.input_bits |= op::LEVER;
+            io.fills.borrow_mut().clear();
+            step(app, port);
+            assert_ne!(port.panel.is_flipped(), flipped);
+            assert_menu_painted_after_clear(app, port, io);
         },
     );
 }
@@ -293,6 +374,8 @@ fn a_flip_received_during_a_sweep_draws_on_the_interrupted_pass() {
             assert_eq!(app.measured[0][usize::from(point)], [0.5, -0.25]);
             assert_eq!(port.panel.is_flipped(), !flipped);
             assert_eq!(io.output.borrow().as_slice(), b"config flip 2\r\nch> ");
+            // The sweep's deferred command replied before the loop cleared the LCD.
+            assert_eq!(io.output_at_clear.get(), io.output.borrow().len());
             assert_eq!(io.full_screen_fills.get(), previous + 1);
             assert_eq!(app.redraw_requests() & redraw::ALL, 0);
             app.pause_sweep();
