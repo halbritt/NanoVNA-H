@@ -1,5 +1,6 @@
-//! What the T08c tests share: the pinned C baseline, the build of the host
-//! oracle `src/ui/oracle.c`, and the C names of the menus.
+//! What the T08c tests share: the pinned C baseline that
+//! `rust/checks/c-baseline` prints, the build of the host oracle
+//! `src/ui/oracle.c` from it, and the C names of the menus.
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
@@ -7,8 +8,6 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use vna_core::ui::menu_data::menu;
-
-pub const BASELINE: &str = "cb6427c9c20002ebe26efd55808e50daee837bce";
 
 pub const MENUS: &[(&str, u16)] = &[
     ("menu_back", menu::BACK),
@@ -55,41 +54,20 @@ pub const MENUS: &[(&str, u16)] = &[
     ("menu_top", menu::TOP),
 ];
 
-/// The pinned C sources. The firmware C of the working tree is never read.
-pub fn baseline_sources() -> &'static Path {
-    static SOURCES: OnceLock<PathBuf> = OnceLock::new();
-    SOURCES.get_or_init(|| {
-        let cache = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"));
-        let root = cache.join("build/nanovna-rust-port/c-baseline");
-        let sources = root.join(BASELINE);
-        if sources.join("ui.c").is_file() {
-            return sources;
-        }
-        let staging = root.join(format!("{BASELINE}.{}", std::process::id()));
-        std::fs::create_dir_all(&staging).unwrap();
-        // `git archive` takes the tree of the directory it runs in.
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let script = format!(
-            "git archive {BASELINE} | tar -xf - -C '{}'",
-            staging.display()
-        );
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .current_dir(repo)
-            .status()
-            .unwrap();
+/// The directory of the pinned C baseline. `rust/checks/c-baseline` owns the
+/// copy and verifies it on every call. The firmware C of the working tree is
+/// never read.
+pub fn c_baseline() -> &'static Path {
+    static BASELINE: OnceLock<PathBuf> = OnceLock::new();
+    BASELINE.get_or_init(|| {
+        let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+        let printed = Command::new(helper).output().unwrap();
         assert!(
-            status.success() && staging.join("ui.c").is_file(),
-            "git archive of the C baseline failed"
+            printed.status.success(),
+            "{helper} failed: {}",
+            String::from_utf8_lossy(&printed.stderr)
         );
-        // Another process may have won the race; either copy is the same tree.
-        if std::fs::rename(&staging, &sources).is_err() {
-            std::fs::remove_dir_all(&staging).unwrap();
-        }
-        sources
+        PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
     })
 }
 
@@ -102,7 +80,7 @@ pub fn baseline_sources() -> &'static Path {
 /// that permits differs from compiler to compiler. The hardware that no test
 /// reaches stays unresolved.
 pub fn build_oracle(target: &str, tag: &str) -> PathBuf {
-    let sources = baseline_sources();
+    let baseline = c_baseline();
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let executable = std::env::current_exe()
         .unwrap()
@@ -111,7 +89,7 @@ pub fn build_oracle(target: &str, tag: &str) -> PathBuf {
         .join(format!("t08c-{tag}-oracle-{target}-{}", std::process::id()));
     let mut compiler = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
     compiler
-        .current_dir(sources)
+        .current_dir(baseline)
         .args([
             "-std=c11",
             "-O1",
@@ -120,10 +98,10 @@ pub fn build_oracle(target: &str, tag: &str) -> PathBuf {
             "-fshort-enums",
             "-fsingle-precision-constant",
             "-ffp-contract=off",
-            "-Itests/host/stubs",
-            "-I.",
         ])
-        .arg("-INANOVNA_STM32_F072")
+        .arg(format!("-I{}", baseline.join("tests/host/stubs").display()))
+        .arg(format!("-I{}", baseline.display()))
+        .arg(format!("-I{}", baseline.join("NANOVNA_STM32_F072").display()))
         .arg(crate_dir.join("src/ui/oracle.c"))
         .args(["-lm", "-Wl,--unresolved-symbols=ignore-all", "-o"])
         .arg(&executable);

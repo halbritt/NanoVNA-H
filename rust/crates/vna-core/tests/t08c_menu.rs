@@ -3,8 +3,8 @@
 //! from the C program: every item of every table as written, and the buttons
 //! that `menu_next_item` gives for each table, for both boards.
 //!
-//! The C sources are the pinned baseline (`git archive` under the cache
-//! directory). The firmware C of the working tree is not read.
+//! The C sources are the pinned copy that `rust/checks/c-baseline` prints.
+//! The firmware C of the working tree is not read.
 
 mod t08c_common;
 
