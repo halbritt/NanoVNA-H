@@ -310,15 +310,30 @@ def same(a, b):
 def distance(a, b):
     """How far two different words are apart: the number of floats between them
     plus one, and the difference relative to the larger. None for a word that
-    is not a finite number."""
+    is not a finite number. +0.0 and -0.0 are no distance apart: (0, 0.0)."""
     if a & 0x7F800000 == 0x7F800000 or b & 0x7F800000 == 0x7F800000:
         return None
     key = lambda word: -(word & 0x7FFFFFFF) if word >> 31 else word
     x, y = (struct.unpack("<f", struct.pack("<I", word))[0] for word in (a, b))
-    return abs(key(a) - key(b)), abs(x - y) / max(abs(x), abs(y))
+    larger = max(abs(x), abs(y))
+    return abs(key(a) - key(b)), (abs(x - y) / larger if larger else 0.0)
+
+
+def check_distance():
+    """distance() on words whose distance is known."""
+    one = distance(0x3F800000, 0x3F800001)  # 1.0 and the next float
+    assert one[0] == 1 and abs(one[1] - 2.0 ** -23) < 1e-12, one
+    assert distance(0x00000000, 0x80000000) == (0, 0.0)  # +0.0 and -0.0
+    assert distance(0x80000000, 0x00000000) == (0, 0.0)
+    assert distance(0x00000000, 0x00000001) == (1, 1.0)  # zero and the least float
+    assert distance(0x80000000, 0x00000001) == (1, 1.0)
+    assert distance(0x00000001, 0x80000001) == (2, 2.0)  # across zero
+    assert distance(0x7F800000, 0x7F800001) is None  # infinity and a NaN
+    assert distance(0x3F800000, 0x7FC00000) is None
 
 
 def main():
+    check_distance()
     target = Path(sys.argv[1])
     check = "--check" in sys.argv[2:]
     for build, elf in (("F072", "H"), ("F303-unfused", "H4"), ("F303", "H4")):
@@ -404,15 +419,19 @@ def main():
     print("shipped F303, transform: %d of %d result words differ" % (fused_words, fused_total))
     text = "\n".join(lines) + "\n"
     for kind in total:
-        words = [d for d in apart[kind] if d]
+        found = apart[kind]
+        words = [d for d in found if d]
         detail = ""
-        if words:
+        if found:
             far = [d for d in words if d[0] > 1]
             detail = ": %d by one unit in the last place, %d by %s" % (
-                len(words) - len(far), len(far),
+                sum(d[0] == 1 for d in words), len(far),
                 "none" if not far else "%d to %d units" % (min(d[0] for d in far), max(d[0] for d in far)))
-            detail += ", %d not finite; largest relative difference %.1e" % (
-                differing[kind] - len(words), max(d[1] for d in words))
+            # +0.0 against -0.0 is no distance and is counted apart.
+            detail += ", %d only in the sign of zero, %d not finite" % (
+                sum(d[0] == 0 for d in words), found.count(None))
+            if words:
+                detail += "; largest relative difference %.1e" % max(d[1] for d in words)
         print("shipped F303, %s: %d of %d result words differ%s" % (kind, differing[kind], total[kind], detail))
     if check:
         assert target.read_text() == text, "%s is not what the images give" % target
