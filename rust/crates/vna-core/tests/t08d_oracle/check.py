@@ -17,7 +17,7 @@ import firmware
 from firmware import Firmware, emu, line
 
 OUT, NM = os.environ["ORACLE_DIR"], os.environ["NM"]
-READELF, ADDR2LINE = os.environ["READELF"], os.environ["ADDR2LINE"]
+READELF = os.environ["READELF"]
 C_IMAGES = {False: ("F072/H.elf", "m0"), True: ("F303-unfused/H4.elf", "m4f")}
 PROBES = {False: ("thumbv6m-none-eabi", "m0"), True: ("thumbv7em-none-eabihf", "m4f")}
 OPCODES = {"mode": 1, "flag": 2, "prepare": 3, "draw": 4, "marker": 5, "data": 6, "time": 7}
@@ -344,7 +344,7 @@ def coverage(cases):
     print("%d H cases executed %d of %d instructions of measure.c's functions in H.elf" % (
         count, total - sum(map(len, missed.values())), total))
     for name, addresses in sorted(missed.items()):
-        where = subprocess.check_output([ADDR2LINE, "-e", elf] + addresses, text=True).split("\n")
+        where = subprocess.check_output([os.environ["ADDR2LINE"], "-e", elf] + addresses, text=True).split("\n")
         lines = sorted({re.sub(r".*/| \(.*", "", w) for w in where if w})
         print("  not executed in %s: %d instructions (%s)" % (name, len(addresses), ", ".join(lines)))
     return 0

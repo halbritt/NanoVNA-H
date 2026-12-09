@@ -175,6 +175,9 @@ def area_table(c_elf, rust_elf, rows, kept):
     table.append(("copies of plot.c value functions", 0, rust.pop("values", 0)))
     table.append(("probe glue and padding", 0, rust.pop("other", 0)))
     assert not rust, f"Rust files without a row: {dict(rust)}"
+    # The rows depend on this tool, which is the host's and not pinned.
+    tool = subprocess.check_output([ADDR2LINE, "--version"], text=True).splitlines()[0]
+    print("  areas by source line, from %s" % tool)
     print("  %-48s %6s %6s %6s" % ("code by area", "C", "Rust", ""))
     for area, c, r in table:
         print("  %-48s %6d %6d %+6d" % (area, c, r, r - c))
