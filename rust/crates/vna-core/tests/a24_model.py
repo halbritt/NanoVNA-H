@@ -36,7 +36,6 @@ REGION = METADATA + 2 * PAGE
 PREFIX, COEFFICIENTS, RECORD, CONFIG = 208, 4040, 4252, 116
 HEADER, ENTRY = 32, 216
 PAYLOAD = SLOTS * ENTRY + CONFIG
-ABSENT = 0xFFFFFFFF
 STEP_LIMIT = 10_000
 
 
@@ -89,8 +88,6 @@ def spare(image):
         program(image, METADATA + found[0] * PAGE + 16, b"\0\0")
         page = 1 - found[0]
         sequence = (found[1] + 1) & 0xFFFFFFFF
-        if sequence == ABSENT:
-            sequence = 0
         payload = found[2]
     erase(image, METADATA + page * PAGE, PAGE)
     return page, sequence, payload
