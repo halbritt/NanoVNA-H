@@ -735,6 +735,7 @@ static void run_directives(void) {
       }
       int nf = ((mask & 1) ? 1 : 0) + ((mask & 2) ? 2 : 0) + ((mask & 4) ? 2 : 0);
       double *v = malloc(sizeof(double) * (size_t)points * (size_t)(nf ? nf : 1));
+      if (!v) fail_run(3, "out of memory for the scan values");
       long nv = nf ? parse_rows(r, n, points, nf, (mask & 1) != 0, 1, v, why, sizeof why) : -1;
       if (!nf) snprintf(why, sizeof why, "the outmask selects no output");
       if (nv < 0) {
@@ -765,6 +766,7 @@ static void run_directives(void) {
         break;
       }
       double *v = malloc(sizeof(double) * (size_t)d->points * 2);
+      if (!v) fail_run(3, "out of memory for the data values");
       long nv = parse_rows(r, n, d->points, 2, 0, 0, v, why, sizeof why);
       if (nv < 0) {
         event("%s -> FAIL %s", d->text, why);

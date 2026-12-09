@@ -32,7 +32,6 @@ PY=(python3 -I -B "$here/tools/checks.py")
 TIMEOUT=${REFAPP_TIMEOUT:-120}
 ARM_BIN=${REFAPP_ARM_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 ARM_GCC_VERSION='arm-none-eabi-gcc (GNU Tools for Arm Embedded Processors 8-2018-q4-major) 8.2.1 20181213 (release) [gcc-8-branch revision 267074]'
-CHIBIOS_7Z_SHA256=11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21cb
 
 # The translation units the device build compiles for F072 (Makefile CSRC),
 # except usbcfg.c and hardware.c, which glue/app.c replaces, and ChibiOS, which
@@ -290,14 +289,10 @@ arm_compare() {
   [ "$("$ARM_BIN/arm-none-eabi-gcc" --version | head -1)" = "$ARM_GCC_VERSION" ] || die "ARM comparison: not the pinned toolchain"
   local w=$B/arm chib
   mkdir -p "$w"
-  echo "$CHIBIOS_7Z_SHA256  $base/ChibiOS.7z" | sha256sum -c --quiet - || die "ChibiOS.7z of the pinned copy has another hash"
-  chib=$w/chibios-$CHIBIOS_7Z_SHA256
-  if [ ! -f "$chib/.done" ]; then
-    rm -rf "$chib"; mkdir -p "$chib"
-    (cd "$chib" && uvx -q --from py7zr==1.1.4 py7zr x "$base/ChibiOS.7z" .) > "$w/unpack.log" 2>&1 || { cat "$w/unpack.log" >&2; die "cannot unpack ChibiOS.7z"; }
-    [ -d "$chib/ChibiOS/os" ] || die "ChibiOS.7z has no ChibiOS/os"
-    chmod -R a-w "$chib/ChibiOS"; touch "$chib/.done"
-  fi
+  # The baseline's ChibiOS: the helper unpacks ChibiOS.7z of the pinned copy
+  # once and checks every file against the listing c-baseline.pin names.
+  chib=$("$top/rust/checks/c-baseline" chibios) || die "rust/checks/c-baseline chibios failed"
+  [ -f "$chib/os/hal/hal.mk" ] || die "rust/checks/c-baseline chibios printed no ChibiOS source directory"
   local p rel tree
   mapfile -t patches < <(series)
   for p in "${patches[@]}"; do
@@ -305,7 +300,7 @@ arm_compare() {
     for tree in orig patched; do
       rm -rf "${w:?}/$name/$tree"; mkdir -p "$w/$name/$tree"
       cp -r "$base/." "$w/$name/$tree/"; chmod -R u+w "$w/$name/$tree"
-      rmdir "$w/$name/$tree/ChibiOS"; ln -s "$chib/ChibiOS" "$w/$name/$tree/ChibiOS"
+      rmdir "$w/$name/$tree/ChibiOS"; ln -s "$chib" "$w/$name/$tree/ChibiOS"
       mkdir -p "$w/$name/$tree/build/obj" "$w/$name/$tree/build/lst" "$w/$name/$tree/build/dep" "$w/$name/$tree/.dep"
     done
     (cd "$w/$name/patched" && git apply -p1 "$p")

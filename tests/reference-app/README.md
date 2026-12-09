@@ -1,8 +1,11 @@
 # Whole-application C host oracle (T12a, slice 1)
 
-**Status: M1, the first version that runs.** The layout and formats below follow the M0
-proposal with the changes agent-3609 (acceptance owner) required in the M0 answer. The
-outputs of S1 and `expected/S1.SHA256SUMS` are proposed for acceptance at M3.
+**Status: slice 1, accepted.** The layout and formats below follow the M0 proposal with the
+changes agent-3609 (acceptance owner) required in the M0 answer. Review R26b (agent-3613)
+approved `1b7af09`, and agent-3609 accepted it at `1b7af09`, reproduced in a separate build
+directory; `expected/S1.SHA256SUMS` holds the accepted outputs of S1. The commits were rebased
+onto master with their patches unchanged (`git range-diff`), with the one change the
+acceptance asked for: ChibiOS from `rust/checks/c-baseline chibios`.
 
 This directory builds the C firmware of the baseline
 `cb6427c9c20002ebe26efd55808e50daee837bce` (F072 configuration) into one host program,
@@ -100,16 +103,17 @@ The list is shared with the T08b plot oracle (agent-3618), agreed on 2026-12-08:
 | 0004 | `plot.c:497` | Not a C defect: written in the order the fast-math device build computes (T08b: H.elf 0x08009c98), so the host's group delay rounds as the device's does | unchanged (`run.sh arm`) |
 
 `run.sh arm` compiles each changed file with the device's own command (`make -n TARGET=F072
-USE_VERBOSE_COMPILE=yes`, pinned `arm-none-eabi-gcc` 8-2018-q4, ChibiOS from the pinned
-`ChibiOS.7z`, sha256 checked) with and without the patch, alone. For `ARM-object: unchanged`
+USE_VERBOSE_COMPILE=yes`, pinned `arm-none-eabi-gcc` 8-2018-q4, ChibiOS from
+`rust/checks/c-baseline chibios`) with and without the patch, alone. For `ARM-object: unchanged`
 it requires the same `objdump -dr` and byte-identical objects after `--strip-debug`. For
 `ARM-object: changes` it requires that the objects differ, so the header cannot go stale, and
 that the header gives its argument by meaning. Result: 0001, 0002 and 0004 unchanged, 0003
 changed as declared. S1 reaches neither 0003 nor 0004; its outputs did not change when they
 were added.
 
-ChibiOS: until the helper's `chibios` verb lands, `run.sh arm` unpacks `ChibiOS.7z` from the
-pinned copy (`uvx py7zr==1.1.4`) into the build directory. It converts when the verb exists.
+ChibiOS: `run.sh arm` takes the directory `rust/checks/c-baseline chibios` prints. The helper
+unpacks `ChibiOS.7z` of the pinned copy once, with the Python standard library, and on every
+call checks the files against the listing that `c-baseline.pin` names.
 
 **UBSan triage, not patched.** `plot.c:298:32` (`bmp[0]<<24` with `bmp[0]` ≥ 128) and
 `plot.c:305:24`, `306:24` (`1<<31`) overflow `int` in a left shift. libubsan names the check
@@ -319,10 +323,10 @@ oracle (review R26, Low notes; not fixed in slice 1):
   model's tests check that framebuffer against the ILI9341 datasheet; nothing here compares it
   with a real panel.
 
-## Line counts (R26 fix)
+## Line counts (landing)
 
-`shim/` 434 (with `override/`), `glue/` 1637 (`runner.c` 871, `app.c` 375, `os.c` 279, the
-rest 112), `run.sh` 498, `tools/checks.py` 291. The shared models in `tests/sim-models/`: 655,
+`shim/` 434 (with `override/`), `glue/` 1639 (`runner.c` 873, `app.c` 375, `os.c` 279, the
+rest 112), `run.sh` 493, `tools/checks.py` 264. The shared models in `tests/sim-models/`: 655,
 their tests 500, `check.sh` 39.
 
 ## Slice 2 proposals (not in this slice)

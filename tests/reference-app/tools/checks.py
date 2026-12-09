@@ -7,7 +7,6 @@
   checks.py bridge HEADER                     the ABI-boundary rules for bridge.h
   checks.py ubsan TRIAGED LOG...              only triaged UBSan reports
   checks.py manifest OUT KEY=VALUE...         manifest.json, sorted keys
-  checks.py tree-list DIR                     "mode blob path" of every file, sorted
 
 Standard library only; run with python3 -I -B.
 """
@@ -15,7 +14,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 
 
@@ -250,30 +248,6 @@ def cmd_manifest(args):
         fh.write("\n")
 
 
-def cmd_tree_list(args):
-    root = args[0]
-    paths = []
-    for dirpath, dirs, files in os.walk(root):
-        for f in files:
-            paths.append(os.path.relpath(os.path.join(dirpath, f), root))
-        for d in list(dirs):
-            if os.path.islink(os.path.join(dirpath, d)):
-                paths.append(os.path.relpath(os.path.join(dirpath, d), root))
-    paths.sort()
-    proc = subprocess.run(["git", "hash-object", "--no-filters", "--stdin-paths"], cwd=root,
-                          input="\n".join(paths) + "\n", capture_output=True, text=True, check=True)
-    ids = proc.stdout.split()
-    lines = []
-    for p, oid in zip(paths, ids):
-        full = os.path.join(root, p)
-        if os.path.islink(full) or not os.path.isfile(full):
-            mode = "not-a-file"
-        else:
-            mode = "100755" if os.stat(full).st_mode & 0o100 else "100644"
-        lines.append(f"{mode} {oid} {p}")
-    sys.stdout.write("\n".join(sorted(lines)) + "\n")
-
-
 COMMANDS = {
     "patch-files": cmd_patch_files,
     "patch-offsets": cmd_patch_offsets,
@@ -282,7 +256,6 @@ COMMANDS = {
     "bridge": cmd_bridge,
     "ubsan": cmd_ubsan,
     "manifest": cmd_manifest,
-    "tree-list": cmd_tree_list,
 }
 
 if __name__ == "__main__":
