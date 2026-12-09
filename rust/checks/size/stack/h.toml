@@ -142,25 +142,12 @@ why = "guard cmp r3, #6; bhi (+0x08, +0x0a)"
 [site."i2s_lld_serve_rx_interrupt+0x38"]
 targets = ["nanovna_h::plain::audio::audio"]
 why = "At 5cd5427: AUDIO_SINK (0x20003880) is stored only by set_audio_callback (boards/retained.rs:85-86); the image's one store is vna_rust_main+0x40 (str r1, [r3, #8], r3 = 0x20003878 from the literal at +0x178) of audio|1 (literal at +0x188); the literals 0x20003868 (vna_fatfs HOOK_072, 16 B) and 0x20003878 are the only ones in 0x20003804..0x20003880 (a word store's reach), and of the stores whose base register was loaded from one of them only that store reaches 0x20003880; the handler loads the word at +0x0e (ldr r6, [r5, #8], r5 = 0x20003878) and calls it at +0x38 when it is not 0"
-[site."<vna_core::measure::cell::Cell<vna_app::measurement::Text>>::print"]
-calls = 1
-trait = "vna_core::plot::seam::CellText"
-why = "Cell::print takes text: &mut dyn CellText (measure/cell.rs)"
 
 # ---- files (5cd5427): calls through a dyn OpenFile, Screen, DiskBackend or FnMut argument that
 # the tool does not follow. Each trait has the vtables the tool lists in the image; a `trait`
 # entry lets the tool read the slot, a `targets` entry names the slot's methods where the
 # method pointer is an argument (LLVM passes a loaded method in place of the vtable) or a
 # register-offset load picks the slot.
-[site."<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>::open_browser_file::{closure#0}::{closure#0}+0x1e8"]
-trait = "vna_core::files::OpenFile"
-why = "the browser's open closure takes file: &mut dyn OpenFile (vna-app browser.rs:226-260): script::stream's fs.read inlined (vna-core files/script.rs:25, :60; browser.rs:253); the vtable is the closure's argument r2 (ldr r1, [r2, #12] at +0x1ca, spilled at +0x1cc)"
-[site."<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>::open_browser_file::{closure#0}::{closure#0}+0x2c0"]
-trait = "vna_core::files::OpenFile"
-why = "as +0x1e8: touchstone::load's fs.seek (files/touchstone.rs:358; browser.rs:233); slot from ldr r1, [r2, #20] at +0x36, spilled at +0x38 and reloaded at +0xdc or +0x12c"
-[site."<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>::open_browser_file::{closure#0}::{closure#0}+0x32e"]
-trait = "vna_core::files::OpenFile"
-why = "as +0x1e8: calibration::load's fs.seek (files/calibration.rs:116; browser.rs:236); slot from ldr r3, [r2, #20] at +0x180, spilled at +0x182"
 [site."vna_core::files::touchstone::stream"]
 calls = 1
 targets = ["<vna_fatfs::fs::File<vna_fatfs::bindings::v072::Variant072> as vna_core::files::OpenFile>::read"]
@@ -180,14 +167,11 @@ why = "as +0x2a: slot 16 (ldr r0, [r1, #16] at +0x42, r1 the vtable kept in [sp,
 [site."vna_core::files::image::save_tiff+0xf8"]
 targets = ["<vna_app::browser::FileDevice<nanovna_h::plain::TargetHal, 101: usize> as vna_core::files::image::Screen>::progress"]
 why = "as +0x2a: slot 24 (ldr r0, [r1, #24] at +0x3e; str at +0x40, ldr r2 at +0xf6), screen.progress(y) (image.rs:209)"
-[site."vna_core::files::image::load_tiff+0x160"]
-targets = ["<vna_app::browser::FileDevice<nanovna_h::plain::TargetHal, 101: usize> as vna_core::files::image::Screen>::draw_row"]
-why = "load_tiff (files/image.rs:256-311) calls screen.draw_row (:308) through screen: &mut dyn Screen, its second stack argument (ldr r0, [r7, #12] at +0x8a); slot 20 (ldr r0, [r0, #20] at +0x90, str at +0x92, ldr r5 at +0x15e); one image::Screen vtable in the image, as for save_tiff"
 [site."vna_core::files::image::save::{closure#0}"]
 calls = 1
 targets = ["vna_core::files::image::save_bmp", "vna_core::files::image::save_tiff"]
 why = "image::save (files/image.rs:140-150) calls writer = codec(kind)?.save in its create closure; codec returns &BMP or &TIFF (image.rs:123-137), whose save fields are save_bmp and save_tiff: the image's two Codec objects at 0x801cbd0 hold save_bmp|1, load_bmp|1, save_tiff|1, load_tiff|1; the closure loads the writer through its environment (ldr r5, [r0, #0]; ldr r5, [r5, #0] at +0x6, +0xe) and calls it at +0x18"
-[site."<vna_core::files::fatfs::native::FatFs>::scan"]
+[site."vna_core::files::fatfs::native::visit_entry"]
 calls = 1
 targets = [
   "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::SdFiles>::list::{closure#0}::{closure#0}",
@@ -214,31 +198,39 @@ targets = [
 ]
 why = "on_disk_rw (vna-fatfs hook.rs:328-365) calls write or read of the installed *mut dyn DiskBackend: the vtable is the slot's second word (ldr r1, [r6, #4] at +0x30, r6 = 0x20003868), the method at offset 24 (write) or 20 (read) (movs r0, #24 / #20 at +0x3e / +0x36; ldr r0, [r1, r0] at +0x40); the DiskBackend vtables in the image are SdDisk's five (one set of methods; impl at hook.rs:92) and Card's (vna-app browser.rs:53), the only impls outside tests"
 
-[site."<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::draw_plot+0xc74"]
-targets = ["<vna_app::measurement::Measurements as vna_core::plot::seam::Overlay<101: usize>>::prepare::<vna_core::plot::Plot<vna_core::plot::board::H, vna_app::display::Platform<101: usize>, 101: usize>>::{closure#0}"]
-why = "the move_marker callback of the measurement overlay (vna-app measurement.rs:95, :145; Measure::prepare measure/mod.rs:352, Series::prepare series.rs:73, Series::crystal :152, inlined into draw_plot): blx r6 at +0xc74 calls slot 16 (ldr r6, [r0, #16] at +0xc6a) of the vtable reloaded from [sp, #212] at +0xc68; the one store of a vtable to that word is the literal 0x801a2b0 at +0x380 (vtable: drop 0, size 4, align 4, call_once shim 0x800a055, call_mut 0x8009935 = the overlay closure); the other store, 4096 at +0x12d0, belongs to another value in the same stack word, which the tool cannot tell apart"
+
 
 # ---- console (5cd5427)
-[site."<vna_core::console::wire::Wire>::usb_session_active"]
-calls = 2
-trait = "vna_hal::Cdc"
-why = "usb_session_active (console/wire.rs:158-160) calls self.usb.connected() and self.usb.generation() only; self.usb is &dyn Cdc, whose data and vtable LLVM passes in r0 and r1 (mov r6, r1 at +0x6; ldr r1, [r1, #16] at +0xa, ldr r1, [r6, #20] at +0x12)"
 [site."vna_core::console::handlers::capture+0x2e"]
 targets = ["<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::ScreenRead>::dimensions"]
 why = "the capture handler (console/handlers.rs:495-502, console/file.rs:57-78) calls display.capture() at +0x18 (Device's DisplayRead::capture: ldr r1, [pc, #0] of 0x801a7f0, Device's ScreenRead vtable, the image's only one; impl at vna-app commands.rs:479) and keeps the returned vtable in [sp, #48]; +0x2e calls slot 12 of it (ldr r1, [r0, #12] at +0x2a): view.dimensions() of compressed_capture (file.rs:83)"
 [site."vna_core::console::handlers::capture+0x4e"]
 targets = ["<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::ScreenRead>::dimensions"]
 why = "as +0x2e: slot 12 (ldr r1, [r0, #12] at +0x4a), view.dimensions() of the raw capture (file.rs:66)"
-[site."vna_core::console::handlers::capture+0x76"]
+[site."vna_core::console::handlers::capture+0x7c"]
 targets = ["<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::ScreenRead>::row"]
 why = "as +0x2e: slot 20 (ldr r3, [r0, #20] at +0x6e), view.row(y) (file.rs:71)"
-[site."vna_core::console::handlers::capture+0xda"]
+[site."vna_core::console::handlers::capture+0xe0"]
 targets = ["<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::ScreenRead>::palette"]
 why = "as +0x2e: slot 16 (ldr r2, [r0, #16] at +0xd2), view.palette() (file.rs:101)"
-[site."vna_core::console::handlers::capture+0x160"]
+[site."vna_core::console::handlers::capture+0x16c"]
 targets = ["<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::ScreenRead>::row"]
 why = "as +0x2e: slot 20 (ldr r0, [r0, #20] at +0x142, kept in [sp, #16] at +0x144), view.row(y) of compressed_capture (file.rs:117)"
-[site."vna_core::console::execute_script::{closure#0}"]
+# ---- dyn traits that no type implements in the image: calls through them cannot run. bound.py
+# checks that a function refers to each, that the image has no vtable of it (with its Output
+# binding) and no vtable holds its methods, and, for a trait other than an Fn trait, that no
+# function of the image implements it.
+[dead_trait."core::ops::function::FnMut<(&mut [u8; 2048]), Output=core::option::Option<vna_core::gfx::text::Rect>>"]
+why = "the cell callback `next` of gfx::text::Screen::stream_cells (gfx/text.rs:94); its one implementation in the image, the LCD adapter's (vna-drivers lcd/adapter.rs:213), is inlined into Output's seam::Screen::stream_cells and so into Port::draw_plot, which calls the closure it receives directly (bl stream_cells::{closure#0} at draw_plot+0x65c); no value of this trait object is made"
+
+# ---- console command handlers
+[site."<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<false: bool>"]
+calls = 2
+tables = ["vna_core::console::dispatch::COMMANDS"]
+callers = ["vna_rust_main"]
+why = "At 95f5ae8: Console::dispatch (console/mod.rs:151-189) is inlined into service_at::<false> (vna-app commands.rs:562), with poll and admit::<false> (mod.rs:46-56, :208-256), run (:290-308) and CommandSpec::run (dispatch.rs:158-160). blx r4 at +0x140 calls the handler of the pending command (mod.rs:163, :179; ldr r4, [r5, #72] at +0xa4 loads Console's pending field, ldr r4, [r4, #0] at +0x114 the handler); blx r4 at +0x22e calls the handler of the command that parse returned in admit's Direct arm (mod.rs:218, :247; ldr r4, [sp, #152] at +0x1cc, ldr r4, [r4, #0] at +0x204). parse returns only a row of lookup (mod.rs:310-331, dispatch.rs:102-106), and pending holds only such a row (mod.rs:228), so the targets are COMMANDS handlers. The one caller is loop_step's run_console_commands (sweep/mod.rs:544, sweep_port.rs:139-141), inlined into vna_rust_main"
+
+[site."vna_core::console::run_script_line::{closure#0}"]
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
 except = [
@@ -262,26 +254,8 @@ except = [
   "vna_core::console::handlers::version",
 ]
 except_rows = [0, 2, 3, 9, 10, 11, 12, 15, 16, 17, 20, 21, 28, 30, 31, 43, 44, 45]
-callers = ["<vna_app::browser::FileDevice<nanovna_h::plain::TargetHal, 101: usize> as vna_core::files::script::ScriptExecutor>::execute_quiet"]
-why = "execute_script (console/mod.rs:328-354) runs the CommandSpec that script_command returns in its with_script_wire closure (called by bl from FileDevice's ScriptExecutor::execute_quiet+0xa0, where with_script_wire is inlined): CommandSpec::run (dispatch.rs:158-160, inlined) calls its handler (ldr r6, [r0, #0]; ldr r5, [r6, #0] at +0x12, +0x30; blx r5 at +0x36). script_command (mod.rs:311-317) returns only a row whose flags hold SCRIPT, and execute_script makes the closure only after it (mod.rs:333-341); the except list is the handlers of the rows without SCRIPT (dispatch.rs:53-99; no SCRIPT row shares one), one row each, and msg's: execute_script shows a message itself and returns before it makes the closure (mod.rs:337-339)"
-
-# ---- dyn traits that no type implements in the image: calls through them cannot run. bound.py
-# checks that a function refers to each, that the image has no vtable of it (with its Output
-# binding) and no vtable holds its methods, and, for a trait other than an Fn trait, that no
-# function of the image implements it.
-[dead_trait."core::ops::function::FnMut<(&mut [u8; 2048]), Output=core::option::Option<vna_core::gfx::text::Rect>>"]
-why = "the cell callback `next` of gfx::text::Screen::stream_cells (gfx/text.rs:94); its one implementation in the image, the LCD adapter's (vna-drivers lcd/adapter.rs:213), is inlined into Output's seam::Screen::stream_cells and so into Port::draw_plot, which calls the closure it receives directly (bl stream_cells::{closure#0} at draw_plot+0x65c); no value of this trait object is made"
-
-# ---- console command handlers
-[site."vna_core::console::run"]
-calls = 1
-tables = ["vna_core::console::dispatch::COMMANDS"]
-callers = ["<vna_core::console::Console>::poll"]
-why = "At 5cd5427: console::run (console/mod.rs:240-257) calls the handler of its command through CommandSpec::run (dispatch.rs:158-160, inlined), which calls self.handler without a condition (blx r5 at +0x26); every CommandSpec is a COMMANDS row (dispatch.rs:33; lookup at :102). Its one caller is Console::poll (bl at Console::poll+0x32e), where admit (mod.rs:177-206, called at :93) is inlined; the supports_command filter of 58405c5 is gone"
-
-[site."<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service+0xf2"]
-tables = ["vna_core::console::dispatch::COMMANDS"]
-why = "At 5cd5427: Console::dispatch (console/mod.rs:118-152) lost #[inline(never)] and is inlined into Port::service (commands.rs:541-542) with run and CommandSpec::run: blx r5 at +0xf2 calls the handler of the pending command (ldr r5, [r5, #0] at +0xc8 loads the handler from the CommandSpec in Console's pending field, loaded at +0x5a). pending holds only a row that parse returned from lookup (mod.rs:191-192 in admit), so the targets are COMMANDS handlers"
+callers = ["<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::ScriptHost>::with_script_wire"]
+why = "At 95f5ae8: run_script_line (console/mod.rs:391-417) makes this closure (:404) only after script_command (:362-368, called at :398) returned a row whose flags hold SCRIPT, and after it returned for msg (:401-403). The closure calls command.run (:406; dispatch.rs:158-160, inlined): ldmia r0!, {r3, r6} at +0x16 loads the captured CommandSpec, ldr r5, [r3, #0] at +0x36 its handler, blx r5 at +0x3e. The except list is the handlers of the rows without SCRIPT (dispatch.rs:53-99; no SCRIPT row shares one), one row each, and msg's. Its one caller is Device's ScriptHost::with_script_wire (vna-app commands.rs:515-528), which calls the operation it receives (:525)"
 
 [interrupts]
 # Functions entered with interrupts disabled: no exception frame is pushed while they or their
@@ -321,7 +295,7 @@ nest = 36
 # three); its three callers each pass one constant vtable (stack argument [sp, #4]), so the
 # closure follows the direct caller.
 [[context]]
-inside = "vna_core::ui::browser::key_press::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"
+inside = "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>::open_browser_file"
 direct = true
 exclude_calls = [["<vna_core::files::fatfs::native::FatFs as vna_core::files::FileSystem>::with_file", "vna_core::files::create::{closure#0}"], ["<vna_core::files::fatfs::native::FatFs as vna_core::files::FileSystem>::with_file", "vna_core::files::shell::read::{closure#0}"]]
 why = "key_press calls with_file (bl at +0x6a2) with the vtable 0x801a314 (literal loaded at +0x692, stored to [sp, #4] at +0x694): drop 0, size 28, align 4, call_once 0x800a071, call_mut 0x8009979, the browser's open closure"
@@ -337,85 +311,46 @@ exclude_calls = [["<vna_core::files::fatfs::native::FatFs as vna_core::files::Fi
 why = "create calls with_file (bl at +0x2e) with the vtable 0x801c158 (literal loaded at +0x1e, stored to [sp, #4] at +0x20): drop 0, size 8, align 4, call_once 0x801334d, call_mut 0x801335d, create's closure"
 
 [[context]]
-inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize> as vna_core::sweep::Instrument<101: usize>>::poll_console"
-exclude_sites = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service+0xf2"]
-why = "poll_console calls service(app, false) (vna-app sweep_port.rs:108-109 at 5cd5427; movs r4, #0 and mov r2, r4 at +0x6, +0x8 before bl service at +0xa). Service takes the deferred arm, which holds the handler call at +0xf2, only when deferred (commands.rs:541-545): cmp r2, #0 and beq at +0x26, +0x28 go to +0x126, and the code from +0x126 calls vbat and Console::poll and returns without a branch back below +0x126"
-
-[[context]]
-inside = "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::ui::Host<101: usize>>::wait"
-exclude_sites = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service+0xf2"]
-why = "Host::wait calls service(state, false) (vna-app user_interface.rs:51-52 at 5cd5427; movs r2, #0 at +0xc before bl service at +0xe); not deferred, so not the handler call at +0xf2 (as for poll_console)"
-
-[[context]]
-inside = "vna_core::ui::callbacks::apply_vna_mode::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"
-exclude_sites = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service+0xf2"]
-why = "apply_vna_mode calls service(state, false) through Host::reset_console (ui/callbacks.rs:122; vna-app user_interface.rs:383-385, inlined; movs r2, #0 at +0x74 before bl service at +0x78); not deferred (as for poll_console). The fourth caller, vna_rust_main+0xf8 (run_console_commands, sweep_port.rs:123-124), passes true"
-
-[[context]]
-inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"
-exclude_from = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
-why = "a nested service call returns at once: the outer call holds the console pair (commands.rs:532-534 take; put back at :554 at 5cd5427), so only the nested frame is pushed"
-
-[[context]]
-inside = "<vna_core::console::Console>::poll"
-exclude_calls = [["vna_core::console::run", "vna_core::console::handlers::scan_command"],
-                 ["vna_core::console::run", "vna_core::console::handlers::data"],
-                 ["vna_core::console::run", "vna_core::console::handlers::sd_list"],
-                 ["vna_core::console::run", "vna_core::console::handlers::sd_read"],
-                 ["vna_core::console::run", "vna_core::console::handlers::sd_delete"],
-                 ["vna_core::console::run", "vna_core::console::handlers::dump"],
-                 ["vna_core::console::run", "vna_core::console::handlers::touchcal"],
-                 ["vna_core::console::run", "vna_core::console::handlers::touchtest"],
-                 ["vna_core::console::run", "vna_core::console::handlers::msg"],
-                 ["vna_core::console::run", "vna_core::console::handlers::cal"],
-                 ["vna_core::console::run", "vna_core::console::handlers::capture"],
-                 ["vna_core::console::run", "vna_core::console::handlers::reset"],
-                 ["vna_core::console::run", "vna_core::console::handlers::config"]]
-why = "At 5cd5427: Console::poll (console/mod.rs:40-100) runs a command only through admit (called at mod.rs:93), whose run call (mod.rs:199) is its Direct arm (:195-199); console::run's one caller in the image is Console::poll (its [site] entry checks the callers; the run calls in dispatch, :145, are inlined into Port::service with run, and execute, :283-308, is not in the image). A command with WAIT and without UI is never Direct (CommandSpec::admission, dispatch.rs:162-181: wait = WAIT && !bypass, bypass needs UI), so run does not call the handlers whose every row is WAIT without UI (dispatch.rs:53-99)"
-
-[[context]]
-inside = "vna_core::ui::draw::menu::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"
-exclude_calls = [["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::menu::move_back::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::plot::Plot<vna_core::plot::board::H, vna_app::display::Platform<101: usize>, 101: usize>>::marker_search_dir::{closure#1}"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_marker_index::<vna_core::plot::Plot<vna_core::plot::board::H, vna_app::display::Platform<101: usize>, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::screens::touch_cal_exec::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_sweep_frequency::<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::storage::format::Properties<101: usize>>::defaults"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::toggle_sweep::<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::plot::value::value::<vna_app::display::Platform<101: usize>, 101: usize>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::calibrate"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::SynthControl>::set_offset"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::apply_vna_mode::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::recall_slot"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::select_lever_mode::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::save_slot"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_sweep_points::<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_rtc_set_output"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::browser::save_file::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::keypad::mode_keypad::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::browser::draw_page::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::update_frequencies::<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::set_power::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::screens::show_version::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::save_config"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::screens::touch_draw_test::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::menu::set_submenu::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_trace_enable"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::save_failed::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_trace_channel"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::mode_normal::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::menu::push_submenu::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_trace_scale"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_trace_refpos"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_electrical_delay"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::input::touch_stop_watchdog::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::screens::clear::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::ui::Host<101: usize>>::lcd_text"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_dfu"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::clear_config_and_slots"],
-                 ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_reset"],
-                 ["vna_core::ui::keypad::callback::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::browser::save_file::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
-                 ["vna_core::ui::callbacks::keyboard::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::keypad::mode_keypad::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"]]
+inside = "vna_core::ui::menu::draw::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"
+exclude_calls = [
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::menu::move_back::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::plot::Plot<vna_core::plot::board::H, vna_app::display::Platform<101: usize>, 101: usize>>::marker_search_dir::{closure#1}"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_marker_index::<vna_core::plot::Plot<vna_core::plot::board::H, vna_app::display::Platform<101: usize>, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::screens::touch_cal_exec::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_sweep_frequency::<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::storage::format::Properties<101: usize>>::defaults"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::toggle_sweep::<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::plot::value::value::<vna_app::display::Platform<101: usize>, 101: usize>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::calibrate"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::SynthControl>::set_offset"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::apply_vna_mode::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::recall_slot"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::select_lever_mode::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::save_slot"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_sweep_points::<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_rtc_set_output"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::update_frequencies::<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::set_power::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::screens::show_version::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::save_config"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::screens::touch_draw_test::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::menu::set_submenu::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_trace_enable"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::callbacks::save_failed::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_trace_channel"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::mode_normal::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::menu::push_submenu::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_trace_scale"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_trace_refpos"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_core::app::AppState<101: usize>>::set_electrical_delay"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::input::touch_stop_watchdog::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::screens::clear::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::ui::Host<101: usize>>::lcd_text"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_dfu"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::StorageControl>::clear_config_and_slots"],
+  ["vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_reset"],
+  ["vna_core::ui::callbacks::keyboard::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>", "vna_core::ui::keypad::mode_keypad::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>"],
+]
 why = "At 5cd5427: ui::draw::menu (called by menu::draw, ui/menu.rs:182, which is inlined) calls callbacks::call only for an ADV item, with its callback and Some(button) (ui/draw.rs:374-377; its one call, at +0xfe). Every call of call below draw::menu is that one: its other callers, menu::invoke (+0x60) and process_input (+0x830), and keypad::click are called only by process_input, which only vna_rust_main calls. In call (ui/callbacks.rs:419-907) the excluded callees are called only in the arm of a callback that no ADV item uses (the ADV items of menu_data.rs, H4-only items included, use 37 callbacks) or in a `let Some(b) = button else` branch, so not below draw::menu: each call site was placed in call by the line tables of the full-DWARF build (the guide; its instructions equal the image), the arm and branch read from the source. Sites without a line: move_back +0xa0 is the BACK_CB arm (:426), mode_normal +0x1036 is in auto_scale (AUTO_SCALE_CB, :621), set_power +0xc74 is in the button-less branch of CAL_RANGE_ACB (:529-537), push_submenu +0xf30 in that of format (:361-374, FORMAT_ACB). The three calls of 58405c5 are among them: apply_vna_mode (:449), cal_collect (:462; StorageControl::calibrate, vna-app user_interface.rs:75-76) and save_failed (:482) in button-less branches, cal_done (:471) and save_failed (:833) in CALDONE_CB and CONFIG_CB, whose 2 and 5 items are CALL items (menu_data.rs:138-139, :401, :438-443). The last two pairs: below draw::menu keypad::callback is reached only from keyboard (+0x1e), called by call (+0x866, :637, :639, KEYBOARD_ACB and SCALE_KEYBOARD_ACB) with the button, which it passes on (:402-405; keypad::click passes None, keypad.rs:507); keypad::callback calls save_file only without a button (keypad.rs:780-783), and keyboard calls mode_keypad only without one (:403-404; cmp r2, #0 / beq at +0x1a, +0x1c to bl mode_keypad at +0x24; with a button bl keypad::callback at +0x1e). The other callees of call, runtime arithmetic and the calls of the live label code, stay in the bound. These edges closed the cycles call, keyboard, keypad::callback, save_file, Frontend::draw_all, draw::menu, call and call, save_file, Frontend::draw_all, draw::menu, call"
 
 # fmt::format (fmt/mod.rs:341) writes through sink: &mut dyn Sink, whose one method LLVM passes
@@ -423,23 +358,123 @@ why = "At 5cd5427: ui::draw::menu (called by menu::draw, ui/menu.rs:182, which i
 # its five register calls, sink.write at mod.rs:332, :362, :485, :492, is `ldr r3, [sp, #44];
 # blx r3`, the loads at +0x56, +0x344, +0x37c, +0x394, +0x3be). Its four callers each pass one
 # constant method, so the sink follows the direct caller.
+
+# ---- Wire (9172167): the dyn Cdc and dyn Serial now sit in RefCells (console/wire.rs:53-62);
+# the guide's DWARF places usb at 8 (borrow flag 8, data 12, vtable 16) and uart at 20 (flag
+# 20, data 24, vtable 28). Each call below loads its vtable from the value that RefCell::borrow
+# or borrow_mut returns (cell + 4), so the slot rule refuses it; the slot and the field fix the
+# method. One impl of each trait in the image: Usb as Cdc, Serial as Serial (vtables of the
+# guide). Cdc slots: reset 12, connected 16, generation 20, read 24, write 28 (vna-hal
+# lib.rs:144-152); Serial slots: reset 12, set_console_baud 16, read 20, write 24 (wire.rs:18-23).
+[site."<vna_core::console::wire::Wire>::session_generation"]
+calls = 1
+targets = ["<nanovna_h::peripherals::Usb as vna_hal::Cdc>::generation"]
+why = "At 805ddb2: wire.rs:139-145 usb.borrow().generation(): adds r0, #8 (+0x10), bl RefCell::borrow (+0x12), ldr r0, [r0, #4] (+0x1a), ldr r2, [r0, #20] (+0x1c), blx r2 at +0x20 (0x8013410). Sole Cdc vtable at 0x801b598 has Usb::generation (0x800f1f5) at +20."
+[site."<vna_core::console::wire::Wire as vna_core::console::wire::DisplayOutput>::active"]
+calls = 1
+targets = ["<nanovna_h::peripherals::Usb as vna_hal::Cdc>::generation"]
+why = "At 805ddb2: Wire's DisplayOutput::active (console/wire.rs:61-63) calls self.usb.borrow().generation() (wire.rs:139-145): adds r5, #8 (+0x10), bl RefCell::borrow (+0x14), ldr r0, [r0, #4] (+0x1c), ldr r2, [r0, #20] (+0x1e), blx r2 at +0x22 (0x801263e). Sole Cdc vtable at 0x801b598 has Usb::generation (0x800f1f5) at +20."
+[site."<vna_core::console::wire::Wire>::usb_connected"]
+calls = 1
+targets = ["<nanovna_h::peripherals::Usb as vna_hal::Cdc>::connected"]
+why = "At 805ddb2 (R46k): Wire::usb_connected (console/wire.rs:131-133) calls self.usb.borrow().connected(): adds r0, #8 (+0x4) forms &self.usb (RefCell<&mut dyn Cdc> at Wire+8), bl RefCell::borrow (+0x6) returns it; ldr r1, [r0, #0] (+0xc) and ldr r0, [r0, #4] (+0xe) load data and vtable, ldr r2, [r0, #16] (+0x10) loads Cdc slot 16, blx r2 at +0x14 (0x8012668). Sole Cdc vtable at 0x801b598 (nanovna_h::peripherals::Usb) holds Usb::connected (0x800f229) at +16."
+[site."<vna_core::console::wire::Wire>::serial_baud"]
+calls = 1
+targets = ["<nanovna_h::peripherals::Serial as vna_core::console::wire::Serial>::set_console_baud"]
+why = "At 805ddb2 (R46k): Wire::serial_baud (console/wire.rs:178-184) calls self.uart.borrow_mut().set_console_baud(baud): adds r0, #20 (+0x6) forms &self.uart (RefCell<&mut dyn Serial> at Wire+20), bl RefCell::borrow_mut (+0x8) returns it; ldr r1, [r0, #0] (+0xe) and ldr r0, [r0, #4] (+0x10) load data and vtable, ldr r2, [r0, #16] (+0x12) loads Serial slot 16, blx r2 at +0x18 (0x80128fc). Sole Serial vtable at 0x801b5b8 (nanovna_h::peripherals::Serial) holds Serial::set_console_baud (0x800d5c5) at +16."
+[site."<vna_core::console::Console>::read_line+0x64"]
+targets = ["<nanovna_h::peripherals::Usb as vna_hal::Cdc>::reset"]
+why = "At 805ddb2 (R46k): Wire::select (console/wire.rs:119-128) inlined into Console::read_line: self.usb.borrow_mut().reset(...) (:122) adds #8 to wire (r4 at +0x4c..+0x4e), bl RefCell::borrow_mut (+0x52), ldr r0, [r0, #4] (+0x5a), ldr r2, [r0, #12] (+0x5c), blx r2 at +0x64 (0x8013008). Sole Cdc vtable at 0x801b598 holds Usb::reset (0x800f211) at +12."
+[site."<vna_core::console::Console>::read_line+0x7e"]
+targets = ["<nanovna_h::peripherals::Serial as vna_core::console::wire::Serial>::reset"]
+why = "At 805ddb2 (R46k): Wire::select (console/wire.rs:123) inlined into Console::read_line: self.uart.borrow_mut().reset() adds #20 to wire (+0x6c..+0x6e), bl RefCell::borrow_mut (+0x70), ldr r0, [r0, #4] (+0x78), ldr r2, [r0, #12] (+0x7a), blx r2 at +0x7e (0x8013022). Sole Serial vtable at 0x801b5b8 holds Serial::reset (0x800d605) at +12."
+[site."<vna_core::console::Console>::read_line+0xa0"]
+targets = ["<nanovna_h::peripherals::Usb as vna_hal::Cdc>::generation"]
+why = "At 805ddb2 (R46k): Wire::select (console/wire.rs:126) inlined into Console::read_line: self.usb.borrow().generation() passes r4 = wire+8 (+0x90), bl RefCell::borrow (+0x92), ldr r0, [r0, #4] (+0x9a), ldr r2, [r0, #20] (+0x9c), blx r2 at +0xa0 (0x8013044). Sole Cdc vtable at 0x801b598 holds Usb::generation (0x800f1f5) at +20."
+[site."<vna_core::console::Console>::read_line+0x1a0"]
+targets = ["<nanovna_h::peripherals::Serial as vna_core::console::wire::Serial>::read"]
+why = "At 805ddb2 (R46k): Wire::try_read (console/wire.rs:270-275) inlined into Console::read_line, Connection::Serial arm (:274, cmp r0, #1 at +0x182): loads wire+20 from [sp, #12] (stored at +0x160..+0x162), bl RefCell::borrow_mut (+0x188), ldr r0, [r0, #4] (+0x190), ldr r0, [r0, #20] (+0x192) spilled to [sp, #16] (+0x194) and reloaded into r5 (+0x19e), blx r5 at +0x1a0 (0x8013144). Sole Serial vtable at 0x801b5b8 holds Serial::read (0x800d5f9) at +20."
+[site."<vna_core::console::Console>::read_line+0x1b8"]
+targets = ["<nanovna_h::peripherals::Usb as vna_hal::Cdc>::read"]
+why = "At 805ddb2 (R46k): Wire::try_read (console/wire.rs:273) inlined into Console::read_line, Connection::Usb arm: loads wire+8 from [sp, #8] (stored at +0x164..+0x166), bl RefCell::borrow_mut (+0x1a6), ldr r0, [r0, #4] (+0x1ae), ldr r5, [r0, #24] (+0x1b0), blx r5 at +0x1b8 (0x801315c). Sole Cdc vtable at 0x801b598 holds Usb::read (0x800f201) at +24."
+[site."<vna_core::console::wire::Wire>::write+0x52"]
+targets = ["<nanovna_h::peripherals::Serial as vna_core::console::wire::Serial>::write"]
+why = "wire.rs:162 uart.borrow_mut().write: adds r1, #20 (+0x2a) kept in [sp, #24], bl RefCell::borrow_mut (+0x36) on it, ldr r0, [r0, #4], ldr r0, [r0, #24] (+0x3e, +0x40) kept in [sp, #32], reloaded into r4 (+0x4e)"
+[site."<vna_core::console::wire::Wire>::write+0xc0"]
+targets = ["<nanovna_h::peripherals::Usb as vna_hal::Cdc>::write"]
+why = "wire.rs:194 usb.borrow_mut().write: adds r1, #8 (+0x6a) kept in [sp, #0], bl RefCell::borrow_mut (+0xa0) on it, ldr r0, [r0, #4], ldr r4, [r0, #28] (+0xa8, +0xaa)"
+[site."<vna_core::console::wire::Wire>::bridge+0x70"]
+targets = ["<nanovna_h::peripherals::Serial as vna_core::console::wire::Serial>::write"]
+why = "wire.rs:260 uart.borrow_mut().write: adds r5, #20 (+0x42) kept in [sp, #8], bl RefCell::borrow_mut (+0x5c) on it, ldr r0, [r0, #4], ldr r4, [r0, #24] (+0x64, +0x66)"
+[site."<vna_core::console::wire::Wire>::bridge+0xa8"]
+targets = ["<nanovna_h::peripherals::Serial as vna_core::console::wire::Serial>::read"]
+why = "wire.rs:271 uart.borrow_mut().read: ldr r0, [sp, #8] (+0x92), bl RefCell::borrow_mut (+0x94), ldr r0, [r0, #4], ldr r5, [r0, #20] (+0x9c, +0x9e)"
+
+# ---- 95f5ae8 (T13-FIX (i), agent-3611's local commit): service is service_at::<NESTED>
+# (vna-app commands.rs:548-576). A nested call returns at once: service_at begins with
+# idle_console(), which is None while servicing_console is set (sweep_port.rs:49-51), and
+# service_at sets it for its whole body (commands.rs:553, :572); so below either variant only
+# the frame of a nested service_at is pushed.
+[[context]]
+inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<false: bool>"
+exclude_from = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<false: bool>", "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<true: bool>"]
+why = "service_at sets servicing_console before its console work (commands.rs:553) and clears it at :572; idle_console (sweep_port.rs:49-51) is None meanwhile, so a nested service_at returns at its first statement (commands.rs:550-552)"
+
+[[context]]
+inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<true: bool>"
+exclude_from = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<false: bool>", "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<true: bool>"]
+why = "as for service_at::<false>"
+
+[[context]]
+inside = "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::ScriptHost>::with_script_wire"
+exclude_from = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<false: bool>", "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service_at::<true: bool>"]
+why = "with_script_wire sets servicing_console around the script operation (vna-app commands.rs:524-526) and nothing below clears it (only service_at, :553 and :572, which returns before it); idle_console (sweep_port.rs:49-51) is None meanwhile, so a service_at below it returns at its first statement (commands.rs:550-552), e.g. apply_vna_mode's reset_console (user_interface.rs:368-370) under a script's config command"
+
+# ---- 1b54d70: fmt::format's sink, one rule per direct caller (four bl calls in the image)
 [[context]]
 inside = "<vna_core::console::wire::Wire>::print"
 direct = true
-exclude_calls = [["vna_core::fmt::format", "<vna_core::plot::text::Cursor<vna_app::display::Platform<101: usize>> as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::gfx::text::TextStream<vna_drivers::lcd::adapter::LcdPort<nanovna_h::peripherals::Pin, vna_drivers::lcd::HPanel, nanovna_h::spi::Spi>> as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::fmt::Buffer as vna_core::fmt::Sink>::write"]]
-why = "Wire::print (console/wire.rs:210) calls fmt::format (bl at +0x32) with r2 = 0x8011db1 (literal loaded at +0x2c), FormatWriter's write (console/wire.rs:280)"
+exclude_calls = [["vna_core::fmt::format", "<vna_core::plot::text::Cursor<vna_app::display::Platform<101: usize>> as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::fmt::Buffer as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::gfx::text::PrintChunk as vna_core::fmt::Sink>::write"]]
+why = "Wire::print (console/wire.rs:259) calls fmt::format (bl at +0x36) with r2 = 0x80125d9 (literal loaded at +0x30), FormatWriter's write"
+
 [[context]]
 inside = "<vna_core::plot::text::Painter<vna_app::display::Platform<101: usize>>>::print"
 direct = true
-exclude_calls = [["vna_core::fmt::format", "<vna_core::gfx::text::TextStream<vna_drivers::lcd::adapter::LcdPort<nanovna_h::peripherals::Pin, vna_drivers::lcd::HPanel, nanovna_h::spi::Spi>> as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::console::wire::FormatWriter as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::fmt::Buffer as vna_core::fmt::Sink>::write"]]
-why = "Painter::print (plot/text.rs:51-62, its Cursor built at :56-60) calls fmt::format (bl at +0x3a) with r2 = 0x800d459 (literal loaded at +0x36), Cursor's write"
+exclude_calls = [["vna_core::fmt::format", "<vna_core::console::wire::FormatWriter as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::fmt::Buffer as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::gfx::text::PrintChunk as vna_core::fmt::Sink>::write"]]
+why = "Painter::print (plot/text.rs:51) calls fmt::format (bl at +0x3a) with r2 = 0x800d8f5 (literal loaded at +0x36), Cursor's write"
+
 [[context]]
-inside = "<vna_core::gfx::text::Gfx>::draw_printf::<vna_drivers::lcd::adapter::LcdPort<nanovna_h::peripherals::Pin, vna_drivers::lcd::HPanel, nanovna_h::spi::Spi>>"
+inside = "vna_core::gfx::text::format_chunk"
 direct = true
 exclude_calls = [["vna_core::fmt::format", "<vna_core::plot::text::Cursor<vna_app::display::Platform<101: usize>> as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::console::wire::FormatWriter as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::fmt::Buffer as vna_core::fmt::Sink>::write"]]
-why = "Gfx::draw_printf calls fmt::format (bl at +0x2e) with r2 = 0x800e7fd (literal loaded at +0x2a), TextStream's write"
+why = "At 1b54d70 draw_printf formats through format_chunk (gfx/text.rs:251-259), which calls fmt::format (bl at +0x30) with r2 = 0x8014321 (literal loaded at +0x2a), PrintChunk's write (gfx/text.rs:226)"
+
 [[context]]
 inside = "vna_core::fmt::format_buf"
 direct = true
-exclude_calls = [["vna_core::fmt::format", "<vna_core::plot::text::Cursor<vna_app::display::Platform<101: usize>> as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::gfx::text::TextStream<vna_drivers::lcd::adapter::LcdPort<nanovna_h::peripherals::Pin, vna_drivers::lcd::HPanel, nanovna_h::spi::Spi>> as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::console::wire::FormatWriter as vna_core::fmt::Sink>::write"]]
-why = "format_buf (fmt/mod.rs:527) calls fmt::format (bl at +0x24) with r2 = 0x80132a9 (literal loaded at +0x22), Buffer's write"
+exclude_calls = [["vna_core::fmt::format", "<vna_core::plot::text::Cursor<vna_app::display::Platform<101: usize>> as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::console::wire::FormatWriter as vna_core::fmt::Sink>::write"], ["vna_core::fmt::format", "<vna_core::gfx::text::PrintChunk as vna_core::fmt::Sink>::write"]]
+why = "format_buf (fmt/mod.rs:527) calls fmt::format (bl at +0x24) with r2 = 0x8013ed9 (literal loaded at +0x22), Buffer's write"
+
+
+[site."<vna_app::measurement::Measurements as vna_core::plot::seam::Overlay<101: usize>>::prepare::<vna_core::plot::Plot<vna_core::plot::board::H, vna_app::display::Platform<101: usize>, 101: usize>>"]
+calls = 1
+targets = ["<vna_app::measurement::Measurements as vna_core::plot::seam::Overlay<101: usize>>::prepare::<vna_core::plot::Plot<vna_core::plot::board::H, vna_app::display::Platform<101: usize>, 101: usize>>::{closure#0}"]
+why = "At 805ddb2: Overlay::prepare constructs its sole editable View with this move_marker closure (vna-app measurement.rs:95,:145); the single register call blx r6 at +0x548 (0x8009440) calls FnMut slot 16 of that closure."
+
+[site."<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>::open_browser_file::{closure#0}::{closure#0}"]
+calls = 3
+trait = "vna_core::files::OpenFile"
+why = "At 805ddb2: the three register calls in the read-only browser closure (+0x226 0x8009dae script::stream fs.read slot 12, +0x2ac 0x8009e34 touchstone::load fs.seek slot 20, +0x31c 0x8009ea4 calibration::load fs.seek slot 20) all dispatch through its file: &mut dyn OpenFile argument (sole OpenFile vtable in the image: File<Variant072>); image loading calls load_bmp/load_tiff directly."
+
+[jump."vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>+0x32"]
+entries = 49
+why = "guard uxth r0, r1; cmp r0, #48; bls (+0xa, +0xc, +0xe); r0 unchanged to lsls r0, r0, #1 (+0x2a); halfwords at +0x34..+0x95, then the nop 0x46c0 at +0x96 (checked at 805ddb2)"
+[jump."vna_core::ui::callbacks::call::<101: usize, vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize>>+0x7e6"]
+entries = 5
+why = "guard uxtb r0, r0; cmp r0, #4; bls (+0x7d2, +0x7d4, +0x7d8); r0 unchanged to lsls r0, r0, #1 (+0x7dc); halfwords at +0x7e8..+0x7f1, then the nop 0x46c0 at +0x7f2 (checked at 805ddb2)"
+
+[site."vna_app::boot::<nanovna_h::plain::TargetHal, 101: usize>"]
+calls = 1
+callers = ["nanovna_h::plain::start_instrument"]
+targets = ["<nanovna_h::peripherals::Usb as vna_hal::Cdc>::generation"]
+why = "At 805ddb2: sole caller nanovna_h::plain::start_instrument (0x800d286, 0 stored boot pointers across all 6 allocated sections) passes the sole Cdc vtable 0x801b598 in r1->[sp,#4] (0x800d27e..0x800d284); boot saves it in [sp,#64], reloads at 0x8001bf8, reads [r0,#4] (0x8001bfc) and slot +20 (0x8001c08), blx r1 at +0x424 (0x8001c10). 0x801b598+20 = 0x800f1f5 (<Usb as Cdc>::generation)."
