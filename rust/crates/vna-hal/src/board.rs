@@ -81,16 +81,31 @@ const fn rgb565_workspace(cell_count: usize) -> usize {
     (64 / cell_count) * 32 * cell_count * 2
 }
 
+/// The slot count of H with storage layout A24 (feature a24-storage, vna-core
+/// storage/a24.rs). Each slot has two pages; two metadata pages from
+/// 0x0801F000 follow the slots. This is the one place in this crate that sets
+/// the count; the first saved byte follows from it: 0x0801A000 with five.
+const H_SPLIT_SLOTS: u8 = 5;
+
 pub const H: Capabilities = Capabilities {
     max_points: 101,
     workspace_bytes: rgb565_workspace(2),
     lcd_size: (320, 240),
     controllers: &[DisplayController::Ili9341, DisplayController::St7789],
-    storage: Storage {
-        start: 0x0801_8000,
-        flash_end: 0x0802_0000,
-        slot_bytes: 0x1800,
-        slots: 5,
+    storage: if cfg!(feature = "a24-storage") {
+        Storage {
+            start: 0x0801_f000 - H_SPLIT_SLOTS as u32 * 0x1000,
+            flash_end: 0x0802_0000,
+            slot_bytes: 0x1000,
+            slots: H_SPLIT_SLOTS,
+        }
+    } else {
+        Storage {
+            start: 0x0801_8000,
+            flash_end: 0x0802_0000,
+            slot_bytes: 0x1800,
+            slots: 5,
+        }
     },
     main_ram: 16 * 1024,
     ccm_ram: 0,
@@ -126,10 +141,19 @@ mod tests {
     use super::*;
     #[test]
     fn saved_slots_end_at_the_c_config_page() {
-        for (board, end) in [(H, 0x0801_f800), (H4, 0x0803_f800)] {
+        // With layout A24 the slots of H end at the first of two metadata pages.
+        let h_slots_end = if cfg!(feature = "a24-storage") {
+            0x0801_f000
+        } else {
+            0x0801_f800
+        };
+        for (board, end, slots_end) in [
+            (H, 0x0801_f800, h_slots_end),
+            (H4, 0x0803_f800, 0x0803_f800),
+        ] {
             let s = board.storage;
             assert_eq!(s.config_start(), end);
-            assert_eq!(s.slot_start(s.slots - 1).unwrap() + s.slot_bytes, end);
+            assert_eq!(s.slot_start(s.slots - 1).unwrap() + s.slot_bytes, slots_end);
             assert_eq!(s.slot_start(s.slots), None);
         }
     }
