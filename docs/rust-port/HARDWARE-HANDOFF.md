@@ -35,33 +35,55 @@ Before flashing any Rust image to the `NanoVNA-H` (`F072`), written owner approv
      Enter DFU from the running C unit via `reset dfu` on the CDC console (or `CONFIG -> EXPERT -> >DFU`, or power-on while holding lever push `PA2`). Confirm `dfu-util -l` lists `alt=0, name="@Internal Flash..."` (never `alt=1` Option Bytes), copy the documented artifacts out of `~/.cache`, write their documented full SHA-256 digests directly into `.sha256` files (do not re-hash copies over documented `.sha256` files, and create each new backup's `.sha256` once), then capture and verify the fresh 128 KiB backup inside `~/nanovna-backups/sn400`:
      ```bash
      mkdir -p ~/nanovna-backups/sn400
-     cp ~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin \
+     cp --update=none ~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin \
        ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin
-     printf '%s  %s\n' \
-       'eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a' \
-       'F072-sn400-original-full-2026-12-08.bin' \
-       > ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin.sha256
-     cp ~/.cache/build/nanovna-rust-port/t03-cb6427c/f072/H.bin \
+     chmod a-w ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin
+     [ -e ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin.sha256 ] || \
+       printf '%s  %s\n' \
+         'eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a' \
+         'F072-sn400-original-full-2026-12-08.bin' \
+         > ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin.sha256
+     cp --update=none ~/.cache/build/nanovna-rust-port/t03-cb6427c/f072/H.bin \
        ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
-     printf '%s  %s\n' \
-       '87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca' \
-       'F072-sn400-cb6427c-H.bin' \
-       > ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin.sha256
+     chmod a-w ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
+     [ -e ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin.sha256 ] || \
+       printf '%s  %s\n' \
+         '87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca' \
+         'F072-sn400-cb6427c-H.bin' \
+         > ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin.sha256
      backup="F072-sn400-prerust-full-$(date +%F).bin"
-     dfu-util -d 0483:df11 -a 0 -s 0x08000000:131072 -U "$HOME/nanovna-backups/sn400/$backup"
-     (cd ~/nanovna-backups/sn400 && sha256sum "$backup" > "$backup.sha256" \
-       && sha256sum -c F072-sn400-original-full-2026-12-08.bin.sha256 \
-                       F072-sn400-cb6427c-H.bin.sha256 "$backup.sha256" \
-       && test "$(wc -c < "$backup")" -eq 131072)
+     dfu-util -d 0483:df11 -a 0 -s 0x08000000:131072 -U "$HOME/nanovna-backups/sn400/$backup" \
+       && (cd ~/nanovna-backups/sn400 \
+           && sha256sum "$backup" > "$backup.sha256" \
+           && chmod a-w "$backup" "$backup.sha256" \
+           && sha256sum -c F072-sn400-original-full-2026-12-08.bin.sha256 \
+                           F072-sn400-cb6427c-H.bin.sha256 "$backup.sha256" \
+           && test "$(wc -c < "$backup")" -eq 131072)
      ```
-  3. **STOP — do not execute this write step until ALL §1.1 checks hold (`hw-rust-write-auth`, `f072-scope`, `(cd ~/nanovna-backups/sn400 && sha256sum -c <rollback-or-backup>.sha256)` passing immediately before `-D`, and `dfu-util -l` confirming `alt=0` is `"@Internal Flash"`):**
-     Flash Rust candidate (`<= 98,304 B`, application window only):
-     `dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D <rust-H.bin>` (`OPEN`: exact artifact name pending `T13`).
-  4. **Restore unit after test (run `(cd ~/nanovna-backups/sn400 && sha256sum -c <image>.sha256)` and confirm `dfu-util -l` shows `alt=0` is `"@Internal Flash"` before `-D`):**
-     - **Required full restore (`131,072 B`, restoring firmware + slots `0..4` + `config`):** ALWAYS flash the verified full backup after running any image that wrote storage (`save`, `saveconfig`, `clearconfig`, `touchcal` + `SAVE CONFIG`) or used `A24`:
-       `dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D ~/nanovna-backups/sn400/F072-sn400-prerust-full-<YYYY-MM-DD>.bin` (or `F072-sn400-original-full-2026-12-08.bin`).
-     - **Application-only C rollback (`96,404 B`, preserves `0x08018000..` unchanged):** Only when no flash storage write or `A24` change occurred:
-       `dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin`.
+  3. **STOP — do not execute this write step until ALL §1.1 checks hold (`hw-rust-write-auth`, `f072-scope`, `dfu-util -l` confirms `alt=0` is `"@Internal Flash"`, and `sha256sum -c` of both the backup and candidate `.sha256` passes in the chained command):**
+     Flash Rust candidate (`<= 98,304 B`, application window only; `OPEN`: exact artifact name pending `T13`):
+     ```bash
+     dfu-util -l   # confirm alt=0 names "@Internal Flash..."
+     sha256sum -c <rust-H.bin>.sha256 \
+       && (cd ~/nanovna-backups/sn400 && sha256sum -c "F072-sn400-prerust-full-$(date +%F).bin.sha256") \
+       && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D <rust-H.bin>
+     ```
+  4. **Restore unit after test (default: full `131,072 B` restore; always confirm `alt=0` is `"@Internal Flash"` via `dfu-util -l` and chain `sha256sum -c` with `&&`):**
+     - **Default full restore (`131,072 B`, restoring firmware + slots `0..4` + `config`) — required after any storage write (`save`, `saveconfig`, `clearconfig`, `touchcal` + `SAVE CONFIG`) or `A24`, and the recommended default after every Rust run:**
+       ```bash
+       dfu-util -l   # confirm alt=0 names "@Internal Flash..."
+       (cd ~/nanovna-backups/sn400 && sha256sum -c F072-sn400-prerust-full-<YYYY-MM-DD>.bin.sha256) \
+         && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave \
+            -D ~/nanovna-backups/sn400/F072-sn400-prerust-full-<YYYY-MM-DD>.bin
+       ```
+       (or substitute `F072-sn400-original-full-2026-12-08.bin.sha256` / `.bin`).
+     - **Optional application-only C rollback (`96,404 B`, preserves `0x08018000..` unchanged; only when no flash storage write or `A24` layout change occurred):**
+       ```bash
+       dfu-util -l   # confirm alt=0 names "@Internal Flash..."
+       (cd ~/nanovna-backups/sn400 && sha256sum -c F072-sn400-cb6427c-H.bin.sha256) \
+         && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave \
+            -D ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
+       ```
 
 ### 1.3 What must NEVER be done
 - **Never flash STM32 System Memory (`0x1FFFC800`)** — ST's read-only factory ROM DFU bootloader lives there (`NANOVNA_STM32_F072/board.h:39`).
