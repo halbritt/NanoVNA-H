@@ -20,7 +20,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::marker::PhantomData;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
@@ -150,8 +150,20 @@ const PATCHES: [(&str, &str); 3] = [
     ),
 ];
 
-fn patch_sources(repo: &Path, scratch: &Path) {
-    let mut plot = std::fs::read_to_string(repo.join("plot.c")).unwrap();
+/// The directory of the C baseline. The helper verifies it on every call.
+fn c_baseline() -> PathBuf {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Command::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
+}
+
+fn patch_sources(baseline: &Path, scratch: &Path) {
+    let mut plot = std::fs::read_to_string(baseline.join("plot.c")).unwrap();
     for (from, to) in PATCHES {
         assert_eq!(plot.matches(from).count(), 1, "plot.c changed: {from}");
         plot = plot.replace(from, to);
@@ -165,15 +177,15 @@ fn oracle(board: usize) -> &'static Oracle {
     ORACLES[board].get_or_init(|| {
         let target = ["F072", "F303"][board];
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let repo = crate_dir.join("../../..");
+        let baseline = c_baseline();
         let scratch = std::env::current_exe()
             .unwrap()
             .with_file_name(format!("t08b-oracle-{target}-{}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
-        patch_sources(&repo, &scratch);
+        patch_sources(&baseline, &scratch);
         let library = scratch.join("oracle.so");
         let mut compiler = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
-        compiler.current_dir(&repo).args([
+        compiler.args([
             "-std=c11",
             "-O2",
             // The host build rules of the verification owner (T02): no fused
@@ -193,11 +205,13 @@ fn oracle(board: usize) -> &'static Oracle {
             "-fdata-sections",
             "-Wl,--gc-sections",
             "-Wno-int-to-pointer-cast",
-            "-Itests/host/stubs",
         ]);
-        // The patched sources come before the repository's own.
-        compiler.arg("-I").arg(&scratch).arg("-I.");
-        compiler.arg(format!("-INANOVNA_STM32_{target}"));
+        compiler.arg("-I").arg(baseline.join("tests/host/stubs"));
+        // The patched sources come before the baseline's own.
+        compiler.arg("-I").arg(&scratch).arg("-I").arg(&baseline);
+        compiler
+            .arg("-I")
+            .arg(baseline.join(format!("NANOVNA_STM32_{target}")));
         if target == "F303" {
             compiler.arg("-DNANOVNA_F303");
         }
