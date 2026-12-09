@@ -83,11 +83,25 @@ def compare_file_sets(c_files: set[str], r_files: set[str], errors: list[str]) -
         errors.append(f"file set differs: C={sorted(c_files)} Rust={sorted(r_files)}")
 
 
-def compare_manifest(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
+def _manifest_scenario_sha(data: dict) -> str | None:
+    scn = data.get("scenario")
+    if isinstance(scn, dict) and isinstance(scn.get("sha256"), str):
+        return scn["sha256"]
+    if isinstance(data.get("scenario_sha256"), str):
+        return data["scenario_sha256"]
+    return None
+
+
+def compare_manifest(
+    c_dir: Path, r_dir: Path, scenario: Path | None, errors: list[str], summary: dict
+) -> None:
     cm = c_dir / "manifest.json"
     rm = r_dir / "manifest.json"
+    want_sha = sha256_file(scenario) if (scenario is not None and scenario.is_file()) else None
     c_exit = None
     r_exit = None
+    c_sha = None
+    r_sha = None
     for label, mp in (("C", cm), ("Rust", rm)):
         if not mp.is_file():
             errors.append(f"{label}: missing manifest.json")
@@ -98,13 +112,24 @@ def compare_manifest(c_dir: Path, r_dir: Path, errors: list[str], summary: dict)
             errors.append(f"{label}: malformed manifest.json: {exc}")
             continue
         ex = data.get("exit_status")
+        scn_sha = _manifest_scenario_sha(data)
         if label == "C":
-            c_exit = ex
+            c_exit, c_sha = ex, scn_sha
         else:
-            r_exit = ex
+            r_exit, r_sha = ex, scn_sha
         if ex != 0:
             errors.append(f"manifest.json exit_status: {label} exit_status={ex} (must be 0)")
-    summary["manifest"] = {"c_exit_status": c_exit, "rust_exit_status": r_exit}
+        if want_sha is not None and scn_sha != want_sha:
+            errors.append(
+                f"manifest.json scenario sha256 mismatch ({label}): got {scn_sha!r} want {want_sha}"
+            )
+    summary["manifest"] = {
+        "c_exit_status": c_exit,
+        "rust_exit_status": r_exit,
+        "scenario_sha256": want_sha,
+        "c_scenario_sha256": c_sha,
+        "rust_scenario_sha256": r_sha,
+    }
 
 
 def _parse_events_log(path: Path, label: str, errors: list[str]) -> dict[str, int] | None:
@@ -704,7 +729,7 @@ def compare_records(
     c_files = verify_sha256sums(c_dir, "C", errors)
     r_files = verify_sha256sums(r_dir, "Rust", errors)
     compare_file_sets(c_files, r_files, errors)
-    compare_manifest(c_dir, r_dir, errors, summary)
+    compare_manifest(c_dir, r_dir, scenario, errors, summary)
     c_flash_counts, r_flash_counts = compare_events_log(c_dir, r_dir, errors, summary)
     compare_framebuffers(c_dir, r_dir, errors, summary)
     expectations = parse_scenario_expectations(scenario, errors)
@@ -733,18 +758,33 @@ def _make_copy(src: Path, dst: Path) -> Path:
     return dst
 
 
-def run_self_check(
+def _bind_manifest_scenario(rec_dir: Path, scn: Path, *, rust_schema: bool = False) -> None:
+    mp = rec_dir / "manifest.json"
+    data = json.loads(mp.read_text("utf-8"))
+    digest = sha256_file(scn)
+    if rust_schema:
+        data.pop("scenario", None)
+        data["scenario"] = scn.stem
+        data["scenario_sha256"] = digest
+    elif isinstance(data.get("scenario"), dict):
+        data["scenario"]["sha256"] = digest
+    else:
+        data["scenario_sha256"] = digest
+    mp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def build_self_check_cases(
     c_dir: Path,
     scenario: Path,
     work_dir: Path,
-    host_sim_bin: Path | None,
-) -> int:
+) -> tuple[list[tuple], list[tuple]]:
     if str(work_dir.resolve()).startswith(("/tmp/", "/var/tmp/")):
-        print(f"compare.py: refusing work dir under /tmp: {work_dir}", file=sys.stderr)
-        return 2
+        raise ValueError(f"compare.py: refusing work dir under /tmp: {work_dir}")
     work_dir.mkdir(parents=True, exist_ok=True)
+    pos_cases: list[tuple] = []
+    neg_cases: list[tuple] = []
 
-    # Positive control: C record vs tick-shifted copy (proves tick-independence of Tier 1).
+    # Positive control: C record vs tick-shifted copy using Rust flat manifest schema.
     base_copy = _make_copy(c_dir, work_dir / "ctrl-baseline")
     i2c_lines = (base_copy / "i2c.trace").read_text("utf-8").splitlines()
     shifted = []
@@ -756,15 +796,18 @@ def run_self_check(
                 continue
         shifted.append(line)
     (base_copy / "i2c.trace").write_text("\n".join(shifted) + "\n", encoding="utf-8")
+    _bind_manifest_scenario(base_copy, scenario, rust_schema=True)
     _resign_sums(base_copy)
-    ok, errs, _ = compare_records(c_dir, base_copy, scenario=scenario)
-    if not ok:
-        print(f"[self-check FAIL] baseline clean copy failed: {errs}", file=sys.stderr)
-        return 1
-    print("[self-check PASS] baseline synthetic copy (tick-shifted) accepted")
+    pos_cases.append(("baseline synthetic copy (tick-shifted, Rust manifest schema)", c_dir, base_copy, scenario, False))
 
-    all_ok = True
-    ctrl_count = 0
+    # Positive control: info Build Time line difference accepted under --allow-build-time-diff.
+    bt_copy = _make_copy(c_dir, work_dir / "ctrl-info-bt-ok")
+    raw_bt = (bt_copy / "console.bin").read_bytes()
+    bt_idx = raw_bt.index(b"Build Time: ")
+    bt_eol = raw_bt.index(b"\r\n", bt_idx)
+    (bt_copy / "console.bin").write_bytes(raw_bt[:bt_idx] + b"Build Time: Dec 31 2099 - 23:59:59" + raw_bt[bt_eol:])
+    _resign_sums(bt_copy)
+    pos_cases.append(("allow-build-time-diff positive control", c_dir, bt_copy, scenario, True))
 
     def check_neg(
         name: str,
@@ -774,18 +817,11 @@ def run_self_check(
         ref_dir: Path = c_dir,
         scn: Path = scenario,
         resign: bool = True,
+        allow_build_time_diff: bool = False,
     ) -> None:
-        nonlocal all_ok, ctrl_count
-        ctrl_count += 1
         if resign:
             _resign_sums(rec)
-        ok_n, errs_n, _ = compare_records(ref_dir, rec, scenario=scn)
-        matched = (not ok_n) and any(expected_substr in e for e in errs_n)
-        tag = "OK-FAIL" if matched else "UNEXPECTED-PASS"
-        detail = next((e for e in errs_n if expected_substr in e), errs_n[0] if errs_n else "no error")
-        print(f"[control {tag}] {ctrl_count:02d}. {name}: {detail}")
-        if not matched:
-            all_ok = False
+        neg_cases.append((name, ref_dir, rec, scn, expected_substr, allow_build_time_diff))
 
     # 1. SHA256SUMS integrity (tampered file + unhashed extra file; R33b B:77).
     c_sha = _make_copy(c_dir, work_dir / "ctrl-sha256")
@@ -812,11 +848,31 @@ def run_self_check(
     (c_mfs / "manifest.json").unlink()
     check_neg("manifest-missing", c_mfs, "Rust: missing manifest.json")
 
-    # 4. events.log flash counts differ (candidate erased/programmed flash while oracle did not).
+    # R33d LOW 2: truncated/malformed manifest.json (:98).
+    c_mtrunc = _make_copy(c_dir, work_dir / "ctrl-manifest-truncated")
+    (c_mtrunc / "manifest.json").write_text('{"exit_status": 0', encoding="utf-8")
+    check_neg("manifest-truncated", c_mtrunc, "Rust: malformed manifest.json:")
+
+    # R33d LOW 1: empty --scenario file and mismatched Rust scenario_sha256 MUST fail.
+    scn_empty = work_dir / "ctrl-empty.scn"
+    scn_empty.write_text("", encoding="utf-8")
+    c_empty = _make_copy(c_dir, work_dir / "ctrl-empty-scn-cand")
+    check_neg("manifest-scenario-empty-file", c_empty, "manifest.json scenario sha256 mismatch (C):", scn=scn_empty)
+
+    c_rsha = _make_copy(c_dir, work_dir / "ctrl-manifest-rust-sha")
+    _bind_manifest_scenario(c_rsha, scn_empty, rust_schema=True)
+    check_neg("manifest-scenario-sha256-mismatch-rust", c_rsha, "manifest.json scenario sha256 mismatch (Rust):")
+
+    # 4. events.log flash counts differ and missing summary line (R33d LOW 2:133).
     c_evf = _make_copy(c_dir, work_dir / "ctrl-events-flash")
     ev_txt = (c_evf / "events.log").read_text("utf-8").replace("flash_erases=0", "flash_erases=1")
     (c_evf / "events.log").write_text(ev_txt, encoding="utf-8")
     check_neg("events-log-flash-counts-differ", c_evf, "events.log flash counts differ:")
+
+    c_nosum = _make_copy(c_dir, work_dir / "ctrl-events-no-summary")
+    ev_lines = [l for l in (c_nosum / "events.log").read_text("utf-8").splitlines() if " summary " not in l]
+    (c_nosum / "events.log").write_text("\n".join(ev_lines) + "\n", encoding="utf-8")
+    check_neg("events-log-missing-summary", c_nosum, "Rust: events.log missing summary flash counts")
 
     # 5. events.log contains a FAIL line or a "-> FAIL" directive line (R33b E).
     c_fail = _make_copy(c_dir, work_dir / "ctrl-events-fail")
@@ -862,6 +918,29 @@ def run_self_check(
         ref_dir=fn_ref,
     )
 
+    # R33d LOW 3: flash.bin demanded for flash_programs > 0 alone (erases=0) and from Rust counts alone (C=0).
+    fp_ref = _make_copy(c_dir, work_dir / "ctrl-flash-prog-only-ref")
+    fp_cand = _make_copy(c_dir, work_dir / "ctrl-flash-prog-only-cand")
+    for d in (fp_ref, fp_cand):
+        ev_p = (d / "events.log").read_text("utf-8").replace("flash_programs=0", "flash_programs=58")
+        (d / "events.log").write_text(ev_p, encoding="utf-8")
+    _resign_sums(fp_ref)
+    check_neg(
+        "flash-programs-only-without-flash-bin",
+        fp_cand,
+        "flash.bin required when flash_erases/flash_programs > 0",
+        ref_dir=fp_ref,
+    )
+
+    fr_cand = _make_copy(c_dir, work_dir / "ctrl-flash-rust-only-cand")
+    ev_r = (fr_cand / "events.log").read_text("utf-8").replace("flash_programs=0", "flash_programs=58")
+    (fr_cand / "events.log").write_text(ev_r, encoding="utf-8")
+    check_neg(
+        "flash-rust-only-without-flash-bin",
+        fr_cand,
+        "flash.bin required when flash_erases/flash_programs > 0",
+    )
+
     # 7. Console greeting differs.
     c_greet = _make_copy(c_dir, work_dir / "ctrl-greeting")
     raw_g = (c_greet / "console.bin").read_bytes().replace(b"NanoVNA Shell", b"NanoVNA Xhell", 1)
@@ -878,8 +957,7 @@ def run_self_check(
     c_prm = _make_copy(c_dir, work_dir / "ctrl-trailing-prompt")
     raw_p = (c_prm / "console.bin").read_bytes()
     if not raw_p.endswith(PROMPT):
-        print("[self-check FAIL] C record console.bin does not end with ch> ", file=sys.stderr)
-        return 1
+        raise ValueError("C record console.bin does not end with ch> ")
     (c_prm / "console.bin").write_bytes(raw_p[: -len(PROMPT)])
     check_neg("console-trailing-prompt-missing", c_prm, "trailing prompt differs")
 
@@ -896,6 +974,17 @@ def run_self_check(
     cut = raw_cc.index(b"ch> data 0\r\n") + len(PROMPT)
     (c_ccnt / "console.bin").write_bytes(raw_cc[:cut])
     check_neg("console-cmd-count-differs", c_ccnt, "console command count differs:")
+
+    # R33d LOW 2: different non-Build-Time info reply under --allow-build-time-diff (:569).
+    c_info = _make_copy(c_dir, work_dir / "ctrl-info-non-bt")
+    raw_inf = (c_info / "console.bin").read_bytes().replace(b"Board: NanoVNA", b"Board: XanoVNA", 1)
+    (c_info / "console.bin").write_bytes(raw_inf)
+    check_neg(
+        "info-non-build-time-differs",
+        c_info,
+        "(info): non-Build-Time lines differ",
+        allow_build_time_diff=True,
+    )
 
 
     # 11. Data row count differs (drop last row of `data 0`).
@@ -977,13 +1066,40 @@ def run_self_check(
     (c_otol / "console.bin").write_bytes(raw_o[:opos] + rot_row + raw_o[oeol:])
     check_neg("data-oracle-tol-only", c_otol, "|Rust-C|=")
 
+    # R33d LOW 3: perturb LAST row (row 100, not row 0) so only-first-row mutants fail.
+    c_lrot = _make_copy(c_dir, work_dir / "ctrl-data-last-row-tol")
+    raw_lr = (c_lrot / "console.bin").read_bytes()
+    lr_pos = raw_lr.index(b"ch> data 0\r\n") + len(b"ch> data 0\r\n")
+    lr_end = raw_lr.index(PROMPT, lr_pos)
+    lr_rows = raw_lr[lr_pos:lr_end].split(b"\r\n")[:-1]
+    la, lb = (float(x) for x in lr_rows[-1].decode("ascii").split())
+    lra = la * math.cos(ang) - lb * math.sin(ang)
+    lrb = la * math.sin(ang) + lb * math.cos(ang)
+    lr_rows[-1] = f"{lra:.9f} {lrb:.9f}".encode("ascii")
+    (c_lrot / "console.bin").write_bytes(raw_lr[:lr_pos] + b"\r\n".join(lr_rows) + b"\r\n" + raw_lr[lr_end:])
+    check_neg("data-last-row-oracle-tol", c_lrot, "(data) row 100: |Rust-C|=")
+
+    ld_ref = _make_copy(c_dir, work_dir / "ctrl-data-last-row-dut-ref")
+    ld_cand = _make_copy(c_dir, work_dir / "ctrl-data-last-row-dut-cand")
+    ld_rows = raw_lr[lr_pos:lr_end].split(b"\r\n")[:-1]
+    ld_rows[-1] = b"0.900000000 0.000000000"
+    ld_blob = raw_lr[:lr_pos] + b"\r\n".join(ld_rows) + b"\r\n" + raw_lr[lr_end:]
+    for d in (ld_ref, ld_cand):
+        (d / "console.bin").write_bytes(ld_blob)
+    _resign_sums(ld_ref)
+    check_neg("data-last-row-dut-expect", ld_cand, "(data) row 100: |mag-0.5|=", ref_dir=ld_ref)
+
     # 15. DUT expect-magnitude data ONLY (identical C and Rust records, scenario expects s=0.9; R33 F2).
     scn_bad_data = work_dir / "ctrl-bad-data.scn"
     scn_bad_data.write_text(
         scenario.read_text("utf-8").replace("s=0.5", "s=0.9"), encoding="utf-8"
     )
+    c_dutd_ref = _make_copy(c_dir, work_dir / "ctrl-dut-expect-data-ref")
     c_dutd = _make_copy(c_dir, work_dir / "ctrl-dut-expect-data")
-    check_neg("dut-expect-data-only", c_dutd, "|mag-0.9|=", scn=scn_bad_data)
+    for d in (c_dutd_ref, c_dutd):
+        _bind_manifest_scenario(d, scn_bad_data)
+    _resign_sums(c_dutd_ref)
+    check_neg("dut-expect-data-only", c_dutd, "|mag-0.9|=", ref_dir=c_dutd_ref, scn=scn_bad_data)
 
     # 16. Scan DUT expectation ONLY and Scan vs C-oracle tolerance ONLY (real C trailing space).
     scan_ref = _make_copy(c_dir, work_dir / "ctrl-scan-ref")
@@ -995,7 +1111,6 @@ def run_self_check(
     )
     for d in (scan_ref, scan_cand):
         (d / "console.bin").write_bytes((d / "console.bin").read_bytes() + scan_reply)
-    _resign_sums(scan_ref)
     scn_bad_scan = work_dir / "ctrl-bad-scan.scn"
     scn_bad_scan.write_text(
         scenario.read_text("utf-8").replace(
@@ -1004,6 +1119,9 @@ def run_self_check(
         ),
         encoding="utf-8",
     )
+    for d in (scan_ref, scan_cand):
+        _bind_manifest_scenario(d, scn_bad_scan)
+    _resign_sums(scan_ref)
     check_neg("dut-expect-scan-only", scan_cand, "|s11-0.9|=", ref_dir=scan_ref, scn=scn_bad_scan)
 
     scn_ok_scan = work_dir / "ctrl-ok-scan.scn"
@@ -1014,6 +1132,9 @@ def run_self_check(
         ),
         encoding="utf-8",
     )
+    scan_ok_ref = _make_copy(scan_ref, work_dir / "ctrl-scan-ok-ref")
+    _bind_manifest_scenario(scan_ok_ref, scn_ok_scan)
+    _resign_sums(scan_ok_ref)
 
     # R33b B:503 (scenario s21 expectation violated on scan).
     scn_bad_s21 = work_dir / "ctrl-bad-s21.scn"
@@ -1024,20 +1145,25 @@ def run_self_check(
         ),
         encoding="utf-8",
     )
-    check_neg("dut-expect-scan-s21-only", scan_cand, "|s21-0.9|=", ref_dir=scan_ref, scn=scn_bad_s21)
+    scan_s21_ref = _make_copy(scan_ref, work_dir / "ctrl-scan-s21-ref")
+    scan_s21_cand = _make_copy(scan_cand, work_dir / "ctrl-scan-s21-cand")
+    for d in (scan_s21_ref, scan_s21_cand):
+        _bind_manifest_scenario(d, scn_bad_s21)
+    _resign_sums(scan_s21_ref)
+    check_neg("dut-expect-scan-s21-only", scan_s21_cand, "|s21-0.9|=", ref_dir=scan_s21_ref, scn=scn_bad_s21)
 
     # R33b B:412 (wrong scan frequency in col 0) and trailing-space mismatch on scan.
-    scan_freq = _make_copy(scan_ref, work_dir / "ctrl-scan-freq")
+    scan_freq = _make_copy(scan_ok_ref, work_dir / "ctrl-scan-freq")
     (scan_freq / "console.bin").write_bytes(
         (scan_freq / "console.bin").read_bytes().replace(b"\r\n1000000 0.500000000", b"\r\n1000001 0.500000000", 1)
     )
-    check_neg("scan-freq-differs", scan_freq, "(scan) row 0 col 0: frequency differs", ref_dir=scan_ref, scn=scn_ok_scan)
+    check_neg("scan-freq-differs", scan_freq, "(scan) row 0 col 0: frequency differs", ref_dir=scan_ok_ref, scn=scn_ok_scan)
 
-    scan_nots = _make_copy(scan_ref, work_dir / "ctrl-scan-no-trailing-space")
+    scan_nots = _make_copy(scan_ok_ref, work_dir / "ctrl-scan-no-trailing-space")
     (scan_nots / "console.bin").write_bytes(
         (scan_nots / "console.bin").read_bytes().replace(b"0.800000000 0.000000000 \r\n", b"0.800000000 0.000000000\r\n", 1)
     )
-    check_neg("scan-missing-trailing-space", scan_nots, "trailing space C=True Rust=False", ref_dir=scan_ref, scn=scn_ok_scan)
+    check_neg("scan-missing-trailing-space", scan_nots, "trailing space C=True Rust=False", ref_dir=scan_ok_ref, scn=scn_ok_scan)
 
     # R33b B:364 (different binary scan bytes, outmask 135 = 0x80 | 7).
     sbin_ref = _make_copy(c_dir, work_dir / "ctrl-scan-bin-ref")
@@ -1049,11 +1175,29 @@ def run_self_check(
     _resign_sums(sbin_ref)
     check_neg("scan-binary-differs", sbin_cand, "(scan): non-text reply differs", ref_dir=sbin_ref)
 
-    scan_otol = _make_copy(scan_ref, work_dir / "ctrl-scan-oracle-tol")
+    scan_otol = _make_copy(scan_ok_ref, work_dir / "ctrl-scan-oracle-tol")
     rot_s11 = f"{0.5 * math.cos(0.002):.9f} {0.5 * math.sin(0.002):.9f}".encode("ascii")
     raw_so = (scan_otol / "console.bin").read_bytes().replace(b"0.500000000 0.000000000", rot_s11, 1)
     (scan_otol / "console.bin").write_bytes(raw_so)
-    check_neg("scan-oracle-tol-only", scan_otol, "(scan) row 0 cols 1:2: |Rust-C|=", ref_dir=scan_ref, scn=scn_ok_scan)
+    check_neg("scan-oracle-tol-only", scan_otol, "(scan) row 0 cols 1:2: |Rust-C|=", ref_dir=scan_ok_ref, scn=scn_ok_scan)
+
+    # R33d LOW 3: scan row 1 (not row 0) oracle tolerance and DUT expectation controls.
+    scan_r1_tol = _make_copy(scan_ok_ref, work_dir / "ctrl-scan-row1-tol")
+    raw_s1 = (scan_r1_tol / "console.bin").read_bytes().replace(b"2000000 0.500000000 0.000000000", b"2000000 " + rot_s11, 1)
+    (scan_r1_tol / "console.bin").write_bytes(raw_s1)
+    check_neg("scan-last-row-oracle-tol", scan_r1_tol, "(scan) row 1 cols 1:2: |Rust-C|=", ref_dir=scan_ok_ref, scn=scn_ok_scan)
+
+    scan_r1_ref = _make_copy(scan_ok_ref, work_dir / "ctrl-scan-row1-dut-ref")
+    scan_r1_cand = _make_copy(scan_ok_ref, work_dir / "ctrl-scan-row1-dut-cand")
+    s1_bad_s21 = (scan_r1_ref / "console.bin").read_bytes().replace(
+        b"2000000 0.500000000 0.000000000 0.800000000 0.000000000 ",
+        b"2000000 0.500000000 0.000000000 0.900000000 0.000000000 ",
+        1,
+    )
+    for d in (scan_r1_ref, scan_r1_cand):
+        (d / "console.bin").write_bytes(s1_bad_s21)
+    _resign_sums(scan_r1_ref)
+    check_neg("scan-last-row-dut-expect", scan_r1_cand, "(scan) row 1: |s21-0.8|=", ref_dir=scan_r1_ref, scn=scn_ok_scan)
 
     # expect-capture mismatch (identical C/Rust capture bytes, but mismatched against main.rgb565).
     cap_ref = _make_copy(c_dir, work_dir / "ctrl-cap-ref")
@@ -1061,9 +1205,6 @@ def run_self_check(
     bad_cap = bytearray((cap_ref / "main.rgb565").read_bytes())
     bad_cap[0] ^= 0xFF
     cap_seg = b"capture\r\n" + bytes(bad_cap) + PROMPT
-    for d in (cap_ref, cap_cand):
-        (d / "console.bin").write_bytes((d / "console.bin").read_bytes() + cap_seg)
-    _resign_sums(cap_ref)
     scn_cap = work_dir / "ctrl-cap.scn"
     scn_cap.write_text(
         scenario.read_text("utf-8").replace(
@@ -1072,6 +1213,10 @@ def run_self_check(
         ),
         encoding="utf-8",
     )
+    for d in (cap_ref, cap_cand):
+        (d / "console.bin").write_bytes((d / "console.bin").read_bytes() + cap_seg)
+        _bind_manifest_scenario(d, scn_cap)
+    _resign_sums(cap_ref)
     check_neg("expect-capture-mismatch", cap_cand, "expect-capture on cmd #", ref_dir=cap_ref, scn=scn_cap)
 
     # 17. Unevaluated scenario expectation fails explicitly (R33 F1d).
@@ -1083,8 +1228,12 @@ def run_self_check(
         ),
         encoding="utf-8",
     )
+    c_un_ref = _make_copy(c_dir, work_dir / "ctrl-unused-exp-ref")
     c_un = _make_copy(c_dir, work_dir / "ctrl-unused-exp")
-    check_neg("unused-scenario-expectation", c_un, "unevaluated scenario expectation:", scn=scn_unused)
+    for d in (c_un_ref, c_un):
+        _bind_manifest_scenario(d, scn_unused)
+    _resign_sums(c_un_ref)
+    check_neg("unused-scenario-expectation", c_un, "unevaluated scenario expectation:", ref_dir=c_un_ref, scn=scn_unused)
 
     # R33b D: missing scenario file fails explicitly (never silently returns zero expectations).
     c_mscn = _make_copy(c_dir, work_dir / "ctrl-missing-scn")
@@ -1138,32 +1287,77 @@ def run_self_check(
     kept_m = [l for l in (c_lcd3 / "lcd.trace").read_text("utf-8").splitlines() if not re.match(r"^\d+\s+36\b", l)]
     (c_lcd3 / "lcd.trace").write_text("\n".join(kept_m) + "\n", encoding="utf-8")
     check_neg("lcd-trace-zero-madctl", c_lcd3, "lcd.trace has zero MADCTL")
+    return pos_cases, neg_cases
 
-    # 22. Runaway-loop, WFI-interrupt, delay-time, I2C/LCD trace & CDC console aborts (exit 3; R33 F3).
-    ctrl_count += 1
-    if host_sim_bin is None or not host_sim_bin.is_file():
-        print(f"[control FAIL] {ctrl_count:02d}. sim-cap-aborts: missing --host-sim-bin", file=sys.stderr)
-        all_ok = False
-    else:
-        proc = subprocess.run([str(host_sim_bin), "cap-control"], text=True, capture_output=True)
-        out = (proc.stdout + proc.stderr).strip()
-        req_msgs = (
-            "loop step limit exceeded",
-            "interrupt dispatch limit exceeded",
-            "virtual time limit exceeded",
-            "i2c trace limit exceeded",
-            "lcd trace limit exceeded",
-            "console buffer limit exceeded",
+
+def run_self_check_cases(
+    pos_cases: list[tuple],
+    neg_cases: list[tuple],
+    host_sim_bin: Path | None,
+    *,
+    run_cap_control: bool = True,
+) -> int:
+    for label, ref_dir, rec_dir, scn, allow_bt in pos_cases:
+        ok, errs, _ = compare_records(ref_dir, rec_dir, scenario=scn, allow_build_time_diff=allow_bt)
+        if not ok:
+            print(f"[self-check FAIL] {label} failed: {errs}", file=sys.stderr)
+            return 1
+    print(f"[self-check PASS] {pos_cases[0][0]} accepted")
+
+    all_ok = True
+    ctrl_count = 0
+    for name, ref_dir, rec_dir, scn, expected_substr, allow_bt in neg_cases:
+        ctrl_count += 1
+        ok_n, errs_n, _ = compare_records(
+            ref_dir, rec_dir, scenario=scn, allow_build_time_diff=allow_bt
         )
-        ok_cap = proc.returncode == 3 and all(m in out for m in req_msgs)
-        tag_cap = "OK-FAIL" if ok_cap else "UNEXPECTED-PASS"
-        last_line = out.splitlines()[-1] if out else ""
-        print(f"[control {tag_cap}] {ctrl_count:02d}. sim-cap-aborts-6x (exit={proc.returncode}): {last_line}")
-        if not ok_cap:
+        matched = (not ok_n) and any(expected_substr in e for e in errs_n)
+        tag = "OK-FAIL" if matched else "UNEXPECTED-PASS"
+        detail = next((e for e in errs_n if expected_substr in e), errs_n[0] if errs_n else "no error")
+        print(f"[control {tag}] {ctrl_count:02d}. {name}: {detail}")
+        if not matched:
             all_ok = False
+
+    if run_cap_control:
+        # Runaway-loop, WFI-interrupt, delay-time, I2C/LCD trace & CDC console aborts (exit 3; R33 F3).
+        ctrl_count += 1
+        if host_sim_bin is None or not host_sim_bin.is_file():
+            print(f"[control FAIL] {ctrl_count:02d}. sim-cap-aborts: missing --host-sim-bin", file=sys.stderr)
+            all_ok = False
+        else:
+            proc = subprocess.run([str(host_sim_bin), "cap-control"], text=True, capture_output=True)
+            out = (proc.stdout + proc.stderr).strip()
+            req_msgs = (
+                "loop step limit exceeded",
+                "interrupt dispatch limit exceeded",
+                "virtual time limit exceeded",
+                "i2c trace limit exceeded",
+                "lcd trace limit exceeded",
+                "console buffer limit exceeded",
+            )
+            ok_cap = proc.returncode == 3 and all(m in out for m in req_msgs)
+            tag_cap = "OK-FAIL" if ok_cap else "UNEXPECTED-PASS"
+            last_line = out.splitlines()[-1] if out else ""
+            print(f"[control {tag_cap}] {ctrl_count:02d}. sim-cap-aborts-6x (exit={proc.returncode}): {last_line}")
+            if not ok_cap:
+                all_ok = False
 
     print(f"[self-check] {ctrl_count}/{ctrl_count} negative controls {'OK-FAIL' if all_ok else 'FAILED'}")
     return 0 if all_ok else 1
+
+
+def run_self_check(
+    c_dir: Path,
+    scenario: Path,
+    work_dir: Path,
+    host_sim_bin: Path | None,
+) -> int:
+    try:
+        pos_cases, neg_cases = build_self_check_cases(c_dir, scenario, work_dir)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    return run_self_check_cases(pos_cases, neg_cases, host_sim_bin, run_cap_control=True)
 
 
 def main(argv: list[str]) -> int:

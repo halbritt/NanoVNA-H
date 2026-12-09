@@ -18,7 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-SKIP_FUNCS = {"run_self_check", "main"}
+SKIP_FUNCS = {"build_self_check_cases", "run_self_check_cases", "run_self_check", "main"}
 
 # Required reporting-site substrings that MUST be killed by --self-check.
 REQUIRED_SITES = (
@@ -26,9 +26,12 @@ REQUIRED_SITES = (
     "unhashed file(s) absent from SHA256SUMS",
     "file set differs",
     "missing manifest.json",
+    "malformed manifest.json:",
     "manifest.json exit_status:",
+    "manifest.json scenario sha256 mismatch",
     "events.log contains FAIL:",
     "events.log contains directive FAIL:",
+    "events.log missing summary flash counts",
     "events.log flash counts differ:",
     "framebuffer set differs:",
     "size differs (C=",
@@ -51,6 +54,7 @@ REQUIRED_SITES = (
     "console command count differs:",
     "echo differs C=",
     "trailing prompt differs",
+    "(info): non-Build-Time lines differ",
     "reply differs (C ",
     "capture bytes differ",
     "unevaluated scenario expectation: line {exp.get('line')} ({exp.get('kind')}) bound to cmd #",
@@ -109,14 +113,12 @@ def _replace_site(tree: ast.Module, target_lineno: int) -> ast.Module:
     return mut
 
 
-def _run_mut_self_check(
-    code_obj, c_dir: Path, scenario: Path, work_dir: Path, host_sim_bin: Path | None
-) -> int:
+def _run_mut_cases(code_obj, pos_cases: list[tuple], neg_cases: list[tuple]) -> int:
     ns: dict = {"__name__": "compare_mutant"}
     exec(code_obj, ns)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        return int(ns["run_self_check"](c_dir, scenario, work_dir, host_sim_bin))
+        return int(ns["run_self_check_cases"](pos_cases, neg_cases, None, run_cap_control=False))
 
 
 def main(argv: list[str]) -> int:
@@ -137,6 +139,11 @@ def main(argv: list[str]) -> int:
     tree = ast.parse(src, filename=str(cmp_path))
     sites = _collect_sites(tree)
 
+    # Materialize synthetic control fixtures ONCE and evaluate every mutant against them.
+    base_ns: dict = {"__name__": "compare_base"}
+    exec(compile(tree, str(cmp_path), "exec"), base_ns)
+    pos_cases, neg_cases = base_ns["build_self_check_cases"](args.c_dir, args.scenario, args.work_dir)
+
     killed = 0
     survived: list[tuple[int, str, str]] = []
     required_survived: list[tuple[int, str, str]] = []
@@ -144,7 +151,7 @@ def main(argv: list[str]) -> int:
     for lineno, fname, stmt in sites:
         mut_tree = _replace_site(tree, lineno)
         code_obj = compile(mut_tree, f"{cmp_path}:mut:{lineno}", "exec")
-        rc = _run_mut_self_check(code_obj, args.c_dir, args.scenario, args.work_dir, args.host_sim_bin)
+        rc = _run_mut_cases(code_obj, pos_cases, neg_cases)
         snippet = " ".join(src_lines[lineno - 1 : getattr(stmt, "end_lineno", lineno)]).strip()
         if rc != 0:
             killed += 1
@@ -153,23 +160,28 @@ def main(argv: list[str]) -> int:
             if any(req in snippet for req in REQUIRED_SITES):
                 required_survived.append((lineno, fname, snippet))
 
-    # Extra regex & CLI checks (R33b D, F):
+    # Extra regex & logic mutants (R33b D, F; R33d LOW 3):
     extra_checks = [
         ("FIXED_FLOAT_RE allows leading +", r"^-?", r"^[+-]?"),
         ("FIXED_FLOAT_RE allows leading 00", r"(?:0|[1-9]\d*)", r"\d+"),
+        ("numeric oracle loop first row only", "for r_i, (cr, rr) in enumerate(zip(crows, rrows)):", "for r_i, (cr, rr) in enumerate(list(zip(crows, rrows))[:1]):"),
+        ("data DUT loop first row only", "for r_i, rr in enumerate(rrows):\n                if len(rr) != 2:", "for r_i, rr in enumerate(rrows[:1]):\n                if len(rr) != 2:"),
+        ("scan DUT loop first row only", "for r_i, rr in enumerate(rrows):\n                if \"s11\" in exp:", "for r_i, rr in enumerate(rrows[:1]):\n                if \"s11\" in exp:"),
+        ("flash.bin demanded for erases only", 'or (counts or {}).get("flash_programs", 0) > 0', "or False"),
+        ("flash.bin demanded from C counts only", "for counts in (c_counts, r_counts)", "for counts in (c_counts,)"),
     ]
     extra_killed = 0
     for label, pat, repl in extra_checks:
-        if pat not in src:
-            print(f"check_mutants.py: missing pattern for {label}", file=sys.stderr)
+        if src.count(pat) != 1:
+            print(f"check_mutants.py: expected 1 match for {label}, got {src.count(pat)}", file=sys.stderr)
             return 1
         mut_src = src.replace(pat, repl, 1)
         code_obj = compile(mut_src, f"{cmp_path}:{label}", "exec")
-        rc = _run_mut_self_check(code_obj, args.c_dir, args.scenario, args.work_dir, args.host_sim_bin)
+        rc = _run_mut_cases(code_obj, pos_cases, neg_cases)
         if rc != 0:
             extra_killed += 1
         else:
-            required_survived.append((0, "FIXED_FLOAT_RE", label))
+            required_survived.append((0, "LOGIC_MUTANT", label))
 
     # Verify CLI refuses missing --scenario (R33b D).
     cli_proc = subprocess.run(
@@ -184,7 +196,7 @@ def main(argv: list[str]) -> int:
     print(
         f"check_mutants.py: reporting sites killed {killed}/{len(sites)} "
         f"(defensive/secondary survivors: {len(survived)}); "
-        f"regex mutants killed {extra_killed}/{len(extra_checks)}; "
+        f"regex/logic mutants killed {extra_killed}/{len(extra_checks)}; "
         f"CLI --scenario required: {'OK' if cli_ok else 'FAIL'}"
     )
     for ln, fn, snip in required_survived:

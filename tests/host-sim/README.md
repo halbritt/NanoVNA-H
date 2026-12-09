@@ -33,11 +33,14 @@ Built and verified before `rust/crates/vna-app` lands from T13:
   from T12a (`9a54b7e` on pinned baseline `cb6427c`), deterministic across
   `O2` twice, `O0`, and ASan/UBSan (`data 0` 101 rows, max dev `3.536e-05`).
 - `py/compare.py` + `py/check_mutants.py`: mechanical three-tier comparator
-  requiring `--scenario` (fails if missing), strict C fixed-point float syntax
-  (no leading `+`, no leading zero before another digit), `events.log` `FAIL`
-  and `-> FAIL` rejection, mandatory `flash.bin` whenever `flash_erases > 0`
-  or `flash_programs > 0`, 46 isolated negative controls (`--self-check`), and
-  a runnable AST reporting-site mutation audit (`tests/host-sim/run mutants`).
+  requiring `--scenario` (fails if missing or if its SHA-256 disagrees with
+  either manifest's `scenario.sha256` / `scenario_sha256`), strict C fixed-point
+  float syntax (no leading `+`, no leading zero before another digit),
+  `events.log` `FAIL` and `-> FAIL` rejection, mandatory `flash.bin` whenever
+  `flash_erases > 0` or `flash_programs > 0` on either side, 57 isolated
+  negative controls (`--self-check`), and an AST reporting-site + regex/logic
+  mutation audit executed inside `tests/host-sim/run check` (and standalone via
+  `tests/host-sim/run mutants`).
 
 ## Usage (host rule: 6 GiB memory cap, max 3 jobs)
 
