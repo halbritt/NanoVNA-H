@@ -20,6 +20,9 @@ PINNED_MANIFEST_SHA256 = {
     "08d5f8c8e7f221389ff8f44f2e31bd741916c1d4": (
         "bd790c28f3e09dd496198a1d4585c070c8b0bf5970b4e74f1fb2ad37668978ff"
     ),
+    "9c1b7047de552a834709cf7b3e630ea667aca7c4": (
+        "acfb1ecb493038d442d62fdef7fecab31e930c90fa264eae373cd08245090a8e"
+    ),
 }
 
 TARGETS = {

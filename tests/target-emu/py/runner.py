@@ -25,7 +25,7 @@ from subjects import (
     write_candidate,
 )  # noqa: E402
 
-DEFAULT_FIXTURES_REV = "67baf7f"
+DEFAULT_FIXTURES_REV = "9c1b704"
 DEFAULT_STORAGE_REV = "5178cf9"
 DEFAULT_MATH_REV = "e24b4b9"
 
