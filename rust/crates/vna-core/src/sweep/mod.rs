@@ -571,6 +571,11 @@ pub fn cal_collect<const POINTS: usize, P: Instrument<POINTS> + PlotHooks>(
 /// What the loop calls outside the sweep: the console (T07), the UI (T09) and
 /// the plot (T08b).
 pub trait Frontend<const POINTS: usize>: Instrument<POINTS> {
+    /// A BREAK command already admitted by the console takes priority over DMA recovery.
+    fn console_break_pending(&self) -> bool {
+        false
+    }
+
     /// The safe point of the loop, main.c:300–307: run each command that the
     /// console queued for the sweep thread, and answer the console.
     fn run_console_commands(&mut self, app: &mut AppState<POINTS>);
@@ -610,7 +615,9 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
 ) {
     let mask = app.sweep_mask();
     if P::BOUND_DMA && app.acquisition_unavailable() {
-        recover_dma(app, port);
+        if !port.console_break_pending() {
+            recover_dma(app, port);
+        }
     } else if app.sweep_mode() & (sweep_mode::ENABLE | sweep_mode::ONCE) != 0 {
         let complete = sweep(app, port, true, mask);
         if complete {

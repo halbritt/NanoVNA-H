@@ -94,6 +94,9 @@ pub(super) fn freq(
     let backend = &mut *context.backend;
     let wire = context.wire;
     if let [hz] = args {
+        if backend.acquisition_status() == AcquisitionStatus::TraceUnavailable {
+            return wire.write(b"Trace unavailable\r\n");
+        }
         backend.change_sweep(SweepChange::Pause);
         backend.set_frequency(unsigned(hz));
     } else {

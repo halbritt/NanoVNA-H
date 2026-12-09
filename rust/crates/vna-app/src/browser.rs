@@ -266,10 +266,12 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
             Some(Err(status)) => return status,
             None => return ui::BrowserFile::MountFailed,
         };
+        let mut trace_unavailable = false;
         let status = match closed.io {
             Ok(()) => {
                 if kind == Kind::Cal {
-                    sweep::remeasure_import_grid(self.state, self.port, false)
+                    sweep::remeasure_import_grid(self.state, self.port, false);
+                    trace_unavailable = self.state.trace_unavailable();
                 }
                 if stale {
                     LoadStatus::StaleChecksum
@@ -298,22 +300,21 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
                     LoadStatus::Remeasured
                 };
                 sweep::remeasure_import_grid(self.state, self.port, frozen);
-                if outcome == LoadStatus::Remeasured && self.state.trace_unavailable() {
-                    LoadStatus::Failed(Error::TraceUnavailable)
-                } else {
-                    outcome
-                }
+                trace_unavailable = self.state.trace_unavailable();
+                outcome
             }
             Err(err) => LoadStatus::Failed(err),
         };
         let report = LoadReport {
             status,
             close_failed: closed.close.is_err(),
+            trace_unavailable,
         };
         ui::BrowserFile::Loaded(ui::FileLoaded {
             name: length,
             error: report.message(),
             close_failed: report.close_failed,
+            trace_unavailable: report.trace_unavailable,
         })
     }
 

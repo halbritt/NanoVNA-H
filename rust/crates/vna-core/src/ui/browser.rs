@@ -275,11 +275,7 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
         let pictures = matches!(kind, format::BMP | format::TIF);
         if let Some(error) = loaded.error {
             host.lcd_clear();
-            let detail: &[u8] = if loaded.close_failed {
-                b"SD close failed"
-            } else {
-                name.get(..loaded.name as usize).unwrap_or(&[])
-            };
+            let detail = load_detail(&loaded, &name);
             draw::message_box(
                 host,
                 Some(error),
@@ -294,6 +290,15 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
             return;
         };
         selected = next;
+    }
+}
+
+fn load_detail<'a>(loaded: &super::FileLoaded, name: &'a [u8]) -> &'a [u8] {
+    match (loaded.close_failed, loaded.trace_unavailable) {
+        (true, true) => b"Close err. No trace",
+        (true, false) => b"SD close failed",
+        (false, true) => b"Trace unavailable",
+        (false, false) => name.get(..loaded.name as usize).unwrap_or(&[]),
     }
 }
 
@@ -601,4 +606,52 @@ fn saved_notice<const POINTS: usize, H: Host<POINTS>>(host: &mut H, saved: FileS
     host.app()
         .request_to_redraw(redraw::AREA | redraw::FREQUENCY);
     mode_normal(host);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::FileLoaded;
+    use super::load_detail;
+    use crate::files::browser::{LoadReport, LoadStatus};
+
+    #[test]
+    fn stalled_import_keeps_the_file_outcome_and_reports_both_errors() {
+        use LoadStatus::*;
+
+        let cases: [(LoadStatus, &[u8], &[u8]); 5] = [
+            (Loaded, b"CAL loaded", b"File loaded"),
+            (StaleChecksum, b"Bad CRC! Loaded", b"Bad CRC! Loaded"),
+            (Remeasured, b"Read err", b"Read err"),
+            (
+                SlotRestored,
+                b"Read err: slot restored",
+                b"Read err: slot restored",
+            ),
+            (
+                Uncalibrated,
+                b"Read err: uncalibrated",
+                b"Read err: uncalibrated",
+            ),
+        ];
+        for (status, open_notice, close_notice) in cases {
+            for (close_failed, header, detail) in [
+                (false, open_notice, b"Trace unavailable".as_slice()),
+                (true, close_notice, b"Close err. No trace".as_slice()),
+            ] {
+                let report = LoadReport {
+                    status,
+                    close_failed,
+                    trace_unavailable: true,
+                };
+                let loaded = FileLoaded {
+                    name: 7,
+                    error: report.message(),
+                    close_failed,
+                    trace_unavailable: report.trace_unavailable,
+                };
+                assert_eq!(loaded.error, Some(header), "{status:?}");
+                assert_eq!(load_detail(&loaded, b"NEW.CAL"), detail, "{status:?}");
+            }
+        }
+    }
 }

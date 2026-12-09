@@ -243,6 +243,7 @@ def experiment(
     dma_phase = 0
     late_wait_ticks = 0
     dump_start_waits = 0
+    freq_start_writes = 0
     queue_waits = []
     filling_queue = False
     unknown = b"no_such_cmd"
@@ -358,7 +359,7 @@ def experiment(
 
     def boundary(machine, pc, size, arg):
         nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
-        nonlocal button_pass, dma_phase, late_wait_ticks, dump_start_waits
+        nonlocal button_pass, dma_phase, late_wait_ticks, dump_start_waits, freq_start_writes
         name = ports[pc]
         if name == "output queue":
             modal.queue = machine.reg_read(reg.UC_ARM_REG_R0)
@@ -517,16 +518,21 @@ def experiment(
                 elif passes == 2:
                     usb_input.extend(b"sweep 10000000 12000000 21\r")
                 elif passes == 3:
-                    usb_input.extend(b"data 0\r")
+                    freq_start_writes = len(bus.sent)
+                    usb_input.extend(b"freq 10000000\rdata 0\r")
                 elif passes == 4:
-                    assert output.count(b"Trace unavailable\r\n") == 1, output
+                    assert output.endswith(
+                        b"freq 10000000\r\nTrace unavailable\r\nch> "
+                        b"data 0\r\nTrace unavailable\r\nch> "
+                    ), output
+                    assert len(bus.sent) == freq_start_writes, "freq wrote to I2C during DMA recovery"
                     scheduling = "idle audio"
                     machine.emu_stop()
                 elif passes == 5:
                     assert 2000 <= late_wait_ticks < 3000 and wakeups == 1
                     usb_input.extend(b"data 0\r")
                 elif passes == 6:
-                    assert output.count(b"Trace unavailable\r\n") == 2, output
+                    assert output.count(b"Trace unavailable\r\n") == 3, output
                     scheduling = "idle audio"
                     machine.emu_stop()
                 elif passes == 7:
@@ -686,6 +692,7 @@ def experiment(
     if dma_test:
         assert scheduling == "done" and not usb_input and wakeups > 2 and display_cells
         print(f"H4 missing DMA bounded; late retry waited {late_wait_ticks} ticks; restored DMA published 21 points")
+        print("H4 freq returned Trace unavailable without I2C writes")
         print(f"H4 dump timed out after {waits - dump_start_waits} timer alarms; retained trace matched")
         return
     if modal:

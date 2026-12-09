@@ -104,15 +104,18 @@ impl LoadStatus {
 pub struct LoadReport {
     pub status: LoadStatus,
     pub close_failed: bool,
+    /// The file loader has finished, but the grid still needs to be reacquired.
+    pub trace_unavailable: bool,
 }
 
 impl LoadReport {
     pub fn message(&self) -> Option<&'static [u8]> {
-        self.status.message().or(if self.close_failed {
-            Some(b"File loaded")
-        } else {
-            None
-        })
+        match self.status {
+            LoadStatus::Loaded if self.close_failed => Some(b"File loaded"),
+            LoadStatus::Loaded if self.trace_unavailable => Some(b"CAL loaded"),
+            LoadStatus::Remeasured if self.trace_unavailable => Some(b"Read err"),
+            status => status.message(),
+        }
     }
 }
 
@@ -169,5 +172,6 @@ pub fn load(
     Ok(LoadReport {
         status,
         close_failed,
+        trace_unavailable: false,
     })
 }

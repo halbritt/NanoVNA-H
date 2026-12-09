@@ -36,6 +36,13 @@ impl Console {
         self.pending.get().is_some()
     }
 
+    /// Whether a command admitted earlier requested a break before the next acquisition.
+    pub fn break_pending(&self) -> bool {
+        self.pending
+            .get()
+            .is_some_and(|command| command.flags & dispatch::BREAK != 0)
+    }
+
     /// A command that C admits immediately may run when the current point is complete.
     pub fn waiting_for_point(&self) -> bool {
         self.pending

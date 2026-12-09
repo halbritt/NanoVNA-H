@@ -46,6 +46,7 @@ pub struct Signals {
     pub bus_down: Cell<bool>,
     bus_error: Cell<Option<I2cError>>,
     pub idles: Cell<u32>,
+    pub synth_writes: Cell<usize>,
     pub codec_selections: RefCell<Vec<u8>>,
     pub scan_led_levels: RefCell<Vec<bool>>,
     pub battery: Cell<i16>,
@@ -116,6 +117,7 @@ impl Model {
                 bus_down: Cell::new(false),
                 bus_error: Cell::new(None),
                 idles: Cell::new(0),
+                synth_writes: Cell::new(0),
                 codec_selections: RefCell::default(),
                 scan_led_levels: RefCell::default(),
                 battery: Cell::new(3700),
@@ -172,6 +174,9 @@ impl Audio for Model {
 }
 impl I2c for Model {
     fn write(&mut self, address: Address7, bytes: &[u8]) {
+        if address.get() == 0x60 {
+            self.0.synth_writes.set(self.0.synth_writes.get() + 1);
+        }
         if address.get() == 0x18 && bytes.first() == Some(&0x37) && bytes.len() == 5 {
             self.0.codec_selections.borrow_mut().push(bytes[1]);
         }

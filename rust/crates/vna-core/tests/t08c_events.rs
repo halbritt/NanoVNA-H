@@ -1158,6 +1158,7 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         BrowserFile::Loaded(FileLoaded {
             error,
             close_failed: self.card_close,
+            trace_unavailable: false,
             name: file.len() as u8,
         })
     }
