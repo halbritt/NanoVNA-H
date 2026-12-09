@@ -192,9 +192,10 @@ pub trait SystemControl {
     /// between the last check and sleep is served by the next pass even when
     /// I²S is inactive. The simulator advances virtual time before returning.
     fn idle(&mut self);
-    /// Wait in thread context with interrupts enabled for any interrupt.
-    /// The handler runs before the thread resumes. This wait has no timeout.
-    /// The audio loop rechecks its block counter after every return.
+    /// Enter from thread context with interrupts enabled. Wait until the next
+    /// interrupt, or for at most 1 ms. The handler runs before the caller resumes.
+    /// An interrupt-context or masked call halts the target. The caller tests its
+    /// condition again after every return.
     fn wait_for_interrupt(&mut self);
 }
 

@@ -58,10 +58,11 @@ impl SystemControl for SimSystem<'_> {
         self.clock.elapse_until(end_ns);
     }
     fn wait_for_interrupt(&mut self) {
-        if let Some((us, index)) = self.next() {
+        let deadline = self.clock.nanoseconds.get().saturating_add(1_000_000);
+        if let Some((us, index)) = self.next().filter(|(us, _)| *us <= deadline / 1_000) {
             self.dispatch(us, index);
         } else {
-            self.clock.delay(Ticks(1));
+            self.clock.elapse_until(deadline);
         }
     }
 }
@@ -119,6 +120,18 @@ mod tests {
         );
         assert_eq!(clock.now(), Ticks(125));
         system.wait_for_interrupt();
-        assert_eq!(clock.now(), Ticks(126));
+        assert_eq!(clock.now(), Ticks(225));
+        let mut later = line("late", 3_750);
+        let mut sources: [&mut dyn InterruptSource; 1] = [&mut later];
+        let mut system = SimSystem {
+            clock: &clock,
+            sources: &mut sources,
+            uid: [0; 3],
+        };
+        system.wait_for_interrupt();
+        assert_eq!(clock.now(), Ticks(325));
+        assert_eq!(log.borrow().len(), 3);
+        system.wait_for_interrupt();
+        assert_eq!(log.borrow().last(), Some(&("late", Ticks(375))));
     }
 }

@@ -67,6 +67,74 @@ def fill_cdc_queue(uc, symbols):
         uc.mem_unmap(scratch, 8192)
 
 
+def check_audio_wait_entry(uc, symbols, h4):
+    saved = uc.context_save()
+    halts = []
+
+    def stop(machine, pc, size, arg):
+        halts.append(pc)
+        machine.emu_stop()
+
+    halt = symbols["chSysHalt"]
+    hook = uc.hook_add(UC_HOOK_CODE, stop, begin=halt, end=halt)
+    try:
+        masks = [(reg.UC_ARM_REG_PRIMASK, 1), (reg.UC_ARM_REG_XPSR, (1 << 24) | 16)]
+        if h4:
+            masks.append((reg.UC_ARM_REG_BASEPRI, 0x40))
+        for register, value in masks:
+            uc.context_restore(saved)
+            uc.reg_write(register, value)
+            uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+            uc.emu_start(symbols["vna_wait_for_interrupt"] | 1, FLASH, count=120)
+            assert halts == [halt], (register, value)
+            halts.clear()
+    finally:
+        uc.hook_del(hook)
+        uc.context_restore(saved)
+
+
+def measure_audio_wait_frames(uc, symbols, h4):
+    # Run the linked code twice. Preserve the original kernel queue for the
+    # subsequent instrument run; the second call reuses the first alarm.
+    saved = uc.context_save()
+    ram = 0x20000000
+    memory = bytes(uc.mem_read(ram, 0xa000 if h4 else 0x4000))
+    timer = bytes(uc.mem_read(TIMER, 0x50))
+    start = symbols["vna_wait_for_interrupt"]
+    end = min(addr for addr in symbols.values() if addr > start)
+    wfi = start + bytes(uc.mem_read(start, end - start)).index(b"\x30\xbf")
+    top = uc.reg_read(reg.UC_ARM_REG_PSP)
+    low = top
+    arms = 0
+
+    def trace(machine, pc, size, arg):
+        nonlocal low, arms
+        low = min(low, machine.reg_read(reg.UC_ARM_REG_PSP))
+        if pc == symbols["chVTDoSetI"]:
+            arms += 1
+        if pc == wfi:
+            assert machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 1
+            machine.reg_write(reg.UC_ARM_REG_PC, pc + 2 | 1)
+
+    hook = uc.hook_add(UC_HOOK_CODE, trace)
+    depths = []
+    try:
+        for _ in range(2):
+            low = top
+            uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+            uc.emu_start(start | 1, FLASH, count=2000)
+            assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+            assert uc.reg_read(reg.UC_ARM_REG_PRIMASK) == 0
+            depths.append(top - low)
+        assert arms == 1 and depths[0] >= depths[1] > 0
+    finally:
+        uc.hook_del(hook)
+        uc.mem_write(ram, memory)
+        uc.mem_write(TIMER, timer)
+        uc.context_restore(saved)
+    print(f"Audio wait PSP increment: first {depths[0]} B, armed {depths[1]} B")
+
+
 def experiment(
     path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
 ):
@@ -85,6 +153,10 @@ def experiment(
         struct.pack_into("<I", config, 112, checksum)
         uc, symbols = run(path, h4, stop_at_instrument=True, saved_config=bytes(config))
         assert int.from_bytes(uc.mem_read(symbols["config"] + 96, 4), "little") == saved_baud
+
+    check_audio_wait_entry(uc, symbols, h4)
+    if scenario == "version":
+        measure_audio_wait_frames(uc, symbols, h4)
 
     def word(address):
         return int.from_bytes(uc.mem_read(address, 4), "little")
@@ -220,14 +292,25 @@ def experiment(
     if scenario == "queue-full":
         ports[symbols["chThdEnqueueTimeoutS"]] = "queue wait"
     start = symbols["vna_wait_for_interrupt"]
-    wfi_bytes = bytes(uc.mem_read(start, 32))
-    wfi = start + wfi_bytes.index(b"\x30\xbf")
+    end = min(addr for addr in symbols.values() if addr > start)
+    code = bytes(uc.mem_read(start, end - start))
+    wfi = start + code.index(b"\x30\xbf")
+    # DSB immediately before WFI; CPSIE i after it releases the pending IRQ.
+    assert bytes(uc.mem_read(wfi - 4, 4)) == b"\xbf\xf3\x4f\x8f"
+    resumed = start + code.index(b"\x62\xb6", wfi - start + 2) + 2
+    ports[wfi - 4] = "handoff window"
     ports[wfi] = "WFI"
+    ports[resumed] = "unmasked"
+    ports[symbols["chVTDoSetI"]] = "arm timer"
+    ports[symbols["vna_audio_timeout"]] = "deadline callback"
 
     seen_bauds = []
+    arms = timeouts = waits = 0
+    armed = False
+    pending_irq = None
 
     def boundary(machine, pc, size, arg):
-        nonlocal scheduling, button_reads
+        nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
         name = ports[pc]
         if filling_queue and name in (
             "vna_cdc_connected",
@@ -279,9 +362,46 @@ def experiment(
                 queue_waits.append((ticks, ptop - machine.reg_read(reg.UC_ARM_REG_PSP)))
                 write(TIMER + 0x24, word(TIMER + 0x24) + ticks)
                 finish(0xFFFFFFFF)  # Model the bounded ChibiOS wait expiring.
+        elif name == "arm timer":
+            _, delay, callback = regs()
+            if callback & ~1 == symbols["vna_audio_timeout"]:
+                assert not armed and delay == 100
+                armed = True
+                arms += 1
+        elif name == "deadline callback":
+            assert irq and armed
+            armed = False
+            timeouts += 1
+        elif name == "handoff window":
+            assert armed and pending_irq is None
+            assert machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 1
+            assert not h4 or machine.reg_read(reg.UC_ARM_REG_BASEPRI) == 0
+            assert word(TIMER + 0x0c) & 2
+            deadline = word(TIMER + 0x34)
+            remaining = (deadline - word(TIMER + 0x24)) & 0xffffffff
+            if waits == 0:
+                assert 0 < remaining <= 100
+            if waits == 0 or remaining <= 25 or remaining > 0x7fffffff:
+                # Deliver no audio. TIM2 becomes pending before WFI, including
+                # the first call which has no other wake source.
+                if remaining <= 100:
+                    write(TIMER + 0x24, deadline)
+                write(TIMER + 0x10, word(TIMER + 0x10) | 2)
+                pending_irq = "deadline"
+            else:
+                pending_irq = "audio"
         elif name == "WFI":
-            scheduling = "audio"
-            machine.emu_stop()
+            assert pending_irq and machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 1
+            waits += 1
+            # A pending enabled IRQ completes WFI under PRIMASK. Execute the
+            # firmware's real unlock before delivering its handler.
+            machine.reg_write(reg.UC_ARM_REG_PC, pc + 2 | 1)
+        elif name == "unmasked":
+            if pending_irq:
+                assert machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 0
+                assert not h4 or machine.reg_read(reg.UC_ARM_REG_BASEPRI) == 0
+                scheduling, pending_irq = pending_irq, None
+                machine.emu_stop()
         elif name == "vna_gpio_get":
             if pushed and machine.reg_read(reg.UC_ARM_REG_R0) == 2:
                 button_reads += 1
@@ -325,13 +445,16 @@ def experiment(
             break
         if scheduling == "done":
             break
-        if scheduling == "audio":
+        if scheduling == "deadline":
+            interrupt("chSysTimerHandlerI", 0, 28 if h4 else 15)
+            assert not armed
+            write(TIMER + 0x10, word(TIMER + 0x10) & ~2)
+        elif scheduling == "audio":
             wakeups += 1
             half = wakeups & 1
             write(0x40020048, 192 if half else 96)
             write(TIMER + 0x24, word(TIMER + 0x24) + 25)
             interrupt("i2s_lld_serve_rx_interrupt", 2 if half else 4, 14 if h4 else 11)
-            uc.reg_write(reg.UC_ARM_REG_PC, wfi + 2 | 1)
             if scenario != "version" and not command_sent:
                 # The WFI was reached inside the instrument's audio acquisition wait.
                 if scenario == "queue-full":
@@ -359,6 +482,8 @@ def experiment(
             )
     else:
         raise AssertionError("interrupt budget expired")
+    assert timeouts and arms in (timeouts, timeouts + 1) and arms < waits
+    print(f"Audio wait: {waits} waits, {arms} one-shots, {timeouts} timer IRQs")
     if saved_baud is not None:
         assert seen_bauds == [saved_baud], seen_bauds
         state = uc.context_save()

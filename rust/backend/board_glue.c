@@ -351,9 +351,30 @@ void vna_thread_sleep(uint32_t ticks) {
   if (ticks == TIME_INFINITE) { chThdSleep(ticks - 1U); ticks = 1; }
   if (ticks) chThdSleep(ticks);
 }
+/* Static zero initialization gives chVTObjectInit's unarmed state. */
+static virtual_timer_t audio_deadline = {.func = NULL};
+static void vna_audio_timeout(void *arg) { (void)arg; }
+
 void vna_wait_for_interrupt(void) {
   vna_require_unlocked();
+  chSysLock();
+  if (!chVTIsArmedI(&audio_deadline))
+    chVTSetI(&audio_deadline, MS2ST(1), vna_audio_timeout, NULL);
+  /* A pending, enabled IRQ wakes WFI while PRIMASK defers its handler.
+     On M0 the kernel lock already holds PRIMASK. On M4 it holds BASEPRI:
+     take PRIMASK before releasing that lock so TIM2 and DMA can wake WFI. */
+#ifdef NANOVNA_F303
+  __disable_irq();
+  chSysUnlock();
+#endif
+  __DSB();
   __WFI();
+#ifdef NANOVNA_F303
+  __enable_irq();
+#else
+  chSysUnlock();
+#endif
+  __ISB();
 }
 /* Ordinary ChibiOS APIs may unconditionally re-enable interrupts on F072.
    Check before entering any such API from the Rust boundary. */
