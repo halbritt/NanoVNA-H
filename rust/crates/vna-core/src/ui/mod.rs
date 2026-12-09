@@ -399,8 +399,25 @@ pub trait Host<const POINTS: usize> {
     /// page ([`browser::files_per_page`]) and strictly below ordinal 65,535:
     /// its place on the page from zero and its name. The calls come in the
     /// order of the directory; they may come after the walk. With
-    /// `count_known` the walk may end with the page. Return `Some(count.min(u16::MAX))`,
-    /// or `None` when there is no card or no directory (C: "NO CARD").
+    /// `count_known` the walk may end with the page. Return
+    /// `Some(count.min(u16::MAX))`, or `None` when there is no card or no
+    /// directory (C: "NO CARD").
+    ///
+    /// Adapter notes:
+    /// - `files::browser::page` returns `usize` whereas C stores `uint16_t`
+    ///   (`vna_browser.c:20`, which wraps as `u16`). Under
+    ///   `compat-browser-count-cap`, cap `usize` with
+    ///   `count.min(u16::MAX as usize) as u16` (not a wrapping `as u16`) and
+    ///   stop delivering files at ordinal 65,535; `draw_page` still preserves
+    ///   `Ui::page_drawn` through the erase loop if a count ever wraps.
+    /// - `files::browser::page` returns `Err` on a directory read error in the
+    ///   middle of the walk, whereas C ends the loop quietly
+    ///   (`vna_browser.c:232`); mapping every `Err` to `None` displays
+    ///   `"NO CARD"`.
+    /// - `draw_file` sets the menu background only when `place == 0` and has
+    ///   no guard for `place >= files_per_page`, so calling `file` out of
+    ///   order or with `place >= files_per_page` draws off the grid (no panic,
+    ///   wrong layout).
     fn browser_page(
         &mut self,
         kind: u8,
@@ -415,10 +432,18 @@ pub trait Host<const POINTS: usize> {
     /// preserves C's release order: SD claim before measurement I/O),
     /// [`BrowserFile::None`] if the card mounted and no loader ran (no
     /// directory, no such file, removed file, format without a loader, or
-    /// `f_open` failed), or [`BrowserFile::Loaded`] with `name` filled. After
-    /// it has found the file and before it opens it, C sets the colours of the
-    /// display to the foreground on the background (vna_browser.c:117) for the
-    /// loaders that draw, and so does this method.
+    /// `f_open` failed), or [`BrowserFile::Loaded`] with `name` filled.
+    ///
+    /// Adapter notes:
+    /// - After finding the file and before opening it, C sets display colours
+    ///   to foreground on background (`lcd_set_colors(LCD_FG_COLOR,
+    ///   LCD_BG_COLOR)`, 1 on 0, `vna_browser.c:117`) for loaders that draw
+    ///   and for the subsequent `lcd_clear_screen()` on a loader error; this
+    ///   method owns that call at the same point.
+    /// - When the loader itself succeeds and only `sd_close_file` fails
+    ///   (`vna_browser.c:125-128`), pass `FileLoaded { error: Some(b"File
+    ///   loaded"), close_failed: true, .. }` (as `files::browser::LoadReport::
+    ///   message` produces).
     fn browser_file(
         &mut self,
         kind: u8,
