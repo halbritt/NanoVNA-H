@@ -97,6 +97,22 @@ enum Fault {
     Stuck(u64),
 }
 
+/// What the flash port does with a halfword whose cell already reads the
+/// value that the call programs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Equal {
+    /// It programs the halfword: one flash event.
+    Written,
+    /// It leaves the halfword out: no flash event, and a cell that is not
+    /// firm stays so. This is `vna_flash_program` of the board at wt/rp-t13
+    /// a0295fa (rust/backend/board_glue.c:255, `if (dst[i] == data[i])
+    /// continue;`), found by review R24c.
+    Skipped,
+    /// It leaves the halfword out, but 0x0000 is always programmed: the
+    /// guarantee that rule 2 of a24.rs needs from the port.
+    SkippedButZero,
+}
+
 #[derive(Clone)]
 struct Cells {
     data: Vec<u8>,
@@ -112,6 +128,7 @@ struct Cells {
     /// bits of that content are not firm.
     half_erased: Vec<Option<Vec<u8>>>,
     fault: Fault,
+    equal: Equal,
     /// The fault `Stuck` changed a halfword.
     fired: bool,
     /// The reads since the start of the operation.
@@ -132,6 +149,7 @@ impl Cells {
             torn: Vec::new(),
             half_erased: vec![None; PAGES],
             fault: Fault::None,
+            equal: Equal::Written,
             fired: false,
             views: std::cell::Cell::new(0),
             calls: Vec::new(),
@@ -281,7 +299,19 @@ impl Flash for Cells {
         if self.off {
             return Err(PowerOff);
         }
-        self.calls.push((self.events, halfwords.len() as u64));
+        // The halfwords that the port leaves out are no flash events.
+        let equal = self.equal;
+        let left_out = |old: u16, new: u16| match equal {
+            Equal::Written => false,
+            Equal::Skipped => old == new,
+            Equal::SkippedButZero => old == new && new != 0,
+        };
+        let programmed = halfwords
+            .iter()
+            .enumerate()
+            .filter(|&(index, &new)| !left_out(self.halfword(offset + 2 * index), new))
+            .count();
+        self.calls.push((self.events, programmed as u64));
         for (index, &new) in halfwords.iter().enumerate() {
             let at = offset + 2 * index;
             assert!(
@@ -297,6 +327,9 @@ impl Flash for Cells {
                 (old == 0 && new == 0) || !self.torn.iter().any(|&(torn, _)| torn == at),
                 "program in a halfword whose program was cut, at {at:#x}"
             );
+            if left_out(old, new) {
+                continue;
+            }
             if !self.event() {
                 if old == 0xffff && new != 0xffff {
                     self.torn.push((at, new));
@@ -837,9 +870,11 @@ fn a_cut_at_each_flash_event_of_the_first_saves_keeps_the_records() {
 /// The case of review R24: the cut is inside the commit word of a new
 /// metadata page. The page reads as committed at the next start and the word
 /// fades later. The next operation must not depend on that word.
-fn fading_commit_word(fault: Fault) -> Result<u64, String> {
+fn fading_commit_word(fault: Fault, equal: Equal) -> Result<u64, String> {
     let mut rng = Rng(0xa24_0004);
-    let (flash, truth) = seeded(&mut rng, Cells::erased(4));
+    let mut start = Cells::erased(4);
+    start.equal = equal;
+    let (flash, truth) = seeded(&mut rng, start);
     let mut cuts = 0;
     for first in [Op::Slot(1, record(&mut rng)), Op::Config(config(&mut rng))] {
         let mut torn = flash.clone();
@@ -901,18 +936,42 @@ fn fading_commit_word(fault: Fault) -> Result<u64, String> {
 
 #[test]
 fn a_commit_word_that_fades_costs_no_other_record() {
-    let cuts = fading_commit_word(Fault::None).unwrap();
+    let cuts = fading_commit_word(Fault::None, Equal::Written).unwrap();
     println!(
         "second cuts after a torn metadata commit: {cuts} restarts checked{}",
         depth()
     );
 }
 
+/// Review R24c. The flash port of the board leaves out a halfword whose cell
+/// reads the new value. With that rule alone the second program of a commit
+/// word (rule 2 of a24.rs) is never executed. The port must program 0x0000
+/// in every case; with that guarantee the double cut costs nothing.
+#[test]
+fn a_port_that_always_programs_zero_keeps_the_records_through_a_double_cut() {
+    let cuts = fading_commit_word(Fault::None, Equal::SkippedButZero).unwrap();
+    println!(
+        "second cuts after a torn metadata commit, port that leaves out equal words but zero: \
+         {cuts} restarts checked{}",
+        depth()
+    );
+}
+
+#[test]
+fn control_a_port_that_leaves_out_the_commit_zero_loses_a_record() {
+    // The port rule of wt/rp-t13 a0295fa. The commit word reads zero, so the
+    // port does not program it again and it stays weak: after a cut in the
+    // erase of the spare page, a record that no operation touched is gone.
+    let error = fading_commit_word(Fault::None, Equal::Skipped).unwrap_err();
+    println!("with a port that leaves out the commit zero: {error}");
+    assert!(error.contains("is lost"), "{error}");
+}
+
 #[test]
 fn control_a_commit_word_that_stays_weak_is_reported() {
     // Without the second program of the commit word (rule 2 of a24.rs) the
     // spare page is erased while the current page can still fade.
-    let error = fading_commit_word(Fault::CommitNotFirm).unwrap_err();
+    let error = fading_commit_word(Fault::CommitNotFirm, Equal::Written).unwrap_err();
     assert!(error.contains("is lost"), "{error}");
 }
 
