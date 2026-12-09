@@ -989,9 +989,13 @@ fn control_a_commit_word_that_stays_weak_is_reported() {
 /// Review R24c: what the C firmware reads after a return to it. This layout
 /// reads no C record, and it erases C data only in the pages that it writes.
 /// A C record in other pages stays valid for the C firmware: the first save
-/// leaves the C configuration, and only a clear removes all of them. C slot 0
-/// and the first page of C slot 1 are below 0x0801A000, where the firmware
-/// image is; no storage operation changes them.
+/// leaves the C configuration, and a clear removes only the records that
+/// have a byte in the pages of this layout. A C record below the first slot
+/// is where the firmware image is; no storage operation changes it.
+///
+/// The expected result follows from the addresses alone: the C records at
+/// 0x08018000 + n * 0x1800 and 0x0801F800, and the pages that each operation
+/// erases by the rules of a24.rs.
 #[test]
 fn c_records_stay_valid_until_their_pages_are_erased() {
     let mut rng = Rng(0xa24_000e);
@@ -1011,21 +1015,52 @@ fn c_records_stay_valid_until_their_pages_are_erased() {
         found.push(valid(0x7800, CONFIG, CONFIG_MAGIC));
         found
     };
+    // The same list from the pages of the region that were erased.
+    let untouched = |erased: &[usize]| {
+        let free = |at: usize, length: usize| {
+            !erased.iter().any(|&page| {
+                let start = head + page * PAGE;
+                at < start + PAGE && at + length > start
+            })
+        };
+        let mut expected: Vec<bool> = (0..5).map(|slot| free(slot * 0x1800, RECORD)).collect();
+        expected.push(free(0x7800, CONFIG));
+        expected
+    };
+    let (first_metadata, second_metadata) = (PAGES - 2, PAGES - 1);
     assert_eq!(c_valid(&flash), [true; 6]);
     assert!(observe(&flash).nothing());
+
     // The first save writes the metadata page 0x0801F000, where C slot 4
     // ends. The C configuration at 0x0801F800 stays.
     run(&mut flash, &Op::Config(config(&mut rng))).unwrap();
-    assert_eq!(c_valid(&flash), [true, true, true, true, false, true]);
+    let mut erased = vec![first_metadata];
+    assert_eq!(c_valid(&flash), untouched(&erased));
+    assert_eq!(c_valid(&flash)[4..], [false, true]);
+
     // The second save takes the page of the C configuration.
     run(&mut flash, &Op::Config(config(&mut rng))).unwrap();
-    assert_eq!(c_valid(&flash), [true, true, true, true, false, false]);
-    // A save of slot 1 erases 0x0801B000 and 0x0801B800: the start of C slot 2.
+    erased.push(second_metadata);
+    assert_eq!(c_valid(&flash), untouched(&erased));
+    assert_eq!(c_valid(&flash)[4..], [false, false]);
+
+    // A save of slot 1 erases its two pages, with a part of one or two C slots.
+    let before = c_valid(&flash);
     run(&mut flash, &Op::Slot(1, record(&mut rng))).unwrap();
-    assert_eq!(c_valid(&flash), [true, true, false, true, false, false]);
-    // A clear erases every slot page and the other metadata page.
+    erased.extend([2, 3]);
+    assert_eq!(c_valid(&flash), untouched(&erased));
+    assert_ne!(c_valid(&flash), before);
+
+    // A clear erases every slot page and the other metadata page. Only a C
+    // record that ends below the first slot is left.
     run(&mut flash, &Op::Clear).unwrap();
-    assert_eq!(c_valid(&flash), [true, false, false, false, false, false]);
+    let below: Vec<bool> = (0..5)
+        .map(|slot| slot * 0x1800 + RECORD <= head)
+        .chain([false])
+        .collect();
+    assert_eq!(c_valid(&flash), below);
+    assert_eq!(untouched(&(0..PAGES).collect::<Vec<_>>()), below);
+    assert!(below[0] && !below[2..].contains(&true));
 }
 
 #[test]

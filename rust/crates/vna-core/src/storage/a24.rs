@@ -64,7 +64,9 @@
 //! its two pages. A C record in pages that no save has erased stays valid for
 //! the C firmware, so a return to the C firmware can read old C records.
 //! Clear erases all slot pages and the other metadata page: after it the C
-//! firmware finds no valid record from 0x0801A000 on.
+//! firmware finds no valid record that has a byte in the pages of this
+//! layout. A C record that ends below the first slot is in the pages of the
+//! firmware: the storage code does not touch it.
 
 use vna_hal::Flash;
 
@@ -75,7 +77,12 @@ use super::{
 
 /// The slot count. This is the one place in this crate that sets it: the
 /// first slot, the metadata payload and its length word follow from it.
-pub const SLOTS: u16 = 5;
+///
+/// Four slots is the trial of 2026-12-09 (owner decision, Cairn record
+/// 57469c32): the first slot is at 0x0801B000, the payload is four entries
+/// and the configuration (980 B), and the firmware gets 4,096 B more than
+/// with five. The head comment describes five slots.
+pub const SLOTS: u16 = 4;
 /// Each slot has two pages.
 pub const SLOT_BYTES: u32 = 2 * PAGE_SIZE;
 /// The end of the flash of the STM32F072xB.
