@@ -1,0 +1,26 @@
+title = "SD card SPI protocol driver (lcd.c SD part)"
+task = "T09a"
+branch = "wt/rp-t09a"
+commit = "b67854c"
+crates = ["vna-drivers", "vna-hal"]
+# One export per lcd.c disk_* function the driver replaces; bus and clock are hooks
+# that can fail, as the BlockingSpiBus contract at this commit allows (bounded waits
+# return an error). `probe_features = ["extra-ops"]` adds the public operations that
+# have no counterpart in the F072 C image; `probe_features = ["infallible-bus"]`
+# makes every bus operation succeed, as the author measured (not the contract here).
+source = "t09a.rs"
+probe_features_declared = ["extra-ops", "infallible-bus"]
+# The SD protocol of lcd.c at cb6427c as linked in H.elf (F072): command framing and
+# R1 wait, data block receive and transmit (token, data-accept and busy waits inlined),
+# and the diskio functions whose bodies are the protocol (initialization sequence,
+# block read and write loops, CTRL_SYNC, status). Not counted: SD_Select_SPI and
+# SD_Unselect_SPI (bus arbitration with the LCD: chip selects, baud rate, the byte
+# after deselect), which the board's BlockingSpiBus implements, stubbed here as the
+# spi_* byte primitives are; get_fattime, which vna-fatfs implements (t09a-fatfs).
+# CRC7/CRC16 are compiled out in C (SD_USE_COMMAND_CRC and SD_USE_DATA_CRC undefined).
+c_symbols = ["SD_SendCmd", "SD_RxDataBlock.constprop", "SD_TxDataBlock.constprop", "SD_WaitNotBusy",
+             "disk_initialize", "disk_status", "disk_read", "disk_write", "disk_ioctl"]
+
+[author]
+figure = "1,154 B (subject of b67854c) against C 1,078 B (SD_* + disk_* + get_fattime, 12 symbols in H.elf; 1,056 B in the R08 request); ledger size-debt SD +76"
+method = "Probe not committed: exports p_init 254, p_read 200, p_write 276, p_sync 40, p_status 12 over an SPI bus that never fails, plus the outlined wait_ready_cmd 50, send_cmd 188, wait_byte 44, rx_byte 20, rx_be32 22, crc16_wire 48 (note ff709748); release symbol sizes summed against nm sizes of the C symbols. probe_features = [\"infallible-bus\"] gives 1,296 B: the outlined functions are identical, the five exports 142 B larger (bus select, release and idle-clock hooks; with those stubbed, 1,222 B)"

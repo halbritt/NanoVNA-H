@@ -1,0 +1,31 @@
+title = "Number formatter (chprintf.c)"
+task = "T07"
+branch = "wt/rp-t03"
+commit = "94c596d"
+crates = ["vna-core"]
+# One export per public operation of vna_core::fmt: format, through a stream
+# whose writes call an external hook, and format_buf, into a caller's buffer.
+source = "t07.rs"
+# chprintf.o as the F072 image links it at cb6427c: 1,880 B by input section.
+# chprintf and chsnprintf are `#if 0` there. memstreams.o and nullstreams.o are
+# linked, but --gc-sections discards all their sections (0 B); the module's
+# buffer sink replaces chprintf.c's own printStream, not MemoryStream.
+c_symbols = [
+  "chvprintf",                    # console entry, '.' separator: format
+  "chvprintf_lcd",                # LCD and plot cell entry, DIGIT_SEPARATOR read from config: format
+  "plot_printf",                  # buffer entry, DIGIT_SEPARATOR, vplot_printf_sep inlined: format_buf
+  "plot_printf_dot",              # buffer entry, '.' separator, vplot_printf_sep inlined: format_buf
+  "chvprintf_sep",                # parser, conversions, padding; ulong_freq and ftoaS inlined; "(null)"
+  "ftoa",                         # fixed-point float: Field::fixed
+  "long_to_string_with_divisor",  # integer digits: integer_digits, Field::unsigned
+  "pow10", "bigPrefix", "smallPrefix",  # POW10, LARGE_PREFIX, SMALL_PREFIX
+  "chprintf.o:put",               # the buffer stream's put: Buffer::write
+  "chprintf.o:vmt",               # its method table: Buffer's Sink vtable
+]
+# hal_serial.o and hal_serial_usb.o define their own `put` and `vmt`, so those
+# two are selected by object. The set is 1,883 B: all of chprintf.o (1,880 B)
+# plus the 3 B of fill after "(null)" that size.py charges to that string.
+
+[author]
+figure = "2,607 B against C 1,880 B, +727 (77b28c6, whose fmt source is identical to 94c596d; INDEX.md size table). The same command on 94c596d gives 2,607 B"
+method = "Module source alone as an unlinked rlib object (t07/size-probe/r10-measure.sh on formatter.rs: rustc --crate-type lib --emit=obj -C opt-level=z -C lto=fat -C panic=abort, thumbv6m): fat-LTO pre-link pipeline only, format and format_buf external; .text* + .rodata* by arm-none-eabi-size -A. C: all of chprintf.o in H.elf by input section (BASELINE.md group)"

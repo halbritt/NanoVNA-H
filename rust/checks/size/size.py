@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import hashlib
 import json
 import os
 import re
@@ -1061,7 +1062,20 @@ def display_name(item: Item, demangled: dict) -> str:
     return plain[0] if plain else demangled.get(item.names[0]) or item.names[0] if item.names else f"{item.start:#x}"
 
 
-GAPS = "gaps between output sections"
+RUST_HASH = re.compile(r"\[[0-9a-f]+\]|::h[0-9a-f]{16}$")
+
+
+def identity(item: Item, image: Image, demangled: dict) -> str | None:
+    """What makes two probes' copies of an item one copy in the firmware: a symbol's name
+    (crate disambiguators and legacy hashes dropped), or the bytes of unnamed constant data.
+    Unnamed code has no identity."""
+    if item.names:
+        return "symbol " + RUST_HASH.sub("", display_name(item, demangled))
+    if item.section.kind == "text":
+        return None
+    sec = item.section
+    body = image.elf.data[sec.offset + item.start - sec.addr:sec.offset + item.end - sec.addr]
+    return f"data {hashlib.sha256(body).hexdigest()[:20]} {item.size}"
 
 
 def rust_report(image: Image, line_split: dict, demangled: dict) -> dict:
@@ -1070,6 +1084,7 @@ def rust_report(image: Image, line_split: dict, demangled: dict) -> dict:
     helpers: dict[str, dict] = {}
     # owner -> standard-library path -> bytes charged to that owner by charge_std
     std_charged = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+    identities: dict[str, dict] = {}  # identity -> module bytes of the items that have it
     incoming: dict[int, set[int]] = defaultdict(set)
     for table in (image.calls, image.edges):
         for src, targets in table.items():
@@ -1107,6 +1122,9 @@ def rust_report(image: Image, line_split: dict, demangled: dict) -> dict:
         categories.setdefault(item.owner, item.category)
         if item.std_path and item.std_path != item.owner:
             std_charged[item.owner][item.std_path][kind] += item.size
+        if item.category in ("rust", "std", "shared") and (key := identity(item, image, demangled)):
+            entry = identities.setdefault(key, {"size": 0, "kind": kind, "owner": item.owner})
+            entry["size"] += item.size
     gaps = image.elf.load_extent() - sum(image.flash_sections.values())
     if gaps > 0:
         rows[GAPS]["text"] += gaps
@@ -1118,6 +1136,7 @@ def rust_report(image: Image, line_split: dict, demangled: dict) -> dict:
         raise ToolError(f"rows and helpers add up to {counted} B, the load extent is {image.elf.load_extent()} B")
     return {
         "std_charged": {o: {p: dict(c) for p, c in paths.items()} for o, paths in std_charged.items()},
+        "identities": identities,
         "rows": {k: dict(v) for k, v in rows.items()},
         "categories": categories,
         "helpers": dict(sorted(helpers.items(), key=lambda kv: -kv[1]["size"])),
@@ -1575,6 +1594,405 @@ def cmd_c(args) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ table
+
+PROBES = HERE / "probes"
+LEVERS = RUST / "toolchain" / "levers.toml"
+MODULE_CATEGORIES = ("rust", "std", "shared", "unreferenced", "alignment", "linker")
+GAPS = "gaps between output sections"
+
+
+def load_config(name: str) -> dict:
+    """A build configuration of rust/toolchain/levers.toml, with `inherits` resolved."""
+    configs = tomllib.loads(LEVERS.read_text())
+    if name not in configs:
+        raise ToolError(f"no configuration {name!r} in {LEVERS}: {', '.join(configs)}")
+    config, seen = dict(configs[name]), {name}
+    while (parent := config.pop("inherits", None)):
+        if parent in seen:
+            raise ToolError(f"{LEVERS}: inheritance loop at {parent}")
+        seen.add(parent)
+        config = {**configs[parent], **config}
+    config.setdefault("toolchain", toolchain_channel())
+    return config
+
+
+def load_probes(keys: list[str]) -> dict[str, dict]:
+    probes = {}
+    for path in sorted(PROBES.glob("*.toml")):
+        if not keys or path.stem in keys:
+            probes[path.stem] = tomllib.loads(path.read_text())
+    missing = set(keys) - set(probes)
+    if missing:
+        raise ToolError(f"no probe manifest for {', '.join(sorted(missing))} in {PROBES}")
+    return probes
+
+
+def materialize(commit: str, root: Path) -> Path:
+    """A git archive of `commit` from this repository, extracted once under root."""
+    repo = RUST.parent  # git archive from a subdirectory would archive only that directory
+    full = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+                          capture_output=True, text=True)
+    if full.returncode:
+        raise ToolError(f"commit {commit} is not in this repository")
+    full_id = full.stdout.strip()
+    tree = root / full_id
+    if not (tree / ".complete").exists():
+        tree.mkdir(parents=True, exist_ok=True)
+        archive = subprocess.run(["git", "-C", str(repo), "archive", full_id], capture_output=True, check=True)
+        subprocess.run(["tar", "-x", "-C", str(tree)], input=archive.stdout, check=True)
+        (tree / ".complete").write_text(full_id + "\n")
+    return tree
+
+
+def toml_list(values) -> str:
+    return "[" + ", ".join(json.dumps(v) for v in values) + "]"
+
+
+def write_probe_crate(key: str, spec: dict, tree: Path, crate: Path, opt_level: str, crate_opt: dict) -> str:
+    """Cargo package for one probe: its source as a staticlib, path dependencies
+    on the candidate's crates, the workspace release profile with line tables."""
+    name = f"probe-{key}"
+    source = spec["source"]
+    source = tree / source.removeprefix("tree:") if source.startswith("tree:") else PROBES / source
+    lines = [
+        "# Written by rust/checks/size/size.py table; scratch only.",
+        "[package]", f'name = "{name}"', 'version = "0.0.0"', 'edition = "2024"', "publish = false", "",
+        "[lib]", 'crate-type = ["staticlib"]', f"path = {json.dumps(str(source))}",
+        "test = false", "doctest = false", "bench = false", "",
+        "[features]",
+    ]
+    lines += [f"{json.dumps(f)} = []" for f in spec.get("probe_features_declared", spec.get("probe_features", []))]
+    lines += ["", "[dependencies]"]
+    for dep in spec["crates"]:
+        features = spec.get("dependency_features", {}).get(dep, [])
+        extra = ", default-features = false" if spec.get("no_default_features", {}).get(dep) else ""
+        lines.append(f'{dep} = {{ path = {json.dumps(str(tree / "rust/crates" / dep))}'
+                     + (f", features = {toml_list(features)}" if features else "") + extra + " }")
+    lines += ["", "[profile.release]", f"opt-level = {json.dumps(opt_level) if not opt_level.isdigit() else opt_level}",
+              "lto = true", "codegen-units = 1", 'panic = "abort"', 'debug = "line-tables-only"']
+    for dep, level in crate_opt.items():
+        lines += ["", f'[profile.release.package."{dep}"]',
+                  f"opt-level = {json.dumps(level) if not level.isdigit() else level}"]
+    lines += ["", "[workspace]", ""]
+    crate.mkdir(parents=True, exist_ok=True)
+    (crate / "Cargo.toml").write_text("\n".join(lines))
+    lock = tree / "rust/Cargo.lock"
+    if lock.exists():  # the candidate's locked versions; cargo adds the probe package
+        shutil.copyfile(lock, crate / "Cargo.lock")
+    return name
+
+
+def build_probe(crate: Path, name: str, spec: dict, config: dict, target_dir: Path) -> Path:
+    target = spec.get("target", "thumbv6m-none-eabi")
+    target_arg, target_name = target, target
+    if config.get("target_spec") and target.startswith("thumbv6m"):
+        spec_path = RUST / "toolchain" / config["target_spec"]
+        target_arg, target_name = str(spec_path), spec_path.stem
+    cmd = ["cargo", f"+{config['toolchain']}", "build", "--offline", "--release", "--target", target_arg,
+           "--manifest-path", str(crate / "Cargo.toml")]
+    if spec.get("probe_features"):
+        cmd += ["--features", ",".join(spec["probe_features"])]
+    if config.get("build_std"):
+        cmd.append(f"-Zbuild-std={config['build_std']}")
+        if config.get("build_std_features"):
+            cmd.append(f"-Zbuild-std-features={config['build_std_features']}")
+    if config.get("cargo_z"):
+        cmd += [f"-Z{z}" for z in config["cargo_z"]]
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"))}
+    env["CARGO_TARGET_DIR"] = str(target_dir)
+    if config.get("rustflags"):
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(config["rustflags"])
+    result = subprocess.run(cmd, cwd=crate, env=env, capture_output=True, text=True)
+    if result.returncode:
+        raise ToolError(f"probe build failed: {' '.join(cmd)}\n{result.stderr[-4000:]}")
+    lib = target_dir / target_name / "release" / f"lib{name.replace('-', '_')}.a"
+    if not lib.exists():
+        raise ToolError(f"build gave no {lib}")
+    return lib
+
+
+def lld_for(toolchain: str) -> str:
+    sysroot = subprocess.run(["rustc", f"+{toolchain}", "--print", "sysroot"], capture_output=True, text=True,
+                             check=True).stdout.strip()
+    host = re.search(r"^host: (\S+)", subprocess.run(["rustc", f"+{toolchain}", "-vV"], capture_output=True,
+                                                      text=True, check=True).stdout, re.M)[1]
+    return str(Path(sysroot) / "lib/rustlib" / host / "bin/rust-lld")
+
+
+def measure_probe(key: str, spec: dict, args, config: dict, c_image) -> dict:
+    root = Path(args.work) if args.work else Path(default_work_root()) / "table"
+    tree = Path(args.tree[key]) if key in args.tree else materialize(spec["commit"], root / "trees")
+    crate_opt = dict(kv.split("=", 1) for kv in args.crate_opt)
+    label = args.label or args.config
+    crate = root / "crates" / label / key
+    name = write_probe_crate(key, spec, tree, crate, args.opt_level, crate_opt)
+    lib = build_probe(crate, name, spec, config, root / "target" / label)
+    ns = argparse.Namespace(
+        artifact=str(lib), map=None, target=None, root=[], extra=[], runtime=args.runtime, depth=args.depth,
+        glue_crate=[name.replace("-", "_")] + spec.get("glue_crates", []), glue_path=spec.get("glue_paths", []),
+        fold_wrappers=spec.get("fold_wrappers", True), no_lines=False, items=False,
+        work=str(root / "link" / label / key), lld=lld_for(config["toolchain"]), arm_bin=args.arm_bin,
+        addr2line=None, cxxfilt=None)
+    report = measure_rust(ns)
+    rows, cats = report["rows"], report["categories"]
+    gaps = sum(rows.get(GAPS, {}).values())  # a property of the probe link, not of the module
+
+    def in_module(o):
+        return cats.get(o) in MODULE_CATEGORIES and o != GAPS
+    module = {o: sum(c.values()) for o, c in rows.items() if in_module(o)}
+    module_code = sum(c.get("text", 0) for o, c in rows.items() if in_module(o))
+    glue = sum(sum(c.values()) for o, c in rows.items() if cats.get(o) in ("glue", "exports"))
+    c_side = None
+    if c_image and spec.get("c_symbols"):
+        elf, inputs = c_image
+        symbols = c_symbols(elf, inputs, spec["c_symbols"])["symbols"]
+        missing = [n for n, e in symbols.items() if e is None]
+        if missing:
+            raise ToolError(f"{key}: C symbols not in the baseline image: {', '.join(missing)}")
+        columns = defaultdict(int)
+        for e in symbols.values():
+            for column, n in e["columns"].items():
+                columns[column] += n
+        c_side = {"total": sum(sum(e["columns"].values()) for e in symbols.values()),
+                  "code": columns["text"], "const": sum(n for c, n in columns.items() if c != "text"),
+                  "symbols": {n: sum(e["columns"].values()) for n, e in symbols.items()},
+                  "named_data": {d: n for e in symbols.values() for d, n in e["named_data"].items()},
+                  "per_symbol": {n: {"group": e["group"], "code": e["columns"].get("text", 0),
+                                     "const": sum(v for k, v in e["columns"].items() if k != "text")}
+                                 for n, e in symbols.items()},
+                  "shared": sorted({x for e in symbols.values() for x in e["shared_with"]})}
+    return {"key": key, "title": spec.get("title", key), "commit": spec["commit"], "tree": str(tree),
+            "library": str(lib), "module": module, "module_total": sum(module.values()),
+            "module_code": module_code, "module_const": sum(module.values()) - module_code, "glue": glue,
+            "wrapper_lines": report["folded_wrapper_lines"], "gaps": gaps,
+            "in_ratio": spec.get("in_ratio", True),
+            "helpers": report["helpers"], "helpers_total": sum(h["size"] for h in report["helpers"].values()),
+            "checks": {k: len(v) for k, v in report["checks"].items()}, "check_items": report["checks"],
+            "c": c_side,
+            "author": spec.get("author", {}), "rows": rows, "categories": cats,
+            "std_charged": report["std_charged"], "identities": report["identities"]}
+
+
+def cmd_table(args) -> int:
+    config = load_config(args.config)
+    probes = load_probes(args.probe)
+    args.tree = dict(t.split("=", 1) for t in args.tree_dir)
+    c_image = None
+    if args.c_elf:
+        elf = Elf(Path(args.c_elf).read_bytes(), args.c_elf)
+        c_image = (elf, parse_map(find_map(elf, Path(args.c_elf), args.c_map or str(Path(args.c_elf).with_suffix(".map")))))
+    results, failed = [], []
+    for key, spec in probes.items():
+        result = measure_probe(key, spec, args, config, c_image)
+        results.append(result)
+        if result["checks"]["core_fmt"] or result["checks"]["panic_strings"]:
+            failed.append(key)
+    label = args.label or args.config
+    print(f"configuration {label}: toolchain {config['toolchain']}, runtime {args.runtime}, opt-level "
+          f"{args.opt_level}" + (f", per crate {' '.join(args.crate_opt)}" if args.crate_opt else "")
+          + (f", target spec {config['target_spec']}" if config.get("target_spec") else "")
+          + (f", build-std {config['build_std']}" if config.get("build_std") else ""))
+    print(f"{'probe':14s} {'Rust':>6s} {'C':>6s} {'delta':>6s} {'ratio':>6s} {'wrap':>5s} {'glue':>5s} "
+          f"{'helpers':>7s}  title")
+    for r in results:
+        c = r["c"]["total"] if r["c"] else None
+        print(f"{r['key']:14s} {r['module_total']:6d} " + (f"{c:6d} {r['module_total'] - c:+6d} "
+              f"{r['module_total'] / c:6.3f}" if c else f"{'-':>6s} {'-':>6s} {'-':>6s}")
+              + f" {r['wrapper_lines']:5d} {r['glue']:5d} {r['helpers_total']:7d}  {r['title']}")
+    print("Rust: module total, wrappers folded; wrap: probe lines folded into it (Rust - wrap = wrapper lines as glue);"
+          " glue: pure probe code; helpers: apart")
+    if args.detail:
+        for r in results:
+            print(f"\n{r['key']}: {r['title']} at {r['commit']}")
+            print_rows({o: c for o, c in r["rows"].items()}, r["categories"], "owner (module path)")
+            print("helpers: " + ", ".join(f"{n} {h['size']}" for n, h in r["helpers"].items()))
+            if r["c"]:
+                print("C: " + ", ".join(f"{n} {b}" for n, b in r["c"]["symbols"].items())
+                      + (f"; data shared with {', '.join(r['c']['shared'])}" if r["c"]["shared"] else ""))
+    if args.json:
+        Path(args.json).write_text(json.dumps({"configuration": label, "config": config, "runtime": args.runtime,
+                                               "opt_level": args.opt_level, "crate_opt": args.crate_opt,
+                                               "results": results}, indent=1) + "\n")
+    if failed:
+        for r in results:
+            if r["key"] in failed:
+                for kind in ("core_fmt", "panic_strings"):
+                    for entry in r["check_items"][kind][:12]:
+                        print(f"  {r['key']} {kind}: " + (entry.get("name") or f"{entry['owner']} "
+                              f"{entry['address']} {entry['text']!r}"), file=sys.stderr)
+        print("FAIL: core::fmt or panic strings in " + ", ".join(failed), file=sys.stderr)
+        return 3
+    return 0
+
+
+# --------------------------------------------------------------- project
+
+RETAINED_C = {"Startup, vectors and board", "ChibiOS kernel, CPU port and OSAL", "HAL and MCU support except USB",
+              "USB", "FatFs", "libgcc", "libg_nano", "hardware.o"}
+
+
+def cmd_project(args) -> int:
+    """DECISION section 7, E6: F + ported Rust + unported C code x measured code ratio
+    + unported C constant data, against the gate."""
+    results: dict[str, dict] = {}
+    labels = []
+    for path in args.table:
+        data = json.loads(Path(path).read_text())
+        labels.append(data["configuration"])
+        for r in data["results"]:
+            results[r["key"]] = r
+    if not results:
+        raise ToolError("no table results")
+    # Probes that replace no C, or whose manifest sets in_ratio = false (seam code to
+    # retained C, such as a safe wrapper of FatFs), add their Rust in full and stay out
+    # of the code ratio: the unported C needs no second copy of them.
+    seam = [k for k, r in results.items() if not r.get("c") or not r.get("in_ratio", True)]
+    elf = Elf(Path(args.c_elf).read_bytes(), args.c_elf)
+    c_inputs = parse_map(find_map(elf, Path(args.c_elf), args.c_map or str(Path(args.c_elf).with_suffix(".map"))))
+    tables = c_tables(elf, c_inputs)
+    replaced = {g: c for g, c in tables["groups"].items() if g not in RETAINED_C}
+    c_code = sum(c.get("text", 0) for c in replaced.values())
+    c_const = sum(n for c in replaced.values() for k, n in c.items() if k != "text")
+    seen: dict[str, str] = {}
+    for key, r in results.items():
+        c = r.get("c") or {}
+        for name in list(c.get("symbols", {})) + list(c.get("named_data", {})):
+            if name in seen:
+                raise ToolError(f"C symbol {name} is counted by both {seen[name]} and {key}")
+            seen[name] = key
+    ported = [r for r in results.values() if r.get("c")]
+    # A module linked by several probes is counted once, in the probe where it is largest;
+    # the smaller instances are assumed to be subsets of it (both bounds are printed).
+    # A function or constant that several probes link is one copy in the firmware: each
+    # identity (symbol name, or the bytes of unnamed constant data) counts once, in the
+    # probe where it is largest. Inlined copies and unnamed code are not matched.
+    copies = defaultdict(list)
+    for r in results.values():
+        for ident, e in r.get("identities", {}).items():
+            copies[ident].append((e["size"], r["key"], e["kind"], e["owner"]))
+    dropped = defaultdict(lambda: [0, 0])  # probe -> [code, constant data] counted elsewhere
+    by_owner = defaultdict(lambda: [0, set()])  # (probe, owner) -> [bytes, probes that keep them]
+    for ident, found in sorted(copies.items()):
+        if len(found) < 2:
+            continue
+        found.sort(key=lambda t: (-t[0], t[1]))
+        for size, key, kind, owner in found[1:]:
+            dropped[key][0 if kind == "text" else 1] += size
+            by_owner[(key, owner)][0] += size
+            by_owner[(key, owner)][1].add(found[0][1])
+    duplicates = [f"{owner} {n} B in {key} (also in {', '.join(sorted(kept))})"
+                  for (key, owner), (n, kept) in sorted(by_owner.items())]
+    dropped_code = sum(d[0] for d in dropped.values())
+    dropped_const = sum(d[1] for d in dropped.values())
+
+    def code(r):
+        return r["module_code"] - dropped[r["key"]][0]
+
+    def const(r):
+        return r["module_const"] - dropped[r["key"]][1]
+    in_ratio = [r for r in ported if r["key"] not in seam]
+    seam_rust = sum(code(r) + const(r) for r in results.values() if r["key"] in seam)
+    rust_code = sum(code(r) for r in in_ratio)
+    rust_const = sum(const(r) for r in in_ratio)
+    ported_c_code = sum(r["c"]["code"] for r in ported)
+    ported_c_const = sum(r["c"]["const"] for r in ported)
+    ratio = rust_code / sum(r["c"]["code"] for r in in_ratio)
+    # Only C of the replaced groups leaves the replaced total: a probe may replace a retained
+    # function too (t09a-fatfs's newlib strchr), which F holds.
+    from_replaced = [e for r in ported for e in r["c"]["per_symbol"].values() if e["group"] not in RETAINED_C]
+    unported_code = c_code - sum(e["code"] for e in from_replaced)
+    unported_const = c_const - sum(e["const"] for e in from_replaced)
+    f_delta = 0
+    if args.boot and args.boot_ref:
+        f_delta = (json.loads(Path(args.boot).read_text())["flash"]["extent"]
+                   - json.loads(Path(args.boot_ref).read_text())["flash"]["extent"])
+    f = args.f + f_delta
+    # F holds one copy of each helper it links. Helpers a probe needs that the boot image
+    # lacks, and runtime functions of the C baseline (which the unported C still calls)
+    # that it lacks, are added: by name, so the boot image and the tables must use the
+    # same arithmetic runtime. Unnamed runtime pieces are not compared.
+    helper_gap, helper_gap_items, c_gap, c_gap_items = 0, [], 0, []
+    if args.boot:
+        boot = json.loads(Path(args.boot).read_text())
+        have = set(boot["helpers"])
+        need: dict[str, int] = {}
+        for r in results.values():
+            for name, h in r["helpers"].items():
+                if not name.startswith("("):
+                    need[name] = max(need.get(name, 0), h["size"])
+        for name, size in sorted(need.items()):
+            if name not in have:
+                helper_gap += size
+                helper_gap_items.append(f"{name} {size}")
+        # Runtime functions the C code references, and what they call in the runtime, when
+        # the boot image has none of their names.
+        image = Image(elf, c_inputs)
+        runtime = {k for k, i in enumerate(image.items) if c_group(i.origin, i.input) in ("libgcc", "libg_nano")}
+        incoming = defaultdict(set)
+        for table in (image.calls, image.edges):
+            for src, targets in table.items():
+                for tgt in targets:
+                    incoming[tgt].add(src)
+
+        at_address = defaultdict(set)  # libgcc's __aeabi_idiv is a size-0 alias of __divsi3
+        for sym in elf.symbols:
+            if sym.name and sym.shndx != SHN_UNDEF and sym.bind != STB_LOCAL:
+                at_address[sym.value & ~1].add(sym.name)
+
+        def missing(k):
+            item = image.items[k]
+            return item.named and not (set(item.names) | at_address[item.start]) & (have | set(need))
+        stack = [k for k in runtime if missing(k) and any(src not in runtime for src in incoming.get(k, ()))]
+        seen = set(stack)
+        while stack:
+            k = stack.pop()
+            for tgt in image.calls.get(k, set()) | image.edges.get(k, set()):
+                if tgt in runtime and tgt not in seen and missing(tgt):
+                    seen.add(tgt)
+                    stack.append(tgt)
+        for k in sorted(seen, key=lambda k: image.items[k].start):
+            c_gap += image.items[k].size
+            c_gap_items.append(f"{image.items[k].names[0]} {image.items[k].size}")
+    projected = (f + rust_code + rust_const + seam_rust + round(unported_code * ratio) + unported_const
+                 + helper_gap + c_gap)
+    rows = [
+        ("F, fixed cost (E1)", args.f, args.f_source),
+        ("  lever delta on the boot image", f_delta, "measured" if args.boot else "none"),
+        (f"ported Rust, code ({len(in_ratio)} probes)", rust_code, "measured"),
+        ("ported Rust, constant data", rust_const, "measured"),
+        (f"seam Rust outside the ratio ({', '.join(seam) or 'none'})", seam_rust, "measured"),
+        (f"unported C code {unported_code} x code ratio {ratio:.3f}", round(unported_code * ratio), "extrapolated"),
+        ("unported C constant data", unported_const, "measured (C, counted 1:1)"),
+        ("helpers the probes need that the boot image lacks", helper_gap, "measured" if args.boot else "none"),
+        ("C runtime functions the boot image lacks", c_gap, "measured" if args.boot else "none"),
+    ]
+    print(f"E6 projection for {', '.join(sorted(set(labels)))} (C replaced: code {c_code}, constant data {c_const};"
+          f" ported C: code {ported_c_code}, constant data {ported_c_const})")
+    for label, n, kind in rows:
+        print(f"  {label:58s} {n:8d}  {kind}")
+    print(f"  {'projected':58s} {projected:8d}  gate {args.gate}, margin {args.gate - projected:+d}")
+    if helper_gap_items or c_gap_items:
+        print(f"  helpers: {', '.join(helper_gap_items) or 'none'}; C runtime: {', '.join(c_gap_items) or 'none'}")
+    needed = (args.gate - f - rust_code - rust_const - seam_rust - unported_const - helper_gap - c_gap) / unported_code
+    print(f"  the unported C code meets the gate if it ports at a code ratio of {needed:.3f} or less")
+    if duplicates:
+        print(f"  functions and constants linked by several probes, counted once "
+              f"({dropped_code + dropped_const} B not counted):")
+        for line in duplicates:
+            print(f"    {line}")
+    if args.json:
+        Path(args.json).write_text(json.dumps({
+            "configurations": labels, "f": args.f, "f_delta": f_delta, "rust_code": rust_code,
+            "rust_const": rust_const, "ported_c_code": ported_c_code, "ported_c_const": ported_c_const,
+            "ratio": ratio, "unported_code": unported_code, "unported_const": unported_const,
+            "projected": projected, "gate": args.gate, "ratio_needed": needed, "seam": seam,
+            "seam_rust": seam_rust, "helper_gap": helper_gap, "helper_gap_items": helper_gap_items,
+            "c_runtime_gap": c_gap, "c_runtime_gap_items": c_gap_items,
+            "duplicates_dropped": dropped_code + dropped_const, "duplicates": duplicates}, indent=1) + "\n")
+    return 0 if projected <= args.gate else 4
+
+
 # ---------------------------------------------------------------- selftest
 
 SELFTEST = {  # variant: (core::fmt expected, panic strings expected)
@@ -1707,6 +2125,35 @@ def main(argv=None) -> int:
     c.add_argument("--symbol-file", help="file with C symbol names")
     c.add_argument("--json")
     c.set_defaults(func=cmd_c)
+
+    tab = sub.add_parser("table", help="build and measure the probes of probes/*.toml under one configuration")
+    tab.add_argument("--probe", action="append", default=[], help="probe key (default: all)")
+    tab.add_argument("--config", default="stable", help="configuration in rust/toolchain/levers.toml")
+    tab.add_argument("--label", help="name of this run's build directories (default: the configuration)")
+    tab.add_argument("--runtime", choices=("builtins", "libgcc"), default="builtins")
+    tab.add_argument("--opt-level", default="z", help="release opt-level of the probe build (default z)")
+    tab.add_argument("--crate-opt", action="append", default=[], help="CRATE=LEVEL per-package opt-level")
+    tab.add_argument("--tree-dir", action="append", default=[], help="KEY=DIR source tree instead of git archive")
+    tab.add_argument("--c-elf", help="C baseline ELF built with --emit-relocs, for the C columns")
+    tab.add_argument("--c-map", help="its map (default: the .map beside it, checked)")
+    tab.add_argument("--depth", type=int, default=2)
+    tab.add_argument("--detail", action="store_true", help="print each probe's rows")
+    tab.add_argument("--json")
+    tab.add_argument("--work", help="root of trees, crates, targets and links (default under ~/.cache)")
+    tab.add_argument("--arm-bin", default=os.environ.get("ARM_GCC_BIN", str(DEFAULT_ARM_BIN)))
+    tab.set_defaults(func=cmd_table)
+
+    proj = sub.add_parser("project", help="E6 whole-image projection from table results")
+    proj.add_argument("table", nargs="+", help="JSON written by size.py table (later files override probes)")
+    proj.add_argument("--c-elf", required=True, help="C baseline ELF (built with --emit-relocs)")
+    proj.add_argument("--c-map")
+    proj.add_argument("--f", type=int, default=24332, help="fixed cost F in bytes (default 24,332, E1)")
+    proj.add_argument("--f-source", default="agent-3611, executor design, before the board methods")
+    proj.add_argument("--boot", help="size.py rust --json of the boot image built with the lever")
+    proj.add_argument("--boot-ref", help="the same for the boot image of the reference configuration")
+    proj.add_argument("--gate", type=int, default=97304)
+    proj.add_argument("--json")
+    proj.set_defaults(func=cmd_project)
 
     selftest = sub.add_parser("selftest", help="check the density checks on the fixtures in selftest/")
     selftest.add_argument("--lld", help="rust-lld to link with (default: from the pinned toolchain)")

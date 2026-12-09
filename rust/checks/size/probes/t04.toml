@@ -1,0 +1,16 @@
+title = "Math and DSP (vna_math.c, dsp.c, window)"
+task = "T04"
+branch = "wt/rp-t04"
+commit = "e24b4b9"
+crates = ["vna-core"]
+# T04's own probe: one export per F072 function of vna_math.c and dsp.c, and the window.
+source = "tree:rust/crates/vna-core/tests/math_dsp_oracle/probe/src/bin/size.rs"
+# The C functions T04's size.py lists (C_SYMBOLS), at cb6427c.
+c_symbols = ["fft", "rev_nibble", "sin_table_512", "vna_atan2f_deg", "vna_cbrtf", "vna_expf",
+             "vna_log10f_x_10", "vna_logf", "vna_sincosf", "vna_sqrtf",
+             "calculate_gamma", "dsp_process", "generate_DSP_Table", "reset_dsp_accumerator",
+             "bessel_I0_ext", "besseli0_k", "kaiser_window_ext"]
+
+[author]
+figure = "run size at e24b4b9: vna_math + dsp 2,514 B against C 2,560 B (0.98), window 184 against 178, window setup 176 and panic 14 without a C counterpart; Rust 2,888 B in all against C 2,738 B"
+method = "Linked bin with probe.ld and --undefined roots, libgcc float objects; input sections of vna-core from the map against nm sizes of the C symbols (run size)"

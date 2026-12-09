@@ -1,0 +1,22 @@
+title = "Application state (main.c setters, sweep grid, markers, traces)"
+task = "T06"
+branch = "610ea19"
+commit = "610ea19"
+crates = ["vna-core"]
+# T06's own probe: one exported wrapper per public operation.
+source = "tree:rust/crates/vna-core/tests/t06_size/src/lib.rs"
+probe_features_declared = ["h4"]
+# T06's measure script: main.c and plot.c functions it replaces; `config` is the 116-byte initializer.
+c_symbols = ["getFrequencyStep", "get_smooth_factor", "get_bandwidth_frequency", "end_measurement_io",
+             "pause_sweep", "request_to_redraw", "sweep_capture_is_frozen", "invalidate_sweep_capture",
+             "get_marker_frequency", "set_bandwidth", "mark_imported_sweep", "set_active_trace",
+             "set_smooth_factor", "toggle_sweep", "needInterpolate", "set_electrical_delay", "set_s21_offset",
+             "get_electrical_delay", "reset_sweep_frequency", "set_trace_channel", "set_trace_refpos",
+             "set_trace_scale", "try_begin_measurement_io", "def_trace", "restore_sweep_grid",
+             "set_sweep_points", "set_power", "getFrequency", "set_marker_index", "def_markers",
+             "set_frequencies", "set_trace_enable", "set_trace_type", "load_default_properties",
+             "update_frequencies", "set_sweep_frequency", "config"]
+
+[author]
+figure = "F072 2,278 B against C 2,218 B (commit 610ea19); about 80 B of call thunks"
+method = "Unlinked LTO object of the probe crate: .text + .rodata by arm-none-eabi-size -A; C by nm symbol sizes"

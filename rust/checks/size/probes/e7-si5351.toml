@@ -1,0 +1,41 @@
+title = "Synthesizer and codec drivers without async (si5351.c, tlv320aic3204.c)"
+task = "E7"
+branch = "wt/rp-e7-si5351"
+commit = "a9d09f3"
+crates = ["vna-drivers", "vna-hal"]
+# One export per C entry point of si5351.c and tlv320aic3204.c that main.c or ui.c
+# calls in the F072 image (9); the I2C bus (signature of the retained C
+# i2c_transfer, false on NACK) and the delay are hooks.
+source = "e7-si5351.rs"
+# Everything of si5351.o and tlv320aic3204.o that the F072 image at cb6427c links
+# (2,102 B + 188 B by input section; nm sizes leave out 6 B of in-section padding).
+# Not linked in F072, so not here and not exported: si5351_get_frequency,
+# si5351_disable_output, si5351_enable_output, tlv320aic3204_write_reg,
+# band_strategy_33H_SI5351 and disable_output. The .bss state (current_band,
+# current_power, current_freq, clk_cache, active_band) is RAM only.
+c_symbols = [
+  # si5351.o entry points, called from main.c and ui.c
+  "si5351_init", "si5351_set_frequency", "si5351_set_power", "si5351_set_band_mode",
+  "si5351_set_tcxo", "si5351_set_frequency_offset", "si5351_get_harmonic_lvl",
+  # si5351.o internals: si5351_bulk_write is global but in F072 called only from
+  # si5351.c (cmd_si5351reg is not built); the rest are static
+  "si5351_bulk_write", "si5351_reset_cache", "approximate_fraction", "si5351_setupPLL",
+  "si5351_setupPLL_freq", "si5351_setupMultisynth", "si5351_set_frequency_fixedpll",
+  # si5351.o constant data: the three band tables band_modes selects, the multisynth
+  # register bases and the init sequence
+  "band_modes", "band_strategy_H4_SI5351", "band_strategy_36H_MS5351",
+  "band_strategy_37H_SJWCH5351", "msreg_base", "si5351_configs",
+  # tlv320aic3204.o entry points and its static pair writer. In F072 only
+  # si5351_set_frequency calls tlv320aic3204_set_gain (cmd_gain is not built); the
+  # Rust set_frequency writes the gain registers itself, which replaces it there.
+  "tlv320aic3204_init", "tlv320aic3204_select", "tlv320aic3204_set_gain", "tlv320aic3204_config",
+  # tlv320aic3204.o constant data
+  "conf_data", "conf_data_unmute", "conf_data_ch1_select", "conf_data_ch3_select",
+]
+
+# Reconstructed from the author's session log: the probe and commands were in a
+# deleted ~/.cache/probe-e7-sync.* directory. size.py on that same 13-export probe
+# gives 2,431 B = 2,408 + 14 (panic stubs) + 6 (function alignment) + 3 (.rodata fill).
+[author]
+figure = "2,408 B = 2,008 B functions + 400 B .rodata (async 629af28: 3,130 B); set_frequency 912 B. The author's C column was 2,598 B from an own compile; DECISION revision 4 quotes 2,408 B against C 2,290 B (BASELINE.md linked objects)"
+method = "Unlinked LTO object of a staticlib probe with 13 p_* exports, including disable_output, enable_output and write_reg, which F072 does not link (rustc 1.99.1 -C opt-level=z -C lto=fat -C panic=abort, no line tables): arm-none-eabi-size -A .text of the driver functions and wrappers, less the p_si_hlvl and p_si_set_freq thunks, the probe's I2c::write and the two panic stubs (74 B), plus all .rodata. C: arm-none-eabi-gcc -O2 -fno-inline-small-functions -D__ZEETK__ of the two files, unlinked, so with the functions and the 33H band table that F072 drops"

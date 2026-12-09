@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Lever b for scripts that call `cargo ... --target thumbv6m-none-eabi`
+# themselves (T04's tests/math_dsp_oracle/run): put a directory with this file
+# as `cargo` first on PATH (levers.sh setup does). The target becomes
+# rust/toolchain/thumbv6m-none-eabi-nofp.json, which does not force frame
+# pointers, and the output is also reachable under the usual directory name.
+JSON=$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/../../../toolchain" && pwd)/thumbv6m-none-eabi-nofp.json
+args=() v6=0
+for a in "$@"; do
+  if [[ $a == thumbv6m-none-eabi ]]; then args+=("$JSON") v6=1; else args+=("$a"); fi
+done
+((v6)) && args+=(-Zjson-target-spec)
+"$HOME/.cargo/bin/cargo" "${args[@]}"
+rc=$?
+if ((v6 && rc == 0)) && [[ -n ${CARGO_TARGET_DIR:-} && ! -e $CARGO_TARGET_DIR/thumbv6m-none-eabi ]]; then
+  ln -s thumbv6m-none-eabi-nofp "$CARGO_TARGET_DIR/thumbv6m-none-eabi"
+fi
+exit $rc

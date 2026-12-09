@@ -1,0 +1,24 @@
+diff --git a/rust/crates/vna-core/src/dsp/accumulator.rs b/rust/crates/vna-core/src/dsp/accumulator.rs
+index 1c841e7..0dc64ec 100644
+--- a/rust/crates/vna-core/src/dsp/accumulator.rs
++++ b/rust/crates/vna-core/src/dsp/accumulator.rs
+@@ -59,6 +59,7 @@ const MEASUREMENT: usize = 1;
+ /// channel gets its own pass. Wrapping integer addition does not depend on the
+ /// order, so the sums are the same.
+ #[inline(never)]
++#[optimize(speed)] // T13a scratch variant: only the F072 audio loop for speed
+ fn correlate_f072(table: &SinCosTable, block: &AudioBlock, channel: usize) -> (i32, i32) {
+     let entries = table.entries();
+     let (mut sin_sum, mut cos_sum) = (0i32, 0i32);
+diff --git a/rust/crates/vna-core/src/lib.rs b/rust/crates/vna-core/src/lib.rs
+index ec34201..bd8dcd3 100644
+--- a/rust/crates/vna-core/src/lib.rs
++++ b/rust/crates/vna-core/src/lib.rs
+@@ -1,6 +1,7 @@
+ //! Portable instrument logic.
+ 
+ #![no_std]
++#![feature(optimize_attribute)] // T13a scratch variant
+ #![forbid(unsafe_code)]
+ 
+ pub mod cal;

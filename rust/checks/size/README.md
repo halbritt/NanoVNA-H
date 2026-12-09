@@ -24,6 +24,13 @@ rust/checks/size/size.py c H.elf --map H.map --symbol fft,dsp_process
 
 # The density checks on the fixtures in selftest/ (one clean, two that must fail).
 rust/checks/size/size.py selftest
+
+# Every module probe of probes/*.toml under one build configuration, against C.
+rust/checks/size/size.py table --c-elf H.elf [--config nightly-nofp] [--runtime libgcc] \
+    [--opt-level s] [--crate-opt vna-core=2] [--probe t04] [--detail] [--json out.json]
+
+# DECISION section 7, E6: the whole-image projection from table results.
+rust/checks/size/size.py project out.json --c-elf H.elf [--boot lever.json --boot-ref stable.json]
 ```
 
 `size.py rust` exits 3 when `core::fmt` or panic message strings are linked
@@ -135,6 +142,62 @@ counted only when selected. Per-symbol figures need relocations: build the
 baseline with `USE_LDOPT=--emit-relocs`, which leaves the BIN unchanged
 (checked below).
 
+## Module probes and configurations
+
+Each `probes/KEY.toml` names a candidate commit, the workspace crates its probe
+uses, the probe source (`KEY.rs` here, or `tree:PATH` for an author's probe
+inside the candidate tree), probe features, the C functions and objects at
+cb6427c that the module replaces, and the author's own figure and method.
+`size.py table` extracts `git archive` of the commit once under
+`~/.cache/build/nanovna-rust-port/size/table/trees/<sha>` (`--tree-dir KEY=DIR`
+substitutes a patched scratch copy), writes a scratch package with the probe
+as a staticlib, path dependencies on the candidate's crates, its Cargo.lock,
+the workspace release profile and line tables, builds it with `--offline`,
+links and measures it, and sizes the C set with `size.py c --symbol`. The
+module total counts module, standard-library, shared and alignment rows; probe
+glue, the exception index, gaps between output sections and the helpers are
+reported apart. A table row therefore compares the probe total less glue,
+with the helpers shown beside it, against the C set. Wrappers are folded (`fold_wrappers`, default true): the
+probe's own lines inside an exported wrapper count to the module the wrapper
+inlines, as a C function's prologue and argument moves count to it. The
+`wrap` column gives those bytes, so the module without them is `Rust - wrap`.
+A check failure names the items.
+
+`rust/toolchain/levers.toml` names the build configurations: `stable` (the
+pinned toolchain), `nightly` (lever a: `nightly-2026-12-07` from
+`rust/toolchain/nightly-size.toml`, `-Zbuild-std=core,compiler_builtins` with
+`optimize_for_size`, `-Cpanic=immediate-abort`, `-Zlocation-detail=none`) and
+`nightly-nofp` (lever b: the same on `thumbv6m-none-eabi-nofp.json`, the
+built-in thumbv6m specification with `frame-pointer` `may-omit` instead of
+`non-leaf`). `--runtime libgcc` links GNU libgcc and newlib-nano ahead of
+compiler-builtins (lever c); `--opt-level` and `--crate-opt` change the
+profile (lever d).
+
+`size.py project` adds F (default 24,332 B, agent-3611's executor-design boot
+image before the board methods), the lever's delta on the boot image when
+`--boot` and `--boot-ref` give `size.py rust --json` reports of the two boot
+builds, the ported Rust code and constant data, the unported C code times the
+measured Rust/C code ratio of the ported modules, and the unported C constant
+data at 1:1. The C being replaced is every BASELINE.md group except the
+retained ones (startup, ChibiOS, HAL, USB, FatFs, libgcc, newlib,
+hardware.o): 55,716 B of code and 17,973 B of constant data and initializers
+on H. A C symbol or named datum counted by two probes is an error; C that a
+probe replaces in a retained group (newlib's `strchr`) does not leave the
+replaced total. A function or constant that several probes link counts once,
+in the probe where it is largest: the same symbol name (crate disambiguators
+and hashes dropped), or unnamed constant data with the same bytes (the
+report's `identities`); the bytes left out are printed. With `--boot`,
+helpers the probes need and runtime functions that the C code calls (and
+their runtime callees) that the boot image lacks are added, compared by name
+and alias: pair a boot image with tables of the same arithmetic runtime.
+Exit 4 means the projection exceeds the gate (97,304 B).
+
+`levers/levers.sh` repeats every lever measurement of RESULTS.md: `setup`
+(git archive of agent-3611's boot image at ad90eec, clones of T04 at
+e24b4b9 with the two scratch variants in `levers/*.patch`, and
+`levers/cargo-nofp`, which turns T04's own thumbv6m builds into lever b),
+`boot`, `e2`, `table`, `probeflash` and `project`.
+
 ## Validation
 
 Scratch root: `S=~/.cache/build/nanovna-rust-port/t13a`. GNU Arm 8-2018-q4,
@@ -205,6 +268,7 @@ the other order's map is refused.
   another module counts to the function's module.
 - The map check misses inputs swapped between two links when the swapped
   inputs have the same size.
+- The helper gap of `project` compares named helpers only.
 - Standard library code that several modules reach is one `shared` row,
   not split between them.
 - `shared` rows are not split. A ratio that excludes them understates both
@@ -218,3 +282,7 @@ the other order's map is refused.
   alignment rows; a C symbol's figure leaves out the 2-byte nops GCC puts
   after a function inside its input section (a few bytes per module, in C's
   favour).
+- Each probe links its own copy of the standard-library panic stubs
+  (`core::panicking`, about 14 B) and counts it in its module total; `size.py
+  project` counts such named copies once. Copies inlined into callers and
+  unnamed code are not matched across probes.

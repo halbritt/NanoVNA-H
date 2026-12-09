@@ -1,0 +1,31 @@
+title = "Safe FatFs wrapper and disk hooks (vna-fatfs, F072)"
+task = "T09a"
+branch = "wt/rp-t09a"
+commit = "b67854c"
+crates = ["vna-fatfs", "vna-drivers", "vna-hal"]
+# One export per wrapper operation that stands for a FatFs call of the F072 C firmware;
+# the disk backend is a set of hooks, so the SD driver (probe t09a) is not counted
+# again. build.rs compiles FatFs/ff.c for thumbv6m; FatFs stays C (C: FatFs rows).
+# `probe_features = ["extra-ops"]` adds the rest of the public surface;
+# `probe_features = ["sd-disk"]` passes SdDisk over the F072 bus hooks instead,
+# which also links the SD driver (use it to size the adapter, not as the total).
+source = "t09a-fatfs.rs"
+probe_features_declared = ["extra-ops", "sd-disk"]
+# The wrapper itself (Volume, File, Dir, FileInfo) has no C counterpart: the C firmware
+# calls f_* directly. Its whole size, and the dispatch in the disk_* hooks, is Rust-only
+# cost; lcd.c's disk_* functions are counted under t09a, whose exports stand in for
+# their entry. The C set holds only what vna-fatfs replaces outright, so that a
+# whole-image projection removes it once: lcd.c's get_fattime (8 B, a call to
+# rtc_get_FAT) by its get_fattime hook, and newlib-nano's strchr (28 B, libg_nano,
+# pulled only by ff.o) by its own strchr. With c_symbols = [] the delta is the Rust total.
+# C: FatFs rows are the build script's ff.o: per function identical to the ff.o in
+# H.elf, plus f_findfirst (28 B), which find_first calls and the C firmware does not
+# link (cmd_sd_list sets dj.pat and calls f_opendir and f_findnext).
+c_symbols = ["get_fattime", "strchr"]
+# Seam code to retained C (FatFs): size.py project adds it in full and keeps it out of
+# the Rust/C code ratio, which a 36 B C set would distort (ratio about 80).
+in_ratio = false
+
+[author]
+figure = "Hook overhead 32 B plus 32 B (R08 request, b67854c); mount+file+hooks probe 2,648 B .text at b67854c, 1,691 B at ef0aafe (author's note ff709748)"
+method = "Release thumbv6m probes (workspace profile: opt-level z, lto, one codegen unit), not committed; symbol sizes summed. R08 correction: a probe that never calls the wrapper never writes the hook slot, so LLVM folds each hook to its default; the reviewer traces 32 B + 32 B to such a build. With the wrapper in use the hooks are 444 B at b67854c (reviewer's figure; this probe gives the same: disk_initialize 44, disk_status 44, disk_read 84, disk_write 84, disk_ioctl 156, get_fattime 32)"

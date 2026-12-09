@@ -1,0 +1,22 @@
+# Build configurations for `rust/checks/size/size.py table --config NAME` and
+# the boot-image lever runs. Experimental: no firmware build reads this file.
+# Keys: toolchain (rustup name; default the one rust/rust-toolchain.toml pins),
+# build_std and build_std_features (cargo -Z flags), rustflags (for the target
+# crates, standard library included), target_spec (a JSON file in this
+# directory replacing thumbv6m-none-eabi), inherits.
+
+[stable]
+description = "Pinned stable toolchain and the workspace release profile"
+
+[nightly]
+description = "Lever a: pinned nightly; core and compiler_builtins rebuilt with optimize_for_size, immediate-abort panics and no location detail"
+toolchain = "nightly-2026-12-07"
+build_std = "core,compiler_builtins"
+build_std_features = "optimize_for_size,compiler-builtins-mem"
+rustflags = ["-Zunstable-options", "-Cpanic=immediate-abort", "-Zlocation-detail=none"]
+
+[nightly-nofp]
+description = "Lever b: as nightly, on a thumbv6m target specification that does not force frame pointers"
+inherits = "nightly"
+target_spec = "thumbv6m-none-eabi-nofp.json"
+cargo_z = ["json-target-spec"]
