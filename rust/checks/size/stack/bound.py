@@ -23,10 +23,12 @@ the depth of the instruction. A branch past the start of another function (libgc
 divide-by-zero paths) counts as a call of that whole function; a branch to no function stops
 the tool. A computed jump through pc is a jump table, and every entry is read: an entry
 inside the function adds nothing, an entry elsewhere is a call at the depth of the jump.
-LLVM's inline table (`add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1; add pc, rN`) is
-read up to the next instruction or the first constant that a pc-relative load reads; a table
-of addresses (`ldr rT, [pc, #X]; ...; ldr rN, [rT, rI]; ...; mov pc, rN`) needs its number of
-entries from the assumption file. A jump of another form is unresolved.
+LLVM's inline table (`add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1; add pc, rN`) and
+its inline table of addresses (`adr rT, TABLE; ...; ldr rN, [rT, rI]; mov pc, rN`) are read
+up to the first instruction at or after the table or the first later constant that a
+pc-relative load reads. A table of addresses elsewhere (`ldr rT, [pc, #X]; ...;
+ldr rN, [rT, rI]; ...; mov pc, rN`) needs its number of entries from the assumption file. A
+jump of another form is unresolved.
 A register call (blx rN, or bx rN other than lr) is resolved, in order:
   1. rN holds a literal-pool function address (through register moves);
   2. the site is listed in the assumption file (see below);
@@ -58,6 +60,8 @@ Assumption file (TOML; every entry states its evidence in `why`):
       tables = [OBJECT...]      every function address stored in these data objects
                                 (demangled names), less `except = [LABEL...]`, or
       trait = "PATH"            the vtable slot rule (3) for this one trait
+      callers = [LABEL...]      every function that calls the function holding the site; the
+                                tool checks it, and an `except` list requires it
   [jump."FUNCTION+0xOFFSET"]    entries = N: the size of the table of addresses that the
                                 computed jump at the key reads (the guard compare, or the
                                 values the index can take)
@@ -65,8 +69,9 @@ Assumption file (TOML; every entry states its evidence in `why`):
                                 functions entered with interrupts disabled: no exception
                                 frame is stacked while they or their callees run
   [[context]]                   in the functions that `inside` calls, directly or not, the
-                                calls to `exclude`, the calls made by `exclude_from` and the
-                                sites `exclude_sites` are not taken
+                                calls to `exclude`, the calls made by `exclude_from`, the
+                                sites `exclude_sites` and the calls `exclude_calls = [[FROM,
+                                TO]...]` are not taken
   [stacks.psp] size, roots, interrupt
                                 bound = max(deepest chain, deepest interruptible chain +
                                 interrupt): the allowance is stacked only where interrupts
@@ -558,10 +563,20 @@ class Bound:
         self.locked = {a for a in img.funcs if any(r.search(img.label[a]) for r in locked_re)}
         self.rules = []
         for r in assume.get("context", []):
+            edges = set()
+            for pair in r.get("exclude_calls", []):
+                if len(pair) != 2:
+                    raise ToolError(f"context: exclude_calls takes [FROM, TO] pairs, not {pair}")
+                frm, to = self.functions([pair[0]], "context"), self.functions([pair[1]], "context")
+                if not any(c in to for g in frm for _, c, _ in self.calls.get(g, [])):
+                    raise ToolError(f"context: {pair[0]} does not call {pair[1]} (stale rule)")
+                edges |= {(g, c) for g in frm for c in to}
             self.rules.append((self.functions([r["inside"]], "context"),
                                self.functions(r.get("exclude", []), "context"),
                                self.functions(r.get("exclude_from", []), "context"),
-                               {a for x in r.get("exclude_sites", []) for a in self.site_keys(x)}))
+                               {a for x in r.get("exclude_sites", []) for a in self.site_keys(x)},
+                               edges))
+        self.check_callers(assume)
 
     def functions(self, names, what):
         out = set()
@@ -577,6 +592,26 @@ class Bound:
             raise ToolError(f"assume site {key}: {len(fs)} functions named {name!r}")
         return fs[0]
 
+    def check_callers(self, assume):
+        """A site entry's `callers`: every function that calls the function holding the site,
+        directly or through a resolved call, is listed. An `except` list needs them."""
+        img = self.img
+        callers_of = defaultdict(set)
+        for g, lst in self.calls.items():
+            for _, c, _ in lst:
+                callers_of[c].add(g)
+        for key, entry in assume.get("site", {}).items():
+            if "except" in entry and "callers" not in entry:
+                raise ToolError(f"assume site {key}: an except list depends on the callers of its function; "
+                                "state them in callers")
+            if "callers" not in entry:
+                continue
+            listed = self.functions(entry["callers"], f"assume site {key}: callers")
+            for holder in {img.owner(a) for a in self.site_keys(key, entry)}:
+                extra = sorted(img.label[g] for g in callers_of[holder] - listed)
+                if extra:
+                    raise ToolError(f"assume site {key}: {img.label[holder]} is also called by {extra} (stale callers)")
+
     def jump_key(self, key):
         """The computed jump named by a [jump] key: FUNCTION+0xOFFSET or an address."""
         if key.startswith("0x"):
@@ -590,14 +625,27 @@ class Bound:
             raise ToolError(f"assume jump {key}: no computed jump at {a:#x} (stale assumption)")
         return a
 
+    def inline_end(self, f, k, start):
+        """End of an inline table that starts at start, after the jump at instruction k of f: the
+        next instruction at or after start (alignment padding can come between the jump and the
+        table), or the end of f, and before the first later constant that a pc-relative load
+        reads. Returns start when the table does not lie after the jump."""
+        ins = self.img.code[f]
+        if start <= ins[k][0]:
+            return start
+        i = bisect.bisect_left(ins, (start,), lo=k + 1)
+        end = ins[i][0] if i < len(ins) else f + self.img.funcs[f][1]
+        i = bisect.bisect_right(self.literals, start)
+        return min(end, self.literals[i]) if i < len(self.literals) else end
+
     def jump_targets(self, f, k, addr):
         """Targets of the computed jump at instruction k of f, or None when its table is unknown."""
         img, ins = self.img, self.img.code[f]
         mn, reg = ins[k][1], ins[k][2].split(",")[1].strip()
         if mn == "add":
             # LLVM's Thumb-1 jump table: add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1;
-            # add pc, rN; then the table, inline, up to the next instruction or the constant pool
-            # that may follow it (the first word a pc-relative load reads).
+            # add pc, rN; then the table, inline, as far as inline_end allows (the next
+            # instruction, or the constant pool that may follow the table).
             if k < 3:
                 return None
             (a0, m0, o0), (_, m1, o1), (_, m2, o2) = ins[k - 3], ins[k - 2], ins[k - 1]
@@ -608,21 +656,26 @@ class Bound:
                 return None
             w = 1 if m1 == "ldrb" else 2
             start = a0 + 4 + int(ml.group(3))
-            end = ins[k + 1][0] if k + 1 < len(ins) else f + img.funcs[f][1]
-            i = bisect.bisect_left(self.literals, start)
-            if i < len(self.literals):
-                end = min(end, self.literals[i])
+            end = self.inline_end(f, k, start)
             data = img.read(start, end - start) if end > start else None
             if not data:
                 return None
             return [addr + 4 + 2 * int.from_bytes(data[i:i + w], "little") for i in range(0, len(data) - w + 1, w)]
+        j = def_index(ins, k, reg)
+        m = re.match(r"r\d+, \[(r\d+), r\d+\]$", ins[j][2]) if j is not None and ins[j][1] == "ldr" else None
+        jt = def_index(ins, j, m.group(1)) if m else None
+        ma = re.match(r"r\d+, pc, #(\d+)$", ins[jt][2]) if jt is not None and ins[jt][1] == "add" else None
+        if ma and addr not in self.jump_entries:
+            # LLVM's inline table of addresses: adr rT, TABLE; ...; ldr rN, [rT, rI]; mov pc, rN;
+            # then the words, as far as inline_end allows.
+            start = ((ins[jt][0] + 4) & ~3) + int(ma.group(1))
+            end = self.inline_end(f, k, start)
+            words = [img.word(a) for a in range(start, end - 3, 4)]
+            return [x & ~1 for x in words] if words and None not in words else None
         entry = self.jump_entries.get(addr)
         if entry is None:
             return None
         # A table of addresses: ldr rT, [pc, #X]; ...; ldr rN, [rT, rI]; ...; mov pc, rN.
-        j = def_index(ins, k, reg)
-        m = re.match(r"r\d+, \[(r\d+), r\d+\]$", ins[j][2]) if j is not None and ins[j][1] == "ldr" else None
-        jt = def_index(ins, j, m.group(1)) if m else None
         if jt is None or ins[jt][1] != "ldr" or "[pc, #" not in ins[jt][2]:
             raise ToolError(f"assume jump {addr:#x}: no table of addresses loaded before the jump")
         base = img.word(((ins[jt][0] + 4) & ~3) + imm(ins[jt][2].split("[pc,")[1]))
@@ -732,8 +785,10 @@ class Bound:
         ex_f = set().union(*(rules[i][1] for i in ctx))
         ex_from = set().union(*(rules[i][2] for i in ctx))
         ex_s = set().union(*(rules[i][3] for i in ctx))
+        ex_e = set().union(*(rules[i][4] for i in ctx))
         sub = frozenset(ctx | {i for i, r in enumerate(rules) if f in r[0]})
-        own = [] if f in ex_from else [c for c in self.calls.get(f, []) if c[1] not in ex_f and c[2] not in ex_s]
+        own = [] if f in ex_from else [c for c in self.calls.get(f, []) if c[1] not in ex_f and c[2] not in ex_s
+                                       and (f, c[1]) not in ex_e]
         return own, sub
 
     def totals(self, skip):
@@ -1004,8 +1059,6 @@ def selftest():
     raises("unknown table", lambda: bound({**base, "site": {"b": {"calls": 1, "tables": ["T"]}}}), "no data object")
     check("table targets", bound({**base, "site": {"b": {"calls": 1, "tables": ["T"]}}},
                                  FakeImage(funcs, code, words, {"T": ["c", "leaf"]})).resolved[0][3], [C, L])
-    check("except", bound({**base, "site": {"b": {"calls": 1, "tables": ["T"], "except": ["leaf"]}}},
-                          FakeImage(funcs, code, words, {"T": ["c", "leaf"]})).resolved[0][3], [C])
     raises("unknown rule function", lambda: bound({**base, "context": [{"inside": "nope"}]}), "unknown function")
     check("unresolved without assumption", len(bound({**base, "site": {}}).unresolved), 1)
     rec = dict(code)
@@ -1027,6 +1080,19 @@ def selftest():
     rule = bound({**base, "context": [{"inside": "root", "exclude_sites": ["b"], "why": "test"}]})
     check("context rule: exclude_sites by function", rule.totals({X, A})[0](R), 8 + 24)
     check("context rule: without it", bound(base).totals({X, A})[0](R), 8 + 24 + 8 + 8)
+    rule = bound({**base, "context": [{"inside": "root", "exclude_calls": [["b", "c"]], "why": "test"}]})
+    check("context rule: exclude_calls", rule.totals({X, A})[0](R), 8 + 24)
+    check("context rule: exclude_calls keeps other edges", rule.totals({X, B})[0](R), 8 + 28 + 8 + 8)
+    raises("context rule: stale exclude_calls", lambda: bound({**base, "context": [{"inside": "root",
+           "exclude_calls": [["b", "a"]]}]}), "does not call")
+    # an except list needs the callers it depends on, and they are checked
+    tab = FakeImage(funcs, code, words, {"T": ["c", "leaf"]})
+    raises("except without callers", lambda: bound({**base, "site": {"b": {"calls": 1, "tables": ["T"], "except": ["leaf"]}}},
+           tab), "state them in callers")
+    check("except with its callers", bound({**base, "site": {"b": {"calls": 1, "tables": ["T"], "except": ["leaf"],
+          "callers": ["root"]}}}, tab).resolved[0][3], [C])
+    raises("stale callers", lambda: bound({**base, "site": {"b": {"calls": 1, "tables": ["T"], "except": ["leaf"],
+           "callers": ["a"]}}}, tab), "also called by ['root']")
     # what-if, roots, the main stack
     check("what-if without", bound(base).run(without=["locked_I"])["roots"]["root"]["depth"], 8 + 28 + 8 + 8)
     raises("unknown root", lambda: bound({**base, "roots": ["nope"]}).run(), "unknown function")
@@ -1089,6 +1155,15 @@ def selftest():
     zb = Bound(FakeImage({**jfuncs, Z: ("z", 0x10)}, {**jcode, Z: [(Z, "ldr", f"r0, [pc, #{J + 12 - ((Z + 4) & ~3)}]"),
                (Z + 2, "bx", "lr")]}, jwords, mem={J + 10 + i: e for i, e in enumerate((0, 1, 2, (K - J - 12) // 2))}), with_g)
     check("inline table ends at a constant", [(hex(a), n, out) for _, a, n, out in zb.jumps][0], (hex(J + 8), 2, []))
+    T = 0x1E00  # LLVM's inline table of addresses after adr
+    tb = Bound(FakeImage({**jfuncs, T: ("t", 0x30)}, {**jcode, T: [
+        (T, "push", "{r4, lr}"), (T + 2, "lsls", "r0, r0, #2"), (T + 4, "add", "r1, pc, #4"),
+        (T + 6, "ldr", "r1, [r1, r0]"), (T + 8, "mov", "pc, r1"), (T + 10, "nop", ""),
+        (T + 20, "pop", "{r4, pc}")]},
+        {**jwords, T + 12: (T + 20) | 1, T + 16: K | 1}), with_g)
+    check("inline table of addresses", [(n, out) for f, a, n, out in tb.jumps if f == T], [(2, [K])])
+    check("inline table of addresses: a call", (8, K, T + 8) in tb.calls[T], True)
+    check("inline table of addresses: padding before it", [a for _, a, _, _ in tb.jumps if a == T + 8], [T + 8])
     nowhere = {**jcode, M: [(M, "push", "{r7, lr}"), (M + 2, "bl", "7000 <x>"), (M + 6, "pop", "{r7, pc}")]}
     raises("branch outside every function", lambda: Bound(FakeImage(jfuncs, nowhere, jwords), with_g), "outside every function")
     for f in failures:

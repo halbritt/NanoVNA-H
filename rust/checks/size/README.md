@@ -325,26 +325,32 @@ interrupt epilogue pushes). Inside a chSysLock section no frame can be stacked,
 so that chain carries no allowance. The main stack bound adds the deepest
 handler of each preempting priority level and the nested frame.
 
-`stack/h.toml` holds what the image cannot show: the roots, the targets of 30
+`stack/h.toml` holds what the image cannot show: the roots, the targets of 29
 register calls that the tool cannot resolve itself (ChibiOS and USB driver
 callbacks, the audio callback, the console's command table) and the trait of
 one more, the sizes of six jump tables in libgcc and the USB driver, interrupt
 masking, NVIC priorities, and context rules such as "a nested service returns
-at once". Every entry cites its evidence; addresses and lines cite 4b01874.
-The offsets in C functions held in every image checked; a C change that moves
-them stops the tool.
+at once" or "a menu button that is drawn is labelled, not run". Every entry
+cites its evidence; addresses and lines cite 4cf0ba8. The offsets in C
+functions held in every image checked; a C change that moves them stops the
+tool.
 Entries name functions, not addresses: `FUNCTION+0xOFFSET` for the pinned C
 and ChibiOS, and `FUNCTION` with its number of register calls for Rust
 functions that change from build to build. When the code changes, a stale
 offset, a changed call count or a missing function stops the tool with exit
-2 rather than give a wrong bound.
+2 rather than give a wrong bound. Two entries carry their own check. A site
+entry that excludes targets (`except`) must list the callers of its function,
+and the tool stops when another function calls it: an exclusion made for one
+caller must not pass silently to a new one. A context rule that leaves out
+single calls (`exclude_calls`) stops the tool when a call it names is gone.
 
 Inputs: objdump and readelf of the GNU Arm toolchain (`ARM_GCC_BIN`, as for
 `size.py`), the host's `addr2line` (binutils 2.4x reads Rust's DWARF 5; 2.46
 was used), `c++filt` as for `size.py`, and `size.py` itself for ELF, DWARF and
 name decoding. It reads no C source.
 
-Validation. On the 4b01874 image it gives 2,444 B for the process stack
+Validation. The file as pinned at 04e06cd was established on the 4b01874
+image. There it gives 2,444 B for the process stack
 (1,792 B available) and 388 B for the main stack (640 B): every one of the 151
 register calls resolved, and all 19 jump tables read, with every entry inside
 its own function. Five tables have a range guard just before them. For four
@@ -357,8 +363,8 @@ the audio callback on the interrupt stack) is below both, as a bound must be.
 The run's description (reset, 1,122 audio callbacks, 84 LCD transfers, a CDC
 `version` reply, a push input) includes no capture, the bound's deepest chain.
 
-`h.toml` also matches six more images with no change, with 151 register calls
-resolved and 19 tables read each time. Process stack bounds:
+That file also matches six more images with no change, with 151 register
+calls resolved and 19 tables read each time. Process stack bounds:
 
 | Image | Bound |
 |---|---:|
@@ -374,19 +380,32 @@ full-DWARF build of the same commit served as `--dwarf`. For 79e2207 and
 3da093a the two links had the same 697 functions with the same sizes and the
 same section sizes; 77 functions were at other addresses.
 
+At 4cf0ba8 (P1 and P2 on the integration branch, which also has the M1 menus)
+the console's handler call left `Port::service` for `console::run`, which
+`service` and `Console::poll` both call, so the file was established again on
+that image. The image has 22 jump tables, two of them LLVM's inline tables of
+addresses; all 22 were read, every entry inside its own function. The
+calibration table read 4 entries, the number its guard allows. All 151
+register calls resolved. The process stack bound is 1,868 B and the main
+stack bound 388 B. The current tool gives the 04e06cd report on the 4b01874
+image unchanged (the same stacks, resolved calls, jump tables and call graph)
+once that file lists the callers of `console::run`.
+
 The self-test covers:
 - frames, including a shrink-wrapped return;
 - literal register calls, vtable method and drop slots (from a function's
   traits or from a trait entry) and arguments passed by the callers;
 - each kind of site key and its stale case, call counts, tables with
   exceptions;
-- inline jump tables (including one cut short by a constant), tables of
-  addresses and their stale keys, and branches past a function's start or to
-  no function;
-- the interrupt mask, the three context rules, what-ifs, `--through`, the
-  main stack sum and recursion.
+- inline jump tables (including one cut short by a constant), inline tables
+  of addresses (with padding before them), tables of addresses and their
+  stale keys, and branches past a function's start or to no function;
+- the interrupt mask, the context rules (including excluded calls and their
+  stale case), the callers of a site with exceptions, what-ifs, `--through`,
+  the main stack sum and recursion.
 
-Disabling any of 15 of these features, one at a time, made the self-test fail.
+Disabling any of 15 of these features at 04e06cd, or any of the 8 added since,
+one at a time, made the self-test fail.
 
 Limits:
 - The bound is as good as `h.toml`: a wrong target set, table size, interrupt
@@ -400,7 +419,7 @@ Limits:
   `sub` of sp by a register that holds neither a literal nor an immediate
   stops the tool; `mov sp` and `msr` restore or switch the stack and are taken
   as never deepening a frame.
-- An inline jump table ends at the next instruction or at the first constant
-  that a pc-relative load reads. Padding or a constant that no load reads is
-  read as an entry: its target lies in the function, adds a call (a larger
-  bound) or stops the tool.
+- An inline jump table ends at the first instruction at or after its start
+  or at the first later constant that a pc-relative load reads. Padding after
+  the table or a constant that no load reads is read as an entry: its target
+  lies in the function, adds a call (a larger bound) or stops the tool.
