@@ -3,9 +3,7 @@
 
 Disables every `errors.append(...)` reporting site outside the self-check and
 `main` one at a time, plus regex/logic guards and the `--scenario` CLI check.
-Uses an explicit allow-list of accepted defensive/secondary survivors (R33e
-reviewer note), so every other reporting site (including numeric parse error
-reporting and any newly added rule) MUST be killed by `--self-check`.
+Every reporting site MUST be killed by `--self-check` (zero allow-list exemptions).
 
 Standard library only; invoke via `tests/host-sim/run check` or `run mutants`.
 """
@@ -21,33 +19,9 @@ from pathlib import Path
 
 SKIP_FUNCS = {"build_self_check_cases", "run_self_check_cases", "run_self_check", "main"}
 
-# Explicit allow-list of accepted defensive/secondary reporting sites (R33e de72c811).
-# Every site NOT matching one of these exact substrings MUST be killed by --self-check.
-ALLOWED_DEFENSIVE_SURVIVORS = (
-    "missing SHA256SUMS",
-    "SHA256SUMS:{lineno}: malformed line",
-    "SHA256SUMS references missing file",
-    "missing events.log",
-    "events.log non-integer",
-    "no *.rgb565 framebuffers found in C record",
-    "scan outmask={scan_mask} has no text floats",
-    "non-float reply ({c_err})",
-    "row {r_i} col {c_j}: |Rust-C|=",
-    "expect-magnitude data bound to non-data cmd",
-    "expected {exp['points']} rows, got",
-    "expected 2 columns, got",
-    "expect-magnitude scan bound to non-scan cmd",
-    "s11 columns missing",
-    "s21 columns missing",
-    "has no preceding send",
-    "bound to non-numeric cmd",
-    "missing frame {fname}.rgb565",
-    "missing i2c.trace in C or Rust record",
-    "missing lcd.trace in candidate record",
-    "flash.bin presence differs",
-    "flash.trace presence differs",
-    "missing console.bin in C or Rust record",
-)
+# Zero blanket allow-list exemptions (R53): every reporting site in compare.py
+# MUST be killed independently by --self-check.
+ALLOWED_DEFENSIVE_SURVIVORS: tuple[str, ...] = ()
 
 
 def _is_errors_append(stmt: ast.stmt) -> bool:
@@ -150,6 +124,8 @@ def main(argv: list[str]) -> int:
         ("scan DUT loop first row only", "for r_i, rr in enumerate(rrows):\n                if \"s11\" in exp:", "for r_i, rr in enumerate(rrows[:1]):\n                if \"s11\" in exp:"),
         ("flash.bin demanded for erases only", 'or (counts or {}).get("flash_programs", 0) > 0', "or False"),
         ("flash.bin demanded from C counts only", "for counts in (c_counts, r_counts)", "for counts in (c_counts,)"),
+        ("Rust spi_timing intake check bypassed", 'if r_spi_timing != expected_spi_timing:', "if False:"),
+        ("allow-build-time-diff skips expect-reply on info", 'elif b["kind"] == "reply":', 'elif b["kind"] == "reply" and not (name == "info" and allow_build_time_diff):'),
     ]
     extra_killed = 0
     for label, pat, repl in extra_checks:

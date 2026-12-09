@@ -237,6 +237,64 @@ print(f"si5351_decode cross-check on real C S0_m1 i2c.trace: PASS (101/101 grid 
 PY
 }
 
+cmd_run_rust() {
+    local run_args=()
+    while [ $# -gt 2 ]; do
+        case "$1" in
+            --spi-timing|--wall-timeout-ms)
+                [ $# -ge 4 ] || die "usage: $0 [--use-tree] run-rust [--spi-timing timed|zero-tick] [--wall-timeout-ms MS] SCENARIO OUTDIR"
+                run_args+=("$1" "$2")
+                shift 2
+                ;;
+            *)
+                break
+                ;;
+        esac
+    done
+    [ $# -eq 2 ] || die "usage: $0 [--use-tree] run-rust [--spi-timing timed|zero-tick] [--wall-timeout-ms MS] SCENARIO OUTDIR"
+    record_provenance
+    build_and_test_rust
+    local bin
+    bin=$(cat "$OUT/host-sim-bin.path")
+    "$bin" run "${run_args[@]}" "$1" "$2"
+}
+
+verify_run_rust_wrapper() {
+    local tree_flag=()
+    [ "$USE_TREE" = "1" ] && tree_flag=(--use-tree)
+    local has_app=0
+    if [ "$USE_TREE" = "1" ]; then
+        [ -d "$repo/rust/crates/vna-app" ] && has_app=1
+    else
+        git -C "$repo" cat-file -e "${HAL_SHA}:rust/crates/vna-app" 2>/dev/null && has_app=1
+    fi
+    local d_def="$OUT/wrap-run-rust-default" d_zt="$OUT/wrap-run-rust-zero-tick"
+    rm -rf "$d_def" "$d_zt"
+    if [ "$has_app" = "1" ]; then
+        "$here/run" "${tree_flag[@]}" run-rust "$here/scenarios/S0_m1.scn" "$d_def"
+        grep -q '"spi_timing": "timed"' "$d_def/manifest.json" || die "run-rust default did not emit spi_timing=timed"
+        "$here/run" "${tree_flag[@]}" run-rust --spi-timing zero-tick "$here/scenarios/S0_m1.scn" "$d_zt"
+        grep -q '"spi_timing": "zero-tick"' "$d_zt/manifest.json" || die "run-rust --spi-timing zero-tick did not emit spi_timing=zero-tick"
+        local d_wall="$OUT/wrap-run-rust-wall" scn_wall="$OUT/wrap-wall-30s.scn" w_rc=0
+        rm -rf "$d_wall"
+        printf 'nanovna-scenario 1\nscenario wall_wrap_ctrl\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 30s\nend\n' > "$scn_wall"
+        "$here/run" "${tree_flag[@]}" run-rust --spi-timing zero-tick --wall-timeout-ms 1 "$scn_wall" "$d_wall" || w_rc=$?
+        [ "$w_rc" -eq 3 ] || die "run-rust wall-timeout expected exit 3, got $w_rc"
+        grep -q '"exit_status": 3' "$d_wall/manifest.json" || die "run-rust wall-timeout missing exit_status=3 manifest"
+        grep -q 'FAIL wall-clock limit exceeded' "$d_wall/events.log" || die "run-rust wall-timeout missing wall-clock FAIL"
+        say "run-rust wrapper verified (default timed, --spi-timing zero-tick, and real wall-timeout exit 3)"
+    else
+        local rc1=0 rc2=0 log1="$OUT/wrap-run-rust-1.log" log2="$OUT/wrap-run-rust-2.log"
+        "$here/run" "${tree_flag[@]}" run-rust "$here/scenarios/S0_m1.scn" "$d_def" >"$log1" 2>&1 || rc1=$?
+        "$here/run" "${tree_flag[@]}" run-rust --spi-timing zero-tick "$here/scenarios/S0_m1.scn" "$d_zt" >"$log2" 2>&1 || rc2=$?
+        [ "$rc1" -eq 4 ] || { cat "$log1" >&2; die "run-rust default expected exit 4 without vna-app, got $rc1"; }
+        [ "$rc2" -eq 4 ] || { cat "$log2" >&2; die "run-rust --spi-timing zero-tick expected exit 4 without vna-app, got $rc2"; }
+        grep -q 'built without --features instrument' "$log1" || die "run-rust default did not reach binary"
+        grep -q 'built without --features instrument' "$log2" || die "run-rust --spi-timing zero-tick did not reach binary"
+        say "run-rust wrapper verified (both forms reach binary cleanly; exit 4 without vna-app)"
+    fi
+}
+
 case "${1:-}" in
     test)
         record_provenance
@@ -252,17 +310,7 @@ case "${1:-}" in
         ;;
     run-rust)
         shift
-        local spi_args=()
-        if [ "${1:-}" = "--spi-timing" ]; then
-            [ $# -ge 4 ] || die "usage: $0 [--use-tree] run-rust [--spi-timing timed|zero-tick] SCENARIO OUTDIR"
-            spi_args=(--spi-timing "$2")
-            shift 2
-        fi
-        [ $# -eq 2 ] || die "usage: $0 [--use-tree] run-rust [--spi-timing timed|zero-tick] SCENARIO OUTDIR"
-        record_provenance
-        build_and_test_rust
-        bin=$(cat "$OUT/host-sim-bin.path")
-        "$bin" run "${spi_args[@]}" "$1" "$2"
+        cmd_run_rust "$@"
         ;;
     compare-rust)
         [ $# -eq 2 ] || die "usage: $0 [--use-tree] compare-rust SCENARIO"
@@ -284,6 +332,7 @@ case "${1:-}" in
             --c-dir "$c_dir" \
             --rust-dir "$r_dir" \
             --scenario "$scn" \
+            --expected-spi-timing zero-tick \
             --allow-build-time-diff \
             --json-out "$OUT/cmp-$stem.json"
         ;;
@@ -306,6 +355,7 @@ case "${1:-}" in
         record_provenance
         run_si5351_tests
         build_and_test_rust
+        verify_run_rust_wrapper
         run_c_oracle_s0_m1
         verify_si5351_on_c_trace
         bin=$(cat "$OUT/host-sim-bin.path")
@@ -320,7 +370,7 @@ case "${1:-}" in
             --scenario "$here/scenarios/S0_m1.scn" \
             --work-dir "$OUT/mutant-check" \
             --host-sim-bin "$bin"
-        say "ALL M1 GROUNDWORK CHECKS PASSED"
+        say "ALL HOST-SIM CHECKS PASSED"
         ;;
     *)
         die "usage: $0 [--use-tree] {check|test|mutants|c-oracle SCN OUTDIR|run-rust SCN OUTDIR|compare-rust SCN|compare ...}"

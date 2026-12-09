@@ -309,11 +309,13 @@ enum WorkerReply {
     FlashSlice(Option<Vec<u8>>),
     Aborted { tick: u64, reason: String, exit_status: i32 },
     Finished,
+    WorkerClosed,
 }
 
 struct SyncState {
     cmd: Option<DriverCmd>,
     reply: Option<WorkerReply>,
+    closed: bool,
 }
 
 struct SyncChannel {
@@ -324,34 +326,56 @@ struct SyncChannel {
 impl SyncChannel {
     fn new() -> Self {
         Self {
-            mu: Mutex::new(SyncState { cmd: None, reply: None }),
+            mu: Mutex::new(SyncState { cmd: None, reply: None, closed: false }),
             cv: Condvar::new(),
         }
     }
     fn request(&self, cmd: DriverCmd) -> WorkerReply {
-        let mut g = self.mu.lock().unwrap();
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = g.reply.take() {
+            return r;
+        }
+        if g.closed {
+            return WorkerReply::WorkerClosed;
+        }
         g.cmd = Some(cmd);
         self.cv.notify_one();
-        while g.reply.is_none() {
-            g = self.cv.wait(g).unwrap();
+        while g.reply.is_none() && !g.closed {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
-        g.reply.take().unwrap()
+        g.reply.take().unwrap_or(WorkerReply::WorkerClosed)
     }
     fn respond_and_wait(&self, reply: Option<WorkerReply>) -> DriverCmd {
-        let mut g = self.mu.lock().unwrap();
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(r) = reply {
             g.reply = Some(r);
             self.cv.notify_one();
         }
         while g.cmd.is_none() {
-            g = self.cv.wait(g).unwrap();
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
         }
         g.cmd.take().unwrap()
     }
     fn send_final(&self, reply: WorkerReply) {
-        let mut g = self.mu.lock().unwrap();
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         g.reply = Some(reply);
-        self.cv.notify_one();
+        g.closed = true;
+        self.cv.notify_all();
+    }
+    fn mark_closed(&self) {
+        let mut g = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Ensures any unexpected worker exit (including unwind outside catch_unwind)
+/// wakes the scenario driver instead of leaving SyncChannel::request blocked.
+struct WorkerCloseGuard(Arc<SyncChannel>);
+
+impl Drop for WorkerCloseGuard {
+    fn drop(&mut self) {
+        self.0.mark_closed();
     }
 }
 
@@ -516,11 +540,13 @@ fn run_worker(
     dut: ToneDutModel,
     limits: SimLimits,
     spi_timing: SpiTiming,
+    wall_timeout_ms: Option<u64>,
     ch: Arc<SyncChannel>,
 ) -> WorkerArtifacts {
+    let _close_guard = WorkerCloseGuard(Arc::clone(&ch));
     REFERENCE_TABLE.with(|t| *t.borrow_mut() = SinCosTable::ZERO);
     let clock = Rc::new(SimClock::with_limit(limits.max_virtual_ticks));
-    clock.set_wall_timeout_ms(Some(DEFAULT_WALL_TIMEOUT_MS));
+    clock.set_wall_timeout_ms(wall_timeout_ms);
     let scheduler = Rc::new(RefCell::new(SimScheduler::new(limits)));
     let lcd = Rc::new(RefCell::new(LcdModel::new(Some(0x28), limits.max_trace_bytes)));
     let i2c_bus = Rc::new(RefCell::new(I2cBusModel::new(limits.max_trace_bytes)));
@@ -635,7 +661,10 @@ fn run_worker(
     }));
 
     let _ = lcd.borrow_mut().deselect();
-    let final_tick = clock.now_ticks64();
+    // Disarm the wall-clock guard and sample the final tick unguarded so a
+    // wall-clock abort cannot re-throw outside catch_unwind and strand the driver.
+    clock.set_wall_timeout_ms(None);
+    let final_tick = clock.raw_ticks64();
     match run_res {
         Ok(()) => ch.send_final(WorkerReply::Finished),
         Err(payload) => {
@@ -884,18 +913,37 @@ fn p_checksum(bytes: &[u8]) -> u32 {
     sum
 }
 
-fn fetch_last_reply(ch: &SyncChannel, last: Option<&LastSend>) -> Result<Vec<u8>, String> {
+enum ConsoleFetch {
+    Ok(Vec<u8>),
+    CheckErr(String),
+    WorkerAbort { tick: u64, reason: String, exit_status: i32 },
+}
+
+fn fetch_last_reply(ch: &SyncChannel, last: Option<&LastSend>) -> ConsoleFetch {
     let Some(ls) = last else {
-        return Err("no send followed by a console-wait".into());
+        return ConsoleFetch::CheckErr("no send followed by a console-wait".into());
     };
     let Some(end) = ls.tx_after else {
-        return Err("no send followed by a console-wait".into());
+        return ConsoleFetch::CheckErr("no send followed by a console-wait".into());
     };
     let raw = match ch.request(DriverCmd::ReadConsoleSlice { start: ls.tx_before, end }) {
         WorkerReply::ConsoleSlice(b) => b,
-        _ => return Err("unexpected reply reading console slice".into()),
+        WorkerReply::Aborted { tick, reason, exit_status } => {
+            return ConsoleFetch::WorkerAbort { tick, reason, exit_status };
+        }
+        WorkerReply::WorkerClosed => {
+            return ConsoleFetch::WorkerAbort {
+                tick: 0,
+                reason: "firmware worker closed unexpectedly".into(),
+                exit_status: 3,
+            };
+        }
+        _ => return ConsoleFetch::CheckErr("unexpected reply reading console slice".into()),
     };
-    Ok(extract_reply(Some(ls), &raw)?.to_vec())
+    match extract_reply(Some(ls), &raw) {
+        Ok(slice) => ConsoleFetch::Ok(slice.to_vec()),
+        Err(why) => ConsoleFetch::CheckErr(why),
+    }
 }
 
 fn execute_directives(
@@ -924,6 +972,10 @@ fn execute_directives(
                     aborted = Some((exit_status, reason, false));
                     break;
                 }
+                WorkerReply::WorkerClosed => {
+                    aborted = Some((3, "firmware worker closed unexpectedly during run for".into(), false));
+                    break;
+                }
                 _ => {
                     aborted = Some((3, "unexpected worker reply during run for".into(), false));
                     break;
@@ -950,6 +1002,10 @@ fn execute_directives(
                         aborted = Some((exit_status, reason, false));
                         break;
                     }
+                    WorkerReply::WorkerClosed => {
+                        aborted = Some((3, "firmware worker closed unexpectedly during console-wait".into(), false));
+                        break;
+                    }
                     _ => {
                         aborted = Some((3, "unexpected worker reply during console-wait".into(), false));
                         break;
@@ -971,6 +1027,10 @@ fn execute_directives(
                     aborted = Some((exit_status, reason, false));
                     break;
                 }
+                WorkerReply::WorkerClosed => {
+                    aborted = Some((3, "firmware worker closed unexpectedly during send".into(), false));
+                    break;
+                }
                 _ => {
                     aborted = Some((3, "unexpected worker reply during send".into(), false));
                     break;
@@ -982,6 +1042,15 @@ fn execute_directives(
                     frames.push((name.clone(), bytes));
                     events.push_str(&format!("{tick} frame {name} -> {name}.rgb565 {name}.ppm\n"));
                 }
+                WorkerReply::Aborted { tick, reason, exit_status } => {
+                    last_tick = tick;
+                    aborted = Some((exit_status, reason, false));
+                    break;
+                }
+                WorkerReply::WorkerClosed => {
+                    aborted = Some((3, "firmware worker closed unexpectedly during frame".into(), false));
+                    break;
+                }
                 _ => {
                     aborted = Some((3, "unexpected worker reply during frame".into(), false));
                     break;
@@ -990,27 +1059,41 @@ fn execute_directives(
             Directive::ExpectCapture { .. } => {
                 let fb = match ch.request(DriverCmd::SnapshotFrame) {
                     WorkerReply::Frame { tick, bytes } => { last_tick = tick; bytes }
+                    WorkerReply::Aborted { tick, reason, exit_status } => {
+                        last_tick = tick;
+                        aborted = Some((exit_status, reason, false));
+                        break;
+                    }
+                    WorkerReply::WorkerClosed => {
+                        aborted = Some((3, "firmware worker closed unexpectedly during expect-capture".into(), false));
+                        break;
+                    }
                     _ => { aborted = Some((3, "unexpected worker reply".into(), false)); break; }
                 };
                 match fetch_last_reply(ch, last_send.as_ref()) {
-                    Ok(r) if last_send.as_ref().is_some_and(|l| l.bytes == b"capture\r") && r == fb => {
+                    ConsoleFetch::Ok(r) if last_send.as_ref().is_some_and(|l| l.bytes == b"capture\r") && r == fb => {
                         events.push_str(&format!("{last_tick} expect-capture -> pass {} bytes equal the framebuffer\n", r.len()));
                     }
-                    Ok(r) => {
+                    ConsoleFetch::Ok(r) => {
                         checks_failed += 1;
                         events.push_str(&format!("{last_tick} expect-capture -> FAIL reply {} bytes != framebuffer {} bytes\n", r.len(), fb.len()));
                     }
-                    Err(why) => {
+                    ConsoleFetch::CheckErr(why) => {
                         checks_failed += 1;
                         events.push_str(&format!("{last_tick} expect-capture -> FAIL {why}\n"));
+                    }
+                    ConsoleFetch::WorkerAbort { tick, reason, exit_status } => {
+                        if tick != 0 { last_tick = tick; }
+                        aborted = Some((exit_status, reason, false));
+                        break;
                     }
                 }
             }
             Directive::ExpectReply { bytes, .. } => match fetch_last_reply(ch, last_send.as_ref()) {
-                Ok(r) if r == *bytes => {
+                ConsoleFetch::Ok(r) if r == *bytes => {
                     events.push_str(&format!("{last_tick} expect-reply -> pass {} bytes\n", r.len()));
                 }
-                Ok(r) => {
+                ConsoleFetch::Ok(r) => {
                     checks_failed += 1;
                     events.push_str(&format!(
                         "{last_tick} expect-reply -> FAIL got \"{}\" ({} bytes)\n",
@@ -1018,9 +1101,14 @@ fn execute_directives(
                         r.len()
                     ));
                 }
-                Err(why) => {
+                ConsoleFetch::CheckErr(why) => {
                     checks_failed += 1;
                     events.push_str(&format!("{last_tick} expect-reply -> FAIL {why}\n"));
+                }
+                ConsoleFetch::WorkerAbort { tick, reason, exit_status } => {
+                    if tick != 0 { last_tick = tick; }
+                    aborted = Some((exit_status, reason, false));
+                    break;
                 }
             },
             Directive::ExpectMagnitudeData { mag, points, tol, .. } => {
@@ -1030,8 +1118,15 @@ fn execute_directives(
                 let res = if !is_data {
                     Err("the last send is not a data command".into())
                 } else {
-                    fetch_last_reply(ch, last_send.as_ref())
-                        .and_then(|r| parse_rows(&r, *points, 2, false, false))
+                    match fetch_last_reply(ch, last_send.as_ref()) {
+                        ConsoleFetch::Ok(r) => parse_rows(&r, *points, 2, false, false),
+                        ConsoleFetch::CheckErr(why) => Err(why),
+                        ConsoleFetch::WorkerAbort { tick, reason, exit_status } => {
+                            if tick != 0 { last_tick = tick; }
+                            aborted = Some((exit_status, reason, false));
+                            break;
+                        }
+                    }
                 };
                 match res {
                     Ok(vals) => {
@@ -1062,9 +1157,16 @@ fn execute_directives(
                         if nf == 0 {
                             Err("the outmask selects no output".into())
                         } else {
-                            fetch_last_reply(ch, last_send.as_ref())
-                                .and_then(|r| parse_rows(&r, pts, nf, m & 1 != 0, true))
-                                .map(|vals| (pts, m, nf, vals))
+                            match fetch_last_reply(ch, last_send.as_ref()) {
+                                ConsoleFetch::Ok(r) => parse_rows(&r, pts, nf, m & 1 != 0, true)
+                                    .map(|vals| (pts, m, nf, vals)),
+                                ConsoleFetch::CheckErr(why) => Err(why),
+                                ConsoleFetch::WorkerAbort { tick, reason, exit_status } => {
+                                    if tick != 0 { last_tick = tick; }
+                                    aborted = Some((exit_status, reason, false));
+                                    break;
+                                }
+                            }
                         }
                     }
                 };
@@ -1099,6 +1201,15 @@ fn execute_directives(
                             events.push_str(&format!("{last_tick} expect-flash erased -> pass {size} bytes erased\n"));
                         }
                     }
+                    WorkerReply::Aborted { tick, reason, exit_status } => {
+                        last_tick = tick;
+                        aborted = Some((exit_status, reason, false));
+                        break;
+                    }
+                    WorkerReply::WorkerClosed => {
+                        aborted = Some((3, "firmware worker closed unexpectedly during expect-flash".into(), false));
+                        break;
+                    }
                     _ => {
                         checks_failed += 1;
                         events.push_str(&format!("{last_tick} expect-flash erased -> FAIL outside save area\n"));
@@ -1120,6 +1231,15 @@ fn execute_directives(
                         } else {
                             events.push_str(&format!("{last_tick} expect-flash record -> pass magic, checksum 0x{sum:08x}\n"));
                         }
+                    }
+                    WorkerReply::Aborted { tick, reason, exit_status } => {
+                        last_tick = tick;
+                        aborted = Some((exit_status, reason, false));
+                        break;
+                    }
+                    WorkerReply::WorkerClosed => {
+                        aborted = Some((3, "firmware worker closed unexpectedly during expect-flash".into(), false));
+                        break;
                     }
                     _ => {
                         checks_failed += 1;
@@ -1155,6 +1275,15 @@ pub fn run_scenario_with_timing(
     out_dir: &Path,
     spi_timing: SpiTiming,
 ) -> Result<i32, String> {
+    run_scenario_with_options(scenario_path, out_dir, spi_timing, Some(DEFAULT_WALL_TIMEOUT_MS))
+}
+
+pub fn run_scenario_with_options(
+    scenario_path: &Path,
+    out_dir: &Path,
+    spi_timing: SpiTiming,
+    wall_timeout_ms: Option<u64>,
+) -> Result<i32, String> {
     install_quiet_shutdown_hook();
     let raw = fs::read(scenario_path)
         .map_err(|e| format!("read {}: {e}", scenario_path.display()))?;
@@ -1173,7 +1302,7 @@ pub fn run_scenario_with_timing(
     let worker = thread::Builder::new()
         .name("host-sim-firmware".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run_worker(dut, limits, spi_timing, ch_worker))
+        .spawn(move || run_worker(dut, limits, spi_timing, wall_timeout_ms, ch_worker))
         .map_err(|e| format!("spawn firmware thread: {e}"))?;
 
     let mut events = format!(
@@ -1267,5 +1396,56 @@ mod tests {
             last_tick[0]
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wall_timeout_terminates_cleanly_and_writes_manifest() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| manifest_dir.join("target"))
+            .join("runner-wall-timeout-test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // Long virtual window so a 1 ms wall-clock cap is guaranteed to expire
+        // inside a real production vna-app run.
+        let scn = base.join("long.scn");
+        fs::write(
+            &scn,
+            "nanovna-scenario 1\nscenario wall_timeout_ctrl\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 30s\nend\n",
+        )
+        .unwrap();
+        let out = base.join("out");
+        let t0 = std::time::Instant::now();
+        let rc = run_scenario_with_options(&scn, &out, SpiTiming::ZeroTick, Some(1)).unwrap();
+        assert_eq!(rc, 3, "wall-clock timeout must return exit code 3");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "wall-clock timeout must not strand the driver thread"
+        );
+        let man = fs::read_to_string(out.join("manifest.json")).unwrap();
+        assert!(man.contains("\"exit_status\": 3"), "manifest missing exit_status=3: {man}");
+        let ev = fs::read_to_string(out.join("events.log")).unwrap();
+        assert!(ev.contains("FAIL wall-clock limit exceeded"), "events.log missing wall-clock FAIL: {ev}");
+        assert!(ev.contains(" summary "), "events.log missing summary line: {ev}");
+        let sums = fs::read_to_string(out.join("SHA256SUMS")).unwrap();
+        assert!(sums.contains("events.log"), "SHA256SUMS missing events.log: {sums}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_channel_wakes_driver_when_worker_exits_unexpectedly() {
+        let ch = Arc::new(SyncChannel::new());
+        let ch_w = Arc::clone(&ch);
+        let handle = thread::spawn(move || {
+            let _guard = WorkerCloseGuard(Arc::clone(&ch_w));
+            let _ = ch_w.respond_and_wait(None);
+            // Simulate worker exiting without sending a reply.
+        });
+        let reply = ch.request(DriverCmd::RunFor { ticks: 10 });
+        assert!(matches!(reply, WorkerReply::WorkerClosed));
+        handle.join().unwrap();
+        // Subsequent requests after closure also return immediately without blocking.
+        assert!(matches!(ch.request(DriverCmd::Shutdown), WorkerReply::WorkerClosed));
     }
 }

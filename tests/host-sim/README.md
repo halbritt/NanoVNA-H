@@ -33,15 +33,20 @@ Built and verified before `rust/crates/vna-app` lands from T13:
   from T12a (`658fa92` on pinned baseline `cb6427c`), deterministic across
   `O2` twice, `O0`, and ASan/UBSan (`data 0` 101 rows, max dev `3.536e-05`,
   32 KiB erased `flash.bin`).
-- `py/compare.py` + `py/check_mutants.py`: mechanical three-tier comparator
-  requiring `--scenario` (fails if missing or if its SHA-256 disagrees with
-  either manifest's `scenario.sha256` / `scenario_sha256`), strict C fixed-point
-  float syntax (no leading `+`, no leading zero before another digit),
-  `events.log` `FAIL` and `-> FAIL` rejection, `expect-reply` exact checks,
-  mandatory `flash.bin` whenever `flash_erases > 0` or `flash_programs > 0` on
-  either side, 58 isolated negative controls (`--self-check`), and an
-  allow-list AST reporting-site + regex/logic mutation audit executed inside
-  `tests/host-sim/run check` (and standalone via `tests/host-sim/run mutants`).
+- `py/compare.py` + `py/check_mutants.py`: mechanical comparator requiring
+  `--scenario` (fails if missing or if its SHA-256 disagrees with either
+  manifest), independent `SHA256SUMS` self-integrity and file-name-set checks
+  (raw `SHA256SUMS`, `manifest.json`, `events.log`, and `lcd.trace` differ
+  across C and Rust; the comparator checks per-bundle integrity, manifest
+  `exit_status == 0` / scenario SHA-256 / `spi_timing` intake on production Rust
+  records, zero `FAIL` / `-> FAIL` lines and equal flash counts in `events.log`,
+  candidate `lcd.trace` RAMWR/MADCTL invariants, byte-exact `*.rgb565` frames
+  and `flash.bin`, strict tick-stripped `i2c.trace`, and console replies/floats
+  with `--allow-build-time-diff` normalizing only the `Build Time:` line on
+  `info` without skipping scenario assertions), full negative-control suite
+  (`--self-check`), and an AST reporting-site + regex/logic mutation audit
+  killing 100% of reporting sites with zero allow-list exemptions (executed
+  inside `tests/host-sim/run check` and standalone via `tests/host-sim/run mutants`).
 
 ## Usage (host rule: 6 GiB memory cap, max 3 jobs)
 
@@ -73,18 +78,25 @@ with frozen time or converting trace caps into bus faults:
 
 ## Agreed T11/T12a interface contract
 
-- **Record & flash comparison (F1, R33b C)**: `compare.py` enforces identical
-  file sets in `SHA256SUMS` (no unhashed files), `manifest.json`
-  `exit_status == 0`, `events.log` zero `FAIL` / `-> FAIL` lines, and matching
-  bus-level flash counts (`flash_erases`, `flash_programs`, `flash_errors`; C
-  two-thread scheduler counters are not compared). Agreed Option B with T12a:
+- **Record & flash comparison (F1, R33b C, R53)**: `compare.py` checks
+  independent bundle self-integrity (`SHA256SUMS`: no malformed lines, missing
+  targets, tampered files, or unhashed files) and matching file-name sets,
+  `manifest.json` (`exit_status == 0`, scenario SHA-256, and
+  `spi_timing == expected_spi_timing` [default `zero-tick`] on production Rust
+  records while keeping C-vs-C fixtures valid), `events.log` (zero `FAIL` /
+  `-> FAIL` lines and matching bus-level flash counts `flash_erases`,
+  `flash_programs`, `flash_errors`; raw event lines and C two-thread scheduler
+  counters differ and are not compared byte-for-byte), and candidate `lcd.trace`
+  invariants (non-zero RAMWR `2C`, valid `MADCTL == 0x28`; raw LCD traces differ
+  across C and Rust). Cross-language byte-exact checks apply to `*.rgb565`
+  frames, `flash.bin` (required whenever `flash_erases > 0` or
+  `flash_programs > 0`), and non-float console replies; tick-stripped exact
+  checks apply to `i2c.trace` and `flash.trace`. Agreed Option B with T12a:
   `tests/sim-models/flash.c` counts programmed halfwords (`f->programs += done`,
   matching RM0091 16-bit flash writes regardless of call chunking) so
   `flash_programs` stays in `FLASH_KEYS`. Starting at `e46b490`/`658fa92`, both
   harnesses emit 32 KiB `flash.bin` (`0x08018000..0x08020000` on F072) in every
-  run, and `compare.py` demands byte-exact `flash.bin` whenever
-  `flash_erases > 0` or `flash_programs > 0` on either side (plus tick-stripped
-  `flash.trace` if present).
+  run.
 - **DUT audio feed (F4)**: T11 drives `tone_dut` from `si5351_decode` at the
   physical 26 MHz crystal, emitting exact silence (all zeros) when outputs are
   disabled/unlocked, `IF == 0`, `|IF| < 1 Hz`, or `|IF| >= fs/2`, and
