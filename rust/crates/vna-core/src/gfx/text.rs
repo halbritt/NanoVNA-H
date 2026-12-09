@@ -283,16 +283,13 @@ impl<'b> Gfx<'b> {
         let Some(rows) = font.glyph_rows(ch) else {
             return 0;
         };
-        let Some((width, step)) = font.glyph_metrics(rows) else {
+        let Some((width, _)) = font.glyph_metrics(rows) else {
             return 0;
         };
-        let (bmp_w, eff_scale) = if scale == 0 {
-            (u16::from(step), 1u16)
-        } else {
-            (u16::from(width), u16::from(scale))
-        };
-        self.blit_bitmap_scale(ctx, x, y, bmp_w, u16::from(font.height), eff_scale, rows);
-        u16::from(width).saturating_mul(eff_scale)
+        let w = u16::from(width);
+        let eff_scale = u16::from(scale.max(1));
+        self.blit_bitmap_scale(ctx, x, y, w, u16::from(font.height), eff_scale, rows);
+        w.saturating_mul(eff_scale)
     }
 
     /// Draw one character using the given font variant (`lcd_drawchar` / `lcd_draw_smallchar`).

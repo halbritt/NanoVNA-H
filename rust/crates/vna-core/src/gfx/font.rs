@@ -103,12 +103,7 @@ impl FontSpec {
     pub fn glyph_metrics(&self, rows: &[u8]) -> Option<(u8, u8)> {
         let &first = rows.first()?;
         let width = 8 - (first & 0x07);
-        let step = if self.nominal_width > 8 && width <= 8 {
-            9
-        } else {
-            width
-        };
-        Some((width, step))
+        Some((width, width))
     }
 
     /// Look up `ch` in `[0x16, 0x7f)`. Returns `None` if outside the font range.
