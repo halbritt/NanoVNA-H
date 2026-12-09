@@ -170,20 +170,27 @@ const FORMATS: [u8; kind::COUNT as usize] = {
     ]
 };
 
-/// The `printf` pattern of a value, taking `(precision, value, symbol)`, and
-/// that precision. The delta forms start with the delta glyph, except DELAY.
-pub(super) fn value_format(kind: u8, delta: bool) -> (&'static [u8], i32) {
+/// The `printf` pattern of a value, taking `(value, symbol)`, written into
+/// `buffer`: the formatter takes no `*`, so the precision is part of it. The
+/// delta forms start with the delta glyph, except DELAY.
+pub(super) fn value_format(kind: u8, delta: bool, buffer: &mut [u8; 8]) -> &[u8] {
     let code = FORMATS.get(usize::from(kind)).copied().unwrap_or(0);
-    let pattern: &'static [u8] = if code & 0x80 != 0 {
-        b"\x17%.*fj%s"
+    let pattern: &[u8] = if code & 0x80 != 0 {
+        b"\x17%.0fj%s"
     } else if code & 0x40 != 0 {
-        b"\x17%.*F%s"
+        b"\x17%.0F%s"
     } else {
-        b"\x17%.*f%s"
+        b"\x17%.0f%s"
     };
+    for (to, &from) in buffer.iter_mut().zip(pattern) {
+        *to = from;
+    }
     let precision = if delta { code >> 3 & 7 } else { code & 7 };
+    if let Some(digit) = buffer.get_mut(3) {
+        *digit = b'0' | precision;
+    }
     let skip = usize::from(!delta || kind == kind::DELAY);
-    (pattern.get(skip..).unwrap_or(pattern), i32::from(precision))
+    buffer.get(skip..pattern.len()).unwrap_or(&[])
 }
 
 /// `trace_info_list[].symbol`.
