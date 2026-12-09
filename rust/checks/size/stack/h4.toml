@@ -1,0 +1,397 @@
+# Assumptions of bound.py for the H4 instrument image (package nanovna-h4, --features instrument,
+# thumbv7em-none-eabihf, release): the roots, the targets of the register calls that the tool cannot
+# resolve by itself, bounded recursion, interrupt masking, and the two stacks.
+# Every entry states its evidence from the 805ddb2cde release ELF (nanovna-h4.elf, sha256
+# 525fb5c266eea3946654324740d7e922e4b932071859fed3cd3a5c7284b67f47) with the full-DWARF build of
+# 805ddb2cde as --dwarf (sha256 2e302cde9f04b3913429ba3bf64b2f9b70b8f0fb8f7213ee6afc2fc56ac5b287)
+# and the pinned C baseline (cb6427c9c20002ebe26efd55808e50daee837bce).
+# When bound.py stops on a stale key, a changed call count, stale callers or an unknown function,
+# re-establish that entry from the new image and its sources; do not widen it to make the run pass.
+
+roots = ["Reset_Handler", "_port_switch_from_isr", "SVC_Handler", "_unhandled_exception",
+         "Vector5C", "Vector60", "Vector64", "__wrap_Vector78", "Vector88", "VectorB0",
+         "VectorD4", "Vector16C", "_idle_thread"]
+# At 805ddb2 the 104-entry vector table (section vectors @ 0x08000000, initial MSP 0x20000280)
+# holds Reset_Handler (1), SVC_Handler (11), Vector5C (23, EXTI1), Vector60 (24, EXTI2),
+# Vector64 (25, EXTI3), __wrap_Vector78 (30, DMA1_Ch4 I2S RX via --wrap=Vector78),
+# Vector88 (34, ADC1_2 touch), VectorB0 (44, TIM2 ST), VectorD4 (53, USART1), and
+# Vector16C (91, USB_LP); every other entry is _unhandled_exception.
+
+[recursion]
+# send_cmd sends CMD55 ahead of an ACMD (cmd & 0x80) by calling itself once with CMD55 (119),
+# which clears the high bit (vna-sd sd/wire.rs:51-62): two frames. In nanovna-h4.elf:
+# send_cmd @ 0x8007ab8: uxtb r6, r1 (+0xa); cmp r6, #123; bcc +0x24 (+0x10..+0x12) skips the
+# recursive call; movs r1, #119 (+0x16) and bl send_cmd (+0x18), where 119 < 123 takes bcc.
+"vna_sd::sd::wire::send_cmd::<nanovna_h4::spi::Selection, nanovna_h4::BoardClock, false: bool>" = 2
+# FatFs pattern_match calls itself with recur - 1 for each wildcard term (ff.c:2864-2868) and
+# returns 0 when recur is 0 (ff.c:2863); sole external caller f_findnext (+0x1e movs r3, #4;
+# +0x24 bl pattern_match) passes FIND_RECURS = 4 -> recur takes 4, 3, 2, 1, 0 (five frames).
+# In nanovna-h4.elf: pattern_match @ 0x8014ad8 saves recur in r6 (+0xa), returns 0 on cmp r6, #0;
+# beq +0x24 (+0x40..+0x42), and passes subs r3, r6, #1 (+0x62) to bl pattern_match (+0x66).
+pattern_match = 5
+
+# ---- crt0 and ChibiOS (STM32F303 / ARMv7E-M with FPU)
+[switch."_port_switch+0xe"]
+why = "ChibiOS ARMv7-M FPU thread switch (os/common/ports/ARMCMx/compilers/GCC/chcoreasm_v7m.s; CONTEXT_OFFSET = 12): _port_switch @ 0x80002ac pushes {r4-r11, lr} (36 B, +0x0) and vpush {s16-s31} (64 B, +0x4) = 100 B; str sp, [r1, #12] (+0x8) saves outgoing sp; ldr r3, [r0, #12] (+0xc) loads incoming sp; mov sp, r3 (+0xe); vpop {s16-s31} (+0x10) and ldmia {r4-r11, pc} (+0x14) restore the incoming 100 B frame."
+[site."Reset_Handler+0xb8"]
+targets = ["nanovna_h4::plain::load_config"]
+why = "crt0 init_array loop (Reset_Handler @ 0x80001a4): __init_array_start = 0x80001a0, __init_array_end = 0x80001a4; the single 4 B entry at 0x80001a0 holds 0x800b921 (nanovna_h4::plain::load_config|1)."
+[site."Reset_Handler+0xcc"]
+targets = []
+why = "crt0 fini_array loop: literals at 0x80002a4 and 0x80002a8 both equal 0x80001a4 (empty fini_array), so cmp r4, r5; bge (+0xc4..+0xc6) always skips blx r1 at +0xcc."
+[site."_port_thread_start"]
+calls = 1
+targets = ["_idle_thread"]
+why = "Sole created thread: chThdCreate (0x80179a0) has one caller, chSysInit+0x60 (0x8017cb8), passing idle_thread_descriptor at 0x801e28c whose funcp (+16) is 0x8017c55 (_idle_thread|1); main runs on the reset PSP context."
+[site."chSysTimerHandlerI"]
+calls = 1
+targets = ["wakeup", "vna_audio_timeout"]
+why = "Virtual timer callbacks: chVTDoSetI (0x8017d7c) has two callers in the image: chSchGoSleepTimeoutS+0x12 (0x8017b62) passes wakeup (0x8017aad from literal 0x8017b8c), and vna_wait_for_interrupt+0x16 (0x801895a) passes vna_audio_timeout (0x8017fed from literal 0x8018978, a leaf bx lr)."
+[site."vna_dfu"]
+calls = 1
+targets = []
+why = "vna_dfu @ 0x8018844 jumps to STM32F303 ROM system-memory bootloader at 0x1fffd800 (+0x96..+0xb4: disables interrupts/peripherals, loads bootloader MSP and reset vector from 0x1fffd800/+4, clears CONTROL, sets MSP, bx r2 at +0xb4): leaves the firmware permanently and never returns."
+
+# ---- serial driver queues (USART1, SD1 @ 0x20009bd8)
+[site."iqGetTimeout"]
+calls = 1
+targets = []
+why = "SD1 input queue inotify is NULL: sole sdObjectInit caller sd_lld_init+0xa (0x8019e96) passes r1 = 0 (movs r1, #0 at 0x8019e94) for inotify, so q_notify is 0 and the guarded blx r3 at +0x28 is never taken."
+[site."iqReadTimeout"]
+calls = 1
+targets = []
+why = "SD1 input queue inotify is NULL (as for iqGetTimeout)."
+[site."oqPutTimeout"]
+calls = 1
+targets = ["notify1"]
+why = "SD1 output queue onotify: sole sdObjectInit caller sd_lld_init+0xa (0x8019e96) passes r2 = 0x8019e09 (notify1|1, literal 0x8019eb8) for onotify."
+[site."oqWriteTimeout"]
+calls = 1
+targets = ["notify1"]
+why = "SD1 output queue onotify is notify1 (as for oqPutTimeout)."
+
+# ---- USB CDC (USBD1 @ 0x20009b48, SDU1 @ 0x200099c8, usbcfg @ 0x801e304, RAM copy @ 0x200099b4)
+[site."vna_usb_event"]
+calls = 1
+targets = ["usb_event"]
+why = "vna_usb_event @ 0x8018234 loads usbcfg.event_cb from [0x801e304+0] = 0x8018ab5 (usb_event|1) at +0x16..+0x18 and tail-calls bx r3 at +0x24."
+[site."ibqReleaseEmptyBufferS"]
+calls = 1
+targets = ["ibnotify"]
+why = "SDU1 input buffer queue notify: sduObjectInit @ 0x8018be4 (sole caller vna_start_console+0x4) passes 0x8018b89 (ibnotify|1, literal 0x8018c24) to bqObjectInit at +0x1c."
+[site."obqPostFullBufferS"]
+calls = 1
+targets = ["obnotify"]
+why = "SDU1 output buffer queue notify: sduObjectInit @ 0x8018be4 passes 0x8018b01 (obnotify|1, literal 0x8018c28) to bqObjectInit at +0x32."
+[site."_usb_ep0_error"]
+calls = 1
+targets = ["vna_usb_event", "usb_event"]
+why = "Calls usbp->config->event_cb ([r4,#4]->[r3,#0] at +0x12..+0x14); usbStart (sole caller vna_start_console+0x68) receives vna_usb_cfg (RAM copy of usbcfg with event_cb = vna_usb_event 0x8018235; usb_event 0x8018ab5 included conservatively)."
+[site."set_address"]
+calls = 1
+targets = ["vna_usb_event", "usb_event"]
+why = "Calls usbp->config->event_cb ([r4,#4]->[r3,#0] at +0x10..+0x12), as for _usb_ep0_error."
+[site."_usb_reset"]
+calls = 1
+targets = ["vna_usb_event", "usb_event"]
+why = "Tail-calls usbp->config->event_cb ([r3,#0] at +0x28, bx r3 at +0x34), as for _usb_ep0_error."
+[site."_usb_suspend"]
+calls = 1
+targets = ["vna_usb_event", "usb_event"]
+why = "Tail-calls usbp->config->event_cb ([r2,#0] at +0x2, bx r3 at +0xc), as for _usb_ep0_error."
+[site."_usb_wakeup"]
+calls = 1
+targets = ["vna_usb_event", "usb_event"]
+why = "Tail-calls usbp->config->event_cb ([r2,#0] at +0x2, bx r3 at +0xa), as for _usb_ep0_error."
+[site."_usb_ep0in"]
+calls = 1
+targets = ["set_address"]
+why = "Calls usbp->ep0endcb ([r0,#112] at +0x6c, blx r3 at +0x70); across the entire H4 ELF, the only non-zero store to usbp+112 is _usb_ep0setup+0x92 storing 0x80190b1 (set_address|1); _usb_ep0setup+0x14 clears it to 0 and sduRequestsHook does not write +112."
+[site."_usb_ep0out"]
+calls = 1
+targets = ["set_address"]
+why = "Calls usbp->ep0endcb ([r0,#112] at +0x44, blx r3 at +0x48), as for _usb_ep0in."
+[site."_usb_ep0setup+0x28"]
+targets = ["sduRequestsHook"]
+why = "Calls usbp->config->requests_hook_cb (usbcfg+8 = 0x8018c95 = sduRequestsHook|1, copied verbatim to vna_usb_cfg by vna_start_console+0x5a..+0x5c)."
+[site."_usb_ep0setup+0xac"]
+targets = ["get_descriptor"]
+why = "Calls usbp->config->get_descriptor_cb (usbcfg+4 = 0x80189e1 = get_descriptor|1, loaded [r2,#4] at +0xa4)."
+[site."_usb_ep0setup+0xe6"]
+targets = ["vna_usb_event", "usb_event"]
+why = "Calls usbp->config->event_cb (USB_EVENT_CONFIGURED, r1 = 2 at +0xe2), as for _usb_ep0_error."
+[site."Vector16C+0x58"]
+targets = ["sof_handler"]
+why = "USB_LP ISR (Vector16C @ 0x80197a4) SOF branch calls usbp->config->sof_cb ([r11,#4]->[r3,#12] at +0x4e..+0x52); usbcfg+12 = 0x8018a99 (sof_handler|1)."
+[site."Vector16C+0xcc"]
+targets = ["_usb_ep0in", "sduDataTransmitted", "sduInterruptTransmitted"]
+why = "Vector16C IN-endpoint callback (epcp->in_cb, +8): usbInitEndpointI is called only by usb_event (+0x1a ep1config 0x801e2bc, +0x24 ep2config 0x801e2d8) plus EP0 (ep0config 0x801e404 in usb_lld_reset); their +8 words are _usb_ep0in (0x8019421), sduDataTransmitted (0x8018d21), and sduInterruptTransmitted (0x8018dbd)."
+[site."Vector16C+0xe4"]
+targets = ["_usb_ep0setup"]
+why = "Vector16C SETUP branch calls epcp->setup_cb ([r5,#4] at +0xe0): ep0config+4 = 0x8019225 (_usb_ep0setup|1); ep1config+4 and ep2config+4 are 0."
+[site."Vector16C+0x190"]
+targets = ["_usb_ep0out", "sduDataReceived"]
+why = "Vector16C OUT-endpoint callback (epcp->out_cb, [r4,#12] at +0x182): ep0config+12 = 0x80194a5 (_usb_ep0out|1), ep1config+12 = 0x8018d81 (sduDataReceived|1), ep2config+12 = 0."
+
+# ---- I2S audio callback
+[site."i2s_lld_serve_rx_interrupt"]
+calls = 1
+targets = ["nanovna_h4::plain::audio::audio"]
+why = "i2s_lld_serve_rx_interrupt @ 0x800e590 loads AUDIO_SINK from [0x20009588+4] at +0x12 (blx r6 at +0x34); across all 5 functions referencing 0x20009588 in the H4 ELF, the sole store to +4 is nanovna_h4::plain::start_instrument+0x2a (0x800b986) storing 0x800ba05 (nanovna_h4::plain::audio::audio|1)."
+
+# ---- Rust boot, measurement, files
+[site."vna_app::boot::<nanovna_h4::plain::TargetHal, 401: usize>"]
+calls = 1
+targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::generation"]
+callers = ["nanovna_h4::plain::start_instrument"]
+why = "Sole caller nanovna_h4::plain::start_instrument+0x5e (0x800b9ba, 0 stored boot pointers across all loadable sections) passes r1 = sp+4 holding the sole Cdc vtable 0x801b090 (0x800b99e..0x800b9b0). boot @ 0x8000898 saves r1 at [sp,#32] (+0xc), reloads r0 at +0x3a0, reads vtable r4 via ldrd r5, r4, [r0] (+0x3a6) and slot +20 (ldr r1, [r4,#20] at +0x3ae), blx r1 at +0x3bc (0x8000c54). 0x801b090+20 = 0x800d821 (<Usb as Cdc>::generation)."
+
+[site."<vna_app::measurement::Measurements as vna_core::plot::seam::Overlay<401: usize>>::prepare::<vna_core::plot::Plot<vna_core::plot::board::H4, vna_app::display::Platform<401: usize>, 401: usize>>"]
+calls = 1
+targets = ["<vna_app::measurement::Measurements as vna_core::plot::seam::Overlay<401: usize>>::prepare::<vna_core::plot::Plot<vna_core::plot::board::H4, vna_app::display::Platform<401: usize>, 401: usize>>::{closure#0}"]
+why = "Overlay::prepare constructs its sole editable View with this move_marker closure (vna-app measurement.rs:95,:145); sole FnMut<(&mut AppState<401>, i8, u16)> vtable at 0x801aeb4 has call_mut = 0x80085a9 (this closure) at slot +16, called by the single blx r6 at +0x494 (0x8008024)."
+
+[site."<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize>>::open_browser_file::{closure#0}::{closure#0}"]
+calls = 3
+trait = "vna_core::files::OpenFile"
+why = "All three register calls in the read-only browser closure (+0x1bc 0x80087a8 script::stream fs.read slot +12, +0x22a 0x8008816 touchstone::load fs.seek slot +20, +0x292 0x800887e calibration::load fs.seek slot +20) dispatch through its file: &mut dyn OpenFile argument (sole OpenFile vtable at 0x801c558: File<Variant303>)."
+
+[site."vna_core::files::touchstone::stream"]
+calls = 1
+targets = ["<vna_fatfs::fs::File<vna_fatfs::bindings::v303::Variant303> as vna_core::files::OpenFile>::read"]
+callers = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize>>::open_browser_file::{closure#0}::{closure#0}"]
+why = "touchstone::stream (files/touchstone.rs) receives the pre-loaded OpenFile::read method pointer in r1 from its two call sites in open_browser_file::{closure#0}::{closure#0} (+0x64, +0x256) and calls blx r5 at +0x22 (0x8012ea2). Sole OpenFile vtable 0x801c558 has File<Variant303>::read (0x8013ce9) at +12."
+
+[site."vna_core::files::read_full"]
+calls = 1
+targets = ["<vna_fatfs::fs::File<vna_fatfs::bindings::v303::Variant303> as vna_core::files::OpenFile>::read"]
+callers = ["vna_core::files::calibration::read_pass", "vna_core::files::image::read_image"]
+why = "read_full (files/mod.rs:141) receives the pre-loaded OpenFile::read method pointer from its two callers (calibration::read_pass+0x34 and image::read_image+0x4) and calls blx r5 at +0xc (0x801361c). Sole OpenFile vtable 0x801c558 has File<Variant303>::read (0x8013ce9) at +12."
+
+[site."vna_core::files::image::save_bmp+0x2a"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::files::image::Screen>::prepare_save"]
+why = "save_bmp (files/image.rs:147) loads screen: &mut dyn Screen from [r7,#8] (ldrd r0, r4, [r7,#8] at +0x24), reads slot +12 (ldr r1, [r4,#12] at +0x28), blx r1 at +0x2a (0x80139f6). Sole image::Screen vtable 0x801af04 has FileDevice::prepare_save (0x800d545) at +12."
+[site."vna_core::files::image::save_bmp+0x58"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::files::image::Screen>::read_row"]
+why = "save_bmp (files/image.rs:152) calls spilled slot +16 of screen: &mut dyn Screen ([sp,#8] at +0x4e, blx r4 at +0x58 0x8013a24); 0x801af04+16 = 0x800d655 (FileDevice::read_row)."
+[site."vna_core::files::image::save_bmp+0x7e"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::files::image::Screen>::progress"]
+why = "save_bmp (files/image.rs:155) calls spilled slot +24 of screen: &mut dyn Screen ([sp,#4] at +0x76, blx r2 at +0x7e 0x8013a4a); 0x801af04+24 = 0x800d615 (FileDevice::progress)."
+
+[site."vna_core::files::image::save_tiff+0x34"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::files::image::Screen>::prepare_save"]
+why = "save_tiff (files/image.rs:169) loads screen: &mut dyn Screen (ldrd r0, r9, [r7,#8] at +0x2c), reads slot +12 (ldr r1, [r9,#12] at +0x30), blx r1 at +0x34 (0x80138e8); 0x801af04+12 = FileDevice::prepare_save."
+[site."vna_core::files::image::save_tiff+0x70"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::files::image::Screen>::read_row"]
+why = "save_tiff (files/image.rs:171) calls slot +16 of screen: &mut dyn Screen (blx r6 at +0x70 0x8013924); 0x801af04+16 = FileDevice::read_row."
+[site."vna_core::files::image::save_tiff+0xec"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::files::image::Screen>::progress"]
+why = "save_tiff (files/image.rs:191) calls spilled slot +24 of screen: &mut dyn Screen ([sp,#12] at +0xea, blx r2 at +0xec 0x80139a0); 0x801af04+24 = FileDevice::progress."
+
+[site."vna_core::files::image::save::{closure#0}"]
+calls = 1
+targets = ["vna_core::files::image::save_bmp", "vna_core::files::image::save_tiff"]
+why = "image::save (files/image.rs) calls codec(kind)?.save in its create closure (ldr r5, [r5,#0] at +0x16, blx r5 at +0x20 0x8013a8c); the only two Codec save entries in the image (0x800afbc, 0x800afc0) hold save_bmp|1 (0x80139cd) and save_tiff|1 (0x80138b5)."
+
+[site."vna_core::files::fatfs::native::visit_entry"]
+calls = 1
+targets = [
+  "<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::list::{closure#0}::{closure#0}",
+  "vna_core::files::shell::list::{closure#0}",
+  "vna_core::files::browser::page::{closure#0}",
+  "vna_core::files::browser::select::{closure#0}",
+]
+callers = ["<vna_core::files::fatfs::native::FatFs>::scan"]
+why = "visit_entry (called only by FatFs::scan+0xc2) calls the FnMut(&Entry) -> bool callback passed through walk_dir / walk_browser_dir (blx r8 at +0x4c 0x8013fdc). All four FnMut<(&vna_core::files::Entry)> vtables in the image (0x801af98, shell::list, browser::page, 0x801d3ec) have these four closures at slot +16."
+
+[site."<vna_core::files::fatfs::native::FatFs as vna_core::files::FileSystem>::with_file"]
+calls = 1
+targets = [
+  "<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize>>::open_browser_file::{closure#0}::{closure#0}",
+  "vna_core::files::create::{closure#0}",
+  "vna_core::files::shell::read::{closure#0}",
+]
+callers = [
+  "<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize>>::open_browser_file",
+  "<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::read",
+  "vna_core::files::create",
+]
+why = "with_file calls its FnMut(&mut dyn OpenFile, u64) callback at +0x7a (0x80141f2); its three direct callers pass the only three FnMut<(&mut dyn OpenFile, u64)> vtables in the image (0x801af54 open_browser_file, 0x801c93c create, shell::read)."
+
+[site."<vna_fatfs::hook::HookSlot>::on_disk_rw"]
+calls = 1
+targets = [
+  "<vna_fatfs::hook::SdDisk<nanovna_h4::spi::Spi, nanovna_h4::BoardClock, <vna_app::sweep_port::Port<nanovna_h4::plain::TargetHal, 401: usize>>::with_files_and_flash<(), <vna_app::sweep_port::Port<nanovna_h4::plain::TargetHal, 401: usize>>::with_files<(), <vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::check_mount::{closure#0}>::{closure#0}>::{closure#0}> as vna_fatfs::hook::DiskBackend>::read",
+  "<vna_fatfs::hook::SdDisk<nanovna_h4::spi::Spi, nanovna_h4::BoardClock, <vna_app::sweep_port::Port<nanovna_h4::plain::TargetHal, 401: usize>>::with_files_and_flash<(), <vna_app::sweep_port::Port<nanovna_h4::plain::TargetHal, 401: usize>>::with_files<(), <vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::check_mount::{closure#0}>::{closure#0}>::{closure#0}> as vna_fatfs::hook::DiskBackend>::write",
+  "<vna_app::browser::Card<nanovna_h4::plain::TargetHal, 401: usize> as vna_fatfs::hook::DiskBackend>::read",
+  "<vna_app::browser::Card<nanovna_h4::plain::TargetHal, 401: usize> as vna_fatfs::hook::DiskBackend>::write",
+]
+why = "on_disk_rw (vna-fatfs hook.rs) reads HOOK_303 @ 0x20009578 (literal 0x80144c8) and dispatches DiskBackend slot +20 (read) or +24 (write) via register-offset load (blx r12 at +0x46 0x80144b6). All six DiskBackend vtables in the image are the five ICF-merged SdDisk vtables (read 0x800bce0, write 0x800bdb4) and Card (read 0x800e0a0, write 0x800e16c)."
+
+# ---- Wire & Console (sole Cdc vtable 0x801b090, sole Serial vtable 0x801b0b0, sole Monotonic vtable 0x801a440)
+[site."<vna_core::console::wire::Wire as vna_core::console::wire::DisplayOutput>::active"]
+calls = 1
+targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::generation"]
+why = "wire.rs:61-63 calls self.usb.borrow().generation(): add r0, r5, #8 (+0xe), bl RefCell::borrow (+0x12), ldrd r0, r1, [r0], ldr r1, [r1,#20], blx r1 at +0x18 (0x8010ca8). Sole Cdc vtable 0x801b090+20 = 0x800d821 (Usb::generation)."
+
+[site."<vna_core::console::wire::Wire>::session_generation"]
+calls = 1
+targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::generation"]
+why = "wire.rs:139-145 calls self.usb.borrow().generation(): adds r0, #8 (+0xe), bl RefCell::borrow (+0x10), ldrd r0, r1, [r0], ldr r1, [r1,#20], blx r1 at +0x16 (0x8011982). Sole Cdc vtable 0x801b090+20 = Usb::generation."
+
+[site."<vna_core::console::wire::Wire>::usb_connected"]
+calls = 1
+targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::connected"]
+why = "wire.rs:131-133 calls self.usb.borrow().connected(): adds r0, #8 (+0x4), bl RefCell::borrow (+0x6), ldrd r0, r1, [r0] (+0xa), ldr r1, [r1,#16] (+0xe), blx r1 at +0x10 (0x8010cd0). Sole Cdc vtable 0x801b090+16 = 0x800d85d (Usb::connected)."
+
+[site."<vna_core::console::wire::Wire>::serial_baud"]
+calls = 1
+targets = ["<nanovna_h4::peripherals::Serial as vna_core::console::wire::Serial>::set_console_baud"]
+why = "wire.rs:178-184 calls self.uart.borrow_mut().set_console_baud(baud): adds r0, #20 (+0x4), bl RefCell::borrow_mut (+0x8), ldrd r0, r1, [r0] (+0xe), ldr r2, [r1,#16] (+0x12), blx r2 at +0x16 (0x8010f56). Sole Serial vtable 0x801b0b0+16 = 0x800bbd5 (Serial::set_console_baud)."
+
+[site."<vna_core::console::wire::Wire>::bridge+0x5c"]
+targets = ["<nanovna_h4::peripherals::Serial as vna_core::console::wire::Serial>::write"]
+why = "wire.rs:290 calls self.uart.borrow_mut().write: r10 = wire+20, bl RefCell::borrow_mut (+0x4a), ldrd r0, r1, [r0] (+0x50), ldr r4, [r1,#24] (+0x54), blx r4 at +0x5c (0x8010eb4). Sole Serial vtable 0x801b0b0+24 = 0x800bc1d (Serial::write)."
+[site."<vna_core::console::wire::Wire>::bridge+0x90"]
+targets = ["<nanovna_h4::peripherals::Serial as vna_core::console::wire::Serial>::read"]
+why = "wire.rs:301 calls self.uart.borrow_mut().read: r10 = wire+20, bl RefCell::borrow_mut (+0x7e), ldrd r0, r1, [r0] (+0x84), ldr r5, [r1,#20] (+0x88), blx r5 at +0x90 (0x8010ee8). Sole Serial vtable 0x801b0b0+20 = 0x800bc01 (Serial::read)."
+
+[site."<vna_core::console::wire::Wire>::write+0x46"]
+targets = ["<nanovna_h4::peripherals::Serial as vna_core::console::wire::Serial>::write"]
+why = "wire.rs:200 write_serial calls self.uart.borrow_mut().write: r8 = wire+20, bl RefCell::borrow_mut (+0x32), ldrd r0, r1, [r0] (+0x38), ldr r5, [r1,#24] (+0x3c), blx r5 at +0x46 (0x80102ce). Sole Serial vtable 0x801b0b0+24 = Serial::write."
+[site."<vna_core::console::wire::Wire>::write+0x80"]
+targets = ["<nanovna_h4::BoardClock as vna_hal::Monotonic>::now"]
+why = "wire.rs:218 write_usb calls out.now() through Wire.clock (&dyn Monotonic at Wire+0): ldrd r0, r1, [r11] (+0x76), ldr r1, [r1,#12] (+0x7a), blx r1 at +0x80 (0x8010308). Sole Monotonic vtable 0x801a440+12 = 0x800d931 (BoardClock::now)."
+[site."<vna_core::console::wire::Wire>::write+0xa8"]
+targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::write"]
+why = "wire.rs:224 write_usb calls self.usb.borrow_mut().write: wire+8, bl RefCell::borrow_mut (+0x94), ldrd r0, r1, [r0] (+0x9a), ldr r12, [r1,#28] (+0x9e), blx r12 at +0xa8 (0x8010330). Sole Cdc vtable 0x801b090+28 = 0x800d84d (Usb::write)."
+[site."<vna_core::console::wire::Wire>::write+0xd6"]
+targets = ["<nanovna_h4::BoardClock as vna_hal::Monotonic>::now"]
+why = "wire.rs:236 write_usb timeout check calls out.now() through Wire.clock at Wire+0: ldrd r0, r1, [r11] (+0xd0), ldr r1, [r1,#12] (+0xd4), blx r1 at +0xd6 (0x801035e). Sole Monotonic vtable 0x801a440+12 = BoardClock::now."
+
+[site."<vna_core::console::Console>::read_line+0x4e"]
+targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::reset"]
+why = "Wire::select (wire.rs:122) inlined: self.usb.borrow_mut().reset(...) passes r9 = wire+8 (+0x3c), bl RefCell::borrow_mut (+0x3e), ldrd r0, r1, [r0] (+0x42), ldr r2, [r1,#12] (+0x46), blx r2 at +0x4e (0x80115ea). Sole Cdc vtable 0x801b090+12 = 0x800d83d (Usb::reset)."
+[site."<vna_core::console::Console>::read_line+0x64"]
+targets = ["<nanovna_h4::peripherals::Serial as vna_core::console::wire::Serial>::reset"]
+why = "Wire::select (wire.rs:123) inlined: self.uart.borrow_mut().reset() adds r0, r10, #20 (+0x56), bl RefCell::borrow_mut (+0x5a), ldrd r0, r1, [r0] (+0x5e), ldr r1, [r1,#12] (+0x62), blx r1 at +0x64 (0x8011600). Sole Serial vtable 0x801b0b0+12 = 0x800bc11 (Serial::reset)."
+[site."<vna_core::console::Console>::read_line+0x7a"]
+targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::generation"]
+why = "Wire::select (wire.rs:126) inlined: self.usb.borrow().generation() passes r9 = wire+8 (+0x72), bl RefCell::borrow (+0x74), ldrd r0, r1, [r0], ldr r1, [r1,#20], blx r1 at +0x7a (0x8011616). Sole Cdc vtable 0x801b090+20 = Usb::generation."
+[site."<vna_core::console::Console>::read_line+0x16e"]
+targets = ["<nanovna_h4::peripherals::Serial as vna_core::console::wire::Serial>::read"]
+why = "Wire::try_read (wire.rs:274) inlined, Connection::Serial arm: borrows wire+20, ldrd r0, r1, [r0] (+0x15c), ldr r5, [r1,#20] (+0x164), blx r5 at +0x16e (0x801170a). Sole Serial vtable 0x801b0b0+20 = Serial::read."
+[site."<vna_core::console::Console>::read_line+0x18a"]
+targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::read"]
+why = "Wire::try_read (wire.rs:273) inlined, Connection::Usb arm: add r0, r10, #8 (+0x176), bl RefCell::borrow_mut (+0x17a), ldrd r0, r1, [r0] (+0x17e), ldr r3, [r1,#24] (+0x182), blx r3 at +0x18a (0x8011726). Sole Cdc vtable 0x801b090+24 = 0x800d82d (Usb::read)."
+
+[site."vna_core::console::handlers::capture+0x28"]
+targets = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::dimensions"]
+why = "handlers::capture (handlers.rs:516 -> file.rs:54) calls display.capture() at +0x18 (auto-resolved), returning view: &dyn ScreenRead in (r0, r1) saved to (r11, r10); +0x22..+0x28 loads slot +12 of r10 and calls blx r1 (0x800fa88). Sole ScreenRead vtable 0x801b218+12 = 0x800d869 (Device::dimensions)."
+[site."vna_core::console::handlers::capture+0x44"]
+targets = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::dimensions"]
+why = "Raw capture view.dimensions() (file.rs:66): slot +12 of ScreenRead vtable r10 at +0x44 (0x800faa4), as for +0x28."
+[site."vna_core::console::handlers::capture+0x6e"]
+targets = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::row"]
+why = "Raw capture view.row(y) (file.rs:71): slot +20 of ScreenRead vtable 0x801b218 = 0x800d879 (Device::row), blx r3 at +0x6e (0x800face)."
+[site."vna_core::console::handlers::capture+0xce"]
+targets = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::palette"]
+why = "Compressed capture view.palette() (file.rs:101): slot +16 of ScreenRead vtable 0x801b218 = 0x800d8e1 (Device::palette), blx r2 at +0xce (0x800fb2e)."
+[site."vna_core::console::handlers::capture+0x14e"]
+targets = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::row"]
+why = "Compressed capture view.row(y) (file.rs:117): slot +20 of ScreenRead vtable 0x801b218 = Device::row, blx r3 at +0x14e (0x800fbae)."
+
+# ---- console command dispatch
+[site."vna_core::console::run"]
+calls = 1
+tables = ["vna_core::console::dispatch::COMMANDS"]
+callers = ["<vna_core::console::Console>::poll"]
+why = "console::run (console/mod.rs:290-308, sole caller Console::poll+0xbe, 0 address-taken refs) invokes CommandSpec::run (dispatch.rs:158-160, blx r4 at +0x2a 0x8011ce2); every CommandSpec comes from COMMANDS."
+
+[site."<vna_app::sweep_port::Port<nanovna_h4::plain::TargetHal, 401: usize>>::service_at::<false: bool>"]
+calls = 1
+tables = ["vna_core::console::dispatch::COMMANDS"]
+callers = ["vna_rust_main"]
+why = "Sole caller vna_rust_main+0x9e (0x800e676): Console::dispatch is inlined into service_at::<false> and invokes the pending CommandSpec's handler at +0xf8 (0x800234c, blx r12); every pending CommandSpec comes from COMMANDS. (The direct-arm run stays out of line in Console::poll -> console::run.)"
+
+[site."vna_core::console::run_script_line::{closure#0}"]
+calls = 1
+tables = ["vna_core::console::dispatch::COMMANDS"]
+except = [
+  "vna_core::console::handlers::scan_command",
+  "vna_core::console::handlers::data",
+  "vna_core::console::handlers::frequencies",
+  "vna_core::console::handlers::time_command",
+  "vna_core::console::handlers::sd_list",
+  "vna_core::console::handlers::sd_read",
+  "vna_core::console::handlers::sd_delete",
+  "vna_core::console::handlers::dump",
+  "vna_core::console::handlers::touchcal",
+  "vna_core::console::handlers::touchtest",
+  "vna_core::console::handlers::msg",
+  "vna_core::console::handlers::cal",
+  "vna_core::console::handlers::capture",
+  "vna_core::console::handlers::refresh",
+  "vna_core::console::handlers::remote_input",
+  "vna_core::console::handlers::help",
+  "vna_core::console::handlers::info",
+  "vna_core::console::handlers::version",
+]
+except_rows = [0, 2, 3, 9, 10, 11, 12, 15, 16, 17, 20, 21, 28, 30, 31, 43, 44, 45]
+callers = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::ScriptHost>::with_script_wire"]
+why = "run_script_line (console/mod.rs:391-417) constructs this closure only after script_command returns a COMMANDS row with the SCRIPT flag and after handling msg directly; blx r5 at +0x36 (0x801279a) calls command.run. Sole caller is ScriptHost::with_script_wire. The 18 excluded rows are all non-SCRIPT commands plus msg."
+
+# ---- fmt::format (5 Sink::write calls; spilled method ptr on Thumb-2)
+[site."vna_core::fmt::format"]
+calls = 5
+targets = [
+  "<vna_core::console::wire::FormatWriter as vna_core::fmt::Sink>::write",
+  "<vna_core::plot::text::Cursor<vna_app::display::Platform<401: usize>> as vna_core::fmt::Sink>::write",
+  "<vna_core::gfx::text::PrintChunk as vna_core::fmt::Sink>::write",
+  "<vna_core::fmt::Buffer as vna_core::fmt::Sink>::write",
+]
+callers = [
+  "<vna_core::console::wire::Wire>::print",
+  "<vna_core::plot::text::Painter<vna_app::display::Platform<401: usize>>>::print",
+  "vna_core::gfx::text::format_chunk",
+  "vna_core::fmt::format_buf",
+]
+why = "fmt::format (fmt/mod.rs:341) calls sink.write at 5 sites (+0x56 0x801044e, +0x3c2 0x80107ba, +0x40c 0x8010804, +0x430 0x8010828, +0x466 0x801085e) via its r2 method-pointer argument (kept in r10 and [sp,#28]). 0 address-taken refs in the ELF; the 4 direct callers pass the exact 4 Sink::write implementations listed."
+
+[interrupts]
+# Functions entered with interrupts masked (BASEPRI = 32, Cortex-M4 priority 2):
+# no kernel-level IRQ can preempt while these run. All 38 matched C S/I/switch functions in
+# nanovna-h4.elf; 0 unmatched C *S/*I functions. No async IRQ runs at priority < 2 (SVC_Handler
+# at priority 1 is synchronous-only from Thread mode via _port_switch_from_isr), so
+# locked_interrupt = 0.
+locked = ['^(ch|bq|ibq|obq|sdu|usb|q|q_)[A-Z][A-Za-z]*[SI]$', '^_port_switch$', '^_port_switch_from_isr$', '^chSchDoReschedule$']
+
+[stacks.psp]
+# .pstack in boards/build.rs = 2304 B (0x900, 0x20000280..0x20000b80).
+# CORTEX_USE_FPU = TRUE; Reset_Handler+0x08..+0x54 sets FPCCR = ASPEN|LSPEN (0xc0000000),
+# enables CP10/CP11, executes vmsr fpscr, and sets CONTROL = 6 (SPSEL|FPCA).
+# interrupt_fpu = 212 B: 108 B hardware extended exception frame (104 B + up to 4 B STKALIGN)
+# plus 104 B artificial struct port_extctx subtracted on PSP by _port_irq_epilogue+0x2c
+# (sub r3, r4, #104). chThdCreate creates only _idle_thread (prio 1 < main prio 128), so
+# _port_irq_epilogue takes _port_exit_from_isr (svc 0) whose 104 B frame replaces the popped
+# artificial frame and SVC_Handler adds 104 B back.
+size = 2304
+roots = ["Reset_Handler"]
+interrupt = 68
+interrupt_fpu = 212
+
+[stacks.msp]
+# .mstack in boards/build.rs = 640 B (0x280, 0x20000000..0x20000280).
+# Every nvicEnableVector call in nanovna-h4.elf:
+#   prio 6: EXTI1/2/3 (Vector5C, Vector60, Vector64; extStart+0x6/+0xe/+0x1a)
+#   prio 3: DMA1_Ch4 I2S RX (__wrap_Vector78; initI2S+0xa), USB_LP (Vector16C; usb_lld_start+0x2a)
+#   prio 2: ADC1_2 (Vector88; adc_init+0x7a), TIM2 ST (VectorB0; st_lld_init+0x3c),
+#           USART1 (VectorD4; sd_lld_init+0x22)
+#   prio 13 (unused): irq 74 (Vector168 = _unhandled_exception; usb_lld_start+0x22)
+#   prio 1 (synchronous only): SVC_Handler (chSysInit+0x4e, invoked only from Thread mode
+#           at _port_switch_from_isr+0x4 when MSP is empty; depth 4 B).
+# nest = 36 B (32 B basic frame + 4 B STKALIGN); nest_fpu = 108 B (104 B extended + 4 B STKALIGN).
+size = 640
+levels = [["Vector5C", "Vector60", "Vector64"], ["__wrap_Vector78", "Vector16C"], ["Vector88", "VectorB0", "VectorD4"]]
+nest = 36
+nest_fpu = 108
