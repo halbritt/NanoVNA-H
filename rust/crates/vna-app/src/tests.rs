@@ -522,6 +522,53 @@ fn sweep_poll_reports_only_commands_still_stored_after_service() {
     );
 }
 
+fn assert_stored_version_refused(
+    check: impl FnOnce(&mut AppState<N>, &mut Port<'_, TestHal<H>, N>),
+) {
+    use vna_core::sweep::Instrument;
+
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            port.service_nested(app);
+            io.output.borrow_mut().clear();
+            app.set_sweep_mode(sweep_mode::UI_MODE);
+            io.input.borrow_mut().extend(b"version\r");
+            assert!(port.poll_console(app));
+            assert_eq!(&*io.output.borrow(), b"version\r\n");
+
+            check(app, port);
+            assert!(!port.idle_console().unwrap().0.has_pending());
+            port.service_top(app);
+            assert_eq!(&*io.output.borrow(), b"version\r\nerr: busy\r\nch> ");
+        },
+    );
+}
+
+#[test]
+fn stored_version_is_refused_at_the_ui_workspace_claim() {
+    use vna_core::ui::Host;
+    assert_stored_version_refused(|app, port| {
+        Device::new(app, port).ui_claim(sweep_mode::UI_BUSY);
+    });
+}
+
+#[test]
+fn stored_version_is_refused_when_poll_observes_a_measurement_reservation() {
+    assert_stored_version_refused(|app, port| {
+        assert!(app.try_begin_measurement_io());
+        port.service_nested(app);
+    });
+}
+
+#[test]
+fn stored_version_is_refused_when_dispatch_observes_a_remote_modal() {
+    assert_stored_version_refused(|app, port| {
+        app.set_sweep_mode(sweep_mode::REMOTE_MODAL);
+        port.service_top(app);
+    });
+}
+
 #[test]
 fn two_console_flips_coalesce_at_the_next_draw_point() {
     with_board::<H, N>(
