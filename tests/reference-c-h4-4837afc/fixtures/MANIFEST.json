@@ -1,0 +1,25 @@
+{
+  "schema": "nanovna-h4-recovery-manifest/1",
+  "c_commit": "4837afc9748ef1850fb997988d2f70001d916ee9",
+  "c_tree": "8e81689fb06cd855bce55076b574ec30bb1f3799",
+  "c_listing_sha256": "b31bda249d07b31781be4e0897513c0efcb4abb7ca0c19ce9d6046834610ac02",
+  "target": "NANOVNA_F303",
+  "covered_commits": [
+    "f091a82",
+    "95247c4",
+    "c373b72",
+    "0a0134a",
+    "5e425ac"
+  ],
+  "compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+  "files": {
+    "c-4837afc.pin": "b6fff40511bbba1a4886c41070b245861f3af0a247ac740441ac3d7e36c0d9d3",
+    "src/i2c_v2_oracle.c": "308843b54cac1b257814f5aa8fa0678f8720b328f436cf22876f13f02f0a7bdf",
+    "src/h4_includes.h": "2f182248ea9e8aff7fb2c2cddfd5a9e9a79e2ae93cb791f0bb7427f110ec9511",
+    "src/h4_mocks_io.h": "c04e51a9ac1480e3b5eb65abc273d9e4f563a586dca3c66459f33ea24d91ac47",
+    "src/h4_mocks_rf.h": "47dd7ac2f44f35d87e35b7b0af3f4454ea91586dcd5aed78099409572be98683",
+    "src/rf_dma_recovery_oracle.c": "f65a697f4a72bb1e91007b532d3be020fa24d6394f1af8d595189587a45fff4f",
+    "fixtures/h4-4837afc-i2c-v2.json": "b3d73c0b236351202618b82c68b5de6549ff0e75d5e624b5e1a23cca064c0b75",
+    "fixtures/h4-4837afc-rf-dma-recovery.json": "4e228a932160e9b6268e9325f02aa7e8df8ce5edab4680d24acb6d4f9976c4e5"
+  }
+}
