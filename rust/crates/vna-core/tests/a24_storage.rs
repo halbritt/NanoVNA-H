@@ -376,7 +376,8 @@ fn halfwords(bytes: &[u8]) -> Vec<u16> {
         .collect()
 }
 
-/// A sealed C record with random content and a sweep point count in range.
+/// A sealed C record with random content and with a sweep point count and a
+/// calibration point count in range.
 fn record(rng: &mut Rng) -> Vec<u8> {
     let mut bytes: Vec<u8> = (0..RECORD).map(|_| rng.next() as u8).collect();
     // Some erased words, which the metadata copy does not program.
@@ -386,6 +387,11 @@ fn record(rng: &mut Rng) -> Vec<u8> {
     }
     let points = 21 + rng.below(81) as u16;
     bytes[26..28].copy_from_slice(&points.to_le_bytes());
+    // From the random byte that is there: the sequence of the generator, and
+    // with it the content of all other bytes, is as before this count was
+    // checked.
+    let calibration = 2 + u16::from(bytes[34]) % 100;
+    bytes[34..36].copy_from_slice(&calibration.to_le_bytes());
     seal(bytes, PROPERTIES_MAGIC)
 }
 
@@ -1520,7 +1526,40 @@ fn reads_refuse_what_c_refuses() {
             assert_eq!(result, Ok(()));
             assert_eq!(output, bytes);
         } else {
-            assert!(result.is_err(), "{points} points");
+            assert_eq!(
+                result,
+                Err(Error::Image(ImageError::SweepPoints)),
+                "{points} points"
+            );
+            assert!(output.iter().all(|&byte| byte == 0));
+        }
+    }
+    // A calibration point count outside 2..=101: C recalls such a record.
+    // The Rust firmware refuses it in both layouts (decision
+    // compat-cal-points-recall, tests/t05_author.rs), and shows its label.
+    let mut flash = Cells::erased(11);
+    for (index, points) in [0u16, 1, 102, 0xffff, 2, 101].into_iter().enumerate() {
+        let slot = index % 3;
+        let mut bytes = record(&mut rng);
+        bytes[34..36].copy_from_slice(&points.to_le_bytes());
+        let bytes = seal(bytes, PROPERTIES_MAGIC);
+        a24::save_slot(&mut flash, slot as u16, &halfwords(&bytes)).unwrap();
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        assert_eq!(
+            a24::slot_label(&flash, slot as u16),
+            Some([word(4), word(8)])
+        );
+        let mut output = vec![0; RECORD];
+        let result = a24::recall_slot(&flash, slot as u16, &mut output);
+        if (2..=101).contains(&points) {
+            assert_eq!(result, Ok(()));
+            assert_eq!(output, bytes);
+        } else {
+            assert_eq!(
+                result,
+                Err(Error::Image(ImageError::CalibrationPoints)),
+                "{points} calibration points"
+            );
             assert!(output.iter().all(|&byte| byte == 0));
         }
     }
@@ -1647,6 +1686,7 @@ mod storage_api {
         record.sweep_start = rng.next() as u32;
         record.sweep_stop = rng.next() as u32;
         record.sweep_points = 21 + rng.below(81) as u16;
+        record.calibration_points = record.sweep_points;
         record.calibration_data[2][50] = [rng.next() as u32 as f32, 0.25];
         record.calibration_data[4][100] = [-1.5, rng.next() as u32 as f32];
         record
@@ -1663,6 +1703,7 @@ mod storage_api {
         record.sweep_start = 50_000;
         record.sweep_stop = 900_000_000;
         record.sweep_points = 401;
+        record.calibration_points = 401;
         record.calibration_data[4][400] = [1.5, -2.5];
         store.save_slot(&mut flash, 1, &mut record).unwrap();
         // The C record is at the C address, with the C magic and checksum.

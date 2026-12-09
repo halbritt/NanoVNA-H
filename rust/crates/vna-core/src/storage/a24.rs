@@ -68,7 +68,10 @@
 
 use vna_hal::Flash;
 
-use super::{CONFIG_MAGIC, Error, ImageError, MIN_SWEEP_POINTS, PAGE_SIZE, PROPERTIES_MAGIC, raw};
+use super::{
+    CONFIG_MAGIC, Error, ImageError, MIN_CAL_POINTS, MIN_SWEEP_POINTS, PAGE_SIZE, PROPERTIES_MAGIC,
+    raw,
+};
 
 /// The slot count. This is the one place in this crate that sets it: the
 /// first slot, the metadata payload and its length word follow from it.
@@ -90,6 +93,7 @@ const COEFFICIENTS: usize = 4040;
 pub const RECORD: usize = PREFIX + COEFFICIENTS + 4;
 pub const CONFIG: usize = 116;
 const SWEEP_POINTS: usize = 26;
+const CALIBRATION_POINTS: usize = 34;
 const MAX_SWEEP_POINTS: u16 = 101;
 
 const TAG_MAGIC: u32 = u32::from_le_bytes(*b"E8CF");
@@ -116,6 +120,7 @@ const _: () = {
     assert!(core::mem::offset_of!(Record, sweep_start) == 4);
     assert!(core::mem::offset_of!(Record, sweep_stop) == 8);
     assert!(core::mem::offset_of!(Record, sweep_points) == SWEEP_POINTS);
+    assert!(core::mem::offset_of!(Record, calibration_points) == CALIBRATION_POINTS);
     assert!(super::H_POINTS == MAX_SWEEP_POINTS as usize);
     assert!(super::CONFIG_SIZE == CONFIG);
     assert!(BLOCK <= SLOT_BYTES as usize);
@@ -387,7 +392,7 @@ pub fn clear<F: Flash>(flash: &mut F) -> Result<(), Error<F::Error>> {
 
 /// The parts of a slot that passed all checks.
 struct Image<'a> {
-    prefix: &'a [u8],
+    prefix: &'a [u8; PREFIX],
     coefficients: &'a [u8],
     checksum: &'a [u8],
 }
@@ -453,16 +458,28 @@ fn fill(output: &mut [u8], input: &[u8]) {
 
 /// Copy a saved slot into a C record of [`RECORD`] bytes. The record is not
 /// changed when the slot is empty or damaged or has a sweep point count
-/// outside the board's range.
+/// outside the board's range, or a calibration point count outside the range
+/// that the recall of the C layout takes (decision compat-cal-points-recall).
 pub fn recall_slot<F: Flash>(
     flash: &F,
     slot: u16,
     record: &mut [u8],
 ) -> Result<(), Error<F::Error>> {
     let image = image(flash, slot)?;
-    let points = le32(image.prefix, SWEEP_POINTS) as u16;
-    if !(MIN_SWEEP_POINTS..=MAX_SWEEP_POINTS).contains(&points) {
+    // Each range as one compare: two uses of `RangeInclusive::contains` are
+    // not inlined on the F072 target and cost 110 B.
+    let [low, high] = [image.prefix[SWEEP_POINTS], image.prefix[SWEEP_POINTS + 1]];
+    let points = u16::from_le_bytes([low, high]);
+    if points.wrapping_sub(MIN_SWEEP_POINTS) > MAX_SWEEP_POINTS - MIN_SWEEP_POINTS {
         return Err(Error::Image(ImageError::SweepPoints));
+    }
+    let [low, high] = [
+        image.prefix[CALIBRATION_POINTS],
+        image.prefix[CALIBRATION_POINTS + 1],
+    ];
+    let points = u16::from_le_bytes([low, high]);
+    if points.wrapping_sub(MIN_CAL_POINTS) > MAX_SWEEP_POINTS - MIN_CAL_POINTS {
+        return Err(Error::Image(ImageError::CalibrationPoints));
     }
     let size = Error::Image(ImageError::Size);
     if record.len() != RECORD {
