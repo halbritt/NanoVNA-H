@@ -40,30 +40,26 @@ Built and verified before `rust/crates/vna-app` lands from T13:
   manifest), independent `SHA256SUMS` self-integrity and file-name-set checks
   (raw `SHA256SUMS`, `manifest.json`, `events.log`, and `lcd.trace` differ
   across C and Rust; the comparator checks per-bundle integrity, manifest
-  `exit_status == 0` / scenario SHA-256 / `schema == "nanovna-host-sim/1"` and
-  `spi_timing` intake on non-C-oracle Rust manifests [the C-fixture exception
-  requires the recognized `nanovna-reference-app-manifest 1` shape with dict
-  `scenario.sha256` and no Rust markers], numeric tick prefixes on `events.log`
-  and all trace files [non-numeric prefixes fail rather than being stripped],
-  zero `FAIL` / `-> FAIL` lines, ordered `expect-flash` `-> pass` outcomes
-  matching the scenario's `expect-flash` directives, and equal flash counts in
-  `events.log`, candidate `lcd.trace` RAMWR/MADCTL invariants, scenario-matched
-  byte-exact `*.rgb565` frames and `flash.bin`, strict numeric-tick-stripped
-  `i2c.trace`, and wire-format-framed console replies/floats — reading `capture`
-  and binary `scan`/`scan_bin` payloads by wire length before searching for
-  `ch> `, enforcing scenario-derived initial prompt, command count/echoes,
-  prompt completion boundaries [so declared boot-only runs without prompts and
-  unwaited tail sends still pass, while empty or prompt-truncated consoles fail],
-  finite fixed-point numbers and finite non-negative tolerances, expected `scan`
-  row counts, normalizing only the `Build Time:` line in place on `info` when
-  `--allow-build-time-diff` is passed, and enforcing `expect-reply`,
-  `expect-capture`, and `expect-magnitude` uniformly across all commands
-  including `data`/`scan`; the only runner-delegated assertion supported by the
-  pinned C/Rust runners is `expect-flash` [`record` / `erased`], enforced via
-  `manifest.json` `exit_status == 0`, zero `-> FAIL` lines, matching ordered
-  `expect-flash ... -> pass` lines in both `events.log` files, and byte-exact
-  final `flash.bin` — intermediate pre-final flash states are verified by the
-  runners and evidenced through `events.log`), full positive/negative-control
+  integer `exit_status == 0` [rejecting booleans] / scenario SHA-256 /
+  `schema == "nanovna-host-sim/1"` and `spi_timing` intake on the Rust side
+  [the surrogate C-vs-C exception requires BOTH explicit `--allow-c-candidate`
+  AND the recognized `nanovna-reference-app-manifest 1` shape], numeric tick
+  prefixes on `events.log` and all trace files [non-numeric prefixes fail
+  rather than being stripped], zero `FAIL` / `-> FAIL` lines, validated
+  `expect-flash` `-> pass` receipts [address, size, magic, erased byte length]
+  matching the scenario's `expect-flash` directives, equal flash counts in
+  `events.log`, non-empty `i2c.trace` and `lcd.trace` RAMWR/MADCTL invariants
+  on both sides, non-empty `flash.bin`, exact board-sized `*.rgb565` frames
+  verified bit-exact against their companion `*.ppm` files, strict
+  numeric-tick-stripped `i2c.trace`, and wire-format-framed console replies —
+  decoding firmware terminal backspace (`\x08 \x08\0`), high-bit (`0x80..0xff`)
+  echo, quoted arguments, and `uint16` point narrowing, rejecting bare interior
+  CR and leading `+` on scenario integers at intake, enforcing unasserted
+  `data` row counts and `capture` board byte counts, comparing finite
+  fixed-point numbers with exact `Decimal` precision above `2^53`, normalizing
+  only the `Build Time:` line in place on `info` when `--allow-build-time-diff`
+  is passed, and enforcing `expect-reply`, `expect-capture`, and
+  `expect-magnitude` uniformly across all commands), full positive/negative-control
   suite (`--self-check`), and an AST reporting-site + regex/logic mutation audit
   killing 100% of reporting sites with zero allow-list exemptions (executed
   inside `tests/host-sim/run check` and standalone via `tests/host-sim/run mutants`).
@@ -82,6 +78,14 @@ working tree; full 40-char provenance is always logged and written to
 `$HOST_SIM_OUT/provenance.json`. Because `rust/Cargo.toml` sets `panic = "abort"`,
 `run` passes `--config 'profile.dev.panic="unwind"'` so `SimAbort` and
 `vna_sim::SimExit` unwind cleanly (enforced at compile time in `src/limits.rs`).
+For staged archive builds (`HOST_SIM_HAL_PIN=...`), `run` exports
+`NANOVNA_C_BASELINE_REPOSITORY` from the enclosing Git repository automatically
+so `vna-fatfs`'s `checks/c-baseline` resolves cleanly without manual environment
+setup (override `NANOVNA_C_BASELINE_REPOSITORY` if invoking staged Cargo builds
+directly outside a Git checkout). `build.rs` probes `vna-app/src/lib.rs` so
+`SimAudio::capture`, `Audio::start`, and `Hal::start_console` adapt cleanly to
+both the integration signature (`&mut [[u8; 2]; 192]`, pin `5cd5427`) and
+earlier pins (`&mut [i16; 192]`, pin `58405c5`).
 
 ## Committed hard limits (`src/limits.rs`)
 
@@ -101,27 +105,33 @@ with frozen time or converting trace caps into bus faults:
 - **Record & flash comparison (F1, R33b C, R53/b/c)**: `compare.py` checks
   independent bundle self-integrity (`SHA256SUMS`: no malformed lines, missing
   targets, tampered files, or unhashed files) and matching file-name sets,
-  `manifest.json` (`exit_status == 0`, scenario SHA-256, and
+  `manifest.json` (integer `exit_status == 0`, scenario SHA-256, and
   `schema == "nanovna-host-sim/1"` + `spi_timing == expected_spi_timing`
-  [default `zero-tick`] on any Rust manifest that does not match the recognized
-  C reference-app manifest shape `format == "nanovna-reference-app-manifest 1"`
+  [default `zero-tick`] on the Rust candidate; C-vs-C surrogate comparisons
+  must pass `--allow-c-candidate` explicitly and still match the recognized C
+  reference-app manifest shape `format == "nanovna-reference-app-manifest 1"`
   with dict `scenario.sha256` and no Rust markers), `events.log` (numeric tick
   prefix on every line, zero `FAIL` / `-> FAIL` lines, matching ordered
-  `expect-flash` `-> pass` sequence for every scenario `expect-flash` directive,
-  and matching bus-level flash counts `flash_erases`, `flash_programs`,
-  `flash_errors`; raw event lines and C two-thread scheduler counters differ and
-  are not compared byte-for-byte, and intermediate pre-final flash states rely
-  on the runners' `events.log` pass outcomes while final `flash.bin` is checked
-  byte-exact), and candidate `lcd.trace` invariants (numeric tick prefixes,
-  non-zero RAMWR `2C`, valid `MADCTL == 0x28`; raw LCD traces differ across C
-  and Rust). Console segmentation frames binary `capture` and `scan`/`scan_bin`
-  replies by wire length before searching for `ch> `, and enforces scenario-declared
-  prompt/command completion boundaries (so boot-only no-prompt runs and unwaited
-  tail commands pass while empty or short consoles fail). Cross-language
-  byte-exact checks apply to scenario-matched `*.rgb565` frames, `flash.bin`
-  (required whenever `flash_erases > 0` or `flash_programs > 0`), and non-float
-  console replies; strict numeric-tick-stripped exact checks apply to `i2c.trace`
-  and `flash.trace` (non-numeric tick prefixes fail). Agreed Option B with T12a:
+  `expect-flash` `-> pass` receipts validating address, size, magic, and erased
+  byte length for every scenario `expect-flash` directive, and matching
+  bus-level flash counts `flash_erases`, `flash_programs`, `flash_errors`; raw
+  event lines and C two-thread scheduler counters differ and are not compared
+  byte-for-byte, and intermediate pre-final flash states rely on the runners'
+  validated `events.log` receipts while final `flash.bin` is checked
+  byte-exact), and `lcd.trace` invariants on both C and Rust (numeric tick
+  prefixes, non-zero RAMWR `2C`, valid `MADCTL == 0x28`; raw LCD traces differ
+  across C and Rust). Console segmentation frames binary `capture` and
+  `scan`/`scan_bin` replies by wire length before searching for `ch> ` (with
+  firmware quote stripping, `uint16` point narrowing, and terminal backspace /
+  high-bit echo decoding), enforces unasserted `data` row counts and `capture`
+  board byte counts, and enforces scenario-declared prompt/command completion
+  boundaries (so boot-only no-prompt runs and unwaited tail commands pass while
+  empty or short consoles fail). Cross-language byte-exact checks apply to
+  scenario-matched board-sized `*.rgb565` frames (plus bit-exact companion
+  `*.ppm` verification), non-empty `flash.bin` (required whenever
+  `flash_erases > 0` or `flash_programs > 0`), and non-float console replies;
+  strict non-empty numeric-tick-stripped exact checks apply to `i2c.trace` and
+  `flash.trace` (non-numeric tick prefixes fail). Agreed Option B with T12a:
   `tests/sim-models/flash.c` counts programmed halfwords (`f->programs += done`,
   matching RM0091 16-bit flash writes regardless of call chunking) so
   `flash_programs` stays in `FLASH_KEYS`. Starting at `e46b490`/`658fa92`, both

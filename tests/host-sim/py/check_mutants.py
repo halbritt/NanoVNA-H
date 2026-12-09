@@ -208,8 +208,8 @@ def main(argv: list[str]) -> int:
         ),
         (
             "Rust flat manifest bypasses C-fixture shape check (E)",
-            "if not _is_c_oracle_manifest(data):",
-            'if "spi_timing" in data or data.get("schema") == "nanovna-host-sim/1":',
+            "if not (allow_c_candidate and _is_c_oracle_manifest(data)):",
+            "if not allow_c_candidate:",
         ),
         # R53d HIGH-1 admission logic mutants:
         (
@@ -278,6 +278,22 @@ def main(argv: list[str]) -> int:
             "bare interior CR rejection bypassed (R53d-4)",
             'if b"\\r" in raw_line:',
             "if False:",
+        ),
+        # R53d LOW logic mutants:
+        (
+            "boolean exit_status accepted as 0 (R53d-5)",
+            "if isinstance(ex, bool) or not isinstance(ex, int) or ex != 0:",
+            "if ex != 0:",
+        ),
+        (
+            "large fixed-point Decimal diff bypassed (R53d-5)",
+            "if (\n        not math.isfinite(diff)\n        or diff <= data_tol\n        or max(abs(c0), abs(c1), abs(r0), abs(r1)) >= 1e9\n    ):",
+            "if False:",
+        ),
+        (
+            "C-oracle candidate bypass allowed without --allow-c-candidate (R53d-5)",
+            "if not (allow_c_candidate and _is_c_oracle_manifest(data)):",
+            "if not _is_c_oracle_manifest(data):",
         ),
     ]
     extra_killed = 0
