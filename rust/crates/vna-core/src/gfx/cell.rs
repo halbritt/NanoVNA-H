@@ -264,75 +264,63 @@ impl<'a> CellSurface<'a> {
         }
     }
 
-    /// Draw one character without shadow at `pos`, returning horizontal advance width.
     #[inline(never)]
-    pub fn draw_char(&mut self, pos: CellPos, ch: u8) -> i32 {
+    fn draw_char_inner(&mut self, pos: CellPos, ch: u8, shadow: bool) -> i32 {
         let Some(rows) = self.font.glyph_rows(ch) else {
             return 0;
         };
-        let Some((width, step)) = self.font.glyph_metrics(rows) else {
+        let Some((width, _)) = self.font.glyph_metrics(rows) else {
             return 0;
         };
-        self.blit_bitmap(pos.x(), pos.y(), u32::from(step), u32::from(self.font.height), rows);
+        let h = u32::from(self.font.height);
+        if shadow {
+            self.blit_bitmap_shadow(pos.x() - 1, pos.y() - 1, u32::from(width), h, rows);
+        } else {
+            self.blit_bitmap(pos.x(), pos.y(), u32::from(width), h, rows);
+        }
         i32::from(width)
+    }
+
+    #[inline(never)]
+    fn draw_text_inner(&mut self, pos: CellPos, bytes: &[u8], shadow: bool) -> i32 {
+        let mut x = pos.x();
+        let y = pos.y() as i16;
+        let fh = i32::from(self.font.height);
+        let cw = CELL_WIDTH as i32;
+        let ch = CELL_HEIGHT as i32;
+        if ((pos.y() + fh) as u32) >= ((ch + fh) as u32) || x >= cw {
+            return 0;
+        }
+        for &b in bytes {
+            if x >= cw {
+                break;
+            }
+            x += self.draw_char_inner(CellPos::new(x as i16, y), b, shadow);
+        }
+        x
+    }
+
+    /// Draw one character without shadow at `pos`, returning horizontal advance width.
+    #[inline]
+    pub fn draw_char(&mut self, pos: CellPos, ch: u8) -> i32 {
+        self.draw_char_inner(pos, ch, false)
     }
 
     /// Draw one character with 1px shadow at `pos`, returning horizontal advance width.
-    #[inline(never)]
+    #[inline]
     pub fn draw_char_shadow(&mut self, pos: CellPos, ch: u8) -> i32 {
-        let Some(rows) = self.font.glyph_rows(ch) else {
-            return 0;
-        };
-        let Some((width, step)) = self.font.glyph_metrics(rows) else {
-            return 0;
-        };
-        self.blit_bitmap_shadow(
-            pos.x() - 1,
-            pos.y() - 1,
-            u32::from(step),
-            u32::from(self.font.height),
-            rows,
-        );
-        i32::from(width)
+        self.draw_char_inner(pos, ch, true)
     }
 
     /// Draw a byte string without shadow (`cell_printf` clipping, `plot.c:351-375`).
-    #[inline(never)]
+    #[inline]
     pub fn draw_text(&mut self, pos: CellPos, bytes: &[u8]) -> i32 {
-        let mut x = pos.x();
-        let y = pos.y() as i16;
-        let fh = i32::from(self.font.height);
-        let cw = CELL_WIDTH as i32;
-        let ch = CELL_HEIGHT as i32;
-        if ((pos.y() + fh) as u32) >= ((ch + fh) as u32) || x >= cw {
-            return 0;
-        }
-        for &b in bytes {
-            if x >= cw {
-                break;
-            }
-            x += self.draw_char(CellPos::new(x as i16, y), b);
-        }
-        x
+        self.draw_text_inner(pos, bytes, false)
     }
 
     /// Draw a byte string with 1px shadow border (`_USE_SHADOW_TEXT_`).
-    #[inline(never)]
+    #[inline]
     pub fn draw_text_shadow(&mut self, pos: CellPos, bytes: &[u8]) -> i32 {
-        let mut x = pos.x();
-        let y = pos.y() as i16;
-        let fh = i32::from(self.font.height);
-        let cw = CELL_WIDTH as i32;
-        let ch = CELL_HEIGHT as i32;
-        if ((pos.y() + fh) as u32) >= ((ch + fh) as u32) || x >= cw {
-            return 0;
-        }
-        for &b in bytes {
-            if x >= cw {
-                break;
-            }
-            x += self.draw_char_shadow(CellPos::new(x as i16, y), b);
-        }
-        x
+        self.draw_text_inner(pos, bytes, true)
     }
 }
