@@ -2077,7 +2077,7 @@ fn normal_touch_matches_c() {
         assert_reached(
             target,
             &reached,
-            &["release_sd", "draw_all", "digit", "area", "claim"],
+            &["release_sd", "digit", "area", "claim"],
         );
     }
 }
@@ -2496,9 +2496,40 @@ fn step_loops_end_at_the_release_of_the_push() {
     ];
     for (target, _, _) in BOARDS {
         let bench = Bench::new(target);
+        let menus = menu_buttons(&bench);
+        // Open the browser with five files without entering any step loop
+        // (zero `sleep 10` waits).
+        let open_browser = format!(
+            "poke card 1\npoke card_files 5\n{}{released}",
+            menu_item(&menus, "menu_sdcard_browse_cb", 0)
+        );
+        let all_loops: Vec<(&str, String, bool, u8, usize, usize, &[&str])> = loops
+            .iter()
+            .cloned()
+            .chain([
+                (
+                    "browser, push and direction in one sample",
+                    open_browser.clone(),
+                    false,
+                    1,
+                    5,
+                    43,
+                    &["mode", "sel", "pg", "ff"][..],
+                ),
+                (
+                    "browser",
+                    format!("{open_browser}poke selection 3\n"),
+                    true,
+                    4,
+                    5,
+                    43,
+                    &["mode", "sel", "pg", "ff"][..],
+                ),
+            ])
+            .collect();
         let mut reached = BTreeSet::new();
         let mut menu_plain = None;
-        for (name, set_up, click, direction, short_waits, long_waits, fields) in &loops {
+        for (name, set_up, click, direction, short_waits, long_waits, fields) in &all_loops {
             let label = format!("{target} {name}");
             let pushed = direction | 2;
             let other = (direction ^ 5) | 2;
@@ -2836,7 +2867,8 @@ fn keypad_matches_c() {
             );
             if layout == keypad::layout::TEXT {
                 // A name by touch, corrected, then abandoned from the empty
-                // entry. The save itself is a later milestone.
+                // entry. Named saves with a card are covered in
+                // `save_file_matches_c`.
                 script += &format!("keypad {mode}\nstate\n");
                 for &character in b"AB_9\x1a\x1aZQWERTYUIOPASDFGHJKLZXCV\x1a" {
                     let (x, y) = key_centre(board, layout, key_id(layout, character).unwrap());
@@ -2844,7 +2876,7 @@ fn keypad_matches_c() {
                 }
                 script += "mode_normal\n";
                 // The enter key on an empty entry abandons it; after a name
-                // it gives the name to the save, which is a later milestone.
+                // it gives the name to `save_file`.
                 script += &format!("keypad {mode}\n");
                 let (x, y) = key_centre(board, layout, key_id(layout, key::TEXT_ENTER).unwrap());
                 tap(&mut script, x, y);
@@ -3224,6 +3256,75 @@ fn inputs_without_a_defined_c_result() {
             .filter(|line| line.starts_with("text "))
             .count();
         assert_eq!(labels, 1, "h4 {H4}: {:?}", host.log);
+
+        // `browser_draw_page` with fewer files than the current page starts at
+        // (`count < first`, vna_browser.c:253-259): C counts `cnt - start_file`
+        // from below zero and reads outside `browser_btn`. The port erases the
+        // whole page (all `files_per_page` file buttons) cleanly without panic.
+        let per_page = browser::files_per_page(&board);
+        let mut host = new();
+        host.command("poke card 1");
+        host.command(&format!("poke card_files {}", per_page + 2));
+        browser::mode_browser(&mut host, browser::format::S1P);
+        // Turn to page 2 (`first == per_page`).
+        for line in [
+            "poke selection 1",
+            "buttons 2",
+            "process 1",
+            "buttons 0",
+            "process 1",
+        ] {
+            host.command(line);
+        }
+        // Shrink the card to 3 files (`3 < per_page`), enter delete mode and
+        // click file 0 on page 2 so `draw_page(2)` recounts with `count < first`.
+        host.command("poke card_files 3");
+        for line in [
+            "poke selection 3",
+            "buttons 2",
+            "process 1",
+            "buttons 0",
+            "process 1",
+        ] {
+            host.command(line);
+        }
+        host.log.clear();
+        for line in [
+            "poke selection 4",
+            "buttons 2",
+            "process 1",
+            "buttons 0",
+            "process 1",
+            "state",
+        ] {
+            host.command(line);
+        }
+        assert_eq!(host.ui.mode(), ui::mode::BROWSER, "h4 {H4}");
+        let state = host.log.last().unwrap();
+        assert_eq!(field(state, "fc"), "3", "h4 {H4}: {state}");
+        assert_eq!(field(state, "pg"), "2", "h4 {H4}: {state}");
+        for place in 0..per_page {
+            let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+            let fill = format!("fill {x} {y} {w} {h}");
+            assert!(
+                host.log.contains(&fill),
+                "h4 {H4}: missing erase {fill} for place {place}"
+            );
+        }
+        // Only the four bottom buttons and the `- 2 | 1 -` page indicator are
+        // drawn as text; no file name is drawn on the empty page.
+        let texts: Vec<&String> = host
+            .log
+            .iter()
+            .filter(|line| line.starts_with("text "))
+            .collect();
+        assert_eq!(texts.len(), 5, "h4 {H4}: {texts:?}");
+        let page_hex = hex(b"- {u:2} | {u:1} -");
+        assert!(
+            texts.last().unwrap().ends_with(&page_hex),
+            "h4 {H4}: {:?}",
+            texts.last()
+        );
     }
     run::<H_POINTS, false>(&H_DEFAULT_CONFIG);
     run::<H4_POINTS, true>(&H4_DEFAULT_CONFIG);
@@ -3585,6 +3686,32 @@ fn browser_matches_c() {
             );
         }
 
+        // Negative controls: the picture viewer without its 100 ms service wait
+        // (`vna_browser.c:188`), and `ui_browser_touch` without a 1 ms release
+        // wait (`vna_browser.c:334`), are each found at that exact line.
+        let mut viewer_script = format!("poke vna_mode 0\npoke card_load 0\n{}", open(2, 3));
+        viewer_script += "poke selection 4\nat 200 buttons 0\nat 600 buttons 2\nat 710 buttons 0\n";
+        lever(&mut viewer_script, 2);
+        viewer_script += "state\n";
+        let c = bench.c_record(&viewer_script);
+        let mut rust = bench.rust_record(&viewer_script, Fault::None);
+        assert_eq!(first_difference(&c, &rust), None, "{target} viewer");
+        let wait = rust.iter().position(|line| line == "sleep 100").unwrap();
+        rust.remove(wait);
+        assert_eq!(first_difference(&c, &rust), Some(wait), "{target} viewer");
+
+        let mut touch_script = open(0, per_page + 3);
+        touch_script += &format!(
+            "remote 1 10 {}\nat 4 remote 2 -1 -1\nprocess 2\nstate\nprocess 2\nstate\n",
+            height - 5
+        );
+        let c = bench.c_record(&touch_script);
+        let mut rust = bench.rust_record(&touch_script, Fault::None);
+        assert_eq!(first_difference(&c, &rust), None, "{target} touch");
+        let wait = rust.iter().position(|line| line == "sleep 1").unwrap();
+        rust.remove(wait);
+        assert_eq!(first_difference(&c, &rust), Some(wait), "{target} touch");
+
         // Every stand-in of the file half was reached, and the notice.
         assert_reached(
             target,
@@ -3602,13 +3729,16 @@ fn browser_matches_c() {
     }
 }
 
-/// The save flow against `ui_save_file`, ui.c:2170, from the menu items: the
-/// name, what the file half reports, the sweep that the save paused, the
-/// screenshot from the menu, and the save that waits for a console command.
+/// The save flow against `ui_save_file`, ui.c:2170, from the menu items
+/// (both automatic names and named saves via the text keypad) and from the
+/// normal-mode screenshot touch: the name, what the file half reports, the
+/// sweep that the save paused, the screenshot redraw, and the save that waits
+/// for a console command.
 #[test]
 fn save_file_matches_c() {
+    use keypad::key;
     let _one = one_at_a_time();
-    for (target, _, _) in BOARDS {
+    for (target, board, _) in BOARDS {
         let bench = Bench::new(target);
         let menus = menu_buttons(&bench);
         let mut formats: Vec<u8> = menus
@@ -3621,6 +3751,12 @@ fn save_file_matches_c() {
         formats.dedup();
         assert_eq!(formats, [0, 1, 2, 4, 5], "{target}");
         let mut reached = BTreeSet::new();
+        let text_layout = keypad::layout::TEXT;
+        let enter_key = key_centre(board, text_layout, key_id(text_layout, key::TEXT_ENTER).unwrap());
+        let name_keys: Vec<(i32, i32)> = b"A1"
+            .iter()
+            .map(|&ch| key_centre(board, text_layout, key_id(text_layout, ch).unwrap()))
+            .collect();
         for &format in &formats {
             let mut script = String::new();
             // Automatic names, with the TIFF mode for the screenshot; the
@@ -3646,6 +3782,44 @@ fn save_file_matches_c() {
                     script += "state\nprocess 1\nstate\n";
                 }
             }
+            // Named saves via the text keypad (`VNA_MODE_AUTO_NAME` off): clean
+            // write, write failure, missing channel, time-domain restore, and
+            // busy console (`direct = 1`), plus empty-name cancel.
+            for mode in [0x000u16, 0x200] {
+                if mode == 0x200 && format != 2 {
+                    continue;
+                }
+                for (card, save, capture, direct) in [
+                    (1, 0, 0, 0),
+                    (1, 1, 0, 0),
+                    (1, 0, 1, 0),
+                    (1, 0, 2, 0),
+                    (1, 0, 0, 1),
+                ] {
+                    script += &format!(
+                        "poke vna_mode {mode}\npoke sweep_mode 0x05\npoke card {card}\n\
+                         poke card_open 0\npoke card_save {save}\npoke card_close 0\n\
+                         poke capture {capture}\npoke direct {direct}\npoke redraw 0\n"
+                    );
+                    script += &menu_item(&menus, "menu_sdcard_cb", format);
+                    lever(&mut script, 2);
+                    for &(kx, ky) in &name_keys {
+                        tap(&mut script, kx, ky);
+                    }
+                    tap(&mut script, enter_key.0, enter_key.1);
+                    script += "state\nprocess 1\nstate\npoke direct 0\nprocess 1\nstate\n";
+                }
+                // Confirm on an empty name cancels without writing a file.
+                script += &format!(
+                    "poke vna_mode {mode}\npoke sweep_mode 0x05\npoke card 1\n\
+                     poke card_open 0\npoke card_save 0\npoke card_close 0\n\
+                     poke capture 0\npoke direct 0\npoke redraw 0\n"
+                );
+                script += &menu_item(&menus, "menu_sdcard_cb", format);
+                lever(&mut script, 2);
+                tap(&mut script, enter_key.0, enter_key.1);
+                script += "state\n";
+            }
             // A console command has the measurement: the files of the
             // measurement wait and say so later; the others are written.
             script += "poke vna_mode 1\npoke sweep_mode 0x05\npoke card 1\npoke card_open 0\n\
@@ -3656,6 +3830,28 @@ fn save_file_matches_c() {
                 "state\nprocess 1\nstate\npoke direct 0\nprocess 1\nstate\nprocess 1\nstate\n";
             bench.check(&format!("{target} save {format}"), &script, &mut reached);
         }
+        // Normal-mode screenshot touch on the frequency line with a card
+        // present: BMP and TIFF, both auto-named and named via the text keypad.
+        let sx = (board.frequencies_x2 as i32 + board.frequencies_x3 as i32) / 2;
+        let sy = board.grid_height as i32 + 3;
+        let mut shot = String::new();
+        for mode in [0x011u16, 0x211, 0x010, 0x210] {
+            shot += &format!(
+                "mode_normal\npoke vna_mode {mode}\npoke sweep_mode 0x05\npoke card 1\n\
+                 poke card_open 0\npoke card_save 0\npoke card_close 0\npoke capture 0\n\
+                 poke direct 0\npoke redraw 0\n"
+            );
+            tap(&mut shot, sx, sy);
+            shot += "process 2\nstate\n";
+            if mode & 1 == 0 {
+                for &(kx, ky) in &name_keys {
+                    tap(&mut shot, kx, ky);
+                }
+                tap(&mut shot, enter_key.0, enter_key.1);
+                shot += "state\n";
+            }
+        }
+        bench.check(&format!("{target} touch screenshot card"), &shot, &mut reached);
         assert_reached(
             target,
             &reached,

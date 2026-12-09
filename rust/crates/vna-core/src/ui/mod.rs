@@ -414,9 +414,9 @@ pub trait Host<const POINTS: usize> {
     fn save_file(&mut self, kind: u8, named: bool, name: &mut [u8; FILE_NAME_BYTES]) -> FileSaved;
 }
 
-/// The statics of ui.c:51-190 and 2900 that the ported parts use. 52 bytes; the
-/// same C objects take 66 (the menu stack is five pointers there, and the
-/// keypad layout is a pointer).
+/// The statics of ui.c:51-190, 2900 and vna_browser.c:20-23. 60 bytes; the
+/// same C objects take 75 (the menu stack is five pointers there, the keypad
+/// layout is a pointer, and `page_count` is stored beside `file_count`).
 #[derive(Clone, Copy, Debug)]
 pub struct Ui {
     /// `last_button_down_ticks` and `last_button_repeat_ticks`, ui.c:52-53.

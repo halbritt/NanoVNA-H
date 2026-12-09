@@ -454,6 +454,12 @@ int main(int argc, char **argv) {
   printf("\ntouchmark\t%d\t%d\t%d\t%d\t", TOUCH_MARK_W, TOUCH_MARK_H, TOUCH_MARK_X, TOUCH_MARK_Y);
   for (size_t i = 0; i < sizeof(touch_bitmap); i++) printf("%02x", touch_bitmap[i]);
   putchar('\n');
+  printf("browser\t%d\n", FILES_PER_PAGE);
+  for (int i = 0; i < FILE_BUTTON_FILE + FILES_PER_PAGE; i++) {
+    browser_btn_t b;
+    browser_get_button_pos(i, &b);
+    printf("browserbtn\t%d\t%d\t%d\t%d\t%d\t%d\n", i, b.x, b.y, b.w, b.h, b.ofs);
+  }
   for (int i = 0; info_about[i]; i++) {
     printf("info\t%d\t", i);
     print_hex(info_about[i]);

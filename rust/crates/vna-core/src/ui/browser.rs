@@ -414,8 +414,8 @@ pub(crate) fn touch<const POINTS: usize, H: Host<POINTS>>(host: &mut H, x: i16, 
     }
 }
 
-/// `ui_browser_lever`, vna_browser.c:342. The step loop ends at the release
-/// of the push, as every step loop does (`input::btn_wait_step`).
+/// `ui_browser_lever`, vna_browser.c:342. Calls `input::btn_wait_step`
+/// (`compat-lever-rule-long-tick`: ends at a stored-push click from `dt >= 500 ms`).
 pub(crate) fn lever<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut status: u8) {
     if status == event::CLICK {
         let selection = host.ui().selection as i32;
