@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,7 +41,7 @@ REF_PAT = r"([0-9a-f]{7,40}) (rust/[^\s:`]+)::([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-
 REF_RE = re.compile(rf"^{REF_PAT}$")
 PARTIAL_RE = re.compile(r"^PARTIAL\s+(.+?)\s+\[([a-z0-9_,-]+)\]$")
 CONTRACT_RE = re.compile(rf"^CONTRACT\s+{REF_PAT}(?:\s+\[([a-z0-9_,-]+)\])?$")
-TAG_RE = re.compile(r"\bmatrix:\s*([A-Z]+-[A-Za-z0-9_-]+)\s+(H|H4|H,H4|H4,H)\s+\[([a-z0-9_,-]+)\]")
+TAG_RE = re.compile(r"\bmatrix:\s*([A-Z]+-[A-Za-z0-9_-]+)\s+(H|H4|H,H4|H4,H)\s+\[([a-z0-9_,-]*)\]")
 ROW_CLASSES_RE = re.compile(r"\bClasses:\s*([a-z0-9_,\s-]+)\.", re.IGNORECASE)
 RAW_CLASSES_PREFIX_RE = re.compile(r"\bClasses\b\s*:?", re.IGNORECASE)
 SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
@@ -282,7 +283,10 @@ def index_rust_functions(
                 j += 1
             inner_attr = " ".join(cleaned[i:j].split())
             if inner_attr.startswith("#![cfg"):
-                file_disallowed_attrs.append(inner_attr)
+                if mod_stack:
+                    mod_stack[-1][2].append(inner_attr)
+                else:
+                    file_disallowed_attrs.append(inner_attr)
             i = j
             continue
         if cleaned[i : i + 2] == "#[" and brace_depth == mod_depth:
@@ -676,23 +680,61 @@ def is_cargo_active_test(
     return False
 
 
-def check_dirty_files(repo_dir: Path, rel_paths: set[str], matrix_path: Path) -> None:
-    """Fail closed if any cited test file or Cargo manifest differs from git HEAD."""
-    watch = sorted(rel_paths)
-    for static_rel in ("rust/Cargo.toml", "rust/Cargo.lock"):
-        if (repo_dir / static_rel).exists() or run_git(repo_dir, "cat-file", "-e", f"HEAD:{static_rel}").returncode == 0:
-            watch.append(static_rel)
-    for manifest in sorted((repo_dir / "rust/crates").glob("*/Cargo.toml")):
-        watch.append(manifest.relative_to(repo_dir).as_posix())
-    if not watch:
-        return
-    st = run_git(repo_dir, "status", "--porcelain", "--", *watch)
+def check_dirty_files(repo_dir: Path, matrix_path: Path) -> None:
+    """Fail closed if any workspace file under rust/ differs from git HEAD."""
+    st = run_git(repo_dir, "status", "--porcelain", "--", "rust")
     if st.returncode != 0:
-        raise MatrixError("missing-git", repo_dir, 1, "git status failed while checking clean test files")
+        raise MatrixError("missing-git", repo_dir, 1, "git status failed while checking clean workspace under rust/")
     dirty_lines = [ln for ln in st.stdout.splitlines() if ln.strip()]
     if dirty_lines:
         dirty_rel = dirty_lines[0][3:].strip().split(" -> ")[-1]
-        raise MatrixError("dirty-test-file", repo_dir / dirty_rel, 1, f"cited test or Cargo file has uncommitted edits: {dirty_rel}")
+        raise MatrixError(
+            "dirty-test-file",
+            repo_dir / dirty_rel,
+            1,
+            f"uncommitted workspace edit in {dirty_rel}; commit all rust/ changes first so HEAD sources match Cargo builds",
+        )
+
+
+def validate_tag(
+    tag: TagSpec,
+    row_classes: tuple[str, ...] | None,
+    err_path: Path,
+    err_lineno: int,
+    board_hint: str | None = None,
+) -> None:
+    """Validate that a // matrix: tag has a non-empty class list in the row's vocabulary and declared Classes."""
+    if not tag.classes:
+        raise MatrixError(
+            "r-scope-unknown-class",
+            err_path,
+            err_lineno,
+            f"// matrix: tag for {tag.row_id} has empty class list",
+            row_id=tag.row_id,
+            board=board_hint,
+        )
+    vocab = CMD_CLASSES if tag.row_id.startswith("CMD-") else NON_CMD_CLASSES
+    bad_vocab = [c for c in tag.classes if c not in vocab]
+    if bad_vocab:
+        raise MatrixError(
+            "r-scope-unknown-class",
+            err_path,
+            err_lineno,
+            f"// matrix: tag for {tag.row_id} declares unknown class(es): {bad_vocab}",
+            row_id=tag.row_id,
+            board=board_hint,
+        )
+    if row_classes is not None:
+        bad_row = [c for c in tag.classes if c not in row_classes]
+        if bad_row:
+            raise MatrixError(
+                "r-scope-unknown-class",
+                err_path,
+                err_lineno,
+                f"// matrix: tag for {tag.row_id} declares class(es) {bad_row} not in row Classes {list(row_classes)}",
+                row_id=tag.row_id,
+                board=board_hint,
+            )
 
 
 def check_evidence_cell(
@@ -753,7 +795,6 @@ def check_evidence_cell(
                     board=board,
                 )
             if rel_path not in rust_fn_cache:
-                check_dirty_files(repo_dir, {rel_path}, matrix_path)
                 src = read_repo_file(repo_dir, rel_path, matrix_path, lineno, head_text_cache)
                 rust_fn_cache[rel_path] = index_rust_functions(src, repo_dir / posix)
             info = rust_fn_cache[rel_path].get(test_fn)
@@ -781,6 +822,7 @@ def check_evidence_cell(
                 if not board_tags:
                     raise MatrixError("r-link-missing-board", matrix_path, lineno, f"fn {test_fn} in {rel_path} has {row_id} tag(s) but none for {board}", row_id=row_id, board=board)
                 for bt in board_tags:
+                    validate_tag(bt, row_classes, matrix_path, lineno, board_hint=board)
                     covered_classes.update(bt.classes)
 
         # R-SCOPE validation per item (and accumulating plain coverage across the cell).
@@ -839,12 +881,13 @@ def verify_matrix(
     head_text_cache: dict[str, str] = {}
     rust_fn_cache: dict[str, dict[str, FnInfo]] = {}
     dispatch_cmds = load_dispatch_commands(repo_dir, head_text_cache)
-    check_dirty_files(repo_dir, set(), matrix_path)
+    check_dirty_files(repo_dir, matrix_path)
     cargo_targets = load_cargo_active_tests(repo_dir, matrix_path)
 
     seen_ids: dict[str, int] = {}
     feature_ids: dict[str, int] = {}
     ret_ids: dict[str, int] = {}
+    row_classes_by_id: dict[str, tuple[str, ...] | None] = {}
     all_host_cells: list[tuple[str, int, str, str]] = []
     cmd_non_host_cells: list[tuple[str, int, str, str]] = []
     cited_paths: set[str] = set()
@@ -889,6 +932,7 @@ def verify_matrix(
             stats.feature_rows += 1
             reason = cells[9].strip()
             row_classes = parse_row_classes(reason, row_id, matrix_path, lineno)
+            row_classes_by_id[row_id] = row_classes
             inv_entry = inventory.get(row_id)
             if inv_entry is not None:
                 _, applies = inv_entry
@@ -989,6 +1033,11 @@ def verify_matrix(
                 src = read_repo_file(repo_dir, rel, matrix_path, 1, head_text_cache)
                 rust_fn_cache[rel] = index_rust_functions(src, repo_dir / PurePosixPath(rel))
 
+    for rel, funcs in rust_fn_cache.items():
+        for info in funcs.values():
+            for t in info.tags:
+                validate_tag(t, row_classes_by_id.get(t.row_id), repo_dir / PurePosixPath(rel), t.lineno, board_hint=t.boards[0] if t.boards else None)
+
     tagged_pairs = {
         (t.row_id, b)
         for funcs in rust_fn_cache.values()
@@ -1007,8 +1056,12 @@ def run_self_test(verbose: bool = False) -> list[str]:
     reports: list[str] = []
     seen_codes: set[str] = set()
     prev_target_dir = os.environ.get("CARGO_TARGET_DIR")
-    selftest_target = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "build" / "nanovna-rust-port" / "matrix-selftest"
-    os.environ["CARGO_TARGET_DIR"] = str(selftest_target)
+    created_target_dir: Path | None = None
+    if prev_target_dir is None:
+        cache_base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "build" / "nanovna-rust-port"
+        cache_base.mkdir(parents=True, exist_ok=True)
+        created_target_dir = Path(tempfile.mkdtemp(prefix="matrix-selftest-", dir=cache_base))
+        os.environ["CARGO_TARGET_DIR"] = str(created_target_dir)
     try:
         with tempfile.TemporaryDirectory(prefix="matrix-selftest-") as tmp:
             root = Path(tmp)
@@ -1054,6 +1107,9 @@ def run_self_test(verbose: bool = False) -> list[str]:
             )
             handoff_src = "# Handoff\n\n| RET-ADC | desc |\n"
             test_rel = "rust/crates/sample_crate/tests/sample.rs"
+            helper_rel = "rust/crates/sample_crate/tests/oracle_helper.c"
+            extra_rel = "rust/crates/sample_crate/src/extra.rs"
+            lib_rel = "rust/crates/sample_crate/src/lib.rs"
             file_cfg_rel = "rust/crates/sample_crate/tests/file_cfg.rs"
             file_true_cfg_rel = "rust/crates/sample_crate/tests/file_true_cfg.rs"
             unwired_rel = "rust/tests/unwired.rs"
@@ -1074,6 +1130,8 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 "#[test]\n#[cfg(any())]\nfn cfg_gated_test() {}\n"
                 "#[cfg(target_os = \"linux\")]\n#[test]\nfn cfg_true_fn_test() {\n    // matrix: CMD-scan H [usage]\n}\n"
                 "#[cfg(any())]\nmod gated_mod {\n    #[test]\n    fn hidden_in_mod() { // matrix: CMD-scan H [usage]\n    }\n}\n"
+                "mod nested_inner_cfg {\n    #![cfg(any())]\n    #[test]\n    fn hidden_inner_mod() { // matrix: CMD-scan H [usage]\n    }\n}\n"
+                "#[test]\nfn sibling_after_inner_cfg() {\n    // matrix: CMD-scan H [usage]\n}\n"
                 "// #[test]\nfn commented_test() {}\n"
                 "fn plain_helper() {}\n"
                 "mod inner {\n    #[test]\n    fn shadow() {}\n}\n"
@@ -1083,10 +1141,13 @@ def run_self_test(verbose: bool = False) -> list[str]:
             file_cfg_src = "#![cfg(any())]\n#[test]\nfn hidden_in_file() {\n    // matrix: CMD-scan H [usage]\n}\n"
             file_true_cfg_src = "#![cfg(target_os = \"linux\")]\n#[test]\nfn linux_cfg_test() {\n    // matrix: UI-DISP H,H4 [query,effect]\n}\n"
             unwired_src = "#[test]\nfn unwired_test() {\n    // matrix: CMD-scan H [usage]\n}\n"
+            extra_src = "#[test]\npub fn ghost_test() {\n    // matrix: CMD-scan H [usage]\n}\n"
             (root / "docs/rust-port/INVENTORY.md").write_text(inv_base, encoding="utf-8")
             (root / "docs/rust-port/HARDWARE-HANDOFF.md").write_text(handoff_src, encoding="utf-8")
             (root / DISPATCH_REL).write_text(disp_src, encoding="utf-8")
             (root / test_rel).write_text(rust_v1, encoding="utf-8")
+            (root / helper_rel).write_text("int oracle_helper(void) { return 0; }\n", encoding="utf-8")
+            (root / extra_rel).write_text(extra_src, encoding="utf-8")
             (root / file_cfg_rel).write_text(file_cfg_src, encoding="utf-8")
             (root / file_true_cfg_rel).write_text(file_true_cfg_src, encoding="utf-8")
             (root / unwired_rel).write_text(unwired_src, encoding="utf-8")
@@ -1183,10 +1244,17 @@ def run_self_test(verbose: bool = False) -> list[str]:
             )
             st2 = verify_matrix(root)
             assert st2.refs_checked == 9
-            write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::inline_test [usage]", power_h=f"CONTRACT {head_hash} {test_rel}::contract_power")
+            write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::sibling_after_inner_cfg [usage]", power_h=f"CONTRACT {head_hash} {test_rel}::contract_power")
             st3 = verify_matrix(root)
             assert st3.refs_checked == 10
-            reports.append("PASS valid-reference (exact gate config, multi-ref union, h_only, h4_only, CONTRACT, inline_test, active-linux-cfg, partial-all-classes)")
+            parsed_sib = index_rust_functions(rust_v2, root / test_rel)
+            assert parsed_sib["sibling_after_inner_cfg"].disallowed_attrs == []
+            assert "#![cfg(any())]" in parsed_sib["nested_inner_cfg::hidden_inner_mod"].disallowed_attrs
+            assert index_rust_functions("mod m { #![cfg(any())] }\n#[test]\nfn later() {}\n")["later"].disallowed_attrs == []
+            write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::inline_test [usage]", power_h=f"CONTRACT {head_hash} {test_rel}::contract_power")
+            st4 = verify_matrix(root)
+            assert st4.refs_checked == 10
+            reports.append("PASS valid-reference (exact gate config, multi-ref union, h_only, h4_only, CONTRACT, inline_test, active-linux-cfg, partial-all-classes, non-leaking nested inner cfg)")
 
             def mutate_inv(old: str, new: str) -> None:
                 write_files()
@@ -1198,7 +1266,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
 
             controls: list[tuple[str, str, str | None, str | None, callable]] = [
                 ("wrong-test-name", "missing-test", "CMD-scan", "H", lambda: write_files(scan_h=f"{head_hash[:7]} {test_rel}::no_such_test")),
-                ("hash-not-on-master", "hash-not-ancestor", "CMD-scan", "H", lambda: write_files(scan_h=f"{side_hash[:7]} {test_rel}::real_scan")),
+                ("hash-not-ancestor", "hash-not-ancestor", "CMD-scan", "H", lambda: write_files(scan_h=f"{side_hash[:7]} {test_rel}::real_scan")),
                 ("unknown-feature-id", "unknown-feature-id", "CMD-unknown", None, lambda: write_files(override_scan_fid="CMD-unknown", scan_h="UNIMPLEMENTED")),
                 ("duplicate-id", "duplicate-id", None, None, lambda: write_files(duplicate_scan=True)),
                 ("missing-feature-id", "missing-feature-id", "CMD-dac", None, lambda: write_files(omit_dac=True)),
@@ -1218,7 +1286,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("invalid-row-classes-bad-token", "invalid-row-classes", "UI-DISP", None, lambda: write_files(disp_reason="Classes: usage, bogus.")),
                 ("invalid-applies", "invalid-applies", None, None, lambda: mutate_inv("| UI-DISP | `disp` | - | reply | Both |", "| UI-DISP | `disp` | - | reply | CustomScope |")),
                 ("hash-of-root-commit", "blob-hash-mismatch", "CMD-scan", "H", lambda: write_files(scan_h=f"{root_hash[:7]} {test_rel}::real_scan")),
-                ("emptied-test-body", "blob-hash-mismatch", "CMD-scan", "H", lambda: write_files(scan_h=f"{root_hash[:7]} {test_rel}::body_target")),
+                ("stale-commit-before-body-edit", "blob-hash-mismatch", "CMD-scan", "H", lambda: write_files(scan_h=f"{root_hash[:7]} {test_rel}::body_target")),
                 ("r-link-missing-tags", "r-link-missing-tags", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::untagged_test [usage]")),
                 ("wrong-row-r-link", "r-link-missing-row", "CMD-power", "H", lambda: write_files(power_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage]")),
                 ("wrong-board-r-link", "r-link-missing-board", "CMD-scan", "H4", lambda: write_files(scan_h4=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage]")),
@@ -1240,7 +1308,9 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("cfg-gated-test-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::cfg_gated_test [usage]")),
                 ("cfg-gated-enclosing-mod", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::gated_mod::hidden_in_mod [usage]")),
                 ("cfg-gated-file-inner-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {file_cfg_rel}::hidden_in_file [usage]")),
+                ("cfg-gated-nested-inner-mod", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::nested_inner_cfg::hidden_inner_mod [usage]")),
                 ("unwired-unlisted-test", "unlisted-test", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {unwired_rel}::unwired_test [usage]")),
+                ("unwired-crate-mod-test", "unlisted-test", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {extra_rel}::ghost_test [usage]")),
                 ("shadow-fn-in-mod", "missing-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::shadow [usage]")),
                 ("fn-in-raw-string", "missing-test", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::fake_in_raw [usage]")),
                 ("partial-unknown-class", "r-scope-unknown-class", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage,query]")),
@@ -1249,6 +1319,9 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("plain-misses-general-class", "r-scope-incomplete-plain", "UI-DISP", "H", lambda: write_files(disp_h=f"{head_hash[:7]} {test_rel}::disp_query")),
                 ("dirty-test-file", "dirty-test-file", None, None, lambda: (write_files(), (root / test_rel).write_text(rust_v2 + "\n#[test]\nfn dirty_only() {}\n", encoding="utf-8"))),
                 ("dirty-cargo-manifest", "dirty-test-file", None, None, lambda: (write_files(), (root / "rust/Cargo.toml").write_text('# dirty\n[workspace]\nresolver = "2"\nmembers = ["crates/sample_crate", "crates/nanovna-h", "crates/nanovna-h4"]\n', encoding="utf-8"))),
+                ("dirty-crate-source", "dirty-test-file", None, None, lambda: (write_files(), (root / lib_rel).write_text("// dirty crate source\n", encoding="utf-8"))),
+                ("dirty-c-helper", "dirty-test-file", None, None, lambda: (write_files(), (root / helper_rel).write_text("int oracle_helper(void) { return 1; }\n", encoding="utf-8"))),
+                ("dirty-lib-wires-unlisted-test", "dirty-test-file", None, None, lambda: (write_files(scan_h=f"PARTIAL {head_hash[:7]} {extra_rel}::ghost_test [usage]"), (root / lib_rel).write_text("pub mod extra;\n", encoding="utf-8"))),
             ]
             for label, expected_code, exp_row, exp_board, mutate in controls:
                 mutate()
@@ -1257,6 +1330,8 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 except MatrixError as err:
                     if err.code != expected_code:
                         sys.exit(f"matrix: self-test {label} failed with [{err.code}], expected [{expected_code}]: {err}")
+                    if expected_code == "dirty-test-file" and "commit" not in err.detail:
+                        sys.exit(f"matrix: self-test {label} dirty message missing commit instruction: {err.detail}")
                     if exp_row is not None and err.row_id != exp_row:
                         sys.exit(f"matrix: self-test {label} wrong row_id {err.row_id!r}, expected {exp_row!r}: {err}")
                     if exp_board is not None and err.board != exp_board:
@@ -1265,7 +1340,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                     reports.append(f"PASS {label} -> [{err.code}] {err.detail}")
                 else:
                     sys.exit(f"matrix: self-test {label} unexpectedly succeeded (expected [{expected_code}])")
-                assert run_git(root, "checkout", "--force", "HEAD", "--", DISPATCH_REL, "rust/Cargo.toml", test_rel).returncode == 0
+                assert run_git(root, "checkout", "--force", "HEAD", "--", "rust").returncode == 0
                 if (root / DISPATCH_REL).read_text(encoding="utf-8") != disp_src:
                     (root / DISPATCH_REL).write_text(disp_src, encoding="utf-8")
                     assert run_git(root, "commit", "-am", "restore-disp").returncode == 0
@@ -1285,8 +1360,38 @@ def run_self_test(verbose: bool = False) -> list[str]:
             else:
                 sys.exit("matrix: self-test block-comment-tag unexpectedly succeeded")
 
+            # Committed // matrix: tag class validation controls (M2).
+            m2_cases = [
+                ("tag-unknown-class", "UI-DISP", "H", "// matrix: UI-DISP H [banana]"),
+                ("tag-usage-on-noncmd", "UI-DISP", "H", "// matrix: UI-DISP H [usage]"),
+                ("tag-outside-row-classes", "CMD-scan", "H", "// matrix: CMD-scan H [usage,query]"),
+                ("tag-empty-classes", "UI-DISP", "H", "// matrix: UI-DISP H []"),
+            ]
+            for idx_m2, (m2_label, m2_row, m2_board, m2_tag) in enumerate(m2_cases):
+                assert run_git(root, "reset", "--hard", head_hash).returncode == 0
+                assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
+                bad_rel = f"rust/crates/sample_crate/tests/m2_bad_{idx_m2}.rs"
+                (root / bad_rel).write_text(f"#[test]\nfn bad_tag() {{\n    {m2_tag}\n}}\n", encoding="utf-8")
+                assert run_git(root, "add", bad_rel).returncode == 0
+                assert run_git(root, "commit", "-m", m2_label).returncode == 0
+                c_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
+                if m2_row == "UI-DISP":
+                    write_files(disp_h=f"{c_hash[:7]} {bad_rel}::bad_tag")
+                else:
+                    write_files(scan_h=f"PARTIAL {c_hash[:7]} {bad_rel}::bad_tag [usage]")
+                try:
+                    verify_matrix(root)
+                except MatrixError as err:
+                    assert err.code == "r-scope-unknown-class", f"{m2_label}: {err}"
+                    assert err.row_id == m2_row and err.board == m2_board, f"{m2_label}: {err}"
+                    seen_codes.add(err.code)
+                    reports.append(f"PASS {m2_label} -> [{err.code}] {err.detail}")
+                else:
+                    sys.exit(f"matrix: self-test {m2_label} unexpectedly succeeded")
+
             # Broken committed Cargo manifest must fail closed with cargo-test-failed.
             assert run_git(root, "reset", "--hard", head_hash).returncode == 0
+            assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
             (root / "rust/crates/sample_crate/src/lib.rs").write_text("fn broken( {", encoding="utf-8")
             assert run_git(root, "commit", "-am", "broken-rust").returncode == 0
             try:
@@ -1320,6 +1425,8 @@ def run_self_test(verbose: bool = False) -> list[str]:
             os.environ.pop("CARGO_TARGET_DIR", None)
         else:
             os.environ["CARGO_TARGET_DIR"] = prev_target_dir
+        if created_target_dir is not None:
+            shutil.rmtree(created_target_dir, ignore_errors=True)
 
     if verbose:
         for line in reports:
