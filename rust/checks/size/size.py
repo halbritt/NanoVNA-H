@@ -2087,6 +2087,176 @@ def cmd_selftest(args) -> int:
 
 # -------------------------------------------------------------------- main
 
+
+class Dwarf:
+    """Type layouts from `readelf --debug-dump=info` (DWARF 4): enough to list the members
+    of a static and their sizes."""
+
+    def __init__(self, elf_path: Path, readelf: str):
+        text = subprocess.run([readelf, "--debug-dump=info", str(elf_path)], capture_output=True, text=True,
+                              check=True).stdout
+        self.dies: dict[int, dict] = {}
+        stack: list[int] = []
+        current = None
+        for line in text.splitlines():
+            if (m := re.match(r"\s*<(\d+)><([0-9a-f]+)>: Abbrev Number: \d+(?: \((DW_TAG_\w+)\))?", line)):
+                depth, off = int(m[1]), int(m[2], 16)
+                del stack[depth:]
+                if not m[3]:
+                    current = None
+                    continue
+                current = {"tag": m[3], "children": [], "parent": stack[-1] if stack else None}
+                self.dies[off] = current
+                if stack:
+                    self.dies[stack[-1]]["children"].append(off)
+                stack.append(off)
+            elif current is not None and (m := re.match(r"\s*<[0-9a-f]+>\s+(DW_AT_\w+)\s*: (.*)$", line)):
+                current[m[1]] = m[2].strip()
+        self.variables: dict[str, int] = {}
+        for off, die in self.dies.items():
+            if die["tag"] == "DW_TAG_variable" and "DW_AT_location" in die and (n := self.name(off)):
+                self.variables.setdefault(n, off)
+                if (link := die.get("DW_AT_linkage_name")):
+                    self.variables.setdefault(link.rsplit(": ", 1)[-1], off)
+
+    def name(self, off: int) -> str:
+        value = self.dies[off].get("DW_AT_name", "")
+        return value.rsplit("): ", 1)[-1] if value.startswith("(") else value
+
+    def origin_name(self, off: int) -> str:
+        """The name of a DIE, or of the abstract origin or declaration it completes."""
+        for attr in (None, "DW_AT_abstract_origin", "DW_AT_specification"):
+            target = off if attr is None else self.ref(off, attr)
+            if target is not None and (n := self.name(target)):
+                return n
+        return ""
+
+    def local_type(self, function: str, var: str) -> int | None:
+        """Type DIE of local `var` in the function named `function` (not in a function inlined into it)."""
+        for off, die in self.dies.items():
+            if die["tag"] not in ("DW_TAG_variable", "DW_TAG_formal_parameter") or self.origin_name(off) != var:
+                continue
+            up = die["parent"]
+            while up is not None and self.dies[up]["tag"] not in ("DW_TAG_subprogram", "DW_TAG_inlined_subroutine"):
+                up = self.dies[up]["parent"]
+            if up is not None and self.origin_name(up) == function:
+                t = self.ref(off)
+                if t is None and (o := self.ref(off, "DW_AT_abstract_origin")) is not None:
+                    t = self.ref(o)
+                return t
+        return None
+
+    def ref(self, off: int, attr: str = "DW_AT_type") -> int | None:
+        m = re.match(r"<0x([0-9a-f]+)>", self.dies[off].get(attr, ""))
+        return int(m[1], 16) if m else None
+
+    @staticmethod
+    def number(text: str) -> int | None:
+        m = re.match(r"(0x[0-9a-f]+|\d+)", text or "")
+        return int(m[1], 0) if m else None
+
+    def size(self, off: int | None) -> int:
+        if off is None:
+            return 0
+        die = self.dies[off]
+        if (n := self.number(die.get("DW_AT_byte_size", ""))) is not None:
+            return n
+        if die["tag"] == "DW_TAG_array_type":
+            count = 1
+            for child in die["children"]:
+                sub = self.dies[child]
+                if (c := self.number(sub.get("DW_AT_count", ""))) is not None:
+                    count *= c
+                elif (u := self.number(sub.get("DW_AT_upper_bound", ""))) is not None:
+                    count *= u + 1
+            return count * self.size(self.ref(off))
+        if die["tag"] == "DW_TAG_pointer_type":
+            return 4
+        return self.size(self.ref(off))
+
+    def type_name(self, off: int | None) -> str:
+        if off is None:
+            return "?"
+        die = self.dies[off]
+        if die["tag"] == "DW_TAG_array_type":
+            counts = [self.number(self.dies[c].get("DW_AT_count", "")) for c in die["children"]]
+            return f"[{self.type_name(self.ref(off))}; {' x '.join(str(c) for c in counts)}]"
+        return self.name(off) or die["tag"].removeprefix("DW_TAG_")
+
+    def members(self, off: int) -> list[tuple[str, int, int, int]]:
+        """(name, offset, size, type DIE) of a struct's or union's data members."""
+        out = []
+        for child in self.dies[off]["children"]:
+            die = self.dies[child]
+            if die["tag"] == "DW_TAG_member":
+                where = self.number(die.get("DW_AT_data_member_location", "0")) or 0
+                out.append((self.name(child), where, self.size(self.ref(child)), self.ref(child)))
+            elif die["tag"] == "DW_TAG_variant_part":
+                # A Rust enum: the variant with the most member bytes stands for the storage
+                # (Some of an Option). Each variant's struct declares the whole enum's size.
+                variants = [m for v in die["children"] for m in self.dies[v]["children"]
+                            if self.dies[m]["tag"] == "DW_TAG_member"]
+
+                def content(m):
+                    t = self.ref(m)
+                    if t is not None and self.dies[t]["tag"] == "DW_TAG_structure_type":
+                        return sum(self.size(self.ref(c)) for c in self.dies[t]["children"]
+                                   if self.dies[c]["tag"] == "DW_TAG_member")
+                    return self.size(t)
+                if variants:
+                    m = max(variants, key=content)
+                    where = self.number(self.dies[m].get("DW_AT_data_member_location", "0")) or 0
+                    out.append((self.name(m), where, self.size(self.ref(m)), self.ref(m)))
+        return out
+
+    def breakdown(self, var: str, min_size: int, depth: int = 1, stop=lambda path, offset, size: False,
+                  small: int = 16, type_off: int | None = None) -> list[dict]:
+        """Members of a static, `depth` levels down; a member of min_size or more is broken
+        down further while levels remain and `stop(path, offset, size)` is false. Wrappers (one member
+        that covers the type, or a union such as MaybeUninit) are passed through. Members of
+        `small` bytes or less are summed per parent."""
+        out: list[dict] = []
+
+        def walk(type_off, path, base, level):
+            while type_off is not None and self.dies[type_off]["tag"] in (
+                    "DW_TAG_typedef", "DW_TAG_const_type", "DW_TAG_volatile_type"):
+                type_off = self.ref(type_off)
+            if type_off is None:
+                return False
+            die, total = self.dies[type_off], self.size(type_off)
+            if die["tag"] not in ("DW_TAG_structure_type", "DW_TAG_union_type") or level >= depth:
+                return False
+            members = [m for m in self.members(type_off) if m[2]]
+            if not members:
+                return False
+            if die["tag"] == "DW_TAG_union_type" or (len(members) == 1 and members[0][2] * 10 >= total * 9):
+                big = max(members, key=lambda m: m[2])  # a wrapper: go through it
+                return walk(big[3], path, base + big[1], level)
+            covered, rest, count = 0, 0, 0
+            for name, where, size_, tdie in sorted(members, key=lambda m: m[1]):
+                sub = f"{path}.{name}"
+                covered += size_
+                if size_ >= min_size and level + 1 < depth and not stop(sub, base + where, size_) and \
+                        walk(tdie, sub, base + where, level + 1):
+                    continue
+                if size_ <= small:
+                    rest, count = rest + size_, count + 1
+                    continue
+                out.append({"path": sub, "offset": base + where, "size": size_, "type": self.type_name(tdie)})
+            if rest:
+                out.append({"path": f"{path}.({count} members of {small} B or less)", "offset": base, "size": rest,
+                            "type": ""})
+            if total > covered:
+                out.append({"path": f"{path}.(padding)", "offset": base, "size": total - covered, "type": ""})
+            return True
+        if type_off is None:
+            off = self.variables.get(var)
+            type_off = None if off is None else self.ref(off)
+        if type_off is None or not walk(type_off, var, 0, 0):
+            return []
+        return out
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
