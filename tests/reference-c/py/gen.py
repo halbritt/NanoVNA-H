@@ -715,10 +715,12 @@ def gen_sincos(ctx, t):
     cases += [("boundary", 0x80000000), ("boundary", 0x3F7FFFFF), ("boundary", 0xBF7FFFFF), ("boundary", 0xBF800000)]
     # Outside int32 range and non-finite: (int32_t)angle is undefined in C;
     # the images saturate, x86-64 returns INT32_MIN.  Host exempt.
-    for b in (0x4F000000, 0xCF000000, 0x4F800000, 0xCF800000, 0x7149F2CA, 0x7F7FFFFF, 0xFF7FFFFF,
-              0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001):
+    # 0xCF000001 (-2^31 (1 + 2^-23)): libgcc's unsigned conversion gives an
+    # unsaturated negative table index there (review R25).
+    for b in (0x4F000000, 0xCF000000, 0xCF000001, 0x4F800000, 0xCF800000, 0x7149F2CA, 0x7F7FFFFF,
+              0xFF7FFFFF, 0x7F800000, 0xFF800000, 0x7FC00000, 0xFFC00000, 0x7F800001):
         cases.append(("ood", b))
-    vcvt_differs = ("0xcf800000",)    # named in the F303 note; checked against the images below
+    vcvt_differs = ("0xcf000001", "0xcf800000")   # named in the F303 note; checked against the images below
     f = fx.Fixture(f"math/sincos-{t}.vec", "math.sincos", t, "arm-image" if t == "F072" else "exact", seed,
                    ["class:str", "angle:f32", "rule:str", "oracle:str", "exact:f64[2]", "tol:f64[2]",
                     "sin:f32", "cos:f32"],
@@ -738,7 +740,7 @@ def gen_sincos(ctx, t):
                            "oracle exact: rule bound; oracle image: H4.elf, for non-NaN angles above -2^31; "
                            "oracle contract: NaN or angle <= -2^31, judged by H.elf, whose libgcc conversions "
                            "(__aeabi_f2iz, __aeabi_f2uiz) the port uses on both boards (COMPAT.md, "
-                           f"\"F303 float-to-integer conversion\"); H4.elf's VCVT differs at angle "
+                           f"\"F303 float-to-integer conversion\"); H4.elf's VCVT differs at angles "
                            f"{', '.join(vcvt_differs)}"),
                           "sin, cos: this target's image, except oracle contract (H.elf)"])
     conv, fused = ("f072", False) if t == "F072" else ("vcvt", True)

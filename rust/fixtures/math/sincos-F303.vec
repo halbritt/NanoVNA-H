@@ -4,13 +4,13 @@
 # oracle: exact
 # seed: 0x72dd17464cfab89c
 # columns: class:str angle:f32 rule:str oracle:str exact:f64[2] tol:f64[2] sin:f32 cos:f32
-# rows: 544
+# rows: 545
 # note: vna_sincosf(angle, &sin, &cos); angle in turns (1.0 = 360 degrees)
 # note: F303: both interpolations are contracted (vfma.f32): bit-exact needs fused multiply-add
 # note: rule bound (F303): |sin - exact[0]| <= tol[0] and |cos - exact[1]| <= tol[1], finite
 # note: exact: the binary32 range reduction as compiled, then exact interpolation; tol: 1.001*u*(|exact| + |frac*d|) + 2^-149 (VERIFICATION.md)
 # note: rule nan_any (class ood: |angle| >= 2^31 or not finite): bit for bit as the oracle; a NaN matches any NaN
-# note: oracle exact: rule bound; oracle image: H4.elf, for non-NaN angles above -2^31; oracle contract: NaN or angle <= -2^31, judged by H.elf, whose libgcc conversions (__aeabi_f2iz, __aeabi_f2uiz) the port uses on both boards (COMPAT.md, "F303 float-to-integer conversion"); H4.elf's VCVT differs at angle 0xcf800000
+# note: oracle exact: rule bound; oracle image: H4.elf, for non-NaN angles above -2^31; oracle contract: NaN or angle <= -2^31, judged by H.elf, whose libgcc conversions (__aeabi_f2iz, __aeabi_f2uiz) the port uses on both boards (COMPAT.md, "F303 float-to-integer conversion"); H4.elf's VCVT differs at angles 0xcf000001, 0xcf800000
 # note: sin, cos: this target's image, except oracle contract (H.elf)
 unit 0x3e6f2de0 bound exact 0x3fefd441e7e60000 0x3fba5feb34f00000 0x3e6fe2955873e256 0x3e3c3ebef8c49bad 0x3f7ea20f 0x3dd2ff5a
 unit 0x3e796960 bound exact 0x3feff92de2460000 0x3fa4b128d5a80000 0x3e7002350a115585 0x3e2925d47020c4a2 0x3f7fc96f 0x3d258947
@@ -546,6 +546,7 @@ boundary 0xbf7fffff bound exact 0x3e9921d200000000 0x3feffffffec44000 0x3d292841
 boundary 0xbf800000 bound exact 0x0000000000000000 0x3ff0000000000000 0x36a0000000000004 0x3e7004189374bc6e 0x00000000 0x3f800000
 ood 0x4f000000 nan_any image 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x00000000 0x3f800000
 ood 0xcf000000 nan_any contract 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x00000000 0x3f800000
+ood 0xcf000001 nan_any contract 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0xcc490e90 0x489de020
 ood 0x4f800000 nan_any image 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x4c9d4220 0xd0484581
 ood 0xcf800000 nan_any contract 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0xd0497317 0x4c9e2ef0
 ood 0x7149f2ca nan_any image 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x0000000000000000 0x6ef91535 0xf29e9b1d

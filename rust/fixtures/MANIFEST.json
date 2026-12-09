@@ -279,46 +279,47 @@
    "target": "F303"
   },
   {
-   "bytes": 70345,
+   "bytes": 70472,
    "crosscheck": {
     "contract_rows": 0,
     "contract_rows_differing_from_image": [],
     "conversion_model": "f072",
-    "conversion_model_equal": 544,
-    "host_equal": 540,
+    "conversion_model_equal": 545,
+    "host_equal": 541,
     "host_rule": "F072: must equal except class ood",
     "model_equal": 532,
     "model_exempt_class": "ood",
-    "rows": 544
+    "rows": 545
    },
    "oracle": "arm-image",
    "path": "math/sincos-F072.vec",
-   "rows": 544,
+   "rows": 545,
    "seed": "0x9d4431e3220107e9",
-   "sha256": "9e6034242271978a0c87ef43ed08d67e35b71ddfe9610f392599ea20fbc6ed06",
+   "sha256": "aeafc5c4a1f94121e8c6fdf2bd2f03fa844e32c6accfebc462a36ef28044101b",
    "subject": "math.sincos",
    "target": "F072"
   },
   {
-   "bytes": 70601,
+   "bytes": 70744,
    "crosscheck": {
-    "contract_rows": 7,
+    "contract_rows": 8,
     "contract_rows_differing_from_image": [
+     "0xcf000001",
      "0xcf800000"
     ],
     "conversion_model": "vcvt",
-    "conversion_model_equal": 544,
+    "conversion_model_equal": 545,
     "host_equal": 529,
     "host_rule": "F303: informational (the host does not contract)",
     "model_equal": 532,
     "model_exempt_class": "ood",
-    "rows": 544
+    "rows": 545
    },
    "oracle": "exact",
    "path": "math/sincos-F303.vec",
-   "rows": 544,
+   "rows": 545,
    "seed": "0x72dd17464cfab89c",
-   "sha256": "e7eaf57e85ca03b3b7654caf82b2d51bf010af748de4dbb37f5f2a48cdb9308d",
+   "sha256": "4900da9ca5256164f6b67c676b4ce98d5c4d4e7fcf1a1991062765ce4cab48c1",
    "subject": "math.sincos",
    "target": "F303"
   },
@@ -417,9 +418,9 @@
  "format": "nanovna-fixture 1",
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=b6d9ac110b2046acee4004cff417425836e02ef1 -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=f5dc137b0a01b23b0239a82d9353e9710bf97e62 -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "b6d9ac110b2046acee4004cff417425836e02ef1"
+  "tree": "f5dc137b0a01b23b0239a82d9353e9710bf97e62"
  },
  "images": {
   "F072": {

@@ -79,7 +79,7 @@ Build output goes under `~/.cache/build/nanovna-rust-port/reference-c/`, and
 `run.sh` refuses a build directory under `/tmp`.
 
 Results for this revision: `run.sh check` exits 0 in about 50 s. It writes 21
-fixture files (1,062,784 bytes, 4,434 rows), and 79 of 79 controls behave as
+fixture files (1,063,054 bytes, 4,436 rows), and 79 of 79 controls behave as
 designed.
 
 ## 2. Oracles and what each build proves
@@ -217,7 +217,7 @@ derivation in 3.3 without the conversions. The F072 image is within it on
 every case, at worst 2.89 units of u·|Γ|.
 
 **NaN.** No in-domain case produces a NaN: 0 of the 1,185 gamma rows outside
-the `ood_*` classes. The `ood_*` classes (250 gamma and 12 sincos cases) are
+the `ood_*` classes. The `ood_*` classes (250 gamma and 13 sincos cases) are
 unreachable from the DSP. They cover:
 
 - signed zeros, fractions and subnormals as accumulators;
@@ -326,18 +326,23 @@ NaN included. `__aeabi_f2uiz` (0x08000614) returns `f2iz(x − 2³¹) +
 negative input stays negative. H4.elf uses `vcvt`, which gives 0 for NaN and
 clamps negative values to 0. The port uses the F072 conversions on both
 boards (COMPAT.md, "F303 float-to-integer conversion"). So on F303 the
-`oracle` column splits the 12 rows (lead disposition of the T12 M1 failure):
+`oracle` column splits the 13 rows (lead disposition of the T12 M1 failure):
 
 - `image` (5 rows): non-NaN angles above −2³¹, where COMPAT compares the
   shipped H4 image. Here H4.elf is the oracle.
-- `contract` (7 rows): NaN, or an angle at or below −2³¹. Here H.elf is the
-  oracle. Only −2³² (0xcf800000) differs from H4.elf: libgcc gives the table
-  index 0x80000000 and `vcvt` gives 0, so H.elf yields sin 0xd0497317, cos
-  0x4c9e2ef0, where H4.elf yields 0xd0490e90, 0x4c9de000.
+- `contract` (8 rows): NaN, or an angle at or below −2³¹. Here H.elf is the
+  oracle. Two rows differ from H4.elf, because their table index is negative
+  and `vcvt` clamps it to 0:
+  - At −2³² (0xcf800000), libgcc gives the index 0x80000000. H.elf yields
+    sin 0xd0497317, cos 0x4c9e2ef0; H4.elf yields 0xd0490e90, 0x4c9de000.
+  - At −2³¹·(1 + 2⁻²³) (0xcf000001), the index is 0xfffe0200, unsaturated.
+    H.elf yields sin 0xcc490e90, cos 0x489de020; H4.elf yields 0xc4c84581,
+    0x412d4220. Review R25 asked for this row: a port that saturated negative
+    values would pass the first row alone.
 
 A Python model of the compiled code (`models.sincosf_any`) supports these
 values. It uses each image's conversions as read from the disassembly, and it
-reproduces both images on all 544 rows of each fixture. With the libgcc
+reproduces both images on all 545 rows of each fixture. With the libgcc
 conversions it reproduces H.elf on the contract rows whether the
 interpolations are fused or not, so the bit-exact rule does not depend on
 contraction. The judge checks the marking: a row is `contract` exactly when
@@ -589,11 +594,13 @@ The negative controls include:
   swapped; one bit changed in an out-of-domain result; fused interpolation on
   F072. On F303 the fused version must pass.
 - **sincos contract rows (F303):**
-  - the H4 image's `vcvt` result on the contract rows must fail;
+  - the H4 image's `vcvt` result on the contract rows must fail on every
+    output where it differs (two rows);
   - the F072 conversions on every row must pass, unfused (the port's rule)
     and fused;
   - a fixture that marks its contract rows as `image`, or its `image` rows
-    as `contract`, must be rejected as malformed.
+    as `contract`, must be rejected as malformed, on exactly the re-marked
+    rows.
 - **Layout:** one offset moved by 4 bytes.
 - **Device:** one bit flipped in slot 0; `_sweep_points` read 2 bytes early.
 - **The judge as a command** (review R12), run as `python -I -B verify.py`, must

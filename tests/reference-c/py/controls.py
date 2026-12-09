@@ -422,16 +422,29 @@ def sincos_contract_controls(c, rel):
           rule_on(("exact", "image", "contract"), False, "f072"))
     c.run("sincos F303: the F072 conversions on every row, fused", rel, True,
           rule_on(("exact", "image", "contract"), True, "f072"))
-    # The shipped H4 image's own conversion (VCVT clamps the negative table index to 0).
-    c.run("sincos F303: the H4 image's VCVT result on the contract rows", rel, False,
-          rule_on(("contract",), True, "vcvt"))
-    # The judge checks the fixture's marking against the angle, both ways.
+    # The shipped H4 image's own conversion (VCVT clamps a negative table index
+    # to 0): every output where it differs from the contract must fail.
     header, cols, rows = c.load(rel)
+    differing = 0
+    for row in rows:
+        v = fx.split_row(cols, row)
+        if v["oracle"] == "contract":
+            got = models.sincosf_any(int(v["angle"], 16), c.sin_table, True, "vcvt")
+            want = (models.value(int(v["sin"], 16)), models.value(int(v["cos"], 16)))
+            differing += sum(not models.same_nan_any(g, w) for g, w in zip(got, want))
+    if differing == 0:
+        raise SystemExit("controls.py: no contract row of sincos F303 tells the two conversions apart")
+    c.run("sincos F303: the H4 image's VCVT result on the contract rows", rel, False,
+          rule_on(("contract",), True, "vcvt"), min_failures=differing)
+    # The judge checks the fixture's marking against the angle, both ways:
+    # exactly the re-marked rows must be rejected.
     for was, now in (("contract", "image"), ("image", "contract")):
+        marked = {i for i, row in enumerate(rows) if fx.split_row(cols, row)["oracle"] == was}
         bad = c.map_rows(cols, copy.deepcopy(rows), "oracle", lambda v, now=now: now,
                          where=lambda v, was=was: v["oracle"] == was)
         fails = verify.judge(header, cols, bad, bad)
-        ok = bool(fails) and all("malformed fixture row" in m for _i, m in fails)
+        ok = (bool(marked) and {i for i, _m in fails} == marked
+              and all("malformed fixture row" in m for _i, m in fails))
         c.results.append((ok, f"sincos F303: a fixture marking its {was} rows as {now} is rejected", "fail",
                           f"fail ({len(fails)} rows)" if fails else "pass"))
 
