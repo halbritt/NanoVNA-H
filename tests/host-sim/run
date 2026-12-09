@@ -251,11 +251,18 @@ case "${1:-}" in
         REFAPP_BUILD="$OUT/refapp-build" "$refsh" run O2 "$2" "$3"
         ;;
     run-rust)
-        [ $# -eq 3 ] || die "usage: $0 [--use-tree] run-rust SCENARIO OUTDIR"
+        shift
+        local spi_args=()
+        if [ "${1:-}" = "--spi-timing" ]; then
+            [ $# -ge 4 ] || die "usage: $0 [--use-tree] run-rust [--spi-timing timed|zero-tick] SCENARIO OUTDIR"
+            spi_args=(--spi-timing "$2")
+            shift 2
+        fi
+        [ $# -eq 2 ] || die "usage: $0 [--use-tree] run-rust [--spi-timing timed|zero-tick] SCENARIO OUTDIR"
         record_provenance
         build_and_test_rust
         bin=$(cat "$OUT/host-sim-bin.path")
-        "$bin" run "$2" "$3"
+        "$bin" run "${spi_args[@]}" "$1" "$2"
         ;;
     compare-rust)
         [ $# -eq 2 ] || die "usage: $0 [--use-tree] compare-rust SCENARIO"
@@ -271,8 +278,8 @@ case "${1:-}" in
         [ -x "$OUT/refapp-build/O2/refapp" ] || REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
         REFAPP_BUILD="$OUT/refapp-build" "$refsh" run O2 "$scn" "$c_dir"
         r_rc=0
-        "$bin" run "$scn" "$r_dir" || r_rc=$?
-        say "Rust host-sim finished $stem (exit=$r_rc); comparing against C oracle..."
+        "$bin" run --spi-timing zero-tick "$scn" "$r_dir" || r_rc=$?
+        say "Rust host-sim (spi_timing=zero-tick) finished $stem (exit=$r_rc); comparing against C oracle..."
         python3 -I -B "$here/py/compare.py" \
             --c-dir "$c_dir" \
             --rust-dir "$r_dir" \

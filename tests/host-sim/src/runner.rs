@@ -20,7 +20,10 @@ use vna_core::storage::H_POINTS;
 use vna_core::sweep::{self, Acquisition};
 use vna_hal::board::H;
 use vna_hal::workspace::HWorkspace;
-use vna_hal::{AUDIO_FRAMES, AudioBlock, AudioBlockSink, Cdc, Monotonic, SystemControl, Ticks};
+use vna_hal::{
+    AUDIO_FRAMES, AudioBlock, AudioBlockSink, Cdc, Monotonic, SpiBus, SpiMode, SpiTransaction,
+    SystemControl, Ticks,
+};
 use vna_sim::{SimExit, TimedSpi};
 
 use crate::adapters::{
@@ -134,12 +137,109 @@ impl AudioBlockSink for SimAudioSink {
     }
 }
 
+/// SPI timing model selected for a host-sim scenario run.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SpiTiming {
+    /// Realistic STM32 SPI wire timing via `vna_sim::TimedSpi`.
+    #[default]
+    Timed,
+    /// Zero-tick SPI matching the C oracle (`tests/reference-app/glue/app.c`)
+    /// so C-against-Rust comparisons share one virtual-time model.
+    ZeroTick,
+}
+
+impl SpiTiming {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Timed => "timed",
+            Self::ZeroTick => "zero-tick",
+        }
+    }
+}
+
+enum HostSpi<'a> {
+    Timed(TimedSpi<'a, SimDisplaySpi>),
+    ZeroTick(SimDisplaySpi),
+}
+
+enum HostSpiTx<'a, 'b: 'a> {
+    Timed(<TimedSpi<'b, SimDisplaySpi> as SpiBus>::Selected<'a>),
+    ZeroTick(<SimDisplaySpi as SpiBus>::Selected<'a>),
+}
+
+impl<'a, 'b: 'a> SpiTransaction for HostSpiTx<'a, 'b> {
+    fn faulted(&self) -> bool {
+        match self {
+            Self::Timed(t) => t.faulted(),
+            Self::ZeroTick(t) => t.faulted(),
+        }
+    }
+    fn set_display_data(&mut self, data: bool) {
+        match self {
+            Self::Timed(t) => t.set_display_data(data),
+            Self::ZeroTick(t) => t.set_display_data(data),
+        }
+    }
+    fn write(&mut self, data: &[u8]) {
+        match self {
+            Self::Timed(t) => t.write(data),
+            Self::ZeroTick(t) => t.write(data),
+        }
+    }
+    fn read(&mut self, dst: &mut [u8]) {
+        match self {
+            Self::Timed(t) => t.read(dst),
+            Self::ZeroTick(t) => t.read(dst),
+        }
+    }
+    fn fill(&mut self, word: u16, count: usize) {
+        match self {
+            Self::Timed(t) => t.fill(word, count),
+            Self::ZeroTick(t) => t.fill(word, count),
+        }
+    }
+    fn transfer_in_place(&mut self, data: &mut [u8]) {
+        match self {
+            Self::Timed(t) => t.transfer_in_place(data),
+            Self::ZeroTick(t) => t.transfer_in_place(data),
+        }
+    }
+    fn start_write(&mut self, data: &[u8], render: &mut dyn FnMut()) {
+        match self {
+            Self::Timed(t) => t.start_write(data, render),
+            Self::ZeroTick(t) => t.start_write(data, render),
+        }
+    }
+}
+
+impl<'b> SpiBus for HostSpi<'b> {
+    type Selected<'a> = HostSpiTx<'a, 'b> where Self: 'a;
+    fn select(&mut self, mode: SpiMode) -> Self::Selected<'_> {
+        match self {
+            Self::Timed(s) => HostSpiTx::Timed(s.select(mode)),
+            Self::ZeroTick(s) => HostSpiTx::ZeroTick(s.select(mode)),
+        }
+    }
+    fn idle_clocks(&mut self, bytes: usize, max_hz: u32) {
+        match self {
+            Self::Timed(s) => s.idle_clocks(bytes, max_hz),
+            Self::ZeroTick(s) => s.idle_clocks(bytes, max_hz),
+        }
+    }
+    fn take_fault(&mut self) -> bool {
+        match self {
+            Self::Timed(s) => s.take_fault(),
+            Self::ZeroTick(s) => s.take_fault(),
+        }
+    }
+}
+
 struct HostHal<'a>(PhantomData<&'a ()>);
 
 impl<'a> vna_app::Hal<H_POINTS> for HostHal<'a> {
     type Board = plot::H;
     type Pin = SimPin;
-    type Spi = TimedSpi<'a, SimDisplaySpi>;
+    type Spi = HostSpi<'a>;
     type I2c = SimI2c;
     type Flash = SimFlash;
     type Rtc = SimRtc;
@@ -412,7 +512,12 @@ struct WorkerArtifacts {
     flash_save: Vec<u8>,
 }
 
-fn run_worker(dut: ToneDutModel, limits: SimLimits, ch: Arc<SyncChannel>) -> WorkerArtifacts {
+fn run_worker(
+    dut: ToneDutModel,
+    limits: SimLimits,
+    spi_timing: SpiTiming,
+    ch: Arc<SyncChannel>,
+) -> WorkerArtifacts {
     REFERENCE_TABLE.with(|t| *t.borrow_mut() = SinCosTable::ZERO);
     let clock = Rc::new(SimClock::with_limit(limits.max_virtual_ticks));
     clock.set_wall_timeout_ms(Some(DEFAULT_WALL_TIMEOUT_MS));
@@ -467,7 +572,10 @@ fn run_worker(dut: ToneDutModel, limits: SimLimits, ch: Arc<SyncChannel>) -> Wor
         vna_app::load_config::<plot::H, H_POINTS>(&mut app, &flash);
 
         let raw_spi = SimDisplaySpi::new(Rc::clone(&lcd), Rc::clone(&clock));
-        let spi = TimedSpi::new(raw_spi, clock.virtual_clock(), &H);
+        let spi = match spi_timing {
+            SpiTiming::Timed => HostSpi::Timed(TimedSpi::new(raw_spi, clock.virtual_clock(), &H)),
+            SpiTiming::ZeroTick => HostSpi::ZeroTick(raw_spi),
+        };
         let i2c = SimI2c::new(Rc::clone(&i2c_bus), Rc::clone(&si5351), Rc::clone(&clock));
         let system = BoundedSystem::new(Rc::clone(&clock), Rc::clone(&scheduler), [0, 0, 0]);
         let mut cdc = RunnerCdc {
@@ -1027,6 +1135,14 @@ fn execute_directives(
 }
 
 pub fn run_scenario(scenario_path: &Path, out_dir: &Path) -> Result<i32, String> {
+    run_scenario_with_timing(scenario_path, out_dir, SpiTiming::Timed)
+}
+
+pub fn run_scenario_with_timing(
+    scenario_path: &Path,
+    out_dir: &Path,
+    spi_timing: SpiTiming,
+) -> Result<i32, String> {
     install_quiet_shutdown_hook();
     let raw = fs::read(scenario_path)
         .map_err(|e| format!("read {}: {e}", scenario_path.display()))?;
@@ -1045,7 +1161,7 @@ pub fn run_scenario(scenario_path: &Path, out_dir: &Path) -> Result<i32, String>
     let worker = thread::Builder::new()
         .name("host-sim-firmware".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run_worker(dut, limits, ch_worker))
+        .spawn(move || run_worker(dut, limits, spi_timing, ch_worker))
         .map_err(|e| format!("spawn firmware thread: {e}"))?;
 
     let mut events = format!(
@@ -1092,6 +1208,7 @@ pub fn run_scenario(scenario_path: &Path, out_dir: &Path) -> Result<i32, String>
         flash_bytes: Some(&art.flash_save),
         events_log: &events,
         limits,
+        spi_timing: spi_timing.as_str(),
         exit_status,
     };
     bundle.write_to(out_dir)?;
@@ -1104,23 +1221,39 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn s0_m1_runs_deterministically_twice() {
+    fn s0_m1_runs_deterministically_in_timed_and_zero_tick_modes() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let scn = manifest_dir.join("scenarios/S0_m1.scn");
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| manifest_dir.join("target"))
             .join("runner-det-test");
-        let d1 = base.join("run1");
-        let d2 = base.join("run2");
         let _ = fs::remove_dir_all(&base);
-        assert_eq!(run_scenario(&scn, &d1).unwrap(), 0);
-        assert_eq!(run_scenario(&scn, &d2).unwrap(), 0);
-        let s1 = fs::read_to_string(d1.join("SHA256SUMS")).unwrap();
-        let s2 = fs::read_to_string(d2.join("SHA256SUMS")).unwrap();
-        assert_eq!(s1, s2, "two Rust S0_m1 runs must be bit-identical");
-        assert_eq!(fs::read(d1.join("flash.bin")).unwrap().len(), 32 * 1024);
-        assert_eq!(fs::read(d1.join("main.rgb565")).unwrap().len(), 320 * 240 * 2);
+
+        let mut last_tick = [0u64; 2];
+        for (idx, timing) in [SpiTiming::Timed, SpiTiming::ZeroTick].into_iter().enumerate() {
+            let d1 = base.join(format!("{}-1", timing.as_str()));
+            let d2 = base.join(format!("{}-2", timing.as_str()));
+            assert_eq!(run_scenario_with_timing(&scn, &d1, timing).unwrap(), 0);
+            assert_eq!(run_scenario_with_timing(&scn, &d2, timing).unwrap(), 0);
+            let s1 = fs::read_to_string(d1.join("SHA256SUMS")).unwrap();
+            let s2 = fs::read_to_string(d2.join("SHA256SUMS")).unwrap();
+            assert_eq!(s1, s2, "two Rust S0_m1 runs ({timing:?}) must be bit-identical");
+            assert_eq!(fs::read(d1.join("flash.bin")).unwrap().len(), 32 * 1024);
+            assert_eq!(fs::read(d1.join("main.rgb565")).unwrap().len(), 320 * 240 * 2);
+            let man = fs::read_to_string(d1.join("manifest.json")).unwrap();
+            assert!(man.contains(&format!("\"spi_timing\": \"{}\"", timing.as_str())));
+            let ev = fs::read_to_string(d1.join("events.log")).unwrap();
+            let summary = ev.lines().rev().find(|l| l.contains(" summary ")).unwrap();
+            last_tick[idx] = summary.split_whitespace().next().unwrap().parse().unwrap();
+        }
+        // ZeroTick SPI charges 0 wire ticks vs TimedSpi's 24 MHz SPI wire time.
+        assert!(
+            last_tick[1] < last_tick[0],
+            "zero-tick SPI ({}) must finish strictly earlier than timed SPI ({})",
+            last_tick[1],
+            last_tick[0]
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }
