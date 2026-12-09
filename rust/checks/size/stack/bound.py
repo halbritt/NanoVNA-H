@@ -934,22 +934,115 @@ def _entry_insn_rw(img, f, insn, targets=None):
     return False, set(), set(), set(), False
 
 
+def _load_reads_slot(insn, state, slot_key):
+    """True if insn (not a restoring pop) may read any byte of stack word slot_key."""
+    _, mn, ops = insn
+    if mn not in ("ldmia", "ldr", "ldrb", "ldrh", "ldrsb", "ldrsh") or "[pc," in ops:
+        return False
+    depth, consts, sp, may = state[0], state[1], state[2], state[3]
+    if mn == "ldmia":
+        base = ops.split(",")[0].rstrip("!").strip()
+        if base in sp:
+            return any(abs((4 * i - sp[base]) - slot_key) < 4 for i in range(nregs(ops)))
+        return may.get(base, RECEIVED) <= slot_key
+    m = re.match(r"r\d+, \[(r\d+|sp)(?:, #(\d+))?\]$", ops)
+    if m:
+        s = depth if m.group(1) == "sp" else sp.get(m.group(1))
+        if s is not None:
+            return abs((int(m.group(2) or 0) - s) - slot_key) < 4
+        return m.group(1) != "sp" and may.get(m.group(1), RECEIVED) <= slot_key
+    m = re.match(r"r\d+, \[(r\d+), (r\d+)\]$", ops)
+    if not m:
+        return True
+    x, y = m.group(1), m.group(2)
+    for b, i in ((x, y), (y, x)):
+        if b in sp and i in consts:
+            return abs((signed(consts[i]) - sp[b]) - slot_key) < 4
+    return any(plus(may, consts, z, o) <= slot_key for z, o in ((x, y), (y, x))
+               if may.get(z, RECEIVED) != RECEIVED)
+
+
+def _save_restore_pushes(flow, args):
+    """Find push/pop save-and-restore of r0-r3: push_k -> exempt arg regs, pop_k -> restored
+    regs (which regain entry values after pop_k). Requires flow.exact, at least one pop of the
+    same reg from the same slot, flow.stores == {(push_k, r)} on every path to every such pop,
+    no other touch/pop of the slot, and no frame address reaching the slot computed or escaped."""
+    push_exempt, pop_restore = defaultdict(set), defaultdict(set)
+    ins = flow.ins
+    pops_by_slot = defaultdict(list)
+    for k, (_, mn, ops) in enumerate(ins):
+        if mn == "pop":
+            d = flow.depth[k]
+            for i, r in enumerate(reglist(ops)):
+                pops_by_slot[4 * i - d].append((k, r))
+    for k, (_, mn, _) in enumerate(ins):
+        if mn != "push":
+            continue
+        for slot_key, r, whole in stack_writes(ins[k], flow.state[k]):
+            if not whole or r not in args:
+                continue
+            pops = pops_by_slot.get(slot_key, [])
+            if not pops or any(pr != r for _, pr in pops):
+                continue
+            if not all(flow.stores(pk, slot_key) == {(k, r)} for pk, _ in pops):
+                continue
+            if flow.escaped is not None and flow.escaped <= slot_key:
+                continue
+            if any(fl <= slot_key for st in flow.outs for fl in st[3].values()):
+                continue
+            if any(fl <= slot_key for st in flow.state for fl in st[3].values()):
+                continue
+            touched = False
+            for j in range(len(ins)):
+                if j == k:
+                    continue
+                if ins[j][1] == "mov" and ins[j][2].startswith("sp,"):
+                    touched = True
+                    break
+                w = stack_writes(ins[j], flow.state[j])
+                if isinstance(w, tuple):
+                    if w[2] is None or w[2] <= slot_key:
+                        touched = True
+                        break
+                elif any(abs(k2 - slot_key) < 4 for k2, _, _ in w):
+                    touched = True
+                    break
+                if ins[j][1] == "pop":
+                    d_j = flow.depth[j]
+                    if any((4 * i - d_j) != slot_key and abs((4 * i - d_j) - slot_key) < 4
+                           for i in range(len(reglist(ins[j][2])))):
+                        touched = True
+                        break
+                elif _load_reads_slot(ins[j], flow.state[j], slot_key):
+                    touched = True
+                    break
+            if touched:
+                continue
+            push_exempt[k].add(r)
+            for pk, _ in pops:
+                pop_restore[pk].add(r)
+    return push_exempt, pop_restore
+
+
 def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None, must_ret=None):
     """Which of r0-r3 each function may read before writing them on every path: forward
-    must-written dataflow (intersection at joins), closed over direct callees and external branches.
+    must-written dataflow over machine code (intersection at joins), closed over direct callees
+    and external branches, with save-and-restore push/pop exempted when its slot is isolated.
     An indirect call or tail call (blx/bx rN), an intra-function bl, a branch/jump/call into
-    another function past its start, an instruction not modelled here, a variadic entry, or a
-    read not named by DWARF formal parameters fails closed to all four. If `must_ret` is given,
-    it is populated with the registers of r0-r3 must-written at every return/external tail of
-    each function (empty on fail-closed paths so callers never pop preserved stack addresses)."""
+    another function past its start, an unmodelled instruction, an inexact flow, a variadic entry,
+    or an unfollowed function fails closed to all four. DWARF formal parameters are reported in
+    mismatches (diagnosis only). If `must_ret` is given, it records registers of r0-r3 must-written
+    at every return/external tail (restoring pops clear restored registers so callers keep old
+    provenance)."""
     all4 = set(ARGS)
     local_reads, callees_of, ret_writes = {}, defaultdict(set), {}
     for f in img.starts:
         flow = flows.get(f)
-        if flow is None or not flow.ins:
+        if flow is None or not flow.ins or flow.state is None or not flow.exact:
             local_reads[f] = set(all4)
             ret_writes[f] = set()
             continue
+        push_exempt, pop_restore = _save_restore_pushes(flow, all4)
         n = len(flow.ins)
         must_in = [None] * n
         must_in[0] = set()
@@ -957,7 +1050,7 @@ def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None, must
         while work:
             k = work.pop()
             _, _, w, _, _ = _entry_insn_rw(img, f, flow.ins[k], targets)
-            out = must_in[k] | w
+            out = (must_in[k] | w) - pop_restore.get(k, set())
             for s in flow.succ[k]:
                 nxt = out if must_in[s] is None else (must_in[s] & out)
                 if nxt != must_in[s]:
@@ -973,6 +1066,8 @@ def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None, must
                 reads = set(all4)
                 safe_ret = False
                 break
+            if flow.ins[k][1] == "push":
+                r = r - push_exempt.get(k, set())
             if fail4:
                 reads |= all4 - mw
                 safe_ret = False
@@ -981,7 +1076,7 @@ def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None, must
                 callees_of[f].add((c, frozenset(mw)))
             _, mn, ops = flow.ins[k]
             if (mn == "bx" and ops == "lr") or (mn == "pop" and "pc" in ops) or (mn != "bl" and cs):
-                ret_outs.append(mw | w)
+                ret_outs.append((mw | w) - pop_restore.get(k, set()))
         local_reads[f] = reads
         ret_writes[f] = set.intersection(*ret_outs) if (safe_ret and ret_outs) else set()
     er = {f: set(local_reads[f]) for f in img.starts}
@@ -990,7 +1085,6 @@ def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None, must
             if f in er and variadic:
                 er[f] = set(all4)
                 ret_writes[f] = set()
-    seen_mismatch = {}
     changed = True
     while changed:
         changed = False
@@ -1001,20 +1095,12 @@ def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None, must
             if cur != er[f]:
                 er[f] = cur
                 changed = True
-        if dwarf_args:
-            for f in list(er):
-                if f in dwarf_args:
-                    dr, variadic = dwarf_args[f]
-                    if not variadic and (er[f] - dr) and er[f] != all4:
-                        seen_mismatch.setdefault(f, (set(er[f]), set(dr)))
-                        er[f] = set(all4)
-                        ret_writes[f] = set()
-                        changed = True
-                    elif not variadic and (er[f] - dr) and f not in seen_mismatch:
-                        seen_mismatch[f] = (set(er[f]), set(dr))
-                        ret_writes[f] = set()
-    if mismatches is not None:
-        mismatches.extend((f, sorted(r), sorted(dr)) for f, (r, dr) in sorted(seen_mismatch.items(), key=lambda x: (img.label[x[0]], x[0])))
+    if mismatches is not None and dwarf_args:
+        for f in sorted(er, key=lambda x: (img.label[x], x)):
+            if f in dwarf_args:
+                dr, variadic = dwarf_args[f]
+                if not variadic and er[f] != dr:
+                    mismatches.append((f, sorted(er[f]), sorted(dr), sorted(er[f] - dr), sorted(dr - er[f])))
     if must_ret is not None:
         must_ret.update(ret_writes)
     return er
@@ -1647,6 +1733,13 @@ class Bound:
         # Direct callees receive stack addresses only in their entry-read r0-r3 (all four when
         # unknown or flagged by DWARF cross-check). The callees that read no stack argument narrow
         # stack-argument passing (step, no_stack_args) until the quiet set converges.
+        # Populate forward flow state before entry_reads so save/restore analysis can check
+        # flow.exact, slot isolation, and frame-address safety. Direct callees receive stack
+        # addresses only in their entry-read r0-r3 (all four when unfollowed or variadic).
+        # DWARF parameters are reported as diagnosis only.
+        for flow in self.flow.values():
+            if flow.ins:
+                flow.forward()
         dwarf_args = getattr(img, "dwarf_args", None)
         self.dwarf_mismatches = []
         img.must_writes_ret = {}
@@ -2241,8 +2334,9 @@ class Bound:
                 "resolved": [(img.label[f], hex(a), d, [img.label[c] for c in cs], how, kind)
                              for f, a, d, cs, how, kind in self.resolved],
                 "unresolved": self.unresolved,
-                "dwarf_mismatches": [{"function": img.label[f], "reads": r, "dwarf": dr}
-                                     for f, r, dr in self.dwarf_mismatches],
+                "dwarf_mismatches": [{"function": img.label[f], "reads": r, "dwarf": dr,
+                                      "code_only": co, "dwarf_only": do}
+                                     for f, r, dr, co, do in self.dwarf_mismatches],
                 "jumps": [(img.label[f], hex(a), n, [img.label[c] for c in out]) for f, a, n, out in self.jumps],
                 "vtables": [{**v, "methods": [[img.label.get(a) for a in m] for m in v["methods"]],
                              "drop": [img.label.get(a) for a in v["drop"]],
@@ -2312,7 +2406,9 @@ def main(argv):
             over.append(k)
     named = sum(1 for v in vtables if v.get("how") == "DWARF")
     if b.dwarf_mismatches:
-        print(f"dwarf entry fallback: {len(b.dwarf_mismatches)} mismatches")
+        code_n = sum(1 for _, _, _, co, _ in b.dwarf_mismatches if co)
+        dwarf_n = sum(1 for _, _, _, _, do in b.dwarf_mismatches if do)
+        print(f"dwarf entry mismatches: {len(b.dwarf_mismatches)} ({code_n} code_only, {dwarf_n} dwarf_only)")
     print(f"{len(b.resolved)} register calls resolved, {len(b.unresolved)} unresolved, {len(b.jumps)} jump "
           f"tables read, {len(vtables)} vtables ({named} named in DWARF)")
     if args.without or frames:
@@ -2557,19 +2653,21 @@ def selftest():
     raises("branch outside every function", lambda: Bound(FakeImage(jfuncs, nowhere, jwords), with_g), "outside every function")
     # entry_reads unit tests: report names DWARF mismatch, and _dwarf_formal_regs AAPCS rules.
     vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
-    mis_img = FakeImage({C20: ("c20", 0x10), Q: ("_ZN1q", 0x10), F: ("_ZN1f", 0x40)},
+    mis_img = FakeImage({C20: ("c20", 0x10), Q: ("_ZN1q", 0x10), F: ("_ZN1f", 0x40),
+                         **{a: (n, 0x10) for a, (n, _) in METHODS.items()}},
                         {C20: [(C20, "push", "{r4, r5, r6, r7, lr}"), (C20 + 2, "pop", "{r4, r5, r6, r7, pc}")],
                          Q: [(Q, "mov", "r0, r2"), (Q + 2, "bx", "lr")],
                          F: [(F, "push", "{r4, r5, r6, r7, lr}"), (F + 2, "sub", "sp, #16"), (F + 4, "mov", "r6, r0"),
                              (F + 6, "add", "r1, sp, #8"), (F + 8, "bl", f"{C20:x} <c20>"),
                              (F + 12, "add", "r1, sp, #8"), (F + 14, "mov", "r0, r6"), (F + 16, "bl", f"{Q:x} <q>"),
                              (F + 20, "ldr", "r1, [r0, #4]"), (F + 22, "ldr", "r2, [r1, #12]"),
-                             (F + 24, "blx", "r2"), (F + 26, "add", "sp, #16"), (F + 28, "pop", "{r4, r5, r6, r7, pc}")]},
+                             (F + 24, "blx", "r2"), (F + 26, "add", "sp, #16"), (F + 28, "pop", "{r4, r5, r6, r7, pc}")],
+                         **{a: c for a, (_, c) in METHODS.items()}},
                         {}, {}, {})
     mis_img.dwarf_args = {Q: ({"r0"}, False)}
     mis_b = Bound(mis_img, {"roots": []}, vts, {F: {"T"}})
     check("report names DWARF mismatch", mis_b.run()["dwarf_mismatches"],
-          [{"function": "_ZN1q", "reads": ["r2"], "dwarf": ["r0"]}])
+          [{"function": "_ZN1q", "reads": ["r2"], "dwarf": ["r0"], "code_only": ["r2"], "dwarf_only": ["r0"]}])
     class FakeDwarf:
         def __init__(self, dies):
             self.dies = dies
@@ -2606,7 +2704,8 @@ CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_view
             "control_provenance", "control_sp_register", "control_prefix", "control_spill_kill",
             "control_lost_base", "control_escape", "control_negative_offset", "control_arch", "control_jump_entries",
             "control_writeback", "control_writeback_count", "control_quiet_callee", "control_reading_callee",
-            "control_entry_reads", "control_entry_reads_fail_closed", "control_r46f_soundness")
+            "control_entry_reads", "control_entry_reads_fail_closed", "control_r46f_soundness",
+            "control_dwarf_diagnosis", "control_entry_save_restore")
 
 
 def controls(check, raises, failures):
@@ -3095,7 +3194,8 @@ def control_entry_reads(check, raises):
 def control_entry_reads_fail_closed(check, raises):
     """Fix B: direct callees that may read r1 on some path, write it only on one path before a
     read, call a callee/tail reading r1, make an indirect call before writing r1, execute an
-    unmodelled instruction, or trigger DWARF/variadic fallback still receive r1 -> unresolved."""
+    unmodelled instruction, have inexact flow, trigger variadic fallback, push r1 without a
+    matching pop, or store r1 still receive r1 -> unresolved."""
     reads_r1 = [(Q2, "ldr", "r0, [r1, #0]"), (Q2 + 2, "bx", "lr")]
     leaf_q2 = [(Q2, "movs", "r0, #0"), (Q2 + 2, "bx", "lr")]
     check("r1 read on one path only",
@@ -3116,15 +3216,15 @@ def control_entry_reads_fail_closed(check, raises):
           quiet_run([(Q, "b", f"{Q2:x} <q2>")], {Q2: ("q2", reads_r1)}, stale_r1=True), ([], 1))
     check("unmodelled instruction gives all four",
           quiet_run([(Q, "svc", "#0"), (Q + 2, "bx", "lr")], stale_r1=True), ([], 1))
-    check("DWARF cross-check mismatch gives all four",
-          quiet_run([(Q, "mov", "r0, r2"), (Q + 2, "bx", "lr")],
-                    stale_r1=True, dwarf_args={Q: ({"r0"}, False)}), ([], 1))
+    check("inexact flow gives all four",
+          quiet_run([(Q, "cmp", "r2, #0"), (Q + 2, "beq", f"{Q + 6:x} <q+0x6>"), (Q + 4, "sub", "sp, #4"),
+                     (Q + 6, "movs", "r1, #0"), (Q + 8, "bx", "lr")], stale_r1=True), ([], 1))
     check("variadic entry gives all four",
           quiet_run([(Q, "ldr", "r0, [r0, #0]"), (Q + 2, "bx", "lr")],
                     stale_r1=True, dwarf_args={Q: ({"r0"}, True)}), ([], 1))
-    check("push list counts as read",
+    check("push without restoring pop counts as read",
           quiet_run([(Q, "push", "{r1, r4, lr}"), (Q + 2, "ldr", "r0, [r0, #0]"),
-                     (Q + 4, "pop", "{r1, r4, pc}")], stale_r1=True), ([], 1))
+                     (Q + 4, "pop", "{r2, r4, pc}")], stale_r1=True), ([], 1))
     check("str source counts as read",
           quiet_run([(Q, "push", "{r4, lr}"), (Q + 2, "sub", "sp, #8"), (Q + 4, "str", "r1, [sp, #0]"),
                      (Q + 6, "ldr", "r0, [r0, #0]"), (Q + 8, "add", "sp, #8"),
@@ -3168,6 +3268,69 @@ def control_r46f_soundness(check, raises):
     check("BUG-3b: intra-function bl fails closed",
           quiet_run([(Q, "push", "{r4, lr}"), (Q + 2, "bl", f"{Q + 8:x} <q+0x8>"), (Q + 6, "pop", "{r4, pc}"),
                      (Q + 8, "ldr", "r0, [r1, #0]"), (Q + 10, "bx", "lr")], stale_r1=True), ([], 1))
+
+
+def control_dwarf_diagnosis(check, raises):
+    """T13a-LIVE2 R1: DWARF formal parameters are a diagnosis only; entry reads come from the
+    machine code alone. Mismatches name both code_only and dwarf_only registers, without widening
+    or narrowing the given set (fails on 12fa6a8)."""
+    vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
+    R = 0x2080
+    r1_reader = [(R, "push", "{r4, r5, r6, r7, lr}"), (R + 2, "str", "r1, [r4, #0]"), (R + 4, "pop", "{r4, r5, r6, r7, pc}")]
+    body = [("push", "{r4, r5, r6, r7, lr}"), ("sub", "sp, #16"), ("mov", "r6, r0"), ("add", "r1, sp, #8"),
+            ("bl", f"{R:x} <r1leaf>"), ("add", "r1, sp, #8"), ("mov", "r0, r6"), ("bl", f"{Q:x} <q>"),
+            ("ldr", "r1, [r0, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2"), ("add", "sp, #16"),
+            ("pop", "{r4, r5, r6, r7, pc}")]
+    ins = []
+    for mn, ops in body:
+        ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2) if ins else F, mn, ops))
+    extra = {**METHODS, R: ("r1leaf", r1_reader), Q: ("_ZN1q", [(Q, "mov", "r0, r2"), (Q + 2, "bx", "lr")])}
+    b = one("_ZN1f", ins, extra, traits={F: {"T"}}, vtables=vts, dwarf_args={Q: ({"r0"}, False)})
+    check("DWARF mismatch does not widen given set", ([r[3] for r in b.resolved if r[0] == F], len(b.unresolved)), ([[M1]], 0))
+    check("DWARF mismatch lists code_only and dwarf_only", b.run()["dwarf_mismatches"],
+          [{"function": "_ZN1q", "reads": ["r2"], "dwarf": ["r0"], "code_only": ["r2"], "dwarf_only": ["r0"]}])
+    check("DWARF extra parameter does not narrow or widen",
+          quiet_run([(Q, "ldr", "r0, [r0, #0]"), (Q + 2, "bx", "lr")],
+                    stale_r1=True, dwarf_args={Q: ({"r0", "r1"}, False)}), ([[M1]], 0))
+
+
+def control_entry_save_restore(check, raises):
+    """T13a-LIVE2 R2: a clean push/pop save and restore of r0-r3 preserves the register so push
+    is not a read (fails on 12fa6a8), and restores caller provenance after pop/return (R46f
+    agreement). Any read between push and pop before write, slot touch, pop into another
+    register, frame address reaching the slot, or read after pop remains a read."""
+    vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
+    check("save/restore helper preserves r1",
+          quiet_run([(Q, "push", "{r1}"), (Q + 2, "movs", "r1, #0"), (Q + 4, "adds", "r1, #1"),
+                     (Q + 6, "pop", "{r1}"), (Q + 8, "bx", "lr")], stale_r1=True), ([[M1]], 0))
+    body = [("push", "{r4, r5, r6, r7, lr}"), ("sub", "sp, #16"),
+            ("ldr", "r1, [r0, #4]"), ("ldr", "r1, [r1, #20]"), ("str", "r1, [sp, #8]"),
+            ("add", "r1, sp, #8"), ("bl", f"{Q:x} <q>"),
+            ("ldr", "r1, [r1, #0]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2"),
+            ("add", "sp, #16"), ("pop", "{r4, r5, r6, r7, pc}")]
+    ins = []
+    for mn, ops in body:
+        ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2) if ins else F, mn, ops))
+    pb = one("_ZN1f", ins, {**METHODS, Q: ("_ZN1q", [(Q, "push", "{r1}"), (Q + 2, "movs", "r1, #0"),
+                                                      (Q + 4, "pop", "{r1}"), (Q + 6, "bx", "lr")])},
+             traits={F: {"T"}}, vtables=vts)
+    check("preserved register across push/pop keeps caller value at call site",
+          ([r[3] for r in pb.resolved if r[0] == F], len(pb.unresolved)), ([], 1))
+    check("r1 read between push and pop",
+          quiet_run([(Q, "push", "{r1}"), (Q + 2, "mov", "r2, r1"), (Q + 4, "movs", "r1, #0"),
+                     (Q + 6, "pop", "{r1}"), (Q + 8, "bx", "lr")], stale_r1=True), ([], 1))
+    check("save slot read by another instruction",
+          quiet_run([(Q, "push", "{r1}"), (Q + 2, "movs", "r1, #0"), (Q + 4, "ldr", "r2, [sp, #0]"),
+                     (Q + 6, "pop", "{r1}"), (Q + 8, "bx", "lr")], stale_r1=True), ([], 1))
+    check("popped into another register",
+          quiet_run([(Q, "push", "{r1}"), (Q + 2, "movs", "r1, #0"),
+                     (Q + 4, "pop", "{r2}"), (Q + 6, "bx", "lr")], stale_r1=True), ([], 1))
+    check("frame address taken",
+          quiet_run([(Q, "push", "{r1, r4, lr}"), (Q + 2, "mov", "r0, sp"), (Q + 4, "bl", f"{C20:x} <c20>"),
+                     (Q + 8, "movs", "r1, #0"), (Q + 10, "pop", "{r1, r4, pc}")], stale_r1=True), ([], 1))
+    check("read of r1 after the pop",
+          quiet_run([(Q, "push", "{r1}"), (Q + 2, "movs", "r1, #0"), (Q + 4, "pop", "{r1}"),
+                     (Q + 6, "ldr", "r0, [r1, #0]"), (Q + 8, "bx", "lr")], stale_r1=True), ([], 1))
 
 
 def control_arch(check, raises):

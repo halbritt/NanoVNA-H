@@ -525,23 +525,32 @@ to the argument registers (`r0`-`r3`) that the callee can read before writing on
 every path (`entry_reads`): forward must-written dataflow over each function's
 control flow graph (intersection at joins; read operands, `push`/`stmia` lists
 and `str`/`strb`/`strh` sources count as reads), closed to a fixpoint over
-direct callees (`bl`) and branches into other functions. Indirect calls and
-tail calls (`blx`/`bx rN`), intra-function `bl`, branches/jumps into another
-function past its start, unmodelled instructions, and variadic entries fail
-closed to all four registers. For functions with a DWARF subprogram entry,
-formal parameters are mapped to AAPCS `r0`-`r3` registers; where machine code
-reads a register that DWARF does not name, the callee falls back to all four
-and the report names it (`dwarf_mismatches`). In `step()`, any register of
-`r0`-`r3` that a callee does not must-write at every return keeps its caller
+direct callees (`bl`) and branches into other functions. A `push` saving one of
+`r0`-`r3` is preserved (not counted as a read) when `flow.exact` holds, the same
+register is popped back from the exact same slot (`flow.stores` matches only
+that push), nothing else touches that slot or computes or hands out a frame
+address reaching it, and the register is not read between the push and pop
+before being written; after the `pop`, the register regains its entry value.
+Indirect calls and tail calls (`blx`/`bx rN`), intra-function `bl`,
+branches/jumps into another function past its start, unmodelled instructions,
+inexact flows, variadic entries, and unfollowed functions fail closed to all
+four registers. For functions with a DWARF subprogram entry, formal parameters
+are mapped to AAPCS `r0`-`r3` registers as a diagnosis only (`dwarf_mismatches`,
+naming `code_only` and `dwarf_only` registers without widening or narrowing the
+given set). In `step()`, any register of `r0`-`r3` not must-written at every
+return (including registers restored by a save/restore `pop`) keeps its caller
 stack-address provenance across `bl` instead of being clobbered.
 `control_entry_reads` passes when a callee ignores or overwrites a stale stack
 address in `r1` before reading `r1` (failing on 91d052b),
 `control_entry_reads_fail_closed` keeps calls unresolved across one-path reads,
 one-path writes before a read, callee/tail readers, indirect calls, unmodelled
-instructions, DWARF mismatches, variadic entries, `push` saves and `str`
-spills, and `control_r46f_soundness` verifies all seven R46f cases (pass-through
-`r0`/`r1`, mid-function external branch, intra-function `bl`, all failing on
-12fa6a8).
+instructions, inexact flows, variadic entries, unmatched `push`es and `str`
+spills, `control_r46f_soundness` verifies the seven R46f cases (pass-through
+`r0`/`r1`, mid-function external branch, intra-function `bl`, failing on
+12fa6a8), `control_dwarf_diagnosis` verifies diagnosis-only mismatch reporting
+and unchanged given sets (failing on 12fa6a8), and `control_entry_save_restore`
+verifies `push`/`pop` preservation (failing on 12fa6a8), caller provenance
+retention, and its five fail-closed hazards.
 
 The self-test covers:
 - frames over the control flow graph, including a shrink-wrapped return and
