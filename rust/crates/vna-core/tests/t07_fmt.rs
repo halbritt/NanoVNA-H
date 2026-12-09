@@ -468,39 +468,36 @@ fn rejects_asterisk_width_and_precision() {
 }
 
 #[test]
-fn out_of_range_floats_skip_only_the_field() {
-    let fixed = 4_294_967_296.0f32;
-    let engineering = fixed * 1e24;
-    let expected = b"left [] 7";
-    for (pattern, values) in [
-        (b"left [%+18f] %u", [fixed, 1.8e19, f32::MAX]),
+fn out_of_range_floats_saturate_and_preserve_columns() {
+    let cases = [
         (
-            b"left [%+18F] %u",
-            [
-                engineering,
-                f32::from_bits(engineering.to_bits() + 16),
-                f32::MAX,
-            ],
+            b"left [%+.0f] %u".as_slice(),
+            1.8e19,
+            b"left [+4294967040] 7\0".as_slice(),
         ),
-    ] {
-        for value in values {
-            let args = [Arg::Float(value), Arg::Unsigned(7)];
-            let mut sink = Bytes(Vec::new());
-            assert_eq!(
-                fmt::format(&mut sink, pattern, &args, Decimal::Dot),
-                Ok(expected.len()),
-                "{:08x}",
-                value.to_bits()
-            );
-            assert_eq!(sink.0, expected);
+        (
+            b"left [%+.0f] %u",
+            -4_294_967_296.0,
+            b"left [-4294967040] 7\0",
+        ),
+        (b"left [%+.0F] %u", -f32::MAX, b"left [-4294967040Y] 7\0"),
+    ];
+    for (pattern, value, expected) in cases {
+        let args = [Arg::Float(value), Arg::Unsigned(7)];
+        let (_, bytes) = expected.split_last().unwrap();
+        let mut sink = Bytes(Vec::new());
+        assert_eq!(
+            fmt::format(&mut sink, pattern, &args, Decimal::Dot),
+            Ok(bytes.len())
+        );
+        assert_eq!(sink.0, bytes);
 
-            let mut buffer = [0xff; 32];
-            assert_eq!(
-                fmt::format_buf(&mut buffer, pattern, &args, Decimal::Dot),
-                Ok(expected.len())
-            );
-            assert_eq!(&buffer[..expected.len() + 1], b"left [] 7\0");
-        }
+        let mut buffer = [0xff; 32];
+        assert_eq!(
+            fmt::format_buf(&mut buffer, pattern, &args, Decimal::Dot),
+            Ok(bytes.len())
+        );
+        assert_eq!(&buffer[..expected.len()], expected);
     }
 }
 

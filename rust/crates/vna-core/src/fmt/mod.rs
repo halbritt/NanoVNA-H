@@ -214,10 +214,9 @@ impl Field {
     }
 
     fn fixed(&mut self, value: f32, precision: usize, sep: u8) -> Result<(), Error> {
-        // The C conversion to uint32_t requires a representable integer part.
-        if value.to_bits() >= 4_294_967_296.0f32.to_bits() {
-            return Err(Error::NumberOutOfRange);
-        }
+        // Largest f32 whose integer part fits in u32. The sign is formatted separately.
+        let max = 4_294_967_040.0f32;
+        let value = f32::from_bits(value.to_bits().min(max.to_bits()));
         let precision = precision.min(9);
         let scale = *POW10.get(precision).ok_or(Error::InvalidFormat)?;
         // Match ftoa in the F072 baseline H.elf (0x08003390..0x08003414).
@@ -336,7 +335,7 @@ fn pad(sink: &mut dyn Sink, byte: u8, count: usize) -> Result<(), Error> {
 /// Format raw firmware bytes. The return value counts bytes accepted by the sink.
 /// A sink failure can leave a partial output. Unused arguments are ignored as in C.
 /// Width and precision accept literal digits. An asterisk is invalid.
-/// A finite float outside the selected conversion's range is omitted, including padding.
+/// A finite float outside the selected conversion's range saturates with its sign preserved.
 pub fn format(
     sink: &mut dyn Sink,
     pattern: &[u8],
@@ -455,14 +454,10 @@ pub fn format(
                                 } else {
                                     let precision =
                                         precision.unwrap_or(if kind == b'F' { 3 } else { 9 });
-                                    let result = if kind == b'F' {
-                                        field.engineering(n, precision, sep)
+                                    if kind == b'F' {
+                                        field.engineering(n, precision, sep)?;
                                     } else {
-                                        field.fixed(n, precision as usize, sep)
-                                    };
-                                    match result {
-                                        Err(Error::NumberOutOfRange) => continue,
-                                        other => other?,
+                                        field.fixed(n, precision as usize, sep)?;
                                     }
                                     if flags & ZERO != 0 {
                                         flags &= !ZERO;
