@@ -7,18 +7,26 @@
 //!
 //! The H's transform cases come from the F072 image with the bit-reversal table
 //! of its `fft` corrected (docs/rust-port/COMPAT.md, "F072 time-domain FFT");
-//! the H4's from the F303 image without fused multiply-add. `fft` itself is
-//! checked against a DFT in `math_golden.rs`. The firmware keeps the scale of
-//! the window between calls; some cases repeat a setting and so use the kept
-//! value. Some are -0.0 throughout, which gives -0.0 at step index 0 on the H4
-//! from 257 points.
+//! the H4's delay and transform cases match the F303 image without fused
+//! multiply-add bit for bit (and delay matches the shipped F303 image within
+//! the derived FMA bound), while H4 offset-only and smoothing cases match the
+//! shipped F303 image bit for bit. `fft` itself is checked against a DFT in
+//! `math_golden.rs`. The firmware keeps the scale of the window between calls;
+//! some cases repeat a setting and so use the kept value. Some are -0.0
+//! throughout, which gives -0.0 at step index 0 on the H4 from 257 points.
 
-use vna_core::app::{AppState, H_DEFAULT_CONFIG, props_mode, sweep_mode, vna_mode};
+use vna_core::app::{
+    AppState, H_DEFAULT_CONFIG, H4_DEFAULT_CONFIG, props_mode, sweep_mode, vna_mode,
+};
 use vna_core::cal::Sample;
-use vna_core::storage::{H_POINTS, H4_POINTS};
+use vna_core::storage::{Config, H_POINTS, H4_POINTS};
 use vna_core::sweep::{self, Accumulator, Acquisition, Frontend, Instrument};
 
 const VECTORS: &str = include_str!("t06_process_vectors.txt");
+const MIN_H4_DELAY_CASES: usize = 30;
+const MIN_H4_OFFSET_CASES: usize = 20;
+const MIN_H4_SMOOTH_CASES: usize = 40;
+const APPLY_S21_OFFSET_BIT: u16 = 16;
 
 /// An acquisition whose result is the sample of the case.
 #[derive(Clone, Copy)]
@@ -41,7 +49,7 @@ struct Port {
     waits: u32,
 }
 
-impl Instrument<H_POINTS> for Port {
+impl<const POINTS: usize> Instrument<POINTS> for Port {
     type Accumulator = Fixed;
     const SWEEP_START_DELAY: u32 = 0;
     const CHANNEL_CHANGE_DELAY: u32 = 0;
@@ -65,9 +73,9 @@ impl Instrument<H_POINTS> for Port {
         self.accumulator = Fixed(self.feed.next().expect("more acquisitions than samples"));
     }
     fn scanning(&mut self, _: bool) {}
-    fn draw_progress(&mut self, _: &mut AppState<H_POINTS>, _: u16, _: u16) {}
-    fn erase_progress(&mut self, _: &mut AppState<H_POINTS>, _: u16) {}
-    fn poll_console(&mut self, _: &mut AppState<H_POINTS>) -> bool {
+    fn draw_progress(&mut self, _: &mut AppState<POINTS>, _: u16, _: u16) {}
+    fn erase_progress(&mut self, _: &mut AppState<POINTS>, _: u16) {}
+    fn poll_console(&mut self, _: &mut AppState<POINTS>) -> bool {
         false
     }
     fn wait_for_interrupt(&mut self) {
@@ -83,12 +91,12 @@ impl Instrument<H_POINTS> for Port {
     }
 }
 
-impl Frontend<H_POINTS> for Port {
-    fn run_console_commands(&mut self, _: &mut AppState<H_POINTS>) {}
-    fn ui_process(&mut self, _: &mut AppState<H_POINTS>) {}
-    fn request_battery_redraw(&mut self, _: &mut AppState<H_POINTS>) {}
-    fn draw_all(&mut self, _: &mut AppState<H_POINTS>) {}
-    fn transform_domain(&mut self, _: &mut AppState<H_POINTS>, _: u16) {
+impl<const POINTS: usize> Frontend<POINTS> for Port {
+    fn run_console_commands(&mut self, _: &mut AppState<POINTS>) {}
+    fn ui_process(&mut self, _: &mut AppState<POINTS>) {}
+    fn request_battery_redraw(&mut self, _: &mut AppState<POINTS>) {}
+    fn draw_all(&mut self, _: &mut AppState<POINTS>) {}
+    fn transform_domain(&mut self, _: &mut AppState<POINTS>, _: u16) {
         panic!("these cases are in the frequency domain");
     }
 }
@@ -104,14 +112,26 @@ struct Case<'a> {
     /// Four words a point: S11 and S21, real and imaginary.
     samples: Vec<u32>,
     results: Vec<u32>,
+    /// Present for `sweep-h4-delay`: the words from the shipped F303 image.
+    shipped_results: Option<Vec<u32>>,
 }
 
-fn cases(kind: &str) -> impl Iterator<Item = Case<'static>> {
-    VECTORS
+fn cases_from<'a, 'b>(
+    vectors: &'a str,
+    kind: &'b str,
+) -> impl Iterator<Item = Case<'a>> + use<'a, 'b> {
+    vectors
         .lines()
         .filter(move |line| line.split(' ').next() == Some(kind))
         .map(|line| {
-            let (input, results) = line.split_once(" | ").unwrap();
+            let mut parts = line.split(" | ");
+            let input = parts.next().unwrap();
+            let results = parts.next().unwrap();
+            let shipped = parts.next().map(|s| s.split(' ').map(hex).collect());
+            assert!(
+                parts.next().is_none(),
+                "unexpected extra | section in {line}"
+            );
             let mut words: Vec<&str> = input.split(' ').collect();
             let kind = words.remove(0);
             let points: usize = words[0].parse().unwrap();
@@ -121,6 +141,7 @@ fn cases(kind: &str) -> impl Iterator<Item = Case<'static>> {
                 head: words,
                 samples: samples.into_iter().map(hex).collect(),
                 results: results.split(' ').map(hex).collect(),
+                shipped_results: shipped,
             }
         })
 }
@@ -138,15 +159,15 @@ enum Fault {
 }
 
 /// Run one case in Rust and return the result words, like those of the file.
-fn replay(case: &Case, fault: Fault) -> Vec<u32> {
-    let mut app = Box::new(AppState::<H_POINTS>::zeroed());
-    app.init(&H_DEFAULT_CONFIG);
+fn replay<const POINTS: usize>(config: &Config, case: &Case, fault: Fault) -> Vec<u32> {
+    let mut app = Box::new(AppState::<POINTS>::zeroed());
+    app.init(config);
     let number = |index: usize| case.head[index].parse::<u32>().unwrap();
     let points = number(0) as u16;
-    let mask = if case.kind == "sweep" {
-        number(6) as u16
-    } else {
-        3
+    let mask = match case.kind {
+        "sweep" | "sweep-h4-delay" => number(6) as u16,
+        "sweep-h4-offset" => number(4) as u16,
+        _ => 3,
     };
     let mut feed = Vec::new();
     for point in case.samples.chunks(4) {
@@ -165,27 +186,40 @@ fn replay(case: &Case, fault: Fault) -> Vec<u32> {
         waits: 0,
     };
     app.props.sweep_points = points;
-    if case.kind == "sweep" {
-        app.set_frequencies(number(1), number(2), points);
-        let float = |index: usize| f32::from_bits(hex(case.head[index]));
-        app.props.electrical_delay = [float(3), float(4)];
-        app.props.transmission_offset = float(5);
-        if fault == Fault::Delays {
-            app.props.electrical_delay.swap(0, 1);
+    match case.kind {
+        "sweep" | "sweep-h4-delay" => {
+            app.set_frequencies(number(1), number(2), points);
+            let float = |index: usize| f32::from_bits(hex(case.head[index]));
+            app.props.electrical_delay = [float(3), float(4)];
+            app.props.transmission_offset = float(5);
+            if fault == Fault::Delays {
+                app.props.electrical_delay.swap(0, 1);
+            }
+            if fault == Fault::Offset {
+                app.props.transmission_offset = -app.props.transmission_offset;
+            }
+            assert!(sweep::sweep(&mut *app, &mut port, false, mask));
         }
-        if fault == Fault::Offset {
-            app.props.transmission_offset = -app.props.transmission_offset;
+        "sweep-h4-offset" => {
+            app.set_frequencies(number(1), number(2), points);
+            let float = |index: usize| f32::from_bits(hex(case.head[index]));
+            app.props.electrical_delay = [0.0, 0.0];
+            app.props.transmission_offset = float(3);
+            if fault == Fault::Offset {
+                app.props.transmission_offset = -app.props.transmission_offset;
+            }
+            assert!(sweep::sweep(&mut *app, &mut port, false, mask));
         }
-        assert!(sweep::sweep(&mut *app, &mut port, false, mask));
-    } else {
-        app.set_smooth_factor(number(1) as u8);
-        let arithmetic = (number(2) != 0) != (fault == Fault::Mean);
-        let bit = 1 << vna_mode::SMOOTH;
-        app.config.mode = app.config.mode & !bit | if arithmetic { bit } else { 0 };
-        app.set_frequencies(1_000_000, 2_000_000, points);
-        app.set_sweep_mode(sweep_mode::ENABLE);
-        assert_eq!(app.sweep_mask(), mask);
-        sweep::loop_step(&mut *app, &mut port);
+        _ => {
+            app.set_smooth_factor(number(1) as u8);
+            let arithmetic = (number(2) != 0) != (fault == Fault::Mean);
+            let bit = 1 << vna_mode::SMOOTH;
+            app.config.mode = app.config.mode & !bit | if arithmetic { bit } else { 0 };
+            app.set_frequencies(1_000_000, 2_000_000, points);
+            app.set_sweep_mode(sweep_mode::ENABLE);
+            assert_eq!(app.sweep_mask(), mask);
+            sweep::loop_step(&mut *app, &mut port);
+        }
     }
     assert!(port.feed.next().is_none(), "samples left over");
     (0..usize::from(points))
@@ -199,11 +233,16 @@ fn same(a: u32, b: u32) -> bool {
     a == b || f32::from_bits(a).is_nan() && f32::from_bits(b).is_nan()
 }
 
-fn differences(kind: &str, fault: Fault) -> (usize, usize) {
+fn differences_in<const POINTS: usize>(
+    vectors: &str,
+    config: &Config,
+    kind: &str,
+    fault: Fault,
+) -> (usize, usize) {
     let mut count = 0;
     let mut wrong = 0;
-    for (line, case) in cases(kind).enumerate() {
-        let got = replay(&case, fault);
+    for (line, case) in cases_from(vectors, kind).enumerate() {
+        let got = replay::<POINTS>(config, &case, fault);
         assert_eq!(got.len(), case.results.len());
         count += 1;
         let first = got
@@ -223,6 +262,141 @@ fn differences(kind: &str, fault: Fault) -> (usize, usize) {
     (count, wrong)
 }
 
+fn differences(kind: &str, fault: Fault) -> (usize, usize) {
+    differences_in::<H_POINTS>(VECTORS, &H_DEFAULT_CONFIG, kind, fault)
+}
+
+/// Derived bound between Rust's unfused `applyEDelay` and the shipped F303 image
+/// (`main.c:1270-1272`, `vna_math.c:284-285`, `main.c:1275-1278,1297`):
+///
+/// Let `u = 2^-24` be the binary32 unit roundoff (`0.5 * f32::EPSILON`).
+/// 1. `vna_sincosf` (`vna_math.c:284-285`) interpolates `a + frac * d` (`|a| <= 1`,
+///    `0 <= frac < 1`, `|d| <= 1`, `|a + frac * d| <= 1`). Shipped F303 contracts
+///    the expression with `vfma.f32`, eliminating the inner product roundoff `u * |frac * d|`
+///    while retaining one final rounding `u`:
+///    `|s_shipped - s_unfused| <= |frac * d| * u * (1 + u) + |a + frac * d| * 2u < 3.01 * u`,
+///    and likewise for `c`.
+/// 2. `applyEDelay` (`main.c:1271-1272`) computes `re * c - im * s` and
+///    `im * c + re * s`. Shipped F303 evaluates `t = fl(-im * s_shipped)` then
+///    `vfma.f32(re, c_shipped, t)` (and symmetrically for `im * c + re * s`).
+///    With `M = |re| + |im|` and `|c|, |s| <= 1`:
+///    - propagated `sincosf` difference: `<= 3.01 * u * M`
+///    - inner product roundoffs (`re * c` unfused vs fused, `im * s` roundings): `<= 2.00 * u * M`
+///    - outer add/fma roundings: `<= 2.01 * u * M`
+///    Summing gives `<= 7.02 * u * M < 8.0 * u * M` (plus at most 4 subnormal
+///    roundings of `0.5 ulp = 2^-150`).
+/// 3. When `APPLY_S21_OFFSET` is active on channel 1, `applyOffset`
+///    (`main.c:1275-1278,1297`, `vna_math.c:744`) multiplies both components by
+///    `vna_expf(s21_offset * ln(10)/20)` (no FMA in `vna_expf` or `applyOffset`;
+///    quartic spline error `< 1e-4`), scaling `M` by
+///    `exp(s21_offset * ln(10)/20) * (1 + 1e-4)` and adding at most 2 more
+///    subnormal roundings (`<= 6 * 2^-149` total).
+fn delay_fma_bound(real: f32, imag: f32, offset_scale: f64) -> f64 {
+    let u = f64::from(f32::EPSILON) * 0.5;
+    let m = (f64::from(real).abs() + f64::from(imag).abs()) * offset_scale;
+    let subnormal_step = f64::from(f32::MIN_POSITIVE * f32::EPSILON);
+    8.0 * u * m + 6.0 * subnormal_step
+}
+
+fn check_h4_delay_shipped_word(
+    got_bits: u32,
+    shipped_bits: u32,
+    real: f32,
+    imag: f32,
+    offset_scale: f64,
+) -> Result<(f64, f64), String> {
+    if same(got_bits, shipped_bits) {
+        return Ok((0.0, delay_fma_bound(real, imag, offset_scale)));
+    }
+    let got = f32::from_bits(got_bits);
+    let shipped = f32::from_bits(shipped_bits);
+    if !got.is_finite() || !shipped.is_finite() {
+        return Err(format!(
+            "non-finite shipped mismatch: got={got_bits:#010x} shipped={shipped_bits:#010x}"
+        ));
+    }
+    if !real.is_finite() || !imag.is_finite() || !offset_scale.is_finite() {
+        return Err(format!(
+            "non-finite operands with differing finite outputs: got={got_bits:#010x} shipped={shipped_bits:#010x}"
+        ));
+    }
+    let err = (f64::from(got) - f64::from(shipped)).abs();
+    let bound = delay_fma_bound(real, imag, offset_scale);
+    if err <= bound {
+        Ok((err, bound))
+    } else {
+        Err(format!(
+            "got={got_bits:#010x} shipped={shipped_bits:#010x} |diff|={err:.6e} > derived bound={bound:.6e}"
+        ))
+    }
+}
+
+fn check_h4_delay(vectors: &str) -> Result<usize, String> {
+    let mut count = 0;
+    for (line, case) in cases_from(vectors, "sweep-h4-delay").enumerate() {
+        let got = replay::<H4_POINTS>(&H4_DEFAULT_CONFIG, &case, Fault::None);
+        assert_eq!(got.len(), case.results.len());
+        let shipped = case
+            .shipped_results
+            .as_ref()
+            .ok_or_else(|| format!("sweep-h4-delay case {line} missing shipped F303 column"))?;
+        assert_eq!(got.len(), shipped.len());
+        let mask = case.head[6].parse::<u16>().unwrap();
+        let offset_db = f32::from_bits(hex(case.head[5]));
+        let s21_scale = if mask & APPLY_S21_OFFSET_BIT != 0 {
+            (f64::from(offset_db) * core::f64::consts::LN_10 / 20.0).exp() * 1.0001
+        } else {
+            1.0
+        };
+        for word in 0..got.len() {
+            if !same(got[word], case.results[word]) {
+                return Err(format!(
+                    "sweep-h4-delay case {line} word {word}: Rust {:08x} != F303-unfused {:08x}",
+                    got[word], case.results[word]
+                ));
+            }
+            let point = word / 4;
+            let channel = (word / 2) % 2;
+            let re = f32::from_bits(case.samples[4 * point + 2 * channel]);
+            let im = f32::from_bits(case.samples[4 * point + 2 * channel + 1]);
+            let scale = if channel == 1 { s21_scale } else { 1.0 };
+            check_h4_delay_shipped_word(got[word], shipped[word], re, im, scale)
+                .map_err(|e| format!("sweep-h4-delay case {line} word {word}: {e}"))?;
+        }
+        count += 1;
+    }
+    if count < MIN_H4_DELAY_CASES {
+        return Err(format!(
+            "sweep-h4-delay has {count} cases, floor requires {MIN_H4_DELAY_CASES}"
+        ));
+    }
+    Ok(count)
+}
+
+fn check_h4_offset(vectors: &str) -> Result<usize, String> {
+    let (count, wrong) =
+        differences_in::<H4_POINTS>(vectors, &H4_DEFAULT_CONFIG, "sweep-h4-offset", Fault::None);
+    assert_eq!(wrong, 0);
+    if count < MIN_H4_OFFSET_CASES {
+        return Err(format!(
+            "sweep-h4-offset has {count} cases, floor requires {MIN_H4_OFFSET_CASES}"
+        ));
+    }
+    Ok(count)
+}
+
+fn check_h4_smooth(vectors: &str) -> Result<usize, String> {
+    let (count, wrong) =
+        differences_in::<H4_POINTS>(vectors, &H4_DEFAULT_CONFIG, "smooth-h4", Fault::None);
+    assert_eq!(wrong, 0);
+    if count < MIN_H4_SMOOTH_CASES {
+        return Err(format!(
+            "smooth-h4 has {count} cases, floor requires {MIN_H4_SMOOTH_CASES}"
+        ));
+    }
+    Ok(count)
+}
+
 #[test]
 fn delay_and_offset_match_the_firmware() {
     assert_eq!(differences("sweep", Fault::None), (60, 0));
@@ -238,6 +412,103 @@ fn smoothing_matches_the_firmware() {
     assert_eq!(differences("smooth", Fault::None), (94, 0));
     let (count, wrong) = differences("smooth", Fault::Mean);
     assert!(wrong > count / 2, "only {wrong} of {count} cases notice");
+}
+
+#[test]
+fn h4_delay_matches_the_firmware() {
+    let count = check_h4_delay(VECTORS).unwrap_or_else(|e| panic!("{e}"));
+    assert!(count >= MIN_H4_DELAY_CASES);
+    let (fault_count, wrong) =
+        differences_in::<H4_POINTS>(VECTORS, &H4_DEFAULT_CONFIG, "sweep-h4-delay", Fault::Delays);
+    assert_eq!(fault_count, count);
+    assert!(
+        wrong > fault_count / 2,
+        "only {wrong} of {fault_count} H4 delay cases notice"
+    );
+}
+
+#[test]
+fn h4_s21_offset_matches_the_firmware() {
+    let count = check_h4_offset(VECTORS).unwrap_or_else(|e| panic!("{e}"));
+    assert!(count >= MIN_H4_OFFSET_CASES);
+    let (fault_count, wrong) = differences_in::<H4_POINTS>(
+        VECTORS,
+        &H4_DEFAULT_CONFIG,
+        "sweep-h4-offset",
+        Fault::Offset,
+    );
+    assert_eq!(fault_count, count);
+    assert!(
+        wrong > fault_count / 2,
+        "only {wrong} of {fault_count} H4 offset cases notice"
+    );
+}
+
+#[test]
+fn h4_smoothing_matches_the_firmware() {
+    let count = check_h4_smooth(VECTORS).unwrap_or_else(|e| panic!("{e}"));
+    assert!(count >= MIN_H4_SMOOTH_CASES);
+    let (fault_count, wrong) =
+        differences_in::<H4_POINTS>(VECTORS, &H4_DEFAULT_CONFIG, "smooth-h4", Fault::Mean);
+    assert_eq!(fault_count, count);
+    assert!(
+        wrong > fault_count / 2,
+        "only {wrong} of {fault_count} H4 smoothing cases notice"
+    );
+}
+
+#[test]
+fn h4_case_floors_reject_missing_cases() {
+    let truncate_kind = |kind: &str, keep: usize| -> String {
+        let mut kept = 0usize;
+        VECTORS
+            .lines()
+            .filter(|line| {
+                if line.split(' ').next() == Some(kind) {
+                    kept += 1;
+                    kept <= keep
+                } else {
+                    false
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        check_h4_delay(&truncate_kind("sweep-h4-delay", MIN_H4_DELAY_CASES - 1))
+            .unwrap_err()
+            .contains("floor")
+    );
+    assert!(
+        check_h4_offset(&truncate_kind("sweep-h4-offset", MIN_H4_OFFSET_CASES - 1))
+            .unwrap_err()
+            .contains("floor")
+    );
+    assert!(
+        check_h4_smooth(&truncate_kind("smooth-h4", MIN_H4_SMOOTH_CASES - 1))
+            .unwrap_err()
+            .contains("floor")
+    );
+}
+
+#[test]
+fn h4_delay_bound_rejects_out_of_bound_shipped_word() {
+    let mut lines: Vec<String> = VECTORS
+        .lines()
+        .filter(|line| line.starts_with("sweep-h4-delay "))
+        .map(str::to_owned)
+        .collect();
+    let (prefix, shipped) = lines[0].rsplit_once(" | ").unwrap();
+    let mut shipped_words: Vec<String> = shipped.split(' ').map(str::to_owned).collect();
+    let pos = shipped_words
+        .iter()
+        .position(|w| hex(w) != 0)
+        .expect("non-zero shipped word");
+    let bad = hex(&shipped_words[pos]) ^ 0x0080_0000;
+    shipped_words[pos] = format!("{bad:08x}");
+    lines[0] = format!("{prefix} | {}", shipped_words.join(" "));
+    let err = check_h4_delay(&lines.join("\n")).unwrap_err();
+    assert!(err.contains("derived bound"), "{err}");
 }
 
 /// The input of a transform case, as `generated` of the vector script: all
