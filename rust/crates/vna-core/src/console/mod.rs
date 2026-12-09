@@ -38,7 +38,10 @@ impl Console {
         wire: &mut Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
-        if backend.activity().console_command_active {
+        if backend
+            .activity()
+            .intersects(Activity::CONSOLE_COMMAND_ACTIVE)
+        {
             return Ok(());
         }
         let connection = backend.connection();
@@ -113,7 +116,10 @@ impl Console {
         wire: &mut Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
-        if backend.activity().console_command_active {
+        if backend
+            .activity()
+            .intersects(Activity::CONSOLE_COMMAND_ACTIVE)
+        {
             return Ok(());
         }
         while let Some(command) = self.pending {
@@ -125,7 +131,7 @@ impl Console {
             if blocked(activity) {
                 return self.cancel_pending(backend, wire);
             }
-            if activity.ui {
+            if activity.intersects(Activity::UI) {
                 break;
             }
             let mut words = Tokens::default();
@@ -147,7 +153,11 @@ impl Console {
         backend: &dyn Backend,
         wire: &mut Wire<'_>,
     ) -> Result<(), Error> {
-        if self.pending.is_none() || backend.activity().console_command_active {
+        if self.pending.is_none()
+            || backend
+                .activity()
+                .intersects(Activity::CONSOLE_COMMAND_ACTIVE)
+        {
             return Ok(());
         }
         if !self.same_session(backend, wire) {
@@ -218,7 +228,8 @@ impl Console {
 }
 
 fn blocked(activity: Activity) -> bool {
-    activity.workspace_busy | activity.remote_modal | activity.measurement_io
+    activity
+        .intersects(Activity::WORKSPACE_BUSY | Activity::REMOTE_MODAL | Activity::MEASUREMENT_IO)
 }
 
 fn run(
@@ -270,7 +281,10 @@ pub fn execute(
     board: &Capabilities,
     input: &[u8],
 ) -> Result<(), Error> {
-    if backend.activity().console_command_active {
+    if backend
+        .activity()
+        .intersects(Activity::CONSOLE_COMMAND_ACTIVE)
+    {
         return Ok(());
     }
     wire.begin_reply();
