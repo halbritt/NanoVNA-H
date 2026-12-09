@@ -131,11 +131,12 @@ impl Console {
 
     /// Stream a remote frame after the console has greeted the current USB session.
     pub fn send_region(&self, wire: &Wire<'_>, region: Region<'_>) -> Result<(), Error> {
-        self.send_display_record(wire, wire, &region.header(), region.pixels)
+        self.send_display_record(wire, wire, &region.header(), region.pixels).map(|_| ())
     }
 
     /// A region can interrupt a quiet SD script or another reply. Its raw
     /// record shares the console's USB stall state without changing echo mode.
+    /// Returns whether USB was active when the LCD attempted the record.
     #[inline(always)]
     pub fn send_display_record(
         &self,
@@ -143,17 +144,21 @@ impl Console {
         out: &impl wire::DisplayOutput,
         header: &[u8; 14],
         pixels: &[u8],
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
+        if !out.connected() {
+            return Ok(false);
+        }
         let connection = wire.connection();
-        if self.connected.get() != Some(connection) || !out.connected() {
-            return Ok(());
+        if self.connected.get() != Some(connection) {
+            return Ok(true);
         }
         // C gates a display record on the physical USB state and sends it to
         // the selected shell stream, including USART1 (main.c:3014-3022).
         if connection == Connection::Serial {
             Wire::write_serial(out, header)?;
             Wire::write_serial(out, pixels)?;
-            return Wire::write_serial(out, b"ch> \r\n");
+            Wire::write_serial(out, b"ch> \r\n")?;
+            return Ok(true);
         }
         let generation = self.generation.get();
         if out.generation() == generation {
@@ -167,7 +172,7 @@ impl Console {
             wire.finish_region(discarded);
             result?;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Run a deferred command at the instrument loop's sweep service point.
