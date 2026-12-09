@@ -1,5 +1,6 @@
 //! T02 `nanovna-fixture 1` oracle verification for `vna_core::cal`
-//! (`docs/rust-port/VERIFICATION.md` §3.7, `docs/rust-port/COMPAT.md` rows 111–112).
+//! (`docs/rust-port/VERIFICATION.md` §3.7, `docs/rust-port/COMPAT.md`:
+//! "F303 unfused arithmetic", "F303 reciprocal in calibration division").
 
 mod fixture_vec;
 
@@ -339,6 +340,37 @@ fn check_interpolate<const POINTS: usize>(filename: &str, target: &str) -> usize
     fx.len()
 }
 
+fn apply_point(
+    mask: u32,
+    status: u32,
+    s11m: Sample,
+    s21m: Sample,
+    terms: &ErrorTerms,
+) -> Result<[u32; 4], String> {
+    if mask & !3 != 0 {
+        return Err(format!(
+            "invalid cal.apply mask {mask:#x} (only bits 0..=1 defined)"
+        ));
+    }
+    let s11a = if mask & 1 != 0 {
+        correct_reflection(s11m, terms)
+    } else {
+        [0.0f32, 0.0f32]
+    };
+    let s21a = if mask & 2 != 0 {
+        let enhanced = (status & u32::from(ENHANCED_RESPONSE) != 0).then_some(s11a);
+        correct_transmission(s21m, terms, enhanced)
+    } else {
+        [0.0f32, 0.0f32]
+    };
+    Ok([
+        s11a[0].to_bits(),
+        s11a[1].to_bits(),
+        s21a[0].to_bits(),
+        s21a[1].to_bits(),
+    ])
+}
+
 fn check_apply(filename: &str, target: &str) -> usize {
     let path = fixture_path(&format!("cal/{filename}"));
     let fx = Fixture::load(&path).unwrap_or_else(|e| panic!("{e}"));
@@ -377,24 +409,8 @@ fn check_apply(filename: &str, target: &str) -> usize {
             row.f32_pair(col_ex).unwrap(),
         ];
 
-        let s11a = if mask & 1 != 0 {
-            correct_reflection(s11m, &terms)
-        } else {
-            [0.0f32, 0.0f32]
-        };
-        let s21a = if mask & 2 != 0 {
-            let enhanced = (status & u32::from(ENHANCED_RESPONSE) != 0).then_some(s11a);
-            correct_transmission(s21m, &terms, enhanced)
-        } else {
-            [0.0f32, 0.0f32]
-        };
-
-        let got_bits = [
-            s11a[0].to_bits(),
-            s11a[1].to_bits(),
-            s21a[0].to_bits(),
-            s21a[1].to_bits(),
-        ];
+        let got_bits = apply_point(mask, status, s11m, s21m, &terms)
+            .unwrap_or_else(|e| panic!("{target} ({filename}) row {} ({class}): {e}", row.index()));
         check_cal_outputs(
             &fx,
             filename,
@@ -479,4 +495,17 @@ fn cal_oracle_rule_invariants_reject_mismatches() {
         &[0.0]
     )
     .is_ok());
+}
+
+#[test]
+fn cal_apply_refuses_unknown_mask_bits() {
+    let zero = [0.0f32, 0.0f32];
+    let identity: ErrorTerms = [zero, zero, [1.0f32, 0.0f32], [1.0f32, 0.0f32], zero];
+    for mask in 0..=3u32 {
+        assert!(apply_point(mask, 0, zero, zero, &identity).is_ok());
+    }
+    for mask in [4u32, 8, 0x8000_0000, u32::MAX] {
+        let err = apply_point(mask, 0, zero, zero, &identity).unwrap_err();
+        assert!(err.contains("mask"), "{err}");
+    }
 }

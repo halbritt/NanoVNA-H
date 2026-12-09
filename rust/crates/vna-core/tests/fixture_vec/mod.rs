@@ -1,6 +1,14 @@
 //! Shared `nanovna-fixture 1` parser and column-rule verifier for `vna-core`
 //! integration tests (`docs/rust-port/VERIFICATION.md`,
 //! `tests/reference-c/py/{fixture,verify}.py`).
+//!
+//! `Fixture::parse` checks every token of every row against its declared
+//! column type using the `verify.py::check_type` rules (`str`, `u32`, `i32`,
+//! `u64`, `i64`, `i16`, `x32`, `x64`, `f32`, `f64`, `bytes`). Compared with
+//! `fixture.py`, `Fixture::parse` is intentionally stricter on four structural
+//! forms absent from committed fixtures: empty header values (`# target: `),
+//! `\r` anywhere including notes/headers, `# rows: 0`, and dynamic array
+//! widths (`T[u]`, `i16[96*nblocks]`).
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
@@ -19,6 +27,14 @@ pub struct Column {
     pub typ: String,
     pub offset: usize,
     pub width: usize,
+}
+
+impl Column {
+    fn base_type(&self) -> &str {
+        self.typ
+            .split_once('[')
+            .map_or(self.typ.as_str(), |(b, _)| b)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -64,6 +80,67 @@ fn is_lower_hex(s: &str, digits: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
 }
 
+fn is_valid_bytes_token(s: &str) -> bool {
+    s == "-"
+        || (!s.is_empty()
+            && s.len().is_multiple_of(2)
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+fn is_strict_unsigned_decimal(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    !bytes.is_empty()
+        && bytes.iter().all(u8::is_ascii_digit)
+        && (bytes.len() == 1 || bytes[0] != b'0')
+}
+
+fn is_strict_signed_decimal(tok: &str) -> bool {
+    if tok == "0" {
+        return true;
+    }
+    let digits = tok.strip_prefix('-').unwrap_or(tok);
+    let bytes = digits.as_bytes();
+    !bytes.is_empty() && bytes[0] != b'0' && bytes.iter().all(u8::is_ascii_digit)
+}
+
+fn check_unsigned<T: std::str::FromStr>(tok: &str) -> Result<(), &'static str> {
+    if !is_strict_unsigned_decimal(tok) {
+        return Err("invalid strict unsigned decimal");
+    }
+    tok.parse::<T>()
+        .map(|_| ())
+        .map_err(|_| "unsigned integer out of range")
+}
+
+fn check_signed<T: std::str::FromStr>(tok: &str) -> Result<(), &'static str> {
+    if !is_strict_signed_decimal(tok) {
+        return Err("invalid strict signed decimal");
+    }
+    tok.parse::<T>()
+        .map(|_| ())
+        .map_err(|_| "signed integer out of range")
+}
+
+fn validate_token(base: &str, tok: &str) -> Result<(), &'static str> {
+    match base {
+        "str" if is_printable_str_token(tok) => Ok(()),
+        "str" => Err("expected printable ASCII [!-~]+"),
+        "u32" => check_unsigned::<u32>(tok),
+        "u64" => check_unsigned::<u64>(tok),
+        "i16" => check_signed::<i16>(tok),
+        "i32" => check_signed::<i32>(tok),
+        "i64" => check_signed::<i64>(tok),
+        "x32" | "f32" if is_lower_hex(tok, 8) => Ok(()),
+        "x32" | "f32" => Err("expected 0x + 8 lowercase hex digits"),
+        "x64" | "f64" if is_lower_hex(tok, 16) => Ok(()),
+        "x64" | "f64" => Err("expected 0x + 16 lowercase hex digits"),
+        "bytes" if is_valid_bytes_token(tok) => Ok(()),
+        "bytes" => Err("expected \"-\" or non-empty even-length lowercase hex"),
+        _ => Err("unknown column base type"),
+    }
+}
+
 pub fn parse_f32_hex(tok: &str, ctx: &str) -> Result<u32, String> {
     if !is_lower_hex(tok, 8) {
         return Err(format!(
@@ -85,11 +162,7 @@ pub fn parse_f64_hex(tok: &str, ctx: &str) -> Result<f64, String> {
 }
 
 pub fn parse_strict_u32(tok: &str, ctx: &str) -> Result<u32, String> {
-    let bytes = tok.as_bytes();
-    let valid = !bytes.is_empty()
-        && bytes.iter().all(u8::is_ascii_digit)
-        && (bytes.len() == 1 || bytes[0] != b'0');
-    if !valid {
+    if !is_strict_unsigned_decimal(tok) {
         return Err(format!("{ctx}: invalid strict decimal u32 {tok:?}"));
     }
     tok.parse()
@@ -97,11 +170,7 @@ pub fn parse_strict_u32(tok: &str, ctx: &str) -> Result<u32, String> {
 }
 
 pub fn parse_strict_usize(tok: &str, ctx: &str) -> Result<usize, String> {
-    let bytes = tok.as_bytes();
-    let valid = !bytes.is_empty()
-        && bytes.iter().all(u8::is_ascii_digit)
-        && (bytes.len() == 1 || bytes[0] != b'0');
-    if !valid {
+    if !is_strict_unsigned_decimal(tok) {
         return Err(format!("{ctx}: invalid strict decimal count {tok:?}"));
     }
     tok.parse()
@@ -243,6 +312,17 @@ impl Fixture {
                     "{where_label}:{line_no}: row has {} tokens, columns take {total_tokens}",
                     tokens.len()
                 ));
+            }
+            for col in &columns {
+                let base = col.base_type();
+                for tok in &tokens[col.offset..col.offset + col.width] {
+                    validate_token(base, tok).map_err(|reason| {
+                        format!(
+                            "{where_label}:{line_no}: column {:?} ({base}): {reason}, got {tok:?}",
+                            col.name
+                        )
+                    })?;
+                }
             }
             rows.push(tokens);
         }
@@ -654,5 +734,108 @@ ok 0 0x3f800000 0x00000000 exact exact 0x3ff0000000000000 0x0000000000000000 0x0
         // Tie: got = 1.0, exact = 2^-53 => err = prev(1.0) == tol => accepts.
         let exact_tie = f64::from_bits((1023 - 53) << 52);
         assert!(within_bound(1.0f32, exact_tie, prev_one).unwrap());
+    }
+
+    fn single_col_fixture(typ: &str, tok: &str) -> String {
+        format!(
+            "\
+# nanovna-fixture 1
+# subject: test.typecheck
+# target: F072
+# oracle: unit
+# seed: 0x0000000000000001
+# columns: val:{typ}
+# rows: 1
+{tok}
+"
+        )
+    }
+
+    #[test]
+    fn refuses_malformed_tokens_in_unread_columns() {
+        // Parse-time refusal without reading row accessors: unread image:f32[2] and str.
+        let fx = format!(
+            "{}# columns: class:str note:str image:f32[2]\n# rows: 1\nok plain 0x3f800000 0x00000000\n",
+            "# nanovna-fixture 1\n# subject: test.unread\n# target: F072\n# oracle: unit\n# seed: 0x0000000000000001\n"
+        );
+        assert!(Fixture::parse(&fx, "valid-unread").is_ok());
+        assert!(Fixture::parse(&fx.replacen("0x3f800000", "0x3F800000", 1), "upper-hex").is_err());
+        assert!(Fixture::parse(&fx.replacen("0x3f800000", "0x3f80", 1), "short-hex").is_err());
+        assert!(Fixture::parse(&fx.replacen("0x3f800000", "badhex", 1), "bad-hex").is_err());
+        for bad_ws in ["\x0b", "\u{00a0}", "\x1c"] {
+            let bad = fx.replacen("plain", &format!("a{bad_ws}b"), 1);
+            assert!(Fixture::parse(&bad, "nonprintable-str").is_err());
+        }
+    }
+
+    #[test]
+    fn refuses_invalid_signed_and_unsigned_integers() {
+        for (typ, good) in [
+            ("i16", &["0", "-32768", "32767"][..]),
+            ("i32", &["0", "-2147483648", "2147483647"][..]),
+            (
+                "i64",
+                &["0", "-9223372036854775808", "9223372036854775807"][..],
+            ),
+            ("u32", &["0", "4294967295"][..]),
+            ("u64", &["0", "18446744073709551615"][..]),
+        ] {
+            for tok in good {
+                assert!(
+                    Fixture::parse(&single_col_fixture(typ, tok), typ).is_ok(),
+                    "{typ} should accept {tok:?}"
+                );
+            }
+            for common_bad in ["-0", "+1", "01", "-01", "12x"] {
+                assert!(
+                    Fixture::parse(&single_col_fixture(typ, common_bad), typ).is_err(),
+                    "{typ} must refuse {common_bad:?}"
+                );
+            }
+        }
+        assert!(Fixture::parse(&single_col_fixture("i16", "-32769"), "i16-min").is_err());
+        assert!(Fixture::parse(&single_col_fixture("i16", "32768"), "i16-max").is_err());
+        assert!(Fixture::parse(&single_col_fixture("i32", "-2147483649"), "i32-min").is_err());
+        assert!(Fixture::parse(&single_col_fixture("i32", "2147483648"), "i32-max").is_err());
+        assert!(Fixture::parse(
+            &single_col_fixture("i64", "-9223372036854775809"),
+            "i64-min"
+        )
+        .is_err());
+        assert!(
+            Fixture::parse(&single_col_fixture("i64", "9223372036854775808"), "i64-max").is_err()
+        );
+        assert!(Fixture::parse(&single_col_fixture("u32", "-1"), "u32-neg").is_err());
+        assert!(Fixture::parse(&single_col_fixture("u32", "4294967296"), "u32-max").is_err());
+        assert!(Fixture::parse(&single_col_fixture("u64", "-1"), "u64-neg").is_err());
+        assert!(Fixture::parse(
+            &single_col_fixture("u64", "18446744073709551616"),
+            "u64-max"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn refuses_invalid_hex_words_and_bytes() {
+        for typ in ["x32", "f32"] {
+            assert!(Fixture::parse(&single_col_fixture(typ, "0x00000000"), typ).is_ok());
+            assert!(Fixture::parse(&single_col_fixture(typ, "0x0000000A"), typ).is_err());
+            assert!(Fixture::parse(&single_col_fixture(typ, "0x0000000"), typ).is_err());
+            assert!(Fixture::parse(&single_col_fixture(typ, "00000000"), typ).is_err());
+        }
+        for typ in ["x64", "f64"] {
+            assert!(Fixture::parse(&single_col_fixture(typ, "0x0000000000000000"), typ).is_ok());
+            assert!(Fixture::parse(&single_col_fixture(typ, "0x000000000000000F"), typ).is_err());
+            assert!(Fixture::parse(&single_col_fixture(typ, "0x00000000"), typ).is_err());
+        }
+        for good_bytes in ["-", "00", "00ff", "deadbeef"] {
+            assert!(Fixture::parse(&single_col_fixture("bytes", good_bytes), "bytes").is_ok());
+        }
+        for bad_bytes in ["0", "abc", "0x00", "ABCD", "--", "0g"] {
+            assert!(
+                Fixture::parse(&single_col_fixture("bytes", bad_bytes), "bytes").is_err(),
+                "bytes must refuse {bad_bytes:?}"
+            );
+        }
     }
 }
