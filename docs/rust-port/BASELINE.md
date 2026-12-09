@@ -63,19 +63,21 @@ Counts are bytes after section GC, including per-input constant data and loadabl
 | `libgcc.a` | 5,828 | 2,368 |
 | `libm.a` | 0 | 0 |
 | `libg_nano.a` (newlib) | 104 | 88 |
-| `main.o` | 18,183 | 17,111 |
+| `main.o` | 18,110 | 17,038 |
 | `common.o` | 857 | 795 |
 | `si5351.o` | 2,102 | 1,970 |
 | `tlv320aic3204.o` | 188 | 196 |
 | `dsp.o` | 576 | 488 |
 | `plot.o` | 18,453 | 17,093 |
-| `ui.o` (excluding button icons) | 22,558 | 22,525 |
+| `ui.o` (excluding button icons) | 22,437 | 22,402 |
 | `lcd.o` | 3,509 | 2,889 |
 | `data_storage.o` | 654 | 644 |
 | `hardware.o` | 2,158 | 2,202 |
 | `vna_math.o` | 1,984 | 1,576 |
-| Linker fill and alignment | 36 | 25 |
+| Linker fill and alignment | 230 | 221 |
 | **Total** | **96,404** | **93,924** |
+
+R15b verified that the linker map lists seven merged strings that emit no additional bytes on each target. The corrected attribution counts each byte once and retains linker fill separately. For the T13a size projection, R15b measured 17,963 B of H constant data in the C implementation being replaced.
 
 ## Static RAM map
 
@@ -137,7 +139,7 @@ done
 
 `tests/host/run.sh` exited 0 with GCC 15.2.0, nonrecovering UBSan and the runner's F072 register stubs. All 11 suites passed, with zero failures or skips. The F303 image was cross-built. The host runner uses the F072 stub include path for every suite (`tests/host/run.sh:4–30`).
 
-To reproduce the linked-input breakdown, save the following as `map-flash.py` and run `python3 map-flash.py "$root/f072/H.map" "$root/f303/H4.map"`. It sums input contributions from the five loadable outputs, including RAM initialization. Remaining output bytes are alignment.
+To reproduce the linked-input breakdown, save the following as `map-flash.py` and run `python3 map-flash.py "$root/f072/H.map" "$root/f303/H4.map"`. It counts mapped input contributions across the five loadable outputs, including RAM initialization. Merged inputs contribute only bytes before the next input or fill. Explicit fill and remaining gaps count as alignment.
 
 ```python
 from collections import Counter
@@ -183,6 +185,7 @@ for filename in sys.argv[1:]:
     total = 0
     output = ""
     pending = ""
+    inputs = []
     for line in Path(filename).read_text().splitlines():
         if line.startswith("Linker script and memory map"):
             output = "start"
@@ -197,13 +200,22 @@ for filename in sys.argv[1:]:
             if match := re.fullmatch(r" (\.\S+)\s*", line):
                 pending = match[1]
             elif match := re.fullmatch(
-                r"\s*(?:(\.[^ ]+|\*fill\*)\s+)?0x[0-9a-f]+\s+"
+                r"\s*(?:(\.[^ ]+|\*fill\*)\s+)?(0x[0-9a-f]+)\s+"
                 r"(0x[0-9a-f]+)(?:\s+(\S+))?\s*", line
             ):
-                section, size, owner = match.groups()
+                section, address, size, owner = match.groups()
                 if owner or section == "*fill*":
-                    counts[group(section or pending, owner)] += int(size, 16)
+                    inputs.append((output, int(address, 16), int(size, 16),
+                                   group(section or pending, owner)))
                 pending = ""
+    for index, (section, address, size, owner) in enumerate(inputs):
+        if index + 1 < len(inputs):
+            next_section, next_address, _, _ = inputs[index + 1]
+            if next_section == section:
+                # A merged input can be listed with bytes already attributed
+                # to another input or fill at the same output location.
+                size = min(size, max(0, next_address - address))
+        counts[owner] += size
     counts["Linker fill/alignment"] += total - counts.total()
     print(filename, *sorted(counts.items()), ("Total", total), sep="\n")
 ```
