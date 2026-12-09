@@ -33,6 +33,7 @@ ROOT = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(ROOT, "arm")]
 
 import fixture as fx      # noqa: E402
+import gen_cal            # noqa: E402
 import models             # noqa: E402
 import refmath            # noqa: E402
 import verify             # noqa: E402
@@ -1079,6 +1080,7 @@ def main():
     fixtures += [gen_gamma_f072(ctx), gen_gamma_f303(ctx)]
     for t in TARGETS:
         fixtures.append(gen_sincos(ctx, t))
+    fixtures += gen_cal.generate(ctx, ROOT, seed_for, fail)
 
     os.makedirs(args.out, exist_ok=True)
     dev_vecs, dev_bins, prov = gen_device(ctx, args.out)
@@ -1114,7 +1116,12 @@ def main():
                                   "domain_max": "2^60", "extended_abs": "2^-149"},
                    "gamma_F072": {"B": refmath.GAMMA_BOUND_UNITS_F072, "domain": "integer-valued, |acc| <= 2^60"},
                    "sincos": {"margin": str(refmath.SINCOS_MARGIN), "abs": "2^-149",
-                              "form": "margin*u*(|exact| + |frac*d|) + abs"}},
+                              "form": "margin*u*(|exact| + |frac*d|) + abs"},
+                   "cal": {"form": "running error bound of the H.elf tree (refmath.Err): each product or quotient adds "
+                                   "u*(|v| + p) + tiny, each sum u*(|v| + p), each integer conversion its actual "
+                                   "error; tol = bound + |exact - binary64(exact)|, rounded up",
+                           "tiny": "2^-150", "unbounded": "a possible overflow, or a denominator whose bound "
+                                                          "reaches its value: rule exact or nan_any"}},
         "evidence": {"device/F072": prov, "device/F072/console-data": console_prov},
         "files": files,
     }

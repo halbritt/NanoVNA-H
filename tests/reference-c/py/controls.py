@@ -23,6 +23,7 @@ from fractions import Fraction
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
+import controls_cal    # noqa: E402
 import fixture as fx   # noqa: E402
 import models          # noqa: E402
 import refmath         # noqa: E402
@@ -693,6 +694,7 @@ def main():
     sincos_controls(c)
     layout_controls(c)
     device_controls(c)
+    controls_cal.cal_controls(c)
     judge_cli_controls(c)
     bad = 0
     for ok, name, expect, got in c.results:

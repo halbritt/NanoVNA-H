@@ -1,5 +1,10 @@
 {
  "bounds": {
+  "cal": {
+   "form": "running error bound of the H.elf tree (refmath.Err): each product or quotient adds u*(|v| + p) + tiny, each sum u*(|v| + p), each integer conversion its actual error; tol = bound + |exact - binary64(exact)|, rounded up",
+   "tiny": "2^-150",
+   "unbounded": "a possible overflow, or a denominator whose bound reaches its value: rule exact or nan_any"
+  },
   "gamma_F072": {
    "B": 6.001,
    "domain": "integer-valued, |acc| <= 2^60"
@@ -149,6 +154,138 @@
   }
  },
  "files": [
+  {
+   "bytes": 224398,
+   "crosscheck": {
+    "bound_units_max": 1.068e+20,
+    "bound_units_median": 7.055,
+    "bound_values": 1424,
+    "image_differs_unbounded": 0,
+    "image_model_equal": 0,
+    "image_within_bound": 0,
+    "model_equal": 569,
+    "rows": 569,
+    "unbounded_values": 250
+   },
+   "oracle": "arm-image",
+   "path": "cal/apply-F072.vec",
+   "rows": 569,
+   "seed": "0x920ea6f708e94578",
+   "sha256": "c9f6845fd5b7f8d0b397b9c785b0cc138c1afaff464002f17fafa9db3009736a",
+   "subject": "cal.apply",
+   "target": "F072"
+  },
+  {
+   "bytes": 249689,
+   "crosscheck": {
+    "bound_units_max": 7.975e+17,
+    "bound_units_median": 7.181,
+    "bound_values": 1418,
+    "image_differs_unbounded": 37,
+    "image_model_equal": 569,
+    "image_within_bound": 1418,
+    "model_equal": 569,
+    "rows": 569,
+    "unbounded_values": 238
+   },
+   "oracle": "exact",
+   "path": "cal/apply-F303.vec",
+   "rows": 569,
+   "seed": "0x3de89f2562d78ed2",
+   "sha256": "74420dc2d8a0b00c0fc1245ebe82a7e5cad107dd9ce71036da3d0d87c18b5fb5",
+   "subject": "cal.apply",
+   "target": "F303"
+  },
+  {
+   "bytes": 339985,
+   "crosscheck": {
+    "bound_units_max": 4577.0,
+    "bound_units_median": 5.568,
+    "bound_values": 2024,
+    "fused_decision_rows": 0,
+    "image_differs_unbounded": 0,
+    "image_model_equal": 0,
+    "image_within_bound": 0,
+    "model_equal": 473,
+    "rows": 473,
+    "unbounded_values": 64
+   },
+   "oracle": "arm-image",
+   "path": "cal/eterm-F072.vec",
+   "rows": 473,
+   "seed": "0xf57e5f291db1aa1f",
+   "sha256": "5ece9b1db884173a449300adf675e74168837224677ba09514accd61868d479c",
+   "subject": "cal.eterm",
+   "target": "F072"
+  },
+  {
+   "bytes": 392327,
+   "crosscheck": {
+    "bound_units_max": 4032000000.0,
+    "bound_units_median": 5.525,
+    "bound_values": 2038,
+    "fused_decision_rows": 25,
+    "image_differs_unbounded": 0,
+    "image_model_equal": 473,
+    "image_within_bound": 1986,
+    "model_equal": 473,
+    "rows": 473,
+    "unbounded_values": 46
+   },
+   "oracle": "exact",
+   "path": "cal/eterm-F303.vec",
+   "rows": 473,
+   "seed": "0xe090f27b81784b8f",
+   "sha256": "5e7155b33a7d213bc712b492d7cd4a061da0eb0c97f92bcacb5d81d323127c20",
+   "subject": "cal.eterm",
+   "target": "F303"
+  },
+  {
+   "bytes": 313685,
+   "crosscheck": {
+    "bound_units_max": 39.22,
+    "bound_units_median": 1.01,
+    "bound_values": 2300,
+    "copy_rows": 146,
+    "h_elf_rows": 379,
+    "image_differs_unbounded": 0,
+    "image_model_equal": 0,
+    "image_within_bound": 0,
+    "model_equal": 379,
+    "rows": 379,
+    "unbounded_values": 30
+   },
+   "oracle": "arm-image",
+   "path": "cal/interpolate-F072.vec",
+   "rows": 379,
+   "seed": "0xdf7e9b112a59d1fa",
+   "sha256": "938c83b449ebb30233f3912fcb0e4bcdd4c3a777ed8dd040dd10f714e4186e0b",
+   "subject": "cal.interpolate",
+   "target": "F072"
+  },
+  {
+   "bytes": 352835,
+   "crosscheck": {
+    "bound_units_max": 97.51,
+    "bound_units_median": 1.011,
+    "bound_values": 2473,
+    "copy_rows": 126,
+    "h_elf_rows": 261,
+    "image_differs_unbounded": 0,
+    "image_model_equal": 376,
+    "image_within_bound": 2473,
+    "model_equal": 376,
+    "rows": 376,
+    "unbounded_values": 27
+   },
+   "oracle": "exact",
+   "path": "cal/interpolate-F303.vec",
+   "rows": 376,
+   "seed": "0x6e69b2a7d04c02a4",
+   "sha256": "579c8439eccbef2a50db95863aa524728fa016a3c04b658264d66333668d04e0",
+   "subject": "cal.interpolate",
+   "target": "F303"
+  },
   {
    "bytes": 27287,
    "crosscheck": {
@@ -462,9 +599,9 @@
  "format": "nanovna-fixture 1",
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=186f95fc7efca54a26380ac79dbefc923bb0bb22 -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=bfb123d16aab9ec5a04d2f1454217fa7a15ed555 -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "186f95fc7efca54a26380ac79dbefc923bb0bb22"
+  "tree": "bfb123d16aab9ec5a04d2f1454217fa7a15ed555"
  },
  "images": {
   "F072": {
