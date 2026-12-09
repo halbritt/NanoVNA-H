@@ -10,7 +10,8 @@
         "stm32_i2c_init_t": "0x01545064",
         "stm32_i2c_timingr": "0x00aa2841",
         "deadline_ms": 20,
-        "deadline_ticks": 2000
+        "deadline_ticks": 2000,
+        "rx_buf_sentinel": "0xaa"
     },
     "cases": [
         {
@@ -33,6 +34,8 @@
                 "0x21",
                 "0x67"
             ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": true,
@@ -64,6 +67,12 @@
             "tx_bytes": [
                 "0x21"
             ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x78"
+            ],
             "rx_bytes": [
                 "0x78"
             ],
@@ -89,6 +98,12 @@
             ],
             "bytes_sent": 0,
             "tx_bytes": [],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x78"
+            ],
             "rx_bytes": [
                 "0x78"
             ],
@@ -107,6 +122,8 @@
             "start_events": [],
             "bytes_sent": 0,
             "tx_bytes": [],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": true,
@@ -123,6 +140,12 @@
             "start_events": [],
             "bytes_sent": 0,
             "tx_bytes": [],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
+            ],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": false,
@@ -161,6 +184,12 @@
             ],
             "bytes_sent": 0,
             "tx_bytes": [],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
+            ],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": false,
@@ -200,6 +229,12 @@
             "bytes_sent": 1,
             "tx_bytes": [
                 "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
             ],
             "rx_bytes": [],
             "berr_clears": 0,
@@ -247,6 +282,12 @@
             "tx_bytes": [
                 "0x21"
             ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
+            ],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": false,
@@ -293,7 +334,125 @@
             "tx_bytes": [
                 "0x21"
             ],
-            "rx_bytes": [],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x78"
+            ],
+            "rx_bytes": [
+                "0x78"
+            ],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "timeout_stopf_20ms_rx_zero",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 2,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                },
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "read",
+                    "nbytes": 1,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x00"
+            ],
+            "rx_bytes": [
+                "0x00"
+            ],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "timeout_rxne_20ms_partial_prefix",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 2,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                },
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "read",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa",
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x00",
+                "0xaa"
+            ],
+            "rx_bytes": [
+                "0x00"
+            ],
             "berr_clears": 0,
             "pe_enabled_after": false,
             "pe_low_apb_reads": 3,
@@ -331,6 +490,8 @@
             ],
             "bytes_sent": 0,
             "tx_bytes": [],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": false,
@@ -372,6 +533,8 @@
                 "0x21",
                 "0x67"
             ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 2,
             "pe_enabled_after": true,
@@ -398,6 +561,8 @@
                 "0x21",
                 "0x67"
             ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 1,
             "pe_enabled_after": true,
@@ -421,6 +586,8 @@
             ],
             "bytes_sent": 0,
             "tx_bytes": [],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 2000,
             "pe_enabled_after": false,
@@ -462,6 +629,8 @@
                 "0x21",
                 "0x67"
             ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": false,
@@ -503,6 +672,8 @@
                 "0x21",
                 "0x67"
             ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": false,
@@ -544,6 +715,8 @@
                 "0x21",
                 "0x67"
             ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 0,
             "pe_enabled_after": false,
@@ -585,6 +758,8 @@
                 "0x21",
                 "0x67"
             ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
             "rx_bytes": [],
             "berr_clears": 1,
             "pe_enabled_after": false,
@@ -624,6 +799,12 @@
             "bytes_sent": 1,
             "tx_bytes": [
                 "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
             ],
             "rx_bytes": [],
             "berr_clears": 0,

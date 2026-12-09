@@ -38,8 +38,10 @@ def build_and_run(pin_dir: Path, src_name: str, out_dir: Path, extra_inc: Path |
 
 def run_mutant(
     pin_dir: Path, work_base: Path, name: str, c_file: str,
-    old_text: str, new_text: str, oracle_src: str, fixture_path: Path, expected_case: str,
+    old_text: str, new_text: str, oracle_src: str, fixture_path: Path,
+    expected_cases: str | list[str], require_fixture_diff: bool = False,
 ) -> None:
+    expected_list = [expected_cases] if isinstance(expected_cases, str) else expected_cases
     mdir = Path(tempfile.mkdtemp(prefix=f"{name}.", dir=work_base))
     try:
         overlay = mdir / "overlay"
@@ -50,16 +52,23 @@ def run_mutant(
         (overlay / c_file).write_text(orig.replace(old_text, new_text, 1), encoding="utf-8")
         rc, out, err = build_and_run(pin_dir, oracle_src, mdir, extra_inc=overlay)
         if rc != 0:
+            if require_fixture_diff:
+                raise AssertionError(f"{name}: expected fixture diff (rc=0), but mutant crashed rc={rc}: {err}")
             print(f"NEG PASS {name}: mutant aborted at runtime (rc={rc}): {(err.strip() or out.strip())[:140]}")
             return
-        cand = verify.parse_json_strict(out, name)
-        fix = verify.load_doc(fixture_path)
-        errs = verify.compare_docs(fix, cand)
-        if not errs:
-            raise AssertionError(f"{name}: mutant unexpectedly passed all fixture checks!")
-        if not any(expected_case in e for e in errs):
-            raise AssertionError(f"{name}: failed, but did not flag {expected_case}: {errs}")
-        print(f"NEG PASS {name}: caught {len(errs)} mismatch(es), first={errs[0]}")
+        cand_p = mdir / f"{name}.json"
+        cand_p.write_text(out, encoding="utf-8")
+        res = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "py/verify.py"), "--fixture", str(fixture_path), "--candidate", str(cand_p)],
+            capture_output=True, text=True,
+        )
+        if res.returncode == 0:
+            raise AssertionError(f"{name}: mutant unexpectedly passed CLI verify.py!")
+        errs = [line for line in res.stderr.strip().splitlines() if line]
+        for exp in expected_list:
+            if not any(exp in e for e in errs):
+                raise AssertionError(f"{name}: verify.py failed, but did not flag {exp!r}: {errs}")
+        print(f"NEG PASS {name}: CLI verify.py caught {len(errs)} mismatch(es), first={errs[0]}")
     finally:
         shutil.rmtree(mdir, ignore_errors=True)
 
@@ -134,8 +143,48 @@ def main() -> int:
             "  VNA_I2C->CR2 = (((addr ^ 1u) << I2C_CR2_SADD_7BIT_SHIFT) | I2C_CR2_START) | (rn << I2C_CR2_NBYTES_SHIFT) | I2C_CR2_RD_WRN | I2C_CR2_AUTOEND;",
             "i2c_v2_oracle.c", i2c_fix, "rx_repeated_start",
         )
+        run_mutant(
+            pin_dir, work_base, "M16_discard_rx_byte_on_stopf_timeout", "i2c_v2.c",
+            "  do {\n"
+            "    if (!i2c_wait(I2C_ISR_RXNE, I2C_ISR_RXNE, start)) return false;\n"
+            "    *r++ = VNA_I2C->RXDR;\n"
+            "  } while (--rn);\n"
+            "  return i2c_wait(I2C_ISR_STOPF, I2C_ISR_STOPF, start);",
+            "  uint8_t staged[255]; size_t n = 0;\n"
+            "  do {\n"
+            "    if (!i2c_wait(I2C_ISR_RXNE, I2C_ISR_RXNE, start)) return false;\n"
+            "    staged[n++] = (uint8_t)VNA_I2C->RXDR;\n"
+            "  } while (--rn);\n"
+            "  if (!i2c_wait(I2C_ISR_STOPF, I2C_ISR_STOPF, start)) return false;\n"
+            "  for (size_t i = 0; i < n; ++i) r[i] = staged[i];\n"
+            "  return true;",
+            "i2c_v2_oracle.c", i2c_fix,
+            [
+                "case timeout_stopf_20ms.rx_bytes",
+                "case timeout_stopf_20ms.rx_buf_after",
+                "case timeout_stopf_20ms_rx_zero.rx_bytes",
+                "case timeout_stopf_20ms_rx_zero.rx_buf_after",
+                "case timeout_rxne_20ms_partial_prefix.rx_bytes",
+                "case timeout_rxne_20ms_partial_prefix.rx_buf_after",
+            ],
+            require_fixture_diff=True,
+        )
+        run_mutant(
+            pin_dir, work_base, "M17_zero_rx_buf_on_timeout", "i2c_v2.c",
+            "  if (!i2c_begin(start)) return false;",
+            "  for (size_t i = 0; i < rn; ++i) r[i] = 0;\n"
+            "  if (!i2c_begin(start)) return false;",
+            "i2c_v2_oracle.c", i2c_fix,
+            [
+                "case timeout_busy_20ms.rx_buf_after",
+                "case timeout_rxne_20ms.rx_buf_after",
+                "case timeout_rxne_20ms_partial_prefix.rx_buf_after",
+                "case nack_on_tc_before_repeated_start.rx_buf_after",
+            ],
+            require_fixture_diff=True,
+        )
 
-        # --- CLI judge negative controls (M5-M9, M14-M15) ---
+        # --- CLI judge negative controls (M5-M9, M14-M15, M18-M19) ---
         rf_doc = verify.load_doc(rf_fix)
         i2c_doc = verify.load_doc(i2c_fix)
 
@@ -175,6 +224,18 @@ def main() -> int:
         nack_c["recovery_retry"]["ok"] = False
         run_cli_reject("M15_judge_recovery_retry_fail", ["--fixture", str(i2c_fix), "--candidate", str(write_cand("m15.json", m15))], "recovery_retry.ok")
 
+        m18 = copy.deepcopy(i2c_doc)
+        stopf_c = next(c for c in m18["cases"] if c["id"] == "timeout_stopf_20ms")
+        stopf_c["rx_bytes"] = []
+        stopf_c["rx_buf_after"] = ["0xaa"]
+        run_cli_reject("M18_judge_stopf_discarded_rx_byte", ["--fixture", str(i2c_fix), "--candidate", str(write_cand("m18.json", m18))], "timeout_stopf_20ms.rx_bytes")
+
+        m19 = copy.deepcopy(i2c_doc)
+        stopf_z = next(c for c in m19["cases"] if c["id"] == "timeout_stopf_20ms_rx_zero")
+        stopf_z["rx_bytes"] = []
+        stopf_z["rx_buf_after"] = ["0xaa"]
+        run_cli_reject("M19_judge_stopf_zero_vs_untouched", ["--fixture", str(i2c_fix), "--candidate", str(write_cand("m19.json", m19))], "timeout_stopf_20ms_rx_zero.rx_bytes")
+
         # --- CLI manifest negative controls (M10-M12) ---
         man = verify.load_json_strict(manifest_path)
 
@@ -192,7 +253,7 @@ def main() -> int:
         run_cli_reject("M12_manifest_empty_files", ["--manifest", str(write_cand("m12.json", m12)), "--root", str(ROOT)], "missing required entry")
     finally:
         shutil.rmtree(pos_dir, ignore_errors=True)
-    print("All positive (2/2) and negative (15/15) controls passed.")
+    print("All positive (2/2) and negative (19/19) controls passed.")
     return 0
 
 

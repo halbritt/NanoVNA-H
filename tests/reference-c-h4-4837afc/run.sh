@@ -95,7 +95,7 @@ case "$cmd" in
         done
         python3 -B "$here/py/verify.py" --manifest "$here/fixtures/MANIFEST.json"
         python3 -B "$here/py/controls.py"
-        echo "H4 4837afc RF/DMA recovery oracle check PASSED (2 clean deterministic runs + manifest + 2 pos / 15 neg controls)."
+        echo "H4 4837afc RF/DMA recovery oracle check PASSED (2 clean deterministic runs + manifest + 2 pos / 19 neg controls)."
         ;;
     *)
         echo "usage: $0 [regen|check|controls]" >&2
