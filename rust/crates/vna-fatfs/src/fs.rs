@@ -547,6 +547,19 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
         info: &mut V::Info,
         visit: &mut dyn FnMut(&V::Info) -> bool,
     ) -> Result<(), FatError> {
+        self.scan_root(disk, pattern, buffer, info, visit)?
+    }
+
+    /// Open errors are separate from errors reading or closing an open directory.
+    /// The embedded browser keeps the entries already read on the latter errors.
+    pub fn scan_root(
+        &mut self,
+        disk: &mut dyn DiskBackend,
+        pattern: Option<&[u8]>,
+        buffer: &mut DirectoryPattern,
+        info: &mut V::Info,
+        visit: &mut dyn FnMut(&V::Info) -> bool,
+    ) -> Result<Result<(), FatError>, FatError> {
         self.ensure_mounted()?;
         // SAFETY: c_char and u8 are one-byte, alignment-one types with all
         // bit patterns valid. The scan borrows the buffer exclusively.
@@ -572,7 +585,7 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
                 end => break end.map(|_| ()),
             }
         };
-        scan.and(dir.close_inner(disk))
+        Ok(scan.and(dir.close_inner(disk)))
     }
 
     fn detach_now(&mut self) {

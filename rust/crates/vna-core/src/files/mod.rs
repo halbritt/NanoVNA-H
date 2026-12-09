@@ -9,7 +9,7 @@ pub mod shell;
 pub mod touchstone;
 
 mod fatfs;
-pub use fatfs::{with_fatfs, with_script_fatfs};
+pub use fatfs::{with_board_fatfs, with_fatfs, with_script_fatfs};
 
 use vna_hal::board;
 
@@ -113,6 +113,10 @@ pub trait FileSystem {
         pattern: Option<&[u8]>,
         visit: &mut dyn FnMut(&Entry) -> bool,
     ) -> Result<(), FsError>;
+    /// C's browser retains a partial page on a read or close failure after open.
+    fn walk_browser_dir(&mut self, visit: &mut dyn FnMut(&Entry) -> bool) -> Result<(), FsError> {
+        self.walk_dir(None, visit)
+    }
     fn unlink(&mut self, name: &[u8]) -> Result<(), FsError>;
 }
 

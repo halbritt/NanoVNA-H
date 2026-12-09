@@ -6,14 +6,15 @@ use vna_drivers::sd::DiskResult;
 use vna_fatfs::DiskBackend;
 use vna_hal::workspace::HWorkspace;
 
-struct Fat12Disk {
-    bytes: Vec<u8>,
+pub(super) struct Fat12Disk {
+    pub(super) bytes: Vec<u8>,
     fail_sync: bool,
     fail_next_read: bool,
+    bad_sector: Option<u32>,
 }
 
 impl Fat12Disk {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // The same 1.44 MiB FAT12 geometry as the board stack fixture.
         let mut bytes = vec![0; 2880 * 512];
         bytes[..11].copy_from_slice(b"\xeb\x3c\x90MSDOS5.0");
@@ -26,6 +27,7 @@ impl Fat12Disk {
             bytes,
             fail_sync: false,
             fail_next_read: false,
+            bad_sector: None,
         }
     }
 }
@@ -40,7 +42,7 @@ impl DiskBackend for Fat12Disk {
     }
 
     fn read(&mut self, sector: u32, destination: &mut [u8]) -> DiskResult {
-        if core::mem::take(&mut self.fail_next_read) {
+        if core::mem::take(&mut self.fail_next_read) || self.bad_sector == Some(sector) {
             return DiskResult::Error;
         }
         let start = sector as usize * 512;
@@ -165,4 +167,32 @@ fn a_stopped_root_scan_releases_the_directory_and_pattern() {
         assert_eq!(names, [b"BETA.BIN".as_slice(), b"SKIP.TXT", b"ALPHA.BIN"]);
         assert!(scratch.iter().all(|&byte| byte == 0xa5));
     });
+}
+
+#[test]
+fn browser_keeps_ordered_entries_before_a_directory_read_error() {
+    let mut disk = Fat12Disk::new();
+    let mut workspace = HWorkspace::new();
+    files::with_fatfs(&mut workspace.storage(), &mut disk, |fs, _| {
+        for index in 0..18 {
+            let name = std::format!("D{index:02}.CAL");
+            files::create(fs, name.as_bytes(), &mut |_| Ok(())).unwrap();
+        }
+    });
+    // The FAT12 root begins in sector 19, with 16 entries per sector.
+    for (sector, expected) in [(19, 0), (20, 16)] {
+        disk.bad_sector = Some(sector);
+        files::with_fatfs(&mut workspace.storage(), &mut disk, |fs, _| {
+            let mut count = 0;
+            assert_eq!(
+                browser::page(fs, Kind::Cal, 0, 30, false, &mut |i, entry| {
+                    assert_eq!(entry.name(), std::format!("D{i:02}.CAL").as_bytes());
+                    count += 1;
+                }),
+                Ok(expected)
+            );
+            assert_eq!(count, expected);
+            assert_eq!(fs.walk_dir(None, &mut |_| true), Err(FsError::Io));
+        });
+    }
 }

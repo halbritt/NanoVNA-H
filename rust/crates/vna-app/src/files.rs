@@ -1,8 +1,8 @@
 //! Synchronous SD shell operations on the shared 4 KiB workspace.
-use crate::{Hal, Port, commands::Device};
+use crate::{Hal, Port, Profile, commands::Device};
 use vna_core::{
     console::backend::{SdError, SdFiles},
-    files::{self, FileSystem, FsError, Scratch, with_fatfs},
+    files::{self, FileSystem, FsError, Scratch, with_board_fatfs},
 };
 use vna_fatfs::{SdDisk, pack_fattime};
 use vna_hal::Rtc;
@@ -12,6 +12,13 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         &mut self,
         operation: impl FnOnce(&mut dyn FileSystem, &mut Scratch) -> Result<T, SdError>,
     ) -> Result<T, SdError> {
+        self.with_files_and_flash(|fs, scratch, _| operation(fs, scratch))
+    }
+
+    pub(super) fn with_files_and_flash<T>(
+        &mut self,
+        operation: impl FnOnce(&mut dyn FileSystem, &mut Scratch, &H::Flash) -> Result<T, SdError>,
+    ) -> Result<T, SdError> {
         let rtc = &self.rtc;
         let mut time = || {
             rtc.read().map_or(0, |v| {
@@ -19,10 +26,15 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
             })
         };
         let mut disk = SdDisk::new(&mut self.card, &mut self.spi, self.clock, &mut time);
-        with_fatfs(&mut self.workspace.storage(), &mut disk, |fs, scratch| {
-            mount_for_console(fs)?;
-            operation(fs, scratch)
-        })
+        with_board_fatfs(
+            H::Board::CAPS,
+            &mut self.workspace.as_deref_mut().ok_or(SdError::Io)?.storage(),
+            &mut disk,
+            |fs, scratch, _| {
+                mount_for_console(fs)?;
+                operation(fs, scratch, &self.flash)
+            },
+        )
     }
 }
 pub(super) fn mount_for_console(fs: &mut dyn FileSystem) -> Result<(), SdError> {

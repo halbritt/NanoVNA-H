@@ -18,6 +18,7 @@ use vna_drivers::{
 };
 use vna_hal::{self as hal, Flash, Monotonic, Ticks, board};
 
+mod browser;
 mod commands;
 mod display;
 #[cfg(test)]
@@ -159,7 +160,7 @@ pub trait Hal<const N: usize> {
     type Pin: hal::GpioPin;
     type Spi: hal::SpiBus;
     type I2c: hal::I2c;
-    type Flash: Flash;
+    type Flash: hal::ProgramFlash;
     type Rtc: hal::RtcControl;
     type Adc: hal::AdcWatchdog;
     type Dac: hal::Dac;
@@ -238,7 +239,7 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         touch: hw.touch,
         input_bits: 0,
         flip_redraw_pending: false,
-        workspace: hw.workspace,
+        workspace: Some(hw.workspace),
         console: None,
         storage,
         panel: Lcd::with_panel(H::Board::panel(), hw.lcd_reset),

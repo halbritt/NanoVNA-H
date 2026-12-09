@@ -29,7 +29,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
     #[inline(never)]
     pub(crate) fn process_input(&mut self, state: &mut AppState<N>) {
         self.latch_inputs();
-        ui::process(&mut Device { state, port: self });
+        ui::process(&mut Device::new(state, self));
     }
 }
 
@@ -115,11 +115,17 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         };
     }
     fn lcd_text(&mut self, x: i16, y: i16, bytes: &[u8]) {
-        self.port
-            .draw_ui(&self.state.config.palette, x, y, UiDraw::Text(bytes));
+        self.port.draw_ui(
+            &mut self.draw,
+            &self.state.config.palette,
+            x,
+            y,
+            UiDraw::Text(bytes),
+        );
     }
     fn lcd_bitmap(&mut self, x: i16, y: i16, width: u8, height: u8, bits: &[u8]) {
         self.port.draw_ui(
+            &mut self.draw,
             &self.state.config.palette,
             x,
             y,
@@ -127,11 +133,17 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         );
     }
     fn lcd_digit(&mut self, glyph: u8, x: i16, y: i16) {
-        self.port
-            .draw_ui(&self.state.config.palette, x, y, UiDraw::Digit(glyph));
+        self.port.draw_ui(
+            &mut self.draw,
+            &self.state.config.palette,
+            x,
+            y,
+            UiDraw::Digit(glyph),
+        );
     }
     fn lcd_char_size(&mut self, ch: u8, x: i16, y: i16, size: u8) {
         self.port.draw_ui(
+            &mut self.draw,
             &self.state.config.palette,
             x,
             y,
@@ -140,6 +152,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     }
     fn lcd_text_size(&mut self, bytes: &[u8], x: i16, y: i16, size: u8) {
         self.port.draw_ui(
+            &mut self.draw,
             &self.state.config.palette,
             x,
             y,
@@ -156,6 +169,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
             fmt::Decimal::Dot
         };
         self.port.draw_ui(
+            &mut self.draw,
             &self.state.config.palette,
             x,
             y,
@@ -169,8 +183,13 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
             .fill(&mut self.port.spi, 0, 0, w, h, self.port.ui_bg.0);
     }
     fn lcd_line(&mut self, x0: i16, y0: i16, x1: i16, y1: i16) {
-        self.port
-            .draw_ui(&self.state.config.palette, x0, y0, UiDraw::Line(x1, y1));
+        self.port.draw_ui(
+            &mut self.draw,
+            &self.state.config.palette,
+            x0,
+            y0,
+            UiDraw::Line(x1, y1),
+        );
     }
     fn backlight(&mut self, code: u16) {
         if H::Board::CAPS.backlight_dac {
@@ -387,11 +406,39 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     fn set_rtc_trim(&mut self, ppm: f32) {
         System::set_rtc_ppm(self, ppm);
     }
-    fn pending_screen(&mut self, _: u8, _: u8) {}
-    fn pending_lever(&mut self, mode: u8, status: u8) {
-        if mode == ui::mode::NORMAL && status & ui::input::event::CLICK != 0 {
-            ui::menu::mode_menu(self);
+    fn ui_release_sd(&mut self) {
+        self.state.clear_sweep_mode(app::sweep_mode::UI_BUSY);
+        if self.port.flip_redraw_pending {
+            vna_core::sweep::Frontend::draw_all(self.port, self.state);
         }
     }
-    fn pending_touch(&mut self, _: u8, _: i16, _: i16) {}
+    fn draw_all(&mut self) {
+        vna_core::sweep::Frontend::draw_all(self.port, self.state);
+    }
+    fn browser_page(
+        &mut self,
+        kind: u8,
+        first: u16,
+        known: bool,
+        draw: fn(&mut Self, u16, &[u8]),
+    ) -> Option<u16> {
+        self.files_page(kind, first, known, draw)
+    }
+    fn browser_file(
+        &mut self,
+        kind: u8,
+        index: u16,
+        delete: bool,
+        name: &mut [u8; ui::FILE_NAME_BYTES],
+    ) -> ui::BrowserFile {
+        self.open_browser_file(kind, index, delete, name)
+    }
+    fn save_file(
+        &mut self,
+        kind: u8,
+        named: bool,
+        name: &mut [u8; ui::FILE_NAME_BYTES],
+    ) -> ui::FileSaved {
+        self.save_browser_file(kind, named, name)
+    }
 }
