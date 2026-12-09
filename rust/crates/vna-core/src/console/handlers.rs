@@ -201,12 +201,13 @@ pub(super) fn sd_read(
     _cmd: Command,
     args: &[&[u8]],
 ) -> Result<(), Error> {
-    let backend = &mut *context.backend;
-    let wire = context.wire;
-    if let [name] = args {
-        return file::read(backend, wire, name);
-    }
-    wire.write(b"usage: sd_read {filename}\r\n")
+    use crate::files::shell::ReadMode;
+    let (name, mode) = match args {
+        [name] => (*name, ReadMode::Legacy),
+        [name, arg] if arg.eq_ignore_ascii_case(b"checked") => (*name, ReadMode::Checked),
+        _ => return context.wire.write(b"usage: sd_read {filename} [checked]\r\n"),
+    };
+    file::read(context.backend, context.wire, name, mode)
 }
 
 pub(super) fn sd_delete(

@@ -171,10 +171,14 @@ pub trait SdFiles {
         pattern: &[u8],
         emit: &mut dyn FnMut(&[u8], u32) -> bool,
     ) -> Result<(), SdError>;
-    /// Emit the little-endian length and payload chunks. Stop on a false
-    /// callback, close the file, and detach if close fails.
-    /// Reserve NoCard and NoFile for failures before emitting the length.
-    fn read(&mut self, name: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), SdError>;
+    /// Emit the selected wire format, including its final status after close.
+    /// Stop on a false callback and close the handle even when output stalls.
+    fn read(
+        &mut self,
+        name: &[u8],
+        mode: crate::files::shell::ReadMode,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), SdError>;
     fn remove(&mut self, name: &[u8]) -> Result<(), SdError>;
 }
 
