@@ -92,7 +92,7 @@ unsafe extern "C" {
     fn plot_marker_search(image: &mut Image);
     fn plot_marker_search_dir(image: &mut Image, from: u16, direction: i8);
     fn plot_distance_to_index(image: &mut Image, trace: u8, index: u16, x: i16, y: i16) -> i32;
-    fn plot_search_nearest_index(image: &mut Image, x: i16, y: i16, trace: i8) -> i32;
+    fn plot_search_nearest_index(image: &mut Image, x: i32, y: i32, trace: i8) -> i32;
     fn plot_redraw_marker(image: &mut Image, marker: i8);
     fn plot_stored_traces() -> u8;
     fn plot_toggle_stored_trace(index: u8);
@@ -305,7 +305,7 @@ impl Host<POINTS> for Image {
     fn distance_to_index(&mut self, trace: u8, index: u16, x: i16, y: i16) -> i32 {
         unsafe { plot_distance_to_index(self, trace, index, x, y) }
     }
-    fn search_nearest_index(&mut self, x: i16, y: i16, trace: i8) -> i32 {
+    fn search_nearest_index(&mut self, x: i32, y: i32, trace: i8) -> i32 {
         unsafe { plot_search_nearest_index(self, x, y, trace) }
     }
     fn redraw_marker(&mut self, marker: i8) {

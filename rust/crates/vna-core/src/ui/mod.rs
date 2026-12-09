@@ -267,8 +267,9 @@ pub trait Host<const POINTS: usize> {
     /// a point of the plot area to a measured point of a trace.
     fn distance_to_index(&mut self, trace: u8, index: u16, x: i16, y: i16) -> i32;
     /// `search_nearest_index`, plot.c:1058: the measured point of a trace
-    /// nearest to a point of the plot area, or -1 when none is near.
-    fn search_nearest_index(&mut self, x: i16, y: i16, trace: i8) -> i32;
+    /// nearest to a point of the plot area, or -1 when none is near. The
+    /// point is an `int` pair in C, which plot.c:1063 narrows to `int16_t`.
+    fn search_nearest_index(&mut self, x: i32, y: i32, trace: i8) -> i32;
     /// `redraw_marker`, plot.c:1641: invalidate a marker and its text.
     fn redraw_marker(&mut self, marker: i8);
 

@@ -146,7 +146,7 @@ static void host_toggle_stored(int index);
 static float host_atof(const char *text);
 static uint32_t host_atoui(const char *text);
 static void host_rtc_set_cal(float ppm);
-static int host_distance(int t, int index, int x, int y);
+static int host_distance(int8_t t, uint16_t index, int16_t x, int16_t y);
 static int host_nearest(int x, int y, int t);
 static void host_redraw_marker(int marker);
 static uint8_t host_stored, host_rtc_output;
@@ -698,15 +698,19 @@ static int host_distance_model(int t, int index, int x, int y) {
   int dx = x - (2 * index + 5 * t), dy = y - (60 + 40 * t);
   return dx * dx + dy * dy;
 }
-static int host_distance(int t, int index, int x, int y) {
+// The parameter types of `distance_to_index` (nanovna.h:1123), so that a
+// call narrows its arguments as it does in the firmware.
+static int host_distance(int8_t t, uint16_t index, int16_t x, int16_t y) {
   int distance = host_distance_model(t, index, x, y);
   host_log("distance %d %d %d %d %d", t, index, x, y, distance);
   return distance;
 }
+// `search_nearest_index` takes `int` and gives each point to
+// `distance_to_index` (plot.c:1058-1063), which narrows it.
 static int host_nearest(int x, int y, int t) {
   int nearest = -1, least = MARKER_PICKUP_DISTANCE * MARKER_PICKUP_DISTANCE;
   for (int i = 0; i < sweep_points; i++) {
-    int distance = host_distance_model(t, i, x, y);
+    int distance = host_distance_model(t, i, (int16_t)x, (int16_t)y);
     if (distance >= least) continue;
     least = distance;
     nearest = i;
