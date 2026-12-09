@@ -11,9 +11,16 @@ Argument: the slot count. Input lines:
   slot N HEX         save the sealed C record HEX (4,252 B) in slot N
   config HEX         save the sealed C configuration record HEX (116 B)
   clear              remove all slots and the configuration
-  sequence HEX       not an operation of the firmware: give the current
-                     metadata page this sequence number, as on a device with
-                     that many saves, and erase the other page
+
+Not operations of the firmware; the test uses them to make flash content that
+the firmware does not write:
+  header FIELD HEX   write the header of the current metadata page again with
+                     this value in the field magic, version, length, sequence
+                     or commit and with the CRC of that header; erase the
+                     other page
+  tag N FIELD HEX    write the tag of slot N again with this value in the
+                     field magic, version, slot, transaction or commit and
+                     with the CRC of that tag
 """
 
 import struct
@@ -132,12 +139,34 @@ def clear(image):
     erase(image, 0, METADATA)
 
 
-def set_sequence(image, sequence):
-    page, _, payload = current(image)
+def changed(fields, field, value):
+    assert field in fields, field
+    fields[field] = bytes.fromhex(value) if field == "magic" else int(value, 16)
+    return fields
+
+
+def write_header(image, field, value):
+    page, sequence, payload = current(image)
+    fields = changed({"magic": b"E8MD", "version": 1, "length": PAYLOAD,
+                      "sequence": sequence, "commit": 0}, field, value)
+    header = struct.pack("<4sHHI", fields["magic"], fields["version"],
+                         fields["length"], fields["sequence"])
+    header += struct.pack("<IH", zlib.crc32(header + payload), fields["commit"])
     at = METADATA + page * PAGE
-    header = struct.pack("<4sHHI", b"E8MD", 1, PAYLOAD, sequence)
-    image[at:at + 16] = header + struct.pack("<I", zlib.crc32(header + payload))
+    image[at:at + len(header)] = header
     erase(image, METADATA + (1 - page) * PAGE, PAGE)
+
+
+def write_tag(image, slot, field, value):
+    block = slot * SLOT_BYTES
+    at = block + COEFFICIENTS
+    magic, version, number, transaction, _, commit = struct.unpack_from("<4sHHIIH", image, at)
+    fields = changed({"magic": magic, "version": version, "slot": number,
+                      "transaction": transaction, "commit": commit}, field, value)
+    tag = struct.pack("<4sHHI", fields["magic"], fields["version"],
+                      fields["slot"], fields["transaction"])
+    tag += struct.pack("<IH", zlib.crc32(bytes(image[block:at]) + tag), fields["commit"])
+    image[at:at + len(tag)] = tag
 
 
 def main():
@@ -157,8 +186,10 @@ def main():
             save_config(image, bytes.fromhex(words[1]))
         elif words[0] == "clear":
             clear(image)
-        elif words[0] == "sequence":
-            set_sequence(image, int(words[1], 16))
+        elif words[0] == "header":
+            write_header(image, words[1], words[2])
+        elif words[0] == "tag":
+            write_tag(image, int(words[1]), words[2], words[3])
         else:
             raise SystemExit(f"unknown operation {words[0]}")
         print(image.hex())
