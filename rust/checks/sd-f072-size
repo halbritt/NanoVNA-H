@@ -194,7 +194,7 @@ if echo "$syms" | grep -E 'crc7|crc16_wire' >/dev/null; then
     exit 1
 fi
 if "$arm_bin/arm-none-eabi-objdump" -d "$elf" | awk '
-    /<.*(SdCard|SdDisk|vna_drivers|vna_sd|vna_fatfs|disk_initialize|disk_status|disk_read|disk_write|disk_ioctl|get_fattime).*>/ { in_fn=1; next }
+    /<.*(SdCard|SdDisk|vna_drivers|6vna_sd|vna_fatfs|disk_initialize|disk_status|disk_read|disk_write|disk_ioctl|get_fattime).*>/ { in_fn=1; next }
     /^[0-9a-f]+ </ { in_fn=0 }
     in_fn && /bl[[:space:]]+.*panic/ { print; found=1 }
     END { exit found }

@@ -190,6 +190,7 @@ dependencies = [
  "vna-drivers",
  "vna-fatfs",
  "vna-hal",
+ "vna-sd",
 ]
 
 [[package]]

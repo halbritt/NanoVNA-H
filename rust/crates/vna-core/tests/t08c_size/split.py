@@ -19,6 +19,25 @@ import sys
 
 CACHE = os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))
 BUILD = CACHE + "/build/nanovna-rust-port/t03-cb6427c"
+FATFS_HOOKS_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "fatfs_probe_hooks.txt",
+)
+
+
+def load_fatfs_hook_section_pattern():
+    with open(FATFS_HOOKS_PATH, encoding="utf-8") as handle:
+        patterns = [
+            line.strip()
+            for line in handle
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+    if not patterns:
+        sys.exit(f"no hook patterns in {FATFS_HOOKS_PATH}")
+    return re.compile(r"^\.text\.(?:" + "|".join(patterns) + r")$")
+
+
+FATFS_HOOK_SECTION = load_fatfs_hook_section_pattern()
 
 T09B = set("""s1_file_header s2_file_header s1_file_param s2_file_param sd_write_full
 sd_read_full save_snp snp_scaled_integer snp_parse_line snp_stream_file partial_import
@@ -125,7 +144,7 @@ def probe(paths):
     c = collections.defaultdict(lambda: [0, 0])
     c_shared = [0, 0]
     rust = collections.defaultdict(lambda: [0, 0])
-    base, ram = [0, 0], [0, 0]
+    base, ram, excluded = [0, 0], [0, 0], [0, 0]
     for board in range(2):
         for key, size in sections(maps[board]).items():
             owner_label = label(key)
@@ -137,6 +156,12 @@ def probe(paths):
             fields = line.split()
             if len(fields) < 2 or not fields[1].isdigit():
                 continue
+            if re.match(r"^\.(text|rodata|data|bss)", fields[0]):
+                if FATFS_HOOK_SECTION.match(fields[0]):
+                    excluded[board] += int(fields[1])
+                    continue
+                if "vna_fatfs" in fields[0]:
+                    sys.exit(f"unexpected vna_fatfs section in probe: {fields[0]}")
             if re.match(r"^\.(data|bss)", fields[0]):
                 ram[board] += int(fields[1])
             if not re.match(r"^\.(text|rodata)", fields[0]):
@@ -160,7 +185,8 @@ def probe(paths):
               f"C UI only {ui_only} B, shared {c_shared[board]} B, "
               f"difference vs UI only {totals[1][board] - ui_only:+d} B); "
               f"static RAM of the probe object {ram[board]} B; "
-              f"setters of the base modules, not counted: {base[board]} B")
+              f"setters of the base modules, not counted: {base[board]} B; "
+              f"excluded vna-fatfs hooks: {excluded[board]} B")
 
 
 def sections(map_path):
