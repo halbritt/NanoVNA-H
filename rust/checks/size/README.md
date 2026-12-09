@@ -411,7 +411,15 @@ stopped on the entries that named the old edge; the two deferred-dispatch
 rules and the callers of `console::run` were established again (`h.toml` at
 83476de still matches 4cf0ba8). The image does not fit the 96 KiB code region
 (flash0 overflows by 2,832 B), so, as for 4cf0ba8, the scratch build with full
-DWARF was linked with a longer region; code generation does not depend on it.
+DWARF was linked with a longer region. The region does not change code
+generation, but `-C debuginfo=2` does in one function: agent-3613 (R46b,
+verdict fe9b4164) compared the 414 common functions of the release object and
+the full-DWARF ELF, and only `<Device as StorageControl>::calibrate` differs,
+432 B against 444 B (an inline byte-offset jump table against an inline table
+of addresses, both four entries), with the same six calls and the same 88 B
+frame; e5964e6 shows the same difference. The frames are equal, so the bound
+does not change; where both builds exist, the tool reads the release image and
+takes names and types from the full-DWARF build (`--dwarf`), as at 5cd5427.
 Every one of the 152 register calls resolved and all 22 jump tables were
 read; the 16 vtables of its DWARF give 30 views. The process stack bound is
 1,716 B of 1,792 B: the deepest chain is a console `trace` command that
@@ -425,7 +433,11 @@ Console::poll 120 B, Console::dispatch 112 B, console::run 40 B, the SD list,
 read and remove 296 B, 264 B and 184 B, FatFs::mount 64 B). agent-3611's
 build of e5964e6 (the boot text, above 58405c5; its ELFs, not built here)
 gives 1,708 B with the same `h.toml`, on its release link with the DWARF of
-its analysis link and on the analysis link alone.
+its analysis link and on the analysis link alone. These are figures of the
+tool before R46c: with the strict provenance of R46c, that `h.toml` leaves
+six calls of 58405c5 unresolved (five in `capture`, whose vtable is the
+result of `DisplayRead::capture`, and the cell callback in `Port::draw`); the
+bound over the other calls is the same 1,716 B.
 
 The self-test covers:
 - frames over the control flow graph, including a shrink-wrapped return and

@@ -20,12 +20,13 @@ entry to an address inside the function that is not an instruction stops the too
 Frames. The stack depth at an instruction is the deepest over the paths from the function's
 entry (a worklist over the graph): pushes and stack pointer subtractions deepen it, pops and
 additions return it. `add/sub sp, rN` reads rN as a constant (a literal load or an immediate
-move, the same on every path). `mov sp, rN` takes the depth that rN holds when rN is derived
-from the stack pointer on every path (`mov rN, sp` or `add rN, sp, #imm`, then register moves
-and constant additions: LLVM's frame pointer epilogue); at a [switch] site (thread switch code)
-it keeps the depth; any other `mov sp, rN` stops the tool. `msr` never changes a frame. An
-instruction that no path reaches takes the function's deepest depth. The frame of a function
-is its deepest depth.
+move, the same on every path), whatever the register and its name (r8-r12 are also sb, sl, fp,
+ip); a write of sp of another form stops the tool. `mov sp, rN` takes the depth that rN holds
+when rN is derived from the stack pointer on every path (`mov rN, sp` or `add rN, sp, #imm`,
+then register moves and constant additions: LLVM's frame pointer epilogue); at a [switch] site
+(thread switch code) it keeps the depth; any other `mov sp, rN` stops the tool. `msr` never
+changes a frame. An instruction that no path reaches takes the function's deepest depth. The
+frame of a function is its deepest depth.
 
 Calls. A call (bl) or a jump out of the function (b, b<cond>) adds the callee's chain at the
 depth of the instruction. A branch past the start of another function (libgcc's divide-by-zero
@@ -44,7 +45,19 @@ A query for the instruction that defines a register follows every path back from
 instruction that reads it; when several instructions define it, the candidates of each are
 taken. A stack spill is followed to its store: `ldr rY, [sp, #O]` reads the word that
 `str rX, [sp, #O']` wrote when the two offsets name the same word at the depths of the two
-instructions, and only when every path into the function's joins agrees on the depth.
+instructions, and only when every path into the function's joins agrees on the depth. Every
+write that may reach the word on a path to the load is a store of it: a push or a store through
+sp, or through a register that holds a stack address on every path, at an offset the tool knows;
+a byte or halfword store into the word; a store through an address that may be a stack address
+at an offset the tool does not know (it may write any word at or above that address); and,
+once a stack address that reaches the word has left the function's own use (in r0-r3 at a call,
+in a stack argument, or stored through a register that holds no stack address), a store through
+any other pointer and a call. The value is followed only when every such store is a whole word
+of a register that the tool follows. The tool assumes that code reaches through a stack address
+only the words at and above it (compilers form an address in a frame by adding a non-negative
+offset) and that a callee given one stores it, or returns an address derived from it, only at
+or above it; a load through a register that may hold a stack address reads a word that the tool
+cannot name.
 
 A register call (blx rN, or bx rN other than lr) is resolved, in order:
   1. rN holds a literal-pool function address;
@@ -60,7 +73,13 @@ A register call (blx rN, or bx rN other than lr) is resolved, in order:
      told, the union over the function's traits is taken: a larger set of candidates, never a
      smaller one;
   4. rN is an argument of a Rust function: the values its callers pass (three levels).
-Otherwise the call is unresolved and the run exits 2.
+Otherwise the call is unresolved and the run exits 2. In (3) each origin of the vtable pointer
+must be one that the tool follows to a vtable (vt_sources): an argument or a stack argument, a
+word loaded from an object (a vtable of one of the traits), a supertrait pointer of a vtable, or
+a constant inside a vtable. A call's result, a value computed or loaded at an offset that the
+tool does not know, a load through a register that may hold a stack address and a chain of more
+than eight loads leave the call unresolved; so does a `trait` entry whose slot the tool cannot
+read that way (name the targets instead).
 
 Vtables. The DWARF build is a build of the same commit with full debug information
 (CARGO_PROFILE_RELEASE_DEBUG=full). It names each vtable `<T as Trait>::{vtable}` with its
@@ -73,8 +92,9 @@ pointer (after the previous pointer), every one named `<_ as S>::_` by a symbol 
 (a closure inside a method, `<_ as S>::_::{closure#N}`, is no method of S), and the word after
 them is not another method of S; otherwise the pointer is not verified. rustc lays the vtable of
 the first supertrait (and of its own first supertrait) at the start of a vtable: a trait S whose
-methods all lie before the segment of the first supertrait pointer has the view of the vtable up
-to its last method of S (none when the first pointer is not verified). Any other entry that holds
+methods all lie before the segment of the first supertrait pointer, with no method of the
+vtable's own trait among or before them, has the view of the vtable up to its last method of S
+(none when the first pointer is not verified). Any other entry that holds
 a method of a trait S, outside the segment of a verified pointer, is a gap of S: the vtables of S
 that the tool knows may not be all, and a call through S is unresolved. A vtable of an Fn trait
 matches a `dyn` trait whose Output binding is the DWARF return type of the vtable's methods,
@@ -129,9 +149,11 @@ function in a rule stops the tool: the file must then be updated with its eviden
 import argparse
 import ast
 import bisect
+import functools
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import struct
@@ -147,15 +169,19 @@ import size  # noqa: E402  rust/checks/size/size.py: ELF, demangler and DWARF re
 
 LINE = re.compile(r"^\s*([0-9a-f]+):\t(\S+)(?:\s+(.*))?$")
 REGS = re.compile(r"\{([^}]*)\}")
-CLOBBER = ("r0", "r1", "r2", "r3", "ip", "r12", "lr")
+CLOBBER = ("r0", "r1", "r2", "r3", "r12", "lr")
+REG_ALIAS = {"sb": "r9", "sl": "r10", "fp": "r11", "ip": "r12", "r13": "sp", "r14": "lr", "r15": "pc"}
+REG_ALIAS_RE = re.compile(r"\b(sb|sl|fp|ip|r13|r14|r15)\b")
+REG_OTHER = re.compile(r"\b(a[1-4]|v[1-8]|tr|wr)\b")
 WRITES_NOT = ("str", "strb", "strh", "cmp", "cmn", "tst", "push", "b", "bx", "bl", "blx", "stmia",
               "msr", "cpsid", "cpsie")
 COND_BRANCH = re.compile(r"^b(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?$")
-SPILL = re.compile(r"(r\d+), \[sp(?:, #(\d+))?\]$")
+SP_READS = ("cmp", "cmn", "tst", "str", "strb", "strh", "push", "pop")  # sp first, not written
 ENTRY = -1
 MASK = 0xFFFFFFFF
 FN_TRAITS = ("core::ops::function::FnOnce<", "core::ops::function::FnMut<", "core::ops::function::Fn<")
 ARGS = ("r0", "r1", "r2", "r3")
+ENTRY_ARGS = tuple(f"entry {r}" for r in ARGS)
 METHOD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(::<.*>)?(::\{shim:[a-z]+#\d+\})?$")
 
 
@@ -165,6 +191,49 @@ class ToolError(Exception):
 
 class Unattributed(Exception):
     """A vtable call that the evidence does not attribute: an unresolved call (exit 2)."""
+
+
+def canon(ops):
+    """The operands with one name for each register: r0-r12, sp, lr and pc. objdump writes
+    r10-r12 as sl, fp and ip (and r9 as sb under some -M reg-names options), and reg-names-raw
+    writes sp, lr and pc as r13-r15 in some forms; register names of the APCS convention stop
+    the tool. A symbol in angle brackets is left as it is."""
+    head, sep, tail = ops.partition("<")
+    if REG_OTHER.search(head):
+        raise ToolError(f"operands {ops!r}: register names of another convention; give objdump's default names")
+    return REG_ALIAS_RE.sub(lambda m: REG_ALIAS[m.group(1)], head) + sep + tail
+
+
+def signed(v):
+    return v - (1 << 32) if v >= 1 << 31 else v
+
+
+def shift(mn, a, n):
+    """lsls, lsrs, asrs or rors of the 32-bit value a by n bits."""
+    if mn == "lsls":
+        return (a << n) & MASK if n < 32 else 0
+    if mn == "lsrs":
+        return a >> n if n < 32 else 0
+    if mn == "asrs":
+        return (signed(a) >> min(n, 31)) & MASK
+    n %= 32
+    return ((a >> n) | (a << (32 - n))) & MASK
+
+
+BITS = {"ands": lambda a, b: a & b, "orrs": lambda a, b: a | b, "eors": lambda a, b: a ^ b,
+        "bics": lambda a, b: a & ~b, "muls": lambda a, b: a * b}
+UNARY = {"mvns": lambda a: ~a, "uxtb": lambda a: a & 0xFF, "uxth": lambda a: a & 0xFFFF,
+         "sxtb": lambda a: ((a & 0xFF) ^ 0x80) - 0x80, "sxth": lambda a: ((a & 0xFFFF) ^ 0x8000) - 0x8000,
+         "rev": lambda a: int.from_bytes((a & MASK).to_bytes(4, "little"), "big"),
+         "rev16": lambda a: ((a & 0xFF00FF00) >> 8) | ((a & 0x00FF00FF) << 8),
+         "revsh": lambda a: ((((a & 0xFF) << 8) | ((a >> 8) & 0xFF)) ^ 0x8000) - 0x8000}
+
+
+# Code forms a stack address from one by moving it, or adding or subtracting an offset (add, adds,
+# sub, subs; orrs on bits that are clear): compilers emit no other operation for it. The result of
+# these others is not an address; a mask (ands, bics) or the subtraction of a register may be any.
+NOT_ADDRESS = ("mvns", "negs", "rsbs", "lsls", "lsrs", "asrs", "rors", "muls", "uxtb", "uxth", "sxtb", "sxth",
+               "rev", "rev16", "revsh", "adcs", "sbcs", "eors")
 
 
 def reglist(ops):
@@ -311,7 +380,7 @@ class Image:
             f = self.owner(addr)
             if f is not None:
                 self.code[f].append((addr, re.sub(r"\.(n|w)$", "", m.group(2)),
-                                     (m.group(3) or "").split(";")[0].strip()))
+                                     canon((m.group(3) or "").split(";")[0].strip())))
 
     def _index(self, funcs, labels, names=None):
         self.funcs, self.starts, self.label = funcs, sorted(funcs), labels
@@ -379,12 +448,99 @@ def enters(img, f, t, addr, call=False):
     return None if o == f else o
 
 
+MINKEY = -(1 << 30)  # a key below every stack word: all of them
+
+
+def stack_writes(insn, state):
+    """The stack words that an instruction writes: a list of (key, reg, whole), key being the
+    word's offset from the stack pointer at the function's entry and whole False for a byte or
+    halfword store; or ("unknown", regs, low) for a store of regs through an address that may be a
+    stack address at an offset that the tool does not know: it may write any word at or above the
+    key low (the address's floor, step), None: any word. A store through a register that holds no
+    stack address, or a received one (step), writes no stack word here: Flow.stores treats it as a
+    store through a pointer, which may write every word that an escaped address reaches."""
+    _, mn, ops = insn
+    depth, consts, sp, may = state[0], state[1], state[2], state[3]
+    if mn == "push":
+        regs = reglist(ops)
+        top = depth + 4 * len(regs)
+        return [(4 * i - top, r, True) for i, r in enumerate(regs)]
+    if mn == "stmia":
+        base, regs = ops.split(",")[0].rstrip("!").strip(), reglist(ops)
+        if base in sp:
+            return [(4 * i - sp[base], r, True) for i, r in enumerate(regs)]
+        return ("unknown", regs, may[base]) if may.get(base, RECEIVED) != RECEIVED else []
+    if mn not in ("str", "strb", "strh"):
+        return []
+    reg = ops.split(",")[0].strip()
+    m = re.match(r"r\d+, \[(r\d+|sp)(?:, #(\d+))?\]$", ops)
+    if m:
+        s = depth if m.group(1) == "sp" else sp.get(m.group(1))
+        if s is not None:
+            key = int(m.group(2) or 0) - s
+            return [(key if mn == "str" else key & ~3, reg, mn == "str")]
+        return ("unknown", [reg], may[m.group(1)]) if may.get(m.group(1), RECEIVED) != RECEIVED else []
+    m = re.match(r"r\d+, \[(r\d+), (r\d+)\]$", ops)
+    if m:
+        for b, i in ((m.group(1), m.group(2)), (m.group(2), m.group(1))):
+            if b in sp and i in consts:
+                key = signed(consts[i]) - sp[b]
+                return [(key if mn == "str" else key & ~3, reg, mn == "str")]
+        fl = [may[x] for x in (m.group(1), m.group(2)) if may.get(x, RECEIVED) != RECEIVED]
+        return ("unknown", [reg], min(fl)) if fl else []
+    return ("unknown", [reg], None)
+
+
+RECEIVED = math.inf  # the floor of an address received from a callee (step)
+
+
+def lower(a, b):
+    """The floor (step) of a value that has floor a on one path and b on another; None: none."""
+    return b if a is None else a if b is None else min(a, b)
+
+
+def floor_of(spw, key=None):
+    """The floor of the stack addresses that the stack word `key` may hold (spw, step); with key
+    None, that any word may hold; None when it holds none."""
+    return functools.reduce(lower, [v for k, v in spw.items()
+                                    if key is None or k == key or (type(k) is tuple and key >= k[1])], None)
+
+
+def floor_from(spw, low):
+    """The floor of the stack addresses that a word at or above the key low may hold, or None."""
+    return functools.reduce(lower, [v for k, v in spw.items() if type(k) is tuple or low is None or k >= low], None)
+
+
 def step(img, insn, state):
-    """The state (depth, constants, stack-derived registers) after one instruction. A register
-    derived from the stack pointer is kept as the depth that its value names."""
+    """The state after one instruction (Flow): the depth; the registers that hold a known
+    constant; the registers that hold a stack address on every path, each as the depth that the
+    address names; the registers that may hold a stack address on some path, each with the floor
+    of that address (the lowest key, stack_writes, that it may name: an address reaches the words
+    at and above it); and the stack words that may hold a stack address, each with its floor
+    (keys; ("ge", KEY): every word at or above KEY). An address that a callee returns, or stores
+    at or above an address that it was given, has the floor RECEIVED: it lies at or above the
+    given addresses, which escaped (Flow.escapes), and arithmetic keeps it there (an address
+    reaches only the words at and above it), so the escape covers a store through it or a call
+    given it; the tool marks it only so that a load through it reads a word that it cannot name."""
     addr, mn, ops = insn
-    depth, consts, sp = state
-    consts, sp = dict(consts), dict(sp)
+    depth, consts, sp, may, spw = state
+    consts, sp, may, spw = dict(consts), dict(sp), dict(may), dict(spw)
+
+    def hold(key, fl):
+        spw[key] = lower(spw.get(key), fl)
+    w = stack_writes(insn, state)
+    if isinstance(w, tuple):
+        fl = [may[r] for r in w[1] if r in may]
+        if fl:
+            hold(("ge", MINKEY if w[2] is None else w[2]), min(fl))
+    else:
+        for key, reg, whole in w:
+            if reg in may:
+                if whole:
+                    spw.pop(key, None)
+                hold(key, may[reg])
+            elif whole:
+                spw.pop(key, None)
     if mn == "push":
         depth += 4 * nregs(ops)
     elif mn in ("add", "sub") and re.match(r"sp, (sp, )?#", ops):
@@ -392,34 +548,78 @@ def step(img, insn, state):
     elif mn in ("add", "sub") and re.match(r"sp, (sp, )?r\d+$", ops):
         v = consts.get(ops.split()[-1])
         if v is not None:
-            v = v - (1 << 32) if v >= 1 << 31 else v
-            depth = max(0, depth - v) if mn == "add" else depth + v
+            depth = max(0, depth - signed(v)) if mn == "add" else depth + signed(v)
     elif mn == "mov" and ops.startswith("sp,"):
         depth = sp.get(ops.split(",")[1].strip(), depth)
     elif mn == "pop":
         depth = max(0, depth - 4 * nregs(ops))
     if mn in ("bl", "blx"):
+        given = functools.reduce(lower, [may[r] for r in ARGS if r in may], None)
+        if given is not None:  # a callee given a stack address may store it at or above itself, or return it
+            hold(("ge", given), RECEIVED)
         for r in CLOBBER:
             consts.pop(r, None)
             sp.pop(r, None)
-        return depth, consts, sp
+            may.pop(r, None)
+        if given is not None:
+            may["r0"] = may["r1"] = RECEIVED
+        return depth, consts, sp, may, spw
     if mn in ("pop", "ldmia", "stmia"):
-        for r in [r for r in reglist(ops) if mn != "stmia"] + \
-                 ([ops.split(",")[0].rstrip("!").strip()] if "!" in ops else []):
+        regs = reglist(ops) if mn != "stmia" else []
+        base = "sp" if mn == "pop" else ops.split(",")[0].rstrip("!").strip()
+        if mn == "pop":
+            loaded = {r: floor_of(spw, 4 * i - state[0]) for i, r in enumerate(regs)}
+        elif base in sp:
+            loaded = {r: floor_of(spw, 4 * i - sp[base]) for i, r in enumerate(regs)}
+        else:
+            loaded = {r: floor_from(spw, may[base]) if base in may else None for r in regs}
+        if "!" in ops and base not in regs:
+            consts.pop(base, None)
+            if base in sp:
+                sp[base] -= 4 * (len(regs) or nregs(ops))
+                may[base] = -sp[base]
+        for r, fl in loaded.items():
             consts.pop(r, None)
             sp.pop(r, None)
-        return depth, consts, sp
+            may.pop(r, None)
+            if fl is not None:
+                may[r] = fl
+        return depth, consts, sp, may, spw
     dest = ops.split(",")[0].strip() if ops else ""
     if not re.match(r"r\d+$", dest) or mn in WRITES_NOT:
-        return depth, consts, sp
-    src = ops.split(",")[1].strip() if "," in ops else ""
+        return depth, consts, sp, may, spw
+    regs = [x.strip() for x in ops.split(",")]
+    src = regs[1] if len(regs) > 1 else ""
     c = s = None
+    fl = ()  # the floor of a stack address that dest may hold, None for none; (): from the sources
     if mn == "ldr" and "[pc, #" in ops:
         c = img.word(((addr + 4) & ~3) + imm(ops.split("[pc,")[1]))
+    elif mn == "add" and re.match(r"r\d+, pc, #", ops):
+        c = ((addr + 4) & ~3) + imm(ops)
+    elif mn in ("ldr", "ldrb", "ldrh", "ldrsb", "ldrsh"):
+        mm = re.match(r"r\d+, \[(r\d+|sp)(?:, #(\d+))?\]$", ops)
+        mr = re.match(r"r\d+, \[(r\d+), (r\d+)\]$", ops)
+        fl = None
+        if mn != "ldr":
+            pass
+        elif mm:
+            b = depth if mm.group(1) == "sp" else sp.get(mm.group(1))
+            if b is not None:
+                fl = floor_of(spw, int(mm.group(2) or 0) - b)
+            elif mm.group(1) in may:
+                fl = floor_from(spw, may[mm.group(1)])
+        elif mr:
+            x, y = mr.group(1), mr.group(2)
+            if x in sp and y in consts:
+                fl = floor_of(spw, signed(consts[y]) - sp[x])
+            elif y in sp and x in consts:
+                fl = floor_of(spw, signed(consts[x]) - sp[y])
+            elif x in may or y in may:
+                fl = floor_from(spw, functools.reduce(lower, [may[z] for z in (x, y) if z in may], None))
     elif mn in ("movs", "mov") and re.match(r"r\d+, #", ops):
-        c = imm(ops) & MASK
+        c, fl = imm(ops) & MASK, None
     elif is_move(mn, ops):
-        c, s = consts.get(src), sp.get(src)
+        c, s, fl = consts.get(src), sp.get(src), may.get(src)
     elif mn == "mov" and src == "sp":
         s = depth
     elif mn == "add" and re.match(r"r\d+, sp, #", ops):
@@ -428,22 +628,80 @@ def step(img, insn, state):
         c = (-consts[src]) & MASK if src in consts else None
     elif mn in ("adds", "subs", "add", "sub") and re.match(r"r\d+, (r\d+, )?#", ops):
         k = 1 if mn.startswith("add") else -1
-        frm = src if re.match(r"r\d+, r\d+, #", ops) else dest
+        frm = src if len(regs) == 3 else dest
         c = (consts[frm] + k * imm(ops)) & MASK if frm in consts else None
         s = sp[frm] - k * imm(ops) if frm in sp else None
+        if s is None and frm in may:
+            fl = may[frm] - (imm(ops) if k == -1 else 0)
+    elif mn in ("adds", "subs", "add") and re.match(r"r\d+, (r\d+|sp)(, r\d+)?$", ops):
+        a, b = (regs[1], regs[2]) if len(regs) == 3 else (dest, regs[1])
+        k = -1 if mn == "subs" else 1
+        va, vb = consts.get(a), consts.get(b)
+        sa, sb = depth if a == "sp" else sp.get(a), depth if b == "sp" else sp.get(b)
+        if va is not None and vb is not None:
+            c = (va + k * vb) & MASK
+        elif sa is not None and vb is not None:
+            s = sa - k * signed(vb)
+        elif k == 1 and sb is not None and va is not None:
+            s = sb - signed(va)
+        elif k == -1 and (a == "sp" or may.get(a, RECEIVED) != RECEIVED):
+            fl = MINKEY
+    elif mn in ("lsls", "lsrs", "asrs") and len(regs) == 3:
+        c = shift(mn, consts[src], imm(regs[2])) if src in consts else None
+    elif mn in ("lsls", "lsrs", "asrs", "rors") and len(regs) == 2:
+        c = shift(mn, consts[dest], consts[src] & 0xFF) if dest in consts and src in consts else None
+    elif mn in BITS and len(regs) == 2:
+        c = BITS[mn](consts[dest], consts[src]) & MASK if dest in consts and src in consts else None
+    elif mn in UNARY and len(regs) == 2:
+        c = UNARY[mn](consts[src]) & MASK if src in consts else None
+    if s is not None:
+        fl = -s
+    elif fl == ():
+        rest = ops.split(",", 1)[1] if "," in ops else ""
+        srcs = [x for x in re.findall(r"\b(r\d+|sp)\b", rest) if x == "sp" or x in may]
+        if mn in ("adds", "add", "orrs", "ands", "bics") and len(regs) == 2 and dest in may:
+            srcs.append(dest)
+        fls = [-depth if x == "sp" else may[x] for x in srcs]
+        fl = (None if not fls or mn in NOT_ADDRESS else RECEIVED if all(x == RECEIVED for x in fls)
+              else min(fls) if mn in ("adds", "add", "orrs") else MINKEY)
     consts.pop(dest, None)
     sp.pop(dest, None)
+    may.pop(dest, None)
     if c is not None:
         consts[dest] = c
     if s is not None:
         sp[dest] = s
-    return depth, consts, sp
+    if fl is not None:
+        may[dest] = fl
+    return depth, consts, sp, may, spw
+
+
+def widen(old, new):
+    """The state `new` that replaces `old` at an instruction whose state changed more than eight
+    times (a loop that moves an address down): each floor that fell, and each word at or above a
+    key that a store at an unknown offset reaches and that is new, is unbounded (MINKEY), so the
+    states stop changing."""
+    may = {r: MINKEY if r in old[3] and v < old[3][r] else v for r, v in new[3].items()}
+    spw = {}
+    for key, v in new[4].items():
+        if key in old[4]:
+            v = MINKEY if v < old[4][key] else v
+        elif type(key) is tuple:
+            key, v = ("ge", MINKEY), MINKEY
+        spw[key] = min(spw.get(key, v), v)
+    return new[0], new[1], new[2], may, spw
 
 
 def join(a, b):
-    """Two states where paths meet: the deeper depth, the values both agree on."""
+    """Two states where paths meet: the deeper depth, the values both agree on, the stack
+    addresses that either may hold, with the lower floor."""
+    def low(x, y):
+        return {r: lower(x.get(r), y.get(r)) for r in {**x, **y}}
     return (max(a[0], b[0]), {r: v for r, v in a[1].items() if b[1].get(r) == v},
-            {r: v for r, v in a[2].items() if b[2].get(r) == v})
+            {r: v for r, v in a[2].items() if b[2].get(r) == v}, low(a[3], b[3]), low(a[4], b[4]))
+
+
+START = (0, {}, {}, {}, {})
 
 
 class Flow:
@@ -481,13 +739,16 @@ class Flow:
         for k, s in enumerate(self.succ):
             for j in s:
                 self.preds[j].append(k)
-        self.state = self.depth = self.consts = None
+        self.state = self.depth = self.consts = self.outs = None
         self.exact = False
+        self.escaped = None
 
     def forward(self):
         """The state before every instruction (module docstring) and after it."""
         img, ins, succ, n = self.img, self.ins, self.succ, len(self.ins)
         st = [None] * n
+
+        changes = [0] * n
 
         def run(work):
             while work:
@@ -498,21 +759,54 @@ class Flow:
                     if new != st[s]:
                         if new[0] > 0x10000:
                             raise ToolError(f"{img.label[self.f]} {ins[s][0]:#x}: the frame grows without bound")
+                        if st[s] is not None:
+                            changes[s] += 1
+                            if changes[s] > 8:
+                                new = widen(st[s], new)
                         st[s] = new
                         work.append(s)
         if n:
-            st[0] = (0, {}, {})
+            st[0] = START
             run([0])
             dead = [k for k in range(n) if st[k] is None]
             if dead:
                 top = max(max(s[0], step(img, ins[k], s)[0]) for k, s in enumerate(st) if s)
                 for k in dead:
-                    st[k] = (top, {}, {})
+                    st[k] = (top,) + START[1:]
                 run(dead)
         outs = [step(img, ins[k], st[k]) for k in range(n)]
-        self.state, self.depth, self.consts = st, [s[0] for s in st], [s[1] for s in st]
+        self.state, self.depth, self.consts, self.outs = st, [s[0] for s in st], [s[1] for s in st], outs
         self.exact = all(outs[k][0] == st[s][0] for k in range(n) for s in succ[k])
+        self.escaped = self.escapes()
         return outs
+
+    def escapes(self):
+        """The lowest key (stack_writes) that a stack address which leaves the function's own use
+        may reach: its floor (step), for an address in r0-r3 at a call, in a stack word at or above
+        the stack pointer at a call (a stack argument), or stored through a register that holds no
+        stack address; lowered to the floor of each stack address that a word it reaches may hold.
+        None when none leaves. An address reaches the words at and above it."""
+        low, held = None, {}
+        for k, (a, mn, ops) in enumerate(self.ins):
+            st = self.state[k]
+            may, spw = st[3], st[4]
+            for key, fl in spw.items():
+                held[key] = min(held.get(key, fl), fl)
+            fls = []
+            if mn in ("bl", "blx"):
+                fls += [may[r] for r in ARGS if r in may]
+                fls += [fl for key, fl in spw.items() if type(key) is tuple or key >= -st[0]]
+            if mn in ("str", "strb", "strh", "stmia") and stack_writes(self.ins[k], st) == []:
+                regs = [ops.split(",")[0].strip()] if mn != "stmia" else reglist(ops)
+                fls += [may[r] for r in regs if r in may]
+            for fl in fls:
+                low = fl if low is None else min(low, fl)
+        while low is not None:
+            new = min([low] + [fl for key, fl in held.items() if type(key) is tuple or key >= low])
+            if new == low:
+                break
+            low = new
+        return None if low == RECEIVED else low
 
     def back(self, k, stop):
         """What `stop` returns at the first instruction where it returns a value on each path back
@@ -549,61 +843,142 @@ class Flow:
         x = next(iter(d)) if len(d) == 1 else None
         return x if isinstance(x, int) else None
 
-    def spill_store(self, j, off):
-        """The one store that wrote the stack word that the load at j reads ([sp, #off]) on every
-        path into j, and the register it stored; (None, None) otherwise."""
-        if not self.exact:
-            return None, None
-        word = off - self.depth[j]
-
-        def stop(i):
-            mn, ops = self.ins[i][1], self.ins[i][2]
-            m = SPILL.match(ops)
-            if mn in ("str", "strb", "strh") and m and int(m.group(2) or 0) - self.depth[i] == word:
-                return i if mn == "str" else "part"
+    def read_key(self, d, reg=None):
+        """The key (stack_writes) of the stack word that the load at d reads into reg: through sp
+        or through a register that holds a stack address on every path, at an offset that the tool
+        knows; None for another instruction."""
+        mn, ops = self.ins[d][1], self.ins[d][2]
+        depth, consts, sp = self.state[d][0], self.state[d][1], self.state[d][2]
+        if mn == "ldr":
+            m = re.match(r"r\d+, \[(r\d+|sp)(?:, #(\d+))?\]$", ops)
+            if m:
+                s = depth if m.group(1) == "sp" else sp.get(m.group(1))
+                return int(m.group(2) or 0) - s if s is not None else None
+            m = re.match(r"r\d+, \[(r\d+), (r\d+)\]$", ops)
+            for b, i in ((m.group(1), m.group(2)), (m.group(2), m.group(1))) if m else ():
+                if b in sp and i in consts:
+                    return signed(consts[i]) - sp[b]
             return None
-        d = self.back(j, stop)
-        x = next(iter(d)) if len(d) == 1 else None
-        return (x, SPILL.match(self.ins[x][2]).group(1)) if isinstance(x, int) else (None, None)
+        regs = reglist(ops) if mn in ("ldmia", "pop") else []
+        if reg not in regs:
+            return None
+        if mn == "pop":
+            return 4 * regs.index(reg) - depth
+        base = ops.split(",")[0].rstrip("!").strip()
+        return 4 * regs.index(reg) - sp[base] if base in sp else None
+
+    def stores(self, j, key):
+        """On each path back from j, what wrote the stack word `key`: (i, reg) for a store or a push
+        of reg at i, "entry" for a path that reaches the function's entry, or why its value is not
+        known on that path: a byte or halfword store; a store through a stack address at an
+        offset that the tool does not know; a call or a store through a pointer when a stack
+        address at or below the word escaped (escapes); the frame released past the word."""
+        def stop(i):
+            mn = self.ins[i][1]
+            w = stack_writes(self.ins[i], self.state[i])
+            if isinstance(w, tuple):
+                if w[2] is None or key >= w[2]:
+                    return "a store through a stack address at an offset that the tool does not know"
+            else:
+                for k2, reg, whole in w:
+                    if k2 == key:
+                        return (i, reg) if whole else "a byte or halfword store"
+            esc = self.escaped is not None and key >= self.escaped
+            if esc and mn in ("bl", "blx"):
+                return "a call, after a stack address at or below the word escaped"
+            if esc and w == [] and mn in ("str", "strb", "strh", "stmia"):
+                return "a store through a pointer, after a stack address at or below the word escaped"
+            if self.depth[i] < -key:
+                return "the frame released past the word"
+            return None
+        return self.back(j, stop)
 
     def origins(self, k, reg, hops=0):
-        """Where the pointer in reg before k comes from: pairs (j, add), j the instruction that
-        loaded or computed it (None: the entry, a call, or a chain too long) and add the constant
-        added to it since (through register moves, constant additions and stack spills)."""
+        """Where the value in reg before k comes from, on every path: triples (j, add, r), add being
+        the constant added to it since and r the register that j wrote. j is the instruction that
+        loaded or computed it, or a string: "entry rN" (the register's value at the function's
+        entry), "stack argument" (a word of the caller's frame that no path writes), "call" (a
+        call's result) or "lost: WHY" (the tool cannot follow it). Register moves, additions of
+        constants and the stack words that the function wrote are followed (stores)."""
         out = set()
         for d in self.defs(k, reg):
-            if not isinstance(d, int) or hops > 8:
-                out.add((None, 0))
-                continue
-            mn, ops = self.ins[d][1], self.ins[d][2]
-            m3 = re.match(r"r\d+, (r\d+), #(\d+)$", ops)
-            if mn in ("adds", "subs", "add", "sub") and re.match(r"r\d+, #", ops):
-                sign = 1 if mn.startswith("add") else -1
-                out |= {(j, a + sign * imm(ops)) for j, a in self.origins(d, reg, hops + 1)}
-            elif mn in ("adds", "subs") and m3:
-                sign = 1 if mn == "adds" else -1
-                out |= {(j, a + sign * int(m3.group(2))) for j, a in self.origins(d, m3.group(1), hops + 1)}
-            elif is_move(mn, ops):
-                out |= self.origins(d, ops.split(",")[1].strip(), hops + 1)
-            elif mn == "ldr" and (m := SPILL.match(ops)):
-                i, r = self.spill_store(d, int(m.group(2) or 0))
-                out |= self.origins(i, r, hops + 1) if i is not None else {(None, 0)}
+            if hops > 8:
+                out.add(("lost: a chain longer than eight steps", 0, None))
+            elif d == "entry":
+                out.add((f"entry {reg}", 0, None))
+            elif d == "call":
+                out.add(("call", 0, None))
             else:
-                out.add((d, 0))
+                out |= self.origin_of(d, reg, hops)
         return out
 
-    def load_of(self, j):
-        """(rB, OFF) of the load at j, `ldr rN, [rB, #OFF]` or `ldr rN, [rB, rI]` with rI a
-        constant; None for another instruction."""
-        if j is None or self.ins[j][1] != "ldr":
+    def origin_of(self, d, reg, hops):
+        mn, ops = self.ins[d][1], self.ins[d][2]
+        regs = [x.strip() for x in ops.split(",")]
+        consts = self.consts[d]
+        if mn in ("adds", "subs", "add", "sub") and re.match(r"r\d+, (r\d+, )?#", ops):
+            sign = 1 if mn.startswith("add") else -1
+            src = regs[1] if len(regs) == 3 else regs[0]
+            return {(j, a + sign * imm(ops), r) for j, a, r in self.origins(d, src, hops + 1)}
+        if mn in ("adds", "subs", "add") and re.match(r"r\d+, r\d+(, r\d+)?$", ops):
+            a, b = (regs[1], regs[2]) if len(regs) == 3 else (regs[0], regs[1])
+            sign = -1 if mn == "subs" else 1
+            if b in consts and a not in consts:
+                return {(j, x + sign * signed(consts[b]), r) for j, x, r in self.origins(d, a, hops + 1)}
+            if sign == 1 and a in consts and b not in consts:
+                return {(j, x + signed(consts[a]), r) for j, x, r in self.origins(d, b, hops + 1)}
+            return {(d, 0, reg)}
+        if is_move(mn, ops):
+            return self.origins(d, regs[1], hops + 1)
+        key = self.read_key(d, reg)
+        if key is None:
+            if mn in ("ldr", "ldmia") and set(re.findall(r"r\d+", ops.split(",", 1)[1] if mn == "ldr" else
+                                                          ops.split(",")[0])) & self.state[d][3].keys():
+                return {("lost: a load through a register that may hold a stack address, from a word that the "
+                         "tool cannot name", 0, None)}
+            return {(d, 0, reg)}
+        if not self.exact:
+            return {("lost: a stack word read in a function whose depth differs between paths", 0, None)}
+        out = set()
+        for x in self.stores(d, key):
+            if isinstance(x, tuple):
+                out |= self.origins(x[0], x[1], hops + 1)
+            elif x == "entry":
+                out.add(("stack argument", 0, None) if key >= 0 else ("lost: a stack word read before any store", 0, None))
+            else:
+                out.add((f"lost: {x}", 0, None))
+        return out
+
+    def result(self, j, reg):
+        """The constant that instruction j writes to reg, or None."""
+        return self.outs[j][1].get(reg)
+
+    def stack_address(self, j, reg):
+        """Whether instruction j writes a stack address to reg on every path."""
+        return reg in self.outs[j][2]
+
+    def load_of(self, j, reg=None):
+        """(rB, OFF): the load at j reads the word at rB + OFF into reg (`ldr rN, [rB, #OFF]`,
+        `ldr rN, [rB, rI]` with rI a constant, or reg's word of `ldmia rB, {...}`); None for
+        another instruction or an offset that the tool does not compute."""
+        if not isinstance(j, int):
             return None
-        ops = self.ins[j][2]
+        mn, ops = self.ins[j][1], self.ins[j][2]
+        if mn == "ldmia":
+            regs = reglist(ops)
+            return (ops.split(",")[0].rstrip("!").strip(), 4 * regs.index(reg)) if reg in regs else None
+        if mn != "ldr":
+            return None
         m = re.match(r"r\d+, \[(r\d+)(?:, #(\d+))?\]$", ops)
         if m:
             return m.group(1), int(m.group(2) or 0)
         m = re.match(r"r\d+, \[(r\d+), (r\d+)\]$", ops)
-        if m and self.consts is not None and (c := self.consts[j].get(m.group(2))) is not None:
-            return m.group(1), c
+        if m and self.consts is not None:
+            c = self.consts[j]
+            if m.group(2) in c:
+                return m.group(1), signed(c[m.group(2)])
+            if m.group(1) in c:
+                return m.group(2), signed(c[m.group(1)])
         return None
 
 
@@ -618,18 +993,24 @@ def analyse(img, flows, switches):
         outs = flow.forward()
         frame = 0
         for k, (addr, mn, ops) in enumerate(flow.ins):
-            depth, consts, sp = flow.state[k]
+            depth, consts, sp = flow.state[k][:3]
             frame = max(frame, depth, outs[k][0])
             if mn in ("mov", "add") and ops.startswith("pc,"):
                 jumps.append((f, addr, depth, k, ops.split(",")[1].strip(), mn))
-            elif mn in ("add", "sub") and re.match(r"sp, (sp, )?r\d+$", ops):
-                if consts.get(ops.split()[-1]) is None:
-                    raise ToolError(f"{img.label[f]} {addr:#x}: {mn} {ops}: register value unknown")
-            elif mn == "mov" and ops.startswith("sp,"):
-                r = ops.split(",")[1].strip()
-                if r not in sp and addr not in switches:
-                    raise ToolError(f"{img.label[f]} {addr:#x}: mov {ops}: {r} is not derived from the stack "
-                                    "pointer on every path, and the site is not a [switch] entry")
+            elif re.match(r"sp\b", ops) and mn not in SP_READS:
+                # Every instruction that writes sp: the forms that step() models, else the tool stops.
+                if mn in ("add", "sub") and re.match(r"sp, (sp, )?#\d+$", ops):
+                    pass
+                elif mn in ("add", "sub") and re.match(r"sp, (sp, )?r\d+$", ops):
+                    if consts.get(ops.split()[-1]) is None:
+                        raise ToolError(f"{img.label[f]} {addr:#x}: {mn} {ops}: register value unknown")
+                elif mn == "mov" and re.match(r"sp, r\d+$", ops):
+                    r = ops.split(",")[1].strip()
+                    if r not in sp and addr not in switches:
+                        raise ToolError(f"{img.label[f]} {addr:#x}: mov {ops}: {r} is not derived from the stack "
+                                        "pointer on every path, and the site is not a [switch] entry")
+                else:
+                    raise ToolError(f"{img.label[f]} {addr:#x}: {mn} {ops}: a write of sp that the tool does not model")
             elif mn == "bx":
                 if ops != "lr":
                     sites.append((f, addr, depth, ops, k, "tail"))
@@ -695,8 +1076,10 @@ def expand_vtables(raw, dword, names_at, carry, ret_of=lambda a: None):
 
     def account(v, words, ptrs):
         """The supertraits laid at the start of v (its entries before the first supertrait
-        pointer's segment: rustc lays the first supertrait's vtable there) and v's gaps. ptrs:
-        (entry, number of methods of its verified segment, or None) of each supertrait pointer."""
+        pointer's segment: rustc lays the first supertrait's vtable there, before v's own methods)
+        and v's gaps. ptrs: (entry, number of methods of its verified segment, or None) of each
+        supertrait pointer. A trait whose entries lie at the start is a supertrait only if no
+        method of v's own trait lies among them or before them; else its entries are a gap."""
         segs = [(i - n, i) for i, n in ptrs if n is not None]
         lead = len(words) if not ptrs else (ptrs[0][0] - ptrs[0][1] if ptrs[0][1] is not None else 3)
         at = defaultdict(list)
@@ -705,8 +1088,9 @@ def expand_vtables(raw, dword, names_at, carry, ret_of=lambda a: None):
                 continue
             for t in traits_at(words[j]) - {v["base"]}:
                 at[t].append(j)
+        own = [j for j in range(3, len(words)) if v["base"] in traits_at(words[j])]
         for t, js in sorted(at.items()):
-            if max(js) < lead:
+            if max(js) < lead and not any(j < max(js) and t not in traits_at(words[j]) for j in own):
                 views.append(view(v["addr"], v["type"], t, words[:max(js) + 1], f"supertrait at the start of {v['trait']}"))
             else:
                 v["gaps"][t] = js
@@ -834,6 +1218,7 @@ class Bound:
             for t, js in v.get("gaps", {}).items():
                 self.gaps[t].append((v["addr"], js))
         self.dead = {norm_trait(k): v for k, v in assume.get("dead_trait", {}).items()}
+        self.super_at = {at for v in self.vtables for at in v.get("subs", {})}
         self.check_dead()
         self.tables = img.data_tables() if tables is None else tables
         self.recursion = assume.get("recursion", {})
@@ -1097,25 +1482,61 @@ class Bound:
                 raise Unattributed(f"{self.img.label[f]} refers to dyn {t}, which has no vtable in the image")
         return out
 
-    def vt_sources(self, f, k, reg, tset, hops=0):
-        """(vtable, add) pairs that the vtable pointer in reg before instruction k of f can be,
-        add being the constant added to it: every vtable of the traits tset, and the vtable that
-        a supertrait pointer of one of them holds when reg was loaded from that pointer."""
-        flow, base, out = self.flow[f], self.trait_vtables(f, tset), {}
-        for j, add in flow.origins(k, reg):
-            for v in base:
-                out[(id(v), add)] = (v, add)
-            lo = flow.load_of(j) if hops < 8 else None
-            if lo is None:
+    def vt_sources(self, f, k, reg, tset, hops=0, off=None):
+        """(vtable, add) pairs that the vtable pointer in reg before instruction k of f can be, add
+        being the constant added to it (module docstring). Each origin of the value (origins) must
+        be one that the tool follows to a vtable: an argument, or a word loaded from an object, is a
+        vtable of one of the traits tset; a word loaded from a vtable's supertrait pointer is the
+        vtable that the pointer holds; a constant is the vtable at that address. Unattributed for
+        every other origin: a call's result, a value computed or loaded at an offset that the tool
+        does not know, a value that it cannot follow (origins).
+        With off, reg is the base register of a load at that offset, which reads a supertrait
+        pointer only if reg holds a vtable: an origin that the tool cannot follow then stops it only
+        when the word that the load reads can be a supertrait pointer of a vtable in the image."""
+        flow, img, out = self.flow[f], self.img, {}
+        what = "the vtable pointer" if off is None else f"the base of the load at +{off}"
+        for j, add, r in flow.origins(k, reg):
+            why, word, vs = None, True, []
+            if j == "stack argument" or j in ENTRY_ARGS:
+                vs = [(v, 0) for v in self.trait_vtables(f, tset)]
+            elif isinstance(j, str):
+                why = {"call": "a call's result"}.get(j, j)
+            else:
+                a, mn, ops = flow.ins[j]
+                lo, c = flow.load_of(j, r), flow.result(j, r)
+                if lo is not None and hops >= 8:
+                    why = "a chain of more than eight loads"
+                elif lo is not None:
+                    vs = [(v, 0) for v in self.trait_vtables(f, tset)]
+                    for v, add2 in self.vt_sources(f, j, lo[0], tset, hops + 1, lo[1]):
+                        at = lo[1] + add2
+                        if at in v.get("subs", {}):
+                            s = v["subs"][at]
+                            if s is None:
+                                raise Unattributed(f"{img.label[f]} loads the supertrait pointer +{at} of "
+                                                   f"{v['trait']}, whose vtable the tool cannot verify")
+                            vs.append((s, 0))
+                elif c is not None:
+                    vs = [(v, c - v["addr"]) for v in self.vtables if v["addr"] <= c < v["addr"] + 12 + 4 * len(v["words"])]
+                    if not vs and off is None:
+                        why = f"the constant {c:#x} at {a:#x}, inside no vtable"
+                elif flow.stack_address(j, r):
+                    if off is None:
+                        why = f"the stack address that {a:#x} computes"
+                else:
+                    why = f"{mn} {ops} at {a:#x}, " + ("a load at an offset that the tool does not know"
+                                                         if mn in ("ldr", "ldmia") else "a value that it computes")
+                    word = mn in ("ldr", "ldmia")
+            if why is not None:
+                if off is None:
+                    raise Unattributed(f"{img.label[f]} {flow.ins[k][0]:#x}: {what} in {reg} comes from {why}")
+                if (off + add in self.super_at) if word else bool(self.super_at):
+                    raise Unattributed(f"{img.label[f]} {flow.ins[k][0]:#x}: {what} in {reg} comes from {why}; "
+                                       + (f"+{off + add} is a supertrait pointer of a vtable" if word else
+                                          "the load can read a supertrait pointer"))
                 continue
-            for v, add2 in self.vt_sources(f, j, lo[0], tset, hops + 1):
-                at = lo[1] + add2
-                if at in v.get("subs", {}):
-                    s = v["subs"][at]
-                    if s is None:
-                        raise Unattributed(f"{self.img.label[f]} loads the supertrait pointer +{at} of "
-                                           f"{v['trait']}, whose vtable the tool cannot verify")
-                    out[(id(s), add)] = (s, add)
+            for v, delta in vs:
+                out[(id(v), add + delta)] = (v, add + delta)
         return list(out.values())
 
     def value(self, f, k, reg, budget, tset=None, hops=0):
@@ -1153,10 +1574,22 @@ class Bound:
             return ([w & ~1], "literal function address") if w and (w & ~1) in img.funcs else None
         if is_move(mn, ops):
             return self.value(f, d, ops.split(",")[1].strip(), budget, tset, hops + 1)
-        if mn == "ldr" and (m := SPILL.match(ops)):
-            i, r = flow.spill_store(d, int(m.group(2) or 0))
-            return self.value(f, i, r, budget, tset, hops + 1) if i is not None else None
-        lo = flow.load_of(d)
+        key = flow.read_key(d, reg)
+        if key is not None:
+            if not flow.exact:
+                return None
+            out, hows = set(), set()
+            for x in flow.stores(d, key):
+                r = self.value(f, x[0], x[1], budget, tset, hops + 1) if isinstance(x, tuple) else None
+                if r is None:
+                    return None
+                out.update(r[0])
+                hows.add(r[1])
+            return sorted(out), "; ".join(sorted(hows))
+        if mn in ("ldr", "ldmia") and set(re.findall(r"r\d+", ops.split(",", 1)[1] if mn == "ldr" else
+                                                     ops.split(",")[0])) & flow.state[d][3].keys():
+            return None
+        lo = flow.load_of(d, reg)
         ts = self.traits.get(f, set()) if tset is None else tset
         if lo is None or not ts:
             return None
@@ -1461,7 +1894,7 @@ class FakeImage(Image):
     def __init__(self, funcs, code, words=None, tables=None, mem=None):
         self._index({a: v for a, v in funcs.items()}, {a: v[0] for a, v in funcs.items()})
         for a, ins in code.items():
-            self.code[a] = ins
+            self.code[a] = [(x, mn, canon(ops)) for x, mn, ops in ins]
         self.tables, self.mem = tables or {}, dict(mem or {})
         for a, w in (words or {}).items():
             for i in range(4):
@@ -1597,8 +2030,8 @@ def selftest():
           "words": [C | 1, L | 1], "methods": [[C], [L]], "drop": [A]}
     vfuncs = {**funcs, V: ("_ZN1v", 0x10), P: ("_ZN1p", 0x10), Q: ("q", 0x10)}
     vcode = {**code,
-             V: [(V, "push", "{r4, lr}"), (V + 2, "ldr", "r3, [r1, #16]"), (V + 4, "blx", "r3"),
-                 (V + 6, "ldr", "r3, [r1, #0]"), (V + 8, "blx", "r3"), (V + 10, "pop", "{r4, pc}")],
+             V: [(V, "push", "{r4, lr}"), (V + 2, "mov", "r4, r1"), (V + 4, "ldr", "r3, [r4, #16]"), (V + 6, "blx", "r3"),
+                 (V + 8, "ldr", "r3, [r4, #0]"), (V + 10, "blx", "r3"), (V + 12, "pop", "{r4, pc}")],
              P: [(P, "push", "{r4, lr}"), (P + 2, "blx", "r0"), (P + 4, "pop", "{r4, pc}")],
              Q: [(Q, "push", "{r4, lr}"), (Q + 2, "ldr", "r0, [pc, #4]"), (Q + 4, "bl", f"{P:x} <_ZN1p>"),
                  (Q + 8, "pop", "{r4, pc}")]}
@@ -1668,12 +2101,14 @@ def selftest():
     return 1 if failures else 0
 
 
-CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_views", "control_join", "control_through")
+CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_views", "control_join", "control_through",
+            "control_provenance", "control_sp_register", "control_prefix", "control_spill_kill")
 
 
 def controls(check, raises, failures):
-    """R46 controls. Each control_* but control_views (a function a0cf718 lacks) fails on a0cf718,
-    the defect it shows, and passes here."""
+    """The review controls. Each R46 control (control_branch to control_through) but control_views
+    (a function a0cf718 lacks) fails on a0cf718, and each R46c control (control_provenance to
+    control_spill_kill) fails on f978625: the defect it shows. All pass here."""
     for name in CONTROLS:
         globals()[name](check, raises)
 
@@ -1829,6 +2264,105 @@ def control_through(check, raises):
     r = b.run(through=["lf"])
     check("recursion: root bound", r["roots"]["root"]["depth"], 8 + 28 + 4 * 20)
     check("through below a recursion", r["through"]["lf"]["locked_path"], 8 + 28 + 4 * 20)
+
+
+def control_provenance(check, raises):
+    """R46c finding 1: a call through slot 12 of the vtable that T's supertrait pointer +20
+    holds (S), in a function that refers only to T. The tool follows the values that it can
+    compute (an offset shifted into place, a move through r12, a store and load through a stack
+    alias) to S's method, and stops on each value that it cannot follow: a spill in a function
+    whose depth differs between paths, an offset that it does not know, a call's result, a chain
+    longer than eight steps (f978625 took T's vtable, m1 alone, for each)."""
+    vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
+
+    def run(body):
+        ins = [(F, "push", "{r4, r5, r6, r7, lr}")]
+        for mn, ops in body + [("ldr", "r2, [r1, #12]"), ("blx", "r2"), ("pop", "{r4, r5, r6, r7, pc}")]:
+            ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2), mn, ops))
+        b = one("_ZN1f", ins, METHODS, traits={F: {"T"}}, vtables=vts)
+        return [r[3] for r in b.resolved if r[0] == F], [int(u[1], 16) - F for u in b.unresolved]
+    up = [("ldr", "r1, [r0, #4]"), ("ldr", "r1, [r1, #20]")]
+    check("offset shifted into place", run([("ldr", "r1, [r0, #4]"), ("movs", "r3, #5"), ("lsls", "r3, r3, #2"),
+                                            ("ldr", "r1, [r1, r3]")]), ([[M1, SM]], []))
+    check("move through r12", run(up + [("mov", "ip, r1"), ("mov", "r1, ip")]), ([[M1, SM]], []))
+    check("store and load through a stack alias", run(up + [("add", "r4, sp, #4"), ("str", "r1, [r4, #0]"),
+                                                            ("movs", "r1, #0"), ("ldr", "r1, [r4, #0]")]), ([[M1, SM]], []))
+    check("spill in a function of inexact depth", run(up + [("str", "r1, [sp, #4]"), ("cmp", "r0, #0"),
+                                                            ("beq", f"{F + 14:x} <f+0xe>"), ("sub", "sp, #8"),
+                                                            ("ldr", "r1, [sp, #4]")]), ([], [18]))
+    check("offset not known", run([("ldr", "r1, [r0, #4]"), ("ldr", "r1, [r1, r3]")]), ([], [8]))
+    check("a call's result", run([("ldr", "r1, [r0, #4]"), ("bl", f"{C20:x} <c20>")]), ([], [10]))
+    check("chain longer than eight steps", run(up + [("mov", "r2, r1"), ("mov", "r1, r2")] * 5), ([], [28]))
+
+
+def control_sp_register(check, raises):
+    """R46c finding 2: sp adjusted by a register that objdump writes as ip, sl or fp (r12, r10,
+    r11), or under raw names: the tool takes the register's known value or stops; any other write
+    of sp, and register names of another convention, stop it (f978625 ignored all of them: frame
+    8 instead of 1,032, and no error)."""
+    lit = W + 0x40
+
+    def grow(mov, add):
+        return one("w", [(W, "push", "{r7, lr}"), (W + 2, "add", "r7, sp, #0"),
+                         (W + 4, "ldr", f"r3, [pc, #{lit - ((W + 8) & ~3)}]"), (W + 6, "mov", mov), (W + 8, "add", add),
+                         (W + 10, "bl", f"{C20:x} <c20>"), (W + 14, "mov", "sp, r7"), (W + 16, "pop", "{r7, pc}")],
+                   words={lit: (-1024) & 0xFFFFFFFF})
+    b = grow("ip, r3", "sp, ip")
+    check("add sp, ip: frame", b.frames[W], 1032)
+    check("add sp, ip: the call at 1,032", (1032, C20, W + 10) in b.calls[W], True)
+    check("raw names: frame", grow("r12, r3", "r13, r12").frames[W], 1032)
+    for mn, ops in (("add", "sp, ip"), ("add", "sp, sl"), ("sub", "sp, fp")):
+        raises(f"{mn} {ops} of a value not known", lambda: one("w", [
+            (W, "push", "{r7, lr}"), (W + 2, "mov", "ip, r0"), (W + 4, mn, ops), (W + 6, "pop", "{r7, pc}")]),
+            "register value unknown")
+    raises("a write of sp of another form", lambda: one("w", [
+        (W, "push", "{r7, lr}"), (W + 2, "add", "sp, r1, r2"), (W + 4, "pop", "{r7, pc}")]), "does not model")
+    raises("register names of another convention", lambda: one("w", [
+        (W, "push", "{r7, lr}"), (W + 2, "add", "sp, v1"), (W + 4, "pop", "{r7, pc}")]), "another convention")
+
+
+def control_prefix(check, raises):
+    """R46c finding 3: a trait whose methods lie at the start of a vtable is the supertrait laid
+    there only if no method of the vtable's own trait comes before them. T's vtable [drop, size,
+    align, <X as T>::m0, <X as U>::m0] holds U's method outside a vtable of U: a gap (f978625
+    made it a view of U); [.., <X as U>::m0, <X as T>::m0] is U laid at the start."""
+    TM, UM = 0x2900, 0x2A00
+    names = {TM: {"<X as T>::m0"}, UM: {"<X as U>::m0"}}
+
+    def views(first, second):
+        mem = {0x9000: 0, 0x9004: 4, 0x9008: 4, 0x900C: first | 1, 0x9010: second | 1}
+        return expand_vtables([{"addr": 0x9000, "type": "X", "trait": "T", "n": 5, "supers": []}], mem.get,
+                              lambda a: names.get(a, set()), lambda a: [a])
+    v = views(TM, UM)
+    check("a method of T before U's: no view of U", [x["trait"] for x in v], ["T"])
+    check("a method of T before U's: a gap of U", v[0]["gaps"], {"U": [4]})
+    check("U's method first: U laid at the start", [(x["trait"], x["words"]) for x in views(UM, TM)],
+          [("T", [UM | 1, TM | 1]), ("U", [UM | 1])])
+
+
+def control_spill_kill(check, raises):
+    """R46c finding 4: a function pointer stored to [sp, #4] and loaded back for a call. A call
+    given the word's address, a store through a pointer after that address escaped, a store at an
+    offset that the tool does not know from a stack address, or a byte store into the word may
+    change it: the call is unresolved (f978625 took the stored literal). A call given only a
+    higher address leaves the word as it was."""
+    SMALL, lit = 0x2E00, F + 0x40
+
+    def run(mid):
+        ins = [(F, "push", "{r4, r5, r6, r7, lr}"), (F + 2, "sub", "sp, #8"),
+               (F + 4, "ldr", f"r3, [pc, #{lit - ((F + 8) & ~3)}]"), (F + 6, "str", "r3, [sp, #4]")]
+        for mn, ops in mid + [("ldr", "r3, [sp, #4]"), ("blx", "r3"), ("add", "sp, #8"), ("pop", "{r4, r5, r6, r7, pc}")]:
+            ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2), mn, ops))
+        b = one("_ZN1f", ins, {SMALL: ("small", [(SMALL, "bx", "lr")])}, words={lit: SMALL | 1})
+        return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
+    check("nothing between: the stored literal", run([]), ([[SMALL]], 0))
+    check("a call given the word's address", run([("add", "r0, sp, #4"), ("bl", f"{C20:x} <c20>")]), ([], 1))
+    check("a call given a higher address", run([("add", "r0, sp, #8"), ("bl", f"{C20:x} <c20>")]), ([[SMALL]], 0))
+    check("a store through a pointer after the address escaped", run([("add", "r0, sp, #4"), ("str", "r0, [r5, #0]"),
+                                                                      ("str", "r2, [r6, #0]")]), ([], 1))
+    check("a store at an offset not known from a stack address", run([("add", "r4, sp, #0"), ("str", "r1, [r4, r2]")]),
+          ([], 1))
+    check("a byte store into the word", run([("strb", "r1, [sp, #5]")]), ([], 1))
 
 
 def run_controls(other=None):
