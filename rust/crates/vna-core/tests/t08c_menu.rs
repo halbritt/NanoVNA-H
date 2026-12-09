@@ -6,61 +6,17 @@
 //! The C sources are the pinned baseline (`git archive` under the cache
 //! directory). The firmware C of the working tree is not read.
 
+mod t08c_common;
+
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+
+use t08c_common::{MENUS, build_oracle, unhex};
+use vna_core::ui::keypad;
 
 use vna_core::ui::menu::{self as engine, Item};
 use vna_core::ui::menu_data::{ITEMS, cb, menu};
 use vna_core::ui::{self, Board};
-
-const BASELINE: &str = "cb6427c9c20002ebe26efd55808e50daee837bce";
-
-const MENUS: &[(&str, u16)] = &[
-    ("menu_back", menu::BACK),
-    ("menu_sdcard_browse", menu::SDCARD_BROWSE),
-    ("menu_sdcard", menu::SDCARD),
-    ("menu_calop", menu::CALOP),
-    ("menu_save", menu::SAVE),
-    ("menu_recall", menu::RECALL),
-    ("menu_power", menu::POWER),
-    ("menu_cal", menu::CAL),
-    ("menu_trace", menu::TRACE),
-    ("menu_format4", menu::FORMAT4),
-    ("menu_formatS21", menu::FORMATS21),
-    ("menu_format3", menu::FORMAT3),
-    ("menu_format2", menu::FORMAT2),
-    ("menu_formatS11", menu::FORMATS11),
-    ("menu_scale", menu::SCALE),
-    ("menu_transform", menu::TRANSFORM),
-    ("menu_bandwidth", menu::BANDWIDTH),
-    ("menu_smooth_count", menu::SMOOTH_COUNT),
-    ("menu_display", menu::DISPLAY),
-    ("menu_sweep_points", menu::SWEEP_POINTS),
-    ("menu_stimulus", menu::STIMULUS),
-    ("menu_marker_sel", menu::MARKER_SEL),
-    ("menu_marker_ops", menu::MARKER_OPS),
-    ("menu_marker_s21smith", menu::MARKER_S21SMITH),
-    ("menu_marker_s11smith", menu::MARKER_S11SMITH),
-    ("menu_measure_lc", menu::MEASURE_LC),
-    ("menu_measure_cable", menu::MEASURE_CABLE),
-    ("menu_measure_resonance", menu::MEASURE_RESONANCE),
-    ("menu_measure_s21", menu::MEASURE_S21),
-    ("menu_measure_filter", menu::MEASURE_FILTER),
-    ("menu_measure", menu::MEASURE),
-    ("menu_marker", menu::MARKER),
-    ("menu_dfu", menu::DFU),
-    ("menu_serial_speed", menu::SERIAL_SPEED),
-    ("menu_connection", menu::CONNECTION),
-    ("menu_clear", menu::CLEAR),
-    ("menu_offset", menu::OFFSET),
-    ("menu_device1", menu::DEVICE1),
-    ("menu_rtc", menu::RTC),
-    ("menu_device", menu::DEVICE),
-    ("menu_config", menu::CONFIG),
-    ("menu_top", menu::TOP),
-];
 
 const CALLBACKS: &[(&str, u16)] = &[
     ("menu_back_cb", cb::BACK_CB),
@@ -117,43 +73,6 @@ const CALLBACKS: &[(&str, u16)] = &[
 /// The pinned C sources: `git archive` of the baseline under the cache
 /// directory, in the place the campaign's shared copy uses. It is made once
 /// and shared by the tests of this process and of later runs.
-fn baseline_sources() -> &'static Path {
-    static SOURCES: OnceLock<PathBuf> = OnceLock::new();
-    SOURCES.get_or_init(|| {
-        let cache = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"));
-        let root = cache.join("build/nanovna-rust-port/c-baseline");
-        let sources = root.join(BASELINE);
-        if sources.join("ui.c").is_file() {
-            return sources;
-        }
-        let staging = root.join(format!("{BASELINE}.{}", std::process::id()));
-        std::fs::create_dir_all(&staging).unwrap();
-        // `git archive` takes the tree of the directory it runs in.
-        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let script = format!(
-            "git archive {BASELINE} | tar -xf - -C '{}'",
-            staging.display()
-        );
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(&script)
-            .current_dir(repo)
-            .status()
-            .unwrap();
-        assert!(
-            status.success() && staging.join("ui.c").is_file(),
-            "git archive of the C baseline failed"
-        );
-        // Another process may have won the race; either copy is the same tree.
-        if std::fs::rename(&staging, &sources).is_err() {
-            std::fs::remove_dir_all(&staging).unwrap();
-        }
-        sources
-    })
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
     kind: u32,
@@ -165,6 +84,8 @@ struct Entry {
 }
 
 struct Oracle {
+    /// The records of the keypad tables and of the fonts, by their first field.
+    other: Vec<Vec<String>>,
     /// Each table as written, in source order.
     tables: Vec<(String, Vec<Entry>)>,
     /// The buttons of each table.
@@ -173,44 +94,13 @@ struct Oracle {
 }
 
 fn run_oracle(target: &str) -> Oracle {
-    let sources = baseline_sources();
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let executable = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join(format!("t08c-menu-oracle-{target}-{}", std::process::id()));
-    let mut compiler = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    compiler
-        .current_dir(sources)
-        // The firmware is built with unsigned plain char (ARM). The program
-        // only reads tables, so the hardware functions stay unresolved.
-        .args([
-            "-std=c11",
-            "-O1",
-            "-w",
-            "-funsigned-char",
-            "-Itests/host/stubs",
-            "-I.",
-        ])
-        .arg("-INANOVNA_STM32_F072")
-        .arg(crate_dir.join("src/ui/oracle.c"))
-        .args(["-lm", "-Wl,--unresolved-symbols=ignore-all", "-o"])
-        .arg(&executable);
-    if target == "F303" {
-        compiler.arg("-DNANOVNA_F303");
-    }
-    let compiled = compiler.output().unwrap();
-    assert!(
-        compiled.status.success(),
-        "C oracle did not compile: {}",
-        String::from_utf8_lossy(&compiled.stderr)
-    );
+    let executable = build_oracle(target, "menu");
     let output = Command::new(&executable).output().unwrap();
     std::fs::remove_file(&executable).unwrap();
     assert!(output.status.success(), "C oracle failed");
 
     let mut oracle = Oracle {
+        other: Vec::new(),
         tables: Vec::new(),
         walks: HashMap::new(),
         board: Vec::new(),
@@ -219,6 +109,10 @@ fn run_oracle(target: &str) -> Oracle {
         let fields: Vec<&str> = line.split('\t').collect();
         if fields[0] == "board" {
             oracle.board = fields[1..].iter().map(|f| f.parse().unwrap()).collect();
+            continue;
+        }
+        if fields[0] != "item" && fields[0] != "walk" {
+            oracle.other.push(fields.iter().map(|f| f.to_string()).collect());
             continue;
         }
         let label = match fields[5] {
@@ -339,6 +233,51 @@ fn check(target: &str, board: Board) {
         }
         assert_eq!(buttons, oracle.walks[*name], "{target}: buttons of {name}");
     }
+
+    // The keypad tables: modes, layouts, button grids and the font of the board.
+    let mut modes = 0;
+    for record in &oracle.other {
+        let number = |i: usize| record[i].parse::<i64>().unwrap();
+        match record[0].as_str() {
+            "km" => {
+                let mode = keypad::MODES[number(1) as usize];
+                assert_eq!(
+                    (mode.layout as i64, mode.data as i64, mode.callback as i64),
+                    (number(2), number(3), number(4)),
+                    "{target}: keypad mode {}",
+                    record[1]
+                );
+                // C prints the name as a pattern: "%%" is one percent sign.
+                let name = String::from_utf8(unhex(&record[5])).unwrap().replace("%%", "%");
+                assert_eq!(keypad::name(mode), name.as_bytes(), "{target}: {}", record[1]);
+                modes += 1;
+            }
+            "kp" => {
+                let layout = number(1) as u8;
+                assert_eq!(keypad::size(layout) as i64, number(2), "{target}: {layout}");
+                assert_eq!(layout == keypad::layout::TEXT, number(3) != 0, "{target}");
+                let mut keys: Vec<u8> = (0..keypad::size(layout))
+                    .flat_map(|id| keypad::button(layout, id))
+                    .collect();
+                assert_eq!(keys, unhex(&record[4]), "{target}: keys of layout {layout}");
+                // Negative control: two keys in the wrong order are found.
+                keys.swap(1, 3);
+                assert_ne!(keys, unhex(&record[4]), "{target}: layout {layout}");
+            }
+            "keypos" => {
+                let layout = if number(1) == 0 { 0 } else { keypad::layout::TEXT };
+                let grid: Vec<i64> = keypad::grid(board, layout).iter().map(|&v| v as i64).collect();
+                assert_eq!(grid, [number(2), number(3), number(4), number(5)], "{target}");
+            }
+            "font" => assert_eq!(
+                (board.font_width as i64, board.font_height as i64, board.small_font as i64),
+                (number(1), number(2), number(3)),
+                "{target}: font"
+            ),
+            _ => {}
+        }
+    }
+    assert_eq!(modes, keypad::MODES.len(), "{target}: keypad modes");
 
     // Negative control: two items of the top menu in the wrong order are found.
     let mut reordered = ITEMS;

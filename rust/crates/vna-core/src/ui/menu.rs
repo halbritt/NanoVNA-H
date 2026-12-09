@@ -178,7 +178,7 @@ pub fn push_submenu<const POINTS: usize, H: Host<POINTS>>(host: &mut H, submenu:
 
 /// `menu_draw`, ui.c:3058 (M1).
 pub fn draw<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mask: u32) {
-    host.pending_menu_draw(mask);
+    super::draw::menu(host, mask);
 }
 
 /// `1 << selection` of ui.c:3092, 3100 and 3109. With no selection (-1) the
@@ -197,7 +197,7 @@ pub fn invoke<const POINTS: usize, H: Host<POINTS>>(host: &mut H, position: i8) 
         if item.kind() == SUB {
             push_submenu(host, reference);
         } else if item.kind() != NEXT {
-            host.pending_callback(reference, item.data());
+            super::callbacks::call(host, reference, item.data(), None);
         }
     }
     if host.ui().mode == mode::MENU {
