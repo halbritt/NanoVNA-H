@@ -35,7 +35,12 @@ pub struct Scenario {
     pub directives: Vec<Directive>,
 }
 
-fn tokenize(line: &str, lineno: usize) -> Result<Vec<(String, bool)>, String> {
+enum Token {
+    Word(String),
+    Quoted(Vec<u8>),
+}
+
+fn tokenize(line: &str, lineno: usize) -> Result<Vec<Token>, String> {
     let bytes = line.as_bytes();
     let mut out = Vec::new();
     let mut i = 0usize;
@@ -48,7 +53,7 @@ fn tokenize(line: &str, lineno: usize) -> Result<Vec<(String, bool)>, String> {
         }
         if bytes[i] == b'"' {
             i += 1;
-            let mut s = String::new();
+            let mut raw = Vec::new();
             let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'"' {
@@ -61,18 +66,18 @@ fn tokenize(line: &str, lineno: usize) -> Result<Vec<(String, bool)>, String> {
                     if i >= bytes.len() {
                         return Err(format!("line {lineno}: unterminated escape"));
                     }
-                    s.push('\\');
-                    s.push(bytes[i] as char);
+                    raw.push(b'\\');
+                    raw.push(bytes[i]);
                     i += 1;
                 } else {
-                    s.push(bytes[i] as char);
+                    raw.push(bytes[i]);
                     i += 1;
                 }
             }
             if !closed {
                 return Err(format!("line {lineno}: unterminated string"));
             }
-            out.push((s, true));
+            out.push(Token::Quoted(raw));
         } else {
             let start = i;
             while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'#' {
@@ -81,14 +86,13 @@ fn tokenize(line: &str, lineno: usize) -> Result<Vec<(String, bool)>, String> {
                 }
                 i += 1;
             }
-            out.push((line[start..i].to_string(), false));
+            out.push(Token::Word(line[start..i].to_string()));
         }
     }
     Ok(out)
 }
 
-fn unescape(raw: &str, lineno: usize) -> Result<Vec<u8>, String> {
-    let b = raw.as_bytes();
+fn unescape(b: &[u8], lineno: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -175,7 +179,10 @@ pub fn parse_scenario(text: &str) -> Result<Scenario, String> {
         if ended {
             return Err(format!("line {lineno}: directive after 'end'"));
         }
-        let w = |i: usize| toks.get(i).filter(|(_, q)| !*q).map(|(s, _)| s.as_str());
+        let w = |i: usize| match toks.get(i) {
+            Some(Token::Word(s)) => Some(s.as_str()),
+            _ => None,
+        };
         match header_step {
             0 => {
                 if lineno != 1 || toks.len() != 2 || w(0) != Some("nanovna-scenario") || w(1) != Some("1") {
@@ -187,7 +194,7 @@ pub fn parse_scenario(text: &str) -> Result<Scenario, String> {
                 if toks.len() != 2 || w(0) != Some("scenario") || w(1).is_none() {
                     return Err(format!("line {lineno}: expected 'scenario NAME'"));
                 }
-                name = toks[1].0.clone();
+                name = w(1).unwrap().to_string();
                 header_step = 2;
             }
             2 => {
@@ -197,42 +204,45 @@ pub fn parse_scenario(text: &str) -> Result<Scenario, String> {
                 board = match w(1) {
                     Some("F072") => BoardKind::F072,
                     Some("F303") => BoardKind::F303,
-                    _ => return Err(format!("line {lineno}: unknown board '{}'", toks[1].0)),
+                    other => return Err(format!("line {lineno}: unknown board '{}'", other.unwrap_or("<quoted>"))),
                 };
                 header_step = 3;
             }
             3 => {
-                if toks.len() != 4 || w(0) != Some("dut") || w(1) != Some("tone") {
+                if toks.len() != 4 || w(0) != Some("dut") || w(1) != Some("tone") || w(2).is_none() || w(3).is_none() {
                     return Err(format!("line {lineno}: expected 'dut tone refl=X trans=Y'"));
                 }
                 dut = ToneDutSpec {
-                    refl: parse_kv_f64(&toks[2].0, "refl", lineno)?,
-                    trans: parse_kv_f64(&toks[3].0, "trans", lineno)?,
+                    refl: parse_kv_f64(w(2).unwrap(), "refl", lineno)?,
+                    trans: parse_kv_f64(w(3).unwrap(), "trans", lineno)?,
                 };
                 header_step = 4;
             }
             _ => match w(0) {
                 Some("end") if toks.len() == 1 => ended = true,
-                Some("run") if w(1) == Some("for") && toks.len() == 3 => {
-                    let ticks = parse_duration_ticks(&toks[2].0, lineno)?;
+                Some("run") if w(1) == Some("for") && toks.len() == 3 && w(2).is_some() => {
+                    let ticks = parse_duration_ticks(w(2).unwrap(), lineno)?;
                     directives.push(Directive::RunFor { line: lineno, ticks });
                 }
                 Some("run") if w(1) == Some("until") && w(2) == Some("console-wait") => {
                     let limit_ticks = if toks.len() == 3 {
                         DEFAULT_WAIT_LIMIT_TICKS
-                    } else if toks.len() == 5 && w(3) == Some("limit") {
-                        parse_duration_ticks(&toks[4].0, lineno)?
+                    } else if toks.len() == 5 && w(3) == Some("limit") && w(4).is_some() {
+                        parse_duration_ticks(w(4).unwrap(), lineno)?
                     } else {
                         return Err(format!("line {lineno}: bad 'run until console-wait' syntax"));
                     };
                     directives.push(Directive::RunUntilConsoleWait { line: lineno, limit_ticks });
                 }
-                Some("send") if toks.len() == 2 && toks[1].1 => {
-                    let bytes = unescape(&toks[1].0, lineno)?;
-                    directives.push(Directive::Send { line: lineno, bytes });
-                }
+                Some("send") if toks.len() == 2 => match &toks[1] {
+                    Token::Quoted(raw) => {
+                        let bytes = unescape(raw, lineno)?;
+                        directives.push(Directive::Send { line: lineno, bytes });
+                    }
+                    _ => return Err(format!("line {lineno}: 'send' requires a quoted string")),
+                },
                 Some("frame") if toks.len() == 2 && w(1).is_some() => {
-                    let fname = toks[1].0.clone();
+                    let fname = w(1).unwrap().to_string();
                     if fname.contains('/') || fname.contains("..") {
                         return Err(format!("line {lineno}: unsafe frame name '{fname}'"));
                     }
@@ -243,8 +253,10 @@ pub fn parse_scenario(text: &str) -> Result<Scenario, String> {
                 }
                 Some("expect-magnitude") if w(1) == Some("scan") => {
                     let (mut s11, mut s21, mut tol) = (None, None, None);
-                    for (tok, q) in &toks[2..] {
-                        if *q { return Err(format!("line {lineno}: unexpected string")); }
+                    for tok in &toks[2..] {
+                        let Token::Word(tok) = tok else {
+                            return Err(format!("line {lineno}: unexpected string"));
+                        };
                         if tok.starts_with("s11=") { s11 = Some(parse_kv_f64(tok, "s11", lineno)?); }
                         else if tok.starts_with("s21=") { s21 = Some(parse_kv_f64(tok, "s21", lineno)?); }
                         else if tok.starts_with("tol=") { tol = Some(parse_kv_f64(tok, "tol", lineno)?); }
@@ -258,8 +270,10 @@ pub fn parse_scenario(text: &str) -> Result<Scenario, String> {
                 }
                 Some("expect-magnitude") if w(1) == Some("data") => {
                     let (mut mag, mut points, mut tol) = (None, None, None);
-                    for (tok, q) in &toks[2..] {
-                        if *q { return Err(format!("line {lineno}: unexpected string")); }
+                    for tok in &toks[2..] {
+                        let Token::Word(tok) = tok else {
+                            return Err(format!("line {lineno}: unexpected string"));
+                        };
                         if tok.starts_with("s=") { mag = Some(parse_kv_f64(tok, "s", lineno)?); }
                         else if let Some(p) = tok.strip_prefix("points=") {
                             let n: usize = p.parse().map_err(|_| format!("line {lineno}: bad points={p}"))?;

@@ -159,7 +159,9 @@ static void test_vna_harmonic_recovery(void) {
       {"harm 5/7 1.2GHz", 1200.0e6, 12.0e3, 5u, 7u},
       {"harm 7/9 1.6GHz", 1600.0e6, 12.0e3, 7u, 9u},
       {"harm 9/11 2.0GHz", 2000.0e6, 12.0e3, 9u, 11u},
+      {"harm 11/12 2.7GHz (C band 15)", 2700.0e6, 12.0e3, 11u, 12u},
       {"harm 11/13 2.4GHz", 2400.0e6, 12.0e3, 11u, 13u},
+      {"low-side LO -12kHz", 100.0e6, -12.0e3, 1u, 1u},
   };
   si5351_decode s;
   si5351_vna_state v;
@@ -172,7 +174,18 @@ static void test_vna_harmonic_recovery(void) {
     check_true(cases[i].label, v.valid == 1 && v.mul_tx == cases[i].mul && v.mul_lo == cases[i].omul);
     check_near(cases[i].label, v.rf_hz, cases[i].rf, 100.0);
     check_near(cases[i].label, v.if_hz, cases[i].off, 100.0);
+    check_true("if_den >= 1", v.if_den >= 1u);
+    check_near("exact rational IF matches double", (double)v.if_num / (double)v.if_den, v.if_hz, 1e-6);
   }
+
+  /* Exact zero-IF check: CLK0 == CLK1 must yield exact if_num == 0. */
+  program_clock(&s, 0u, 0u, 10.0e6);
+  program_clock(&s, 1u, 1u, 10.0e6);
+  si5351_decode_vna(&s, &v);
+  check_true("zero IF exact", v.valid == 1 && v.if_num == 0 && v.if_den == 1u);
+
+  /* Register readback check (AN619 register map). */
+  check_true("read_reg reg3", si5351_decode_read_reg(&s, 3u) == 0xF8u);
 
   /* Negative control: inconsistent CLK0/CLK1 (10 MHz apart) must be rejected. */
   program_clock(&s, 0u, 0u, 110.0e6);
@@ -189,6 +202,6 @@ int main(void) {
     fprintf(stderr, "test_si5351_decode: %d failure(s)\n", fail_count);
     return 1;
   }
-  printf("test_si5351_decode: PASS (AN619 equations, guards, 7 harmonic bands, negative control)\n");
+  printf("test_si5351_decode: PASS (AN619 equations, guards, 9 harmonic/IF cases incl. 11/12 band 15, negative control)\n");
   return 0;
 }

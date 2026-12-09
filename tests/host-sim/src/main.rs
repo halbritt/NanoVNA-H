@@ -5,12 +5,20 @@
 //!   cap-control                  Runaway-loop & trace-cap guard negative control (exits 3).
 //!   run <SCENARIO> <OUTDIR>      Execute production `vna-app::Instrument` (awaits vna-app pin).
 
+use std::cell::RefCell;
 use std::env;
 use std::fs;
 use std::process::ExitCode;
+use std::rc::Rc;
 
-use nanovna_host_sim::ffi::{I2cBusModel, Si5351Decode};
-use nanovna_host_sim::limits::SimLimits;
+use vna_hal::{Address7, Cdc, I2c, Monotonic, SpiBus, SpiMode, SpiTransaction, SystemControl, Ticks};
+use vna_sim::InterruptSource;
+
+use nanovna_host_sim::adapters::{
+    BoundedSystem, SimCdc, SimClock, SimDisplaySpi, SimI2c, SimScheduler,
+};
+use nanovna_host_sim::ffi::{CdcPipeModel, I2cBusModel, LcdModel, Si5351Decode};
+use nanovna_host_sim::limits::{LimitExceeded, SimLimits, catch_sim_abort};
 use nanovna_host_sim::run_bounded_loop;
 use nanovna_host_sim::scenario::parse_scenario;
 
@@ -89,25 +97,100 @@ fn cmd_decode_i2c_trace(path: &str) -> ExitCode {
 fn cmd_cap_control() -> ExitCode {
     let tight = SimLimits {
         max_loop_steps: 25,
-        max_trace_bytes: 128,
-        ..SimLimits::default()
+        max_interrupts_per_directive: 10,
+        max_virtual_ticks: 500,
+        max_console_bytes: 64,
+        max_trace_bytes: 96,
     };
-    let loop_err = run_bounded_loop(tight, |_| false);
-    let mut i2c = I2cBusModel::new(tight.max_trace_bytes);
-    let mut trace_err = Ok(());
-    for tick in 0..50 {
-        if let Err(e) = i2c.write(tick, 0x18, &[0x00, 0x01]) {
-            trace_err = Err(e);
-            break;
+
+    // 1. Loop-step cap via run_bounded_loop (aborts on step > 25).
+    let e_loop = run_bounded_loop(tight, |_| false);
+
+    // 2. Real spinning `while blocks < 20 { sys.wait_for_interrupt(); }` with cap 10
+    //    MUST terminate via SimAbort(Interrupts), never spin forever (R33 F3).
+    struct PeriodicAudio {
+        next_us: u64,
+        blocks: u64,
+    }
+    impl InterruptSource for PeriodicAudio {
+        fn next_us(&self) -> Option<u64> {
+            Some(self.next_us)
+        }
+        fn dispatch(&mut self, _now: Ticks) {
+            self.next_us += 250;
+            self.blocks += 1;
         }
     }
-    match (loop_err, trace_err) {
-        (Err(e1), Err(e2)) => {
-            eprintln!("host-sim cap-control triggered as required: {e1}; {e2}");
+    let clock = Rc::new(SimClock::with_limit(tight.max_virtual_ticks));
+    let sched = Rc::new(RefCell::new(SimScheduler::new(tight)));
+    let audio = Rc::new(RefCell::new(PeriodicAudio { next_us: 250, blocks: 0 }));
+    sched.borrow_mut().add_source(audio.clone());
+    let mut sys = BoundedSystem::new(clock.clone(), sched, [1, 2, 3]);
+    let mut wfi_iters = 0u64;
+    let e_wfi = catch_sim_abort(|| {
+        while audio.borrow().blocks < 20 {
+            wfi_iters += 1;
+            sys.wait_for_interrupt();
+        }
+    });
+
+    // 3. SimClock::delay() MUST enforce max_virtual_ticks (R33 F3).
+    let delay_clock = Rc::new(SimClock::with_limit(tight.max_virtual_ticks));
+    let e_delay = catch_sim_abort(|| {
+        delay_clock.delay(Ticks(1_000));
+    });
+
+    // 4. SimI2c::write() trace cap MUST abort via SimAbort, never bus fault (R33 F3).
+    let i2c_clock = Rc::new(SimClock::default());
+    let i2c_bus = Rc::new(RefCell::new(I2cBusModel::new(tight.max_trace_bytes)));
+    let si = Rc::new(RefCell::new(Si5351Decode::new(26_000_000)));
+    let mut i2c = SimI2c::new(i2c_bus, si, i2c_clock);
+    let e_i2c = catch_sim_abort(|| {
+        let codec = Address7::new(0x18).unwrap();
+        for _ in 0..50 {
+            i2c.write(codec, &[0x00, 0x01]);
+        }
+    });
+
+    // 5. SimDisplaySpi LCD trace cap MUST abort via SimAbort, never SPI fault (R33 F3).
+    let lcd_clock = Rc::new(SimClock::default());
+    let lcd = Rc::new(RefCell::new(LcdModel::new(None, tight.max_trace_bytes)));
+    let mut spi = SimDisplaySpi::new(lcd, lcd_clock);
+    let e_lcd = catch_sim_abort(|| {
+        for _ in 0..50 {
+            let mut tx = spi.select(SpiMode::DisplayWrite);
+            tx.set_display_data(false);
+            tx.write(&[0x2A]);
+            tx.set_display_data(true);
+            tx.write(&[0, 0, 0, 10]);
+        }
+    });
+
+    // 6. SimCdc::write() console cap MUST abort via SimAbort (R33 F3).
+    let cdc_clock = Rc::new(SimClock::default());
+    let pipe = Rc::new(RefCell::new(CdcPipeModel::new(tight.max_console_bytes)));
+    let mut cdc = SimCdc::new(pipe, cdc_clock);
+    let e_cdc = catch_sim_abort(|| {
+        let chunk = [b'A'; 40];
+        for _ in 0..10 {
+            let _ = cdc.write(&chunk, Ticks::ZERO);
+        }
+    });
+
+    match (e_loop, e_wfi, e_delay, e_i2c, e_lcd, e_cdc) {
+        (
+            Err(e1 @ LimitExceeded::LoopSteps { .. }),
+            Err(e2 @ LimitExceeded::Interrupts { .. }),
+            Err(e3 @ LimitExceeded::VirtualTicks { .. }),
+            Err(e4 @ LimitExceeded::TraceBytes { kind: "i2c", .. }),
+            Err(e5 @ LimitExceeded::TraceBytes { kind: "lcd", .. }),
+            Err(e6 @ LimitExceeded::ConsoleBytes { .. }),
+        ) if wfi_iters <= 12 => {
+            eprintln!("host-sim cap-control triggered all 6 aborts (wfi_iters={wfi_iters}): {e1}; {e2}; {e3}; {e4}; {e5}; {e6}");
             ExitCode::from(3)
         }
-        _ => {
-            eprintln!("host-sim cap-control FAILED: limit was not enforced");
+        other => {
+            eprintln!("host-sim cap-control FAILED (wfi_iters={wfi_iters}): {other:?}");
             ExitCode::SUCCESS
         }
     }

@@ -12,18 +12,100 @@ use vna_hal::{
 use vna_sim::{InterruptSource, SimExit, VirtualClock};
 
 use crate::ffi::{CdcPipeModel, FlashModel, I2cBusModel, LcdModel, Si5351Decode, ToneDutModel};
-use crate::limits::{AUDIO_BLOCK_US, LimitExceeded, SimLimits, WFI_BOUND_US};
+use crate::limits::{
+    AUDIO_BLOCK_US, LimitExceeded, MAX_WAIT_LIMIT_TICKS, SimLimits, WFI_BOUND_US, abort_sim,
+};
+
+/// Shared interrupt scheduler consulted by both `BoundedSystem` (`idle`/`wfi`)
+/// and `SimClock::delay` so audio DMA interrupts fire at their true virtual
+/// timestamps during delays (F6) and caps immediately abort the run (F3).
+pub struct SimScheduler {
+    sources: Vec<Rc<RefCell<dyn InterruptSource>>>,
+    limits: SimLimits,
+    directive_interrupts: u64,
+    total_interrupts: u64,
+}
+
+impl SimScheduler {
+    pub fn new(limits: SimLimits) -> Self {
+        Self {
+            sources: Vec::new(),
+            limits,
+            directive_interrupts: 0,
+            total_interrupts: 0,
+        }
+    }
+    pub fn add_source(&mut self, source: Rc<RefCell<dyn InterruptSource>>) {
+        self.sources.push(source);
+    }
+    pub fn reset_directive_budget(&mut self) {
+        self.directive_interrupts = 0;
+    }
+    pub fn total_interrupts(&self) -> u64 {
+        self.total_interrupts
+    }
+    pub fn limits(&self) -> SimLimits {
+        self.limits
+    }
+    fn next_source(&self) -> Option<(u64, Rc<RefCell<dyn InterruptSource>>)> {
+        self.sources
+            .iter()
+            .filter_map(|s| Some((s.borrow().next_us()?, Rc::clone(s))))
+            .min_by_key(|(us, _)| *us)
+    }
+    fn charge_interrupt(&mut self) {
+        self.directive_interrupts += 1;
+        if self.directive_interrupts > self.limits.max_interrupts_per_directive {
+            abort_sim(LimitExceeded::Interrupts {
+                count: self.directive_interrupts,
+                cap: self.limits.max_interrupts_per_directive,
+            });
+        }
+        self.total_interrupts += 1;
+    }
+}
 
 /// Monotonic 64-bit microsecond clock paired with `vna_sim::VirtualClock`.
-#[derive(Default)]
+/// Enforces `max_virtual_ticks` on every advance and `delay()` (F3) and
+/// dispatches due interrupt sources during `delay()` when attached (F6).
 pub struct SimClock {
     inner: VirtualClock,
     us: Cell<u64>,
+    max_virtual_ticks: Cell<u64>,
+    scheduler: RefCell<Option<Rc<RefCell<SimScheduler>>>>,
+}
+
+impl Default for SimClock {
+    fn default() -> Self {
+        Self::with_limit(MAX_WAIT_LIMIT_TICKS)
+    }
 }
 
 impl SimClock {
+    pub fn with_limit(max_virtual_ticks: u64) -> Self {
+        Self {
+            inner: VirtualClock::default(),
+            us: Cell::new(0),
+            max_virtual_ticks: Cell::new(max_virtual_ticks),
+            scheduler: RefCell::new(None),
+        }
+    }
+    pub fn set_max_virtual_ticks(&self, cap: u64) {
+        self.max_virtual_ticks.set(cap);
+    }
+    pub fn attach_scheduler(&self, sched: Rc<RefCell<SimScheduler>>) {
+        self.max_virtual_ticks.set(sched.borrow().limits().max_virtual_ticks);
+        *self.scheduler.borrow_mut() = Some(sched);
+    }
     pub fn virtual_clock(&self) -> &VirtualClock {
         &self.inner
+    }
+    fn check_time_cap(&self, target_us: u64) {
+        let ticks = target_us / 10;
+        let cap = self.max_virtual_ticks.get();
+        if ticks > cap {
+            abort_sim(LimitExceeded::VirtualTicks { ticks, cap });
+        }
     }
     pub fn now_us(&self) -> u64 {
         let vt_us = u64::from(self.inner.now().0) * 10;
@@ -31,6 +113,7 @@ impl SimClock {
         let cur_mod = (cur / 10) & 0xFFFF_FFFF;
         let delta_ticks = ((vt_us / 10).wrapping_sub(cur_mod)) & 0xFFFF_FFFF;
         let updated = cur.saturating_add(delta_ticks * 10);
+        self.check_time_cap(updated);
         self.us.set(updated);
         updated
     }
@@ -38,22 +121,47 @@ impl SimClock {
         self.now_us() / 10
     }
     pub fn advance_to_us(&self, target_us: u64) {
+        self.check_time_cap(target_us);
         let cur = self.now_us();
         if target_us > cur {
             self.us.set(target_us);
             self.inner.advance_to(target_us);
         }
     }
+    pub(crate) fn dispatch_until(&self, end_us: u64) {
+        self.check_time_cap(end_us);
+        let sched = self.scheduler.borrow().clone();
+        if let Some(sched) = sched {
+            loop {
+                let next = {
+                    let mut s = sched.borrow_mut();
+                    match s.next_source() {
+                        Some((at_us, src)) if at_us <= end_us => {
+                            self.check_time_cap(at_us);
+                            s.charge_interrupt();
+                            Some((at_us, src))
+                        }
+                        _ => None,
+                    }
+                };
+                let Some((at_us, src)) = next else { break };
+                self.advance_to_us(at_us);
+                let now = self.now();
+                src.borrow_mut().dispatch(now);
+            }
+        }
+        self.advance_to_us(end_us);
+    }
 }
 
 impl Monotonic for SimClock {
     fn now(&self) -> Ticks {
+        let _ = self.now_us();
         self.inner.now()
     }
     fn delay(&self, duration: Ticks) {
-        let cur = self.now_us();
-        self.inner.delay(duration);
-        self.us.set(cur.saturating_add(u64::from(duration.0) * 10));
+        let target_us = self.now_us().saturating_add(u64::from(duration.0).saturating_mul(10));
+        self.dispatch_until(target_us);
     }
 }
 
@@ -94,18 +202,17 @@ impl SimDisplayTx<'_> {
         let tick = self.bus.clock.now_ticks64();
         match self.bus.lcd.borrow_mut().xfer(tick, self.data_mode, mosi) {
             Ok(b) => b,
-            Err(_) => {
-                self.bus.fault = true;
-                0xFF
-            }
+            Err(err) => abort_sim(err),
         }
     }
 }
 
 impl Drop for SimDisplayTx<'_> {
     fn drop(&mut self) {
-        if self.is_display() && self.bus.lcd.borrow_mut().deselect().is_err() {
-            self.bus.fault = true;
+        if self.is_display() && !std::thread::panicking() {
+            if let Err(err) = self.bus.lcd.borrow_mut().deselect() {
+                abort_sim(err);
+            }
         }
     }
 }
@@ -185,7 +292,9 @@ impl GpioPin for SimLcdResetPin {
     }
     fn set_high(&mut self, high: bool) {
         if self.high && !high {
-            let _ = self.lcd.borrow_mut().reset();
+            if let Err(err) = self.lcd.borrow_mut().reset() {
+                abort_sim(err);
+            }
         }
         self.high = high;
     }
@@ -194,11 +303,16 @@ impl GpioPin for SimLcdResetPin {
     }
 }
 
+/// Known 7-bit I2C addresses wired on the NanoVNA-H/H4 board (codec + Si5351A).
+pub const KNOWN_I2C_ADDRS: &[u8] = &[0x18, 0x60];
+
 /// `vna_hal::I2c` adapter backed by shared `i2c_bus` + `si5351_decode`.
+/// NACKs unknown 7-bit addresses (F6) and immediately aborts on trace-cap hits (F3).
 pub struct SimI2c {
     bus: Rc<RefCell<I2cBusModel>>,
     si5351: Rc<RefCell<Si5351Decode>>,
     clock: Rc<SimClock>,
+    allowed_addrs: Vec<u8>,
     latched_error: Option<I2cError>,
     injected_error: Option<I2cError>,
 }
@@ -209,7 +323,14 @@ impl SimI2c {
         si5351: Rc<RefCell<Si5351Decode>>,
         clock: Rc<SimClock>,
     ) -> Self {
-        Self { bus, si5351, clock, latched_error: None, injected_error: None }
+        Self {
+            bus,
+            si5351,
+            clock,
+            allowed_addrs: KNOWN_I2C_ADDRS.to_vec(),
+            latched_error: None,
+            injected_error: None,
+        }
     }
     pub fn inject_error(&mut self, err: Option<I2cError>) {
         self.injected_error = err;
@@ -226,10 +347,13 @@ impl I2c for SimI2c {
             return;
         }
         let addr = address.get();
-        let tick = self.clock.now_ticks64();
-        if self.bus.borrow_mut().write(tick, addr, bytes).is_err() {
-            self.latched_error = Some(I2cError::Bus);
+        if !self.allowed_addrs.contains(&addr) {
+            self.latched_error = Some(I2cError::Nack);
             return;
+        }
+        let tick = self.clock.now_ticks64();
+        if let Err(err) = self.bus.borrow_mut().write(tick, addr, bytes) {
+            abort_sim(err);
         }
         if addr == 0x60 {
             self.si5351.borrow_mut().write(bytes);
@@ -240,12 +364,36 @@ impl I2c for SimI2c {
         if self.latched_error.is_some() {
             return;
         }
+        if let Some(err) = self.injected_error.take() {
+            self.latched_error = Some(err);
+            return;
+        }
+        let addr = address.get();
+        if !self.allowed_addrs.contains(&addr) {
+            self.latched_error = Some(I2cError::Nack);
+            return;
+        }
+        if addr == 0x60 {
+            if write.len() >= 2 {
+                self.write(address, write);
+                if self.latched_error.is_some() {
+                    return;
+                }
+            }
+            let start_reg = write.first().copied().unwrap_or(0);
+            let dec = self.si5351.borrow();
+            for (i, slot) in read.iter_mut().enumerate() {
+                *slot = dec.read_reg(start_reg.wrapping_add(i as u8));
+            }
+            return;
+        }
         if !write.is_empty() {
             self.write(address, write);
             if self.latched_error.is_some() {
                 return;
             }
         }
+        // Codec (0x18) register readback is not modelled in slice 1 (documented in README).
         read.fill(0);
     }
 
@@ -258,27 +406,29 @@ impl I2c for SimI2c {
 pub enum SimFlashError {
     OutOfBounds,
     Unaligned,
+    NotErased,
     ProgramError,
-    TraceLimit,
 }
 
 /// `vna_hal::Flash` + `ProgramFlash` adapter backed by shared `flash.c`.
+/// Enforces the exact board rules (`rust/boards/retained/peripherals.rs:216-243`):
+/// atomic pre-check before writing any halfword, identical rewrite -> `Ok`,
+/// any `old != 0xFFFF && old != new` (including `0x0000` over data) -> `NotErased`,
+/// and no underflow panic on addresses below flash base (F5).
 pub struct SimFlash {
     model: FlashModel,
-    clock: Rc<SimClock>,
     storage_start: u32,
     storage_end: u32,
     page_size: u32,
 }
 
 impl SimFlash {
-    pub fn for_board(board: &Capabilities, clock: Rc<SimClock>, max_trace_bytes: usize) -> Self {
+    pub fn for_board(board: &Capabilities) -> Self {
         let base = 0x0800_0000u32;
         let size = board.storage.flash_end - base;
         let page_size = vna_hal::board::Storage::PAGE_BYTES;
         Self {
-            model: FlashModel::new(base, size, page_size, max_trace_bytes),
-            clock,
+            model: FlashModel::new(base, size, page_size),
             storage_start: board.storage.start,
             storage_end: board.storage.flash_end,
             page_size,
@@ -310,24 +460,24 @@ impl Flash for SimFlash {
     }
 
     fn erase_page(&mut self, page_address: u32) -> Result<(), Self::Error> {
-        if (page_address - self.model.base()) % self.page_size != 0 {
+        if !page_address.is_multiple_of(self.page_size) {
             return Err(SimFlashError::Unaligned);
         }
-        if page_address < self.storage_start
-            || page_address.saturating_add(self.page_size) > self.storage_end
-        {
+        let end = page_address
+            .checked_add(self.page_size)
+            .ok_or(SimFlashError::OutOfBounds)?;
+        if page_address < self.storage_start || end > self.storage_end {
             return Err(SimFlashError::OutOfBounds);
         }
-        let tick = self.clock.now_ticks64();
-        match self.model.erase_page(tick, page_address) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(SimFlashError::OutOfBounds),
-            Err(_) => Err(SimFlashError::TraceLimit),
+        if self.model.erase_page(page_address) {
+            Ok(())
+        } else {
+            Err(SimFlashError::OutOfBounds)
         }
     }
 
     fn program(&mut self, address: u32, halfwords: &[u16]) -> Result<(), Self::Error> {
-        if address & 1 != 0 {
+        if !address.is_multiple_of(2) {
             return Err(SimFlashError::Unaligned);
         }
         let byte_len = halfwords
@@ -335,16 +485,34 @@ impl Flash for SimFlash {
             .checked_mul(2)
             .and_then(|n| u32::try_from(n).ok())
             .ok_or(SimFlashError::OutOfBounds)?;
-        let end = address.checked_add(byte_len).ok_or(SimFlashError::OutOfBounds)?;
-        if address < self.storage_start || end > self.storage_end {
-            return Err(SimFlashError::OutOfBounds);
+        let before = self.slice_range(address, byte_len as usize, self.storage_start, self.storage_end)?;
+        // Atomic board pre-check (peripherals.rs:229-235): validate every halfword
+        // before mutating flash so a failing call writes nothing.
+        let mut need_write = Vec::with_capacity(halfwords.len());
+        for (old_bytes, &new_word) in before.chunks_exact(2).zip(halfwords) {
+            let old = u16::from_le_bytes([old_bytes[0], old_bytes[1]]);
+            if old != 0xFFFF && old != new_word {
+                return Err(SimFlashError::NotErased);
+            }
+            need_write.push(old == 0xFFFF);
         }
-        let tick = self.clock.now_ticks64();
-        match self.model.program(tick, address, halfwords) {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(SimFlashError::ProgramError),
-            Err(_) => Err(SimFlashError::TraceLimit),
+        // Program contiguous runs of erased halfwords; identical rewrites stay no-ops.
+        let mut i = 0usize;
+        while i < halfwords.len() {
+            if !need_write[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < halfwords.len() && need_write[i] {
+                i += 1;
+            }
+            let run_addr = address + (start as u32) * 2;
+            if !self.model.program(run_addr, &halfwords[start..i]) {
+                return Err(SimFlashError::ProgramError);
+            }
         }
+        Ok(())
     }
 }
 
@@ -355,18 +523,30 @@ impl ProgramFlash for SimFlash {
     }
 }
 
-/// `vna_hal::Cdc` adapter backed by shared `cdc_pipe.c` with stall/reconfig support.
+/// `vna_hal::Cdc` adapter backed by shared `cdc_pipe.c` with stall, reconfig,
+/// scriptable prefix chunking (F6), and immediate console-cap abort (F3).
 pub struct SimCdc {
     pipe: Rc<RefCell<CdcPipeModel>>,
     clock: Rc<SimClock>,
     connected: bool,
     generation: u32,
     stalled: bool,
+    max_write_chunk: Option<usize>,
 }
 
 impl SimCdc {
     pub fn new(pipe: Rc<RefCell<CdcPipeModel>>, clock: Rc<SimClock>) -> Self {
-        Self { pipe, clock, connected: true, generation: 1, stalled: false }
+        Self {
+            pipe,
+            clock,
+            connected: true,
+            generation: 1,
+            stalled: false,
+            max_write_chunk: None,
+        }
+    }
+    pub fn set_max_write_chunk(&mut self, max_chunk: Option<usize>) {
+        self.max_write_chunk = max_chunk;
     }
     pub fn set_connected(&mut self, connected: bool) {
         if self.connected != connected {
@@ -414,22 +594,31 @@ impl Cdc for SimCdc {
             }
             return 0;
         }
-        if self.pipe.borrow_mut().device_write(src).is_err() {
-            return 0;
+        let n = match self.max_write_chunk {
+            Some(lim) if lim > 0 => src.len().min(lim),
+            _ => src.len(),
+        };
+        if let Err(err) = self.pipe.borrow_mut().device_write(&src[..n]) {
+            abort_sim(err);
         }
-        src.len()
+        n
     }
 }
 
-/// Minimal `vna_hal::Uart` adapter backed by a separate `CdcPipeModel` (USART console).
+/// Minimal `vna_hal::Uart` adapter backed by a separate `CdcPipeModel` (USART console)
+/// with scriptable prefix chunking (F6) and immediate cap abort (F3).
 pub struct SimUart {
     pipe: Rc<RefCell<CdcPipeModel>>,
     baud: u32,
+    max_write_chunk: Option<usize>,
 }
 
 impl SimUart {
     pub fn new(pipe: Rc<RefCell<CdcPipeModel>>) -> Self {
-        Self { pipe, baud: 115_200 }
+        Self { pipe, baud: 115_200, max_write_chunk: None }
+    }
+    pub fn set_max_write_chunk(&mut self, max_chunk: Option<usize>) {
+        self.max_write_chunk = max_chunk;
     }
     pub fn baud(&self) -> u32 {
         self.baud
@@ -452,23 +641,32 @@ impl Uart for SimUart {
         self.pipe.borrow_mut().device_read(dst)
     }
     fn write(&mut self, src: &[u8], _timeout: Ticks) -> usize {
-        if self.pipe.borrow_mut().device_write(src).is_err() {
-            0
-        } else {
-            src.len()
+        if src.is_empty() {
+            return 0;
         }
+        let n = match self.max_write_chunk {
+            Some(lim) if lim > 0 => src.len().min(lim),
+            _ => src.len(),
+        };
+        if let Err(err) = self.pipe.borrow_mut().device_write(&src[..n]) {
+            abort_sim(err);
+        }
+        n
     }
 }
 
 /// Periodic 192 kHz / 48-frame (250 us) audio DMA interrupt source fed by shared
 /// `tone_dut.c`, driven strictly from I2C codec routing and `si5351_decode`.
+///
+/// F4 contract: emits silence (all zeros) when Si5351 outputs are disabled,
+/// unlocked, `|IF| < 1 Hz`, or `|IF| >= fs/2`; preserves IF sign (`LO < RF`
+/// conjugates relative signal phase vs `LO > RF`).
 pub struct SimAudioSource<S: AudioBlockSink> {
     dut: ToneDutModel,
     i2c: Rc<RefCell<I2cBusModel>>,
     si5351: Rc<RefCell<Si5351Decode>>,
     sink: S,
     fs_hz: u32,
-    fallback_if_hz: u32,
     next_us: Option<u64>,
     sample_index: u64,
     sequence: u32,
@@ -487,7 +685,6 @@ impl<S: AudioBlockSink> SimAudioSource<S> {
             si5351,
             sink,
             fs_hz: 192_000,
-            fallback_if_hz: 12_000,
             next_us: Some(AUDIO_BLOCK_US),
             sample_index: 0,
             sequence: 0,
@@ -510,19 +707,17 @@ impl<S: AudioBlockSink> InterruptSource for SimAudioSource<S> {
         self.next_us = Some(at.saturating_add(AUDIO_BLOCK_US));
         let input = self.i2c.borrow().codec_input();
         let vna = self.si5351.borrow().vna();
-        let (f_rf, f_if) = if vna.valid {
-            let if_hz = vna.if_hz.abs().round();
-            let if_u32 = if if_hz >= 1.0 && if_hz < (self.fs_hz as f64) {
-                if_hz as u32
-            } else {
-                self.fallback_if_hz
-            };
-            (vna.rf_hz, if_u32)
-        } else {
-            (0.0, self.fallback_if_hz)
-        };
         let mut block: AudioBlock = [[0; 2]; AUDIO_FRAMES];
-        self.dut.fill(&mut block, input, f_rf, f_if, self.fs_hz, self.sample_index);
+        let abs_if = vna.if_hz.abs();
+        if vna.valid && vna.if_num != 0 && abs_if >= 1.0 && abs_if < (self.fs_hz as f64) * 0.5 {
+            let f_if_u32 = abs_if.round() as u32;
+            // Real mixing with negative IF (LO < RF) yields cos(-w*n + phi) = cos(w*n - phi),
+            // conjugating the DUT phase phi = -f_rf / (1 or 2 MHz). Negating f_rf preserves
+            // exact sign sensitivity through shared `tone_dut_fill` until `tone_dut_fill_exact`
+            // lands in T12a's follow-up.
+            let signed_rf = if vna.if_num < 0 { -vna.rf_hz } else { vna.rf_hz };
+            self.dut.fill(&mut block, input, signed_rf, f_if_u32, self.fs_hz, self.sample_index);
+        }
         self.sample_index = self.sample_index.saturating_add(AUDIO_FRAMES as u64);
         self.sequence = self.sequence.wrapping_add(1);
         self.sink.samples(self.sequence, false, &block);
@@ -531,82 +726,31 @@ impl<S: AudioBlockSink> InterruptSource for SimAudioSource<S> {
 
 /// `vna_hal::SystemControl` enforcing the board-bounded 1 ms `wait_for_interrupt`
 /// rule (advance to earliest scheduled source if <= now + 1 ms, else advance 1 ms)
-/// and hard interrupt / virtual-time caps.
-pub struct BoundedSystem<'a> {
+/// and immediately aborting via `SimAbort` when any hard cap triggers (F3).
+pub struct BoundedSystem {
     clock: Rc<SimClock>,
-    sources: Vec<&'a mut dyn InterruptSource>,
+    scheduler: Rc<RefCell<SimScheduler>>,
     uid: [u32; 3],
-    limits: SimLimits,
-    directive_interrupts: u64,
-    total_interrupts: u64,
-    limit_hit: Option<LimitExceeded>,
 }
 
-impl<'a> BoundedSystem<'a> {
+impl BoundedSystem {
     pub fn new(
         clock: Rc<SimClock>,
-        sources: Vec<&'a mut dyn InterruptSource>,
+        scheduler: Rc<RefCell<SimScheduler>>,
         uid: [u32; 3],
-        limits: SimLimits,
     ) -> Self {
-        Self {
-            clock,
-            sources,
-            uid,
-            limits,
-            directive_interrupts: 0,
-            total_interrupts: 0,
-            limit_hit: None,
-        }
+        clock.attach_scheduler(Rc::clone(&scheduler));
+        Self { clock, scheduler, uid }
     }
     pub fn reset_directive_budget(&mut self) {
-        self.directive_interrupts = 0;
+        self.scheduler.borrow_mut().reset_directive_budget();
     }
     pub fn total_interrupts(&self) -> u64 {
-        self.total_interrupts
-    }
-    pub fn limit_error(&self) -> Option<&LimitExceeded> {
-        self.limit_hit.as_ref()
-    }
-    fn next_source(&self) -> Option<(u64, usize)> {
-        self.sources
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| Some((s.next_us()?, i)))
-            .min()
-    }
-    fn check_time_cap(&mut self, target_us: u64) -> bool {
-        let ticks = target_us / 10;
-        if ticks > self.limits.max_virtual_ticks {
-            self.limit_hit = Some(LimitExceeded::VirtualTicks {
-                ticks,
-                cap: self.limits.max_virtual_ticks,
-            });
-            return false;
-        }
-        true
-    }
-    fn dispatch_source(&mut self, at_us: u64, idx: usize) -> bool {
-        if !self.check_time_cap(at_us) {
-            return false;
-        }
-        self.directive_interrupts += 1;
-        if self.directive_interrupts > self.limits.max_interrupts_per_directive {
-            self.limit_hit = Some(LimitExceeded::Interrupts {
-                count: self.directive_interrupts,
-                cap: self.limits.max_interrupts_per_directive,
-            });
-            return false;
-        }
-        self.total_interrupts += 1;
-        self.clock.advance_to_us(at_us);
-        let now = self.clock.now();
-        self.sources[idx].dispatch(now);
-        true
+        self.scheduler.borrow().total_interrupts()
     }
 }
 
-impl SystemControl for BoundedSystem<'_> {
+impl SystemControl for BoundedSystem {
     fn unique_id(&self) -> [u32; 3] {
         self.uid
     }
@@ -617,32 +761,26 @@ impl SystemControl for BoundedSystem<'_> {
         std::panic::panic_any(SimExit::Dfu)
     }
     fn idle(&mut self) {
-        if self.limit_hit.is_some() {
-            return;
-        }
         let end_us = self.clock.now_us().saturating_add(WFI_BOUND_US);
-        while let Some((us, idx)) = self.next_source() {
-            if us > end_us {
-                break;
-            }
-            if !self.dispatch_source(us, idx) {
-                return;
-            }
-        }
-        if self.check_time_cap(end_us) {
-            self.clock.advance_to_us(end_us);
-        }
+        self.clock.dispatch_until(end_us);
     }
     fn wait_for_interrupt(&mut self) {
-        if self.limit_hit.is_some() {
-            return;
-        }
         let bound_us = self.clock.now_us().saturating_add(WFI_BOUND_US);
-        if let Some((us, idx)) = self.next_source()
-            && us <= bound_us
-        {
-            let _ = self.dispatch_source(us, idx);
-        } else if self.check_time_cap(bound_us) {
+        let next = {
+            let mut sched = self.scheduler.borrow_mut();
+            match sched.next_source() {
+                Some((at_us, src)) if at_us <= bound_us => {
+                    self.clock.advance_to_us(at_us);
+                    sched.charge_interrupt();
+                    Some(src)
+                }
+                _ => None,
+            }
+        };
+        if let Some(src) = next {
+            let now = self.clock.now();
+            src.borrow_mut().dispatch(now);
+        } else {
             self.clock.advance_to_us(bound_us);
         }
     }

@@ -1,12 +1,11 @@
 //! Deterministic scenario output writer (same file contract as T12a):
-//! console.bin, NAME.rgb565, NAME.ppm, i2c.trace, lcd.trace, flash.bin,
-//! flash.trace, events.log, SHA256SUMS, manifest.json.
+//! console.bin, NAME.rgb565, NAME.ppm, i2c.trace, lcd.trace, optional flash.bin,
+//! events.log, SHA256SUMS, manifest.json.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::ffi::{LCD_F072_HEIGHT, LCD_F072_WIDTH};
 use crate::limits::SimLimits;
 
 /// Pure-Rust SHA-256 (FIPS 180-4) so host-sim needs zero external crates.
@@ -84,12 +83,13 @@ pub struct RecordBundle<'a> {
     pub scenario_name: &'a str,
     pub scenario_sha256: &'a str,
     pub board: &'a str,
+    pub frame_width: usize,
+    pub frame_height: usize,
     pub console: &'a [u8],
     pub frames: Vec<(&'a str, Vec<u8>)>,
     pub i2c_trace: &'a [u8],
     pub lcd_trace: &'a [u8],
-    pub flash_bytes: &'a [u8],
-    pub flash_trace: &'a [u8],
+    pub flash_bytes: Option<&'a [u8]>,
     pub events_log: &'a str,
     pub limits: SimLimits,
     pub exit_status: i32,
@@ -104,11 +104,9 @@ impl RecordBundle<'_> {
         let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         files.insert("console.bin".into(), self.console.to_vec());
         files.insert("events.log".into(), self.events_log.as_bytes().to_vec());
-        files.insert("flash.bin".into(), self.flash_bytes.to_vec());
-        files.insert(
-            "flash.trace".into(),
-            [b"# tick=10us E=erase P=program\n".as_slice(), self.flash_trace].concat(),
-        );
+        if let Some(fb) = self.flash_bytes {
+            files.insert("flash.bin".into(), fb.to_vec());
+        }
         files.insert(
             "i2c.trace".into(),
             [b"# tick=10us W <addr7> <bytes...>\n".as_slice(), self.i2c_trace].concat(),
@@ -121,7 +119,7 @@ impl RecordBundle<'_> {
             files.insert(format!("{name}.rgb565"), rgb565.clone());
             files.insert(
                 format!("{name}.ppm"),
-                rgb565_to_ppm(rgb565, LCD_F072_WIDTH, LCD_F072_HEIGHT),
+                rgb565_to_ppm(rgb565, self.frame_width, self.frame_height),
             );
         }
 

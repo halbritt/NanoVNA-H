@@ -19,8 +19,8 @@
  *
  * NanoVNA stimulus/LO decoding (CLK1 = TX = f_rf / mul, CLK0 = LO =
  * (f_rf + f_if) / omul, CLK2 = 8 MHz codec MCLK): recovers (mul, omul) from
- * {(1,1), (3,5), (5,7), (7,9), (9,11), (11,13)} directly from pin frequencies
- * without inspecting firmware state. */
+ * {(1,1), (3,5), (5,7), (7,9), (9,11), (11,12), (11,13)} directly from pin
+ * frequencies without inspecting firmware state. */
 #ifndef SIM_MODELS_SI5351_DECODE_H
 #define SIM_MODELS_SI5351_DECODE_H
 
@@ -44,8 +44,10 @@ typedef struct {
   double pll_hz[2];  /* PLLA, PLLB VCO frequencies (0 if invalid) */
   double rf_hz;      /* recovered TX RF stimulus frequency (Hz), 0 if invalid */
   double if_hz;      /* recovered IF offset (omul*CLK0 - mul*CLK1), Hz */
+  int64_t if_num;    /* exact signed rational IF numerator (Hz = if_num/if_den) */
+  uint64_t if_den;   /* exact signed rational IF denominator (>= 1 when valid) */
   uint8_t mul_tx;    /* TX harmonic multiplier (1, 3, 5, 7, 9, 11; 0 invalid) */
-  uint8_t mul_lo;    /* LO harmonic multiplier (1, 5, 7, 9, 11, 13; 0 invalid) */
+  uint8_t mul_lo;    /* LO harmonic multiplier (1, 5, 7, 9, 11, 12, 13; 0 invalid) */
   int valid;         /* 1 if CLK0 & CLK1 active and harmonic pair resolved */
 } si5351_vna_state;
 
@@ -53,6 +55,8 @@ void si5351_decode_init(si5351_decode *s, uint32_t xtal_hz);
 void si5351_decode_set_xtal(si5351_decode *s, uint32_t xtal_hz);
 /* Apply one I2C write payload to address 0x60: bytes[0] is start register. */
 void si5351_decode_write(si5351_decode *s, const uint8_t *bytes, size_t len);
+/* Read one latched register value from the Si5351 register file. */
+uint8_t si5351_decode_read_reg(const si5351_decode *s, uint8_t reg);
 /* Decode PLLA (0) or PLLB (1) VCO frequency in Hz; 0.0 if invalid/unwritten. */
 double si5351_decode_pll_hz(const si5351_decode *s, unsigned pll);
 /* Decode CLK0..CLK2 output frequency in Hz; 0.0 if disabled/powered down. */

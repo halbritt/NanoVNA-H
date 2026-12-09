@@ -32,20 +32,20 @@ mod tests {
 
     use vna_hal::board::{DisplayController, H};
     use vna_hal::{
-        Address7, AudioBlock, AudioBlockSink, Cdc, Flash, GpioPin, I2c, I2cError,
-        ProgramFlash, SpiBus, SpiMode, SpiTransaction, SystemControl, Ticks,
+        Address7, AudioBlock, AudioBlockSink, Cdc, Flash, GpioPin, I2c, I2cError, Monotonic,
+        ProgramFlash, SpiBus, SpiMode, SpiTransaction, SystemControl, Ticks, Uart,
     };
     use vna_sim::{InterruptSource, TimedSpi};
 
     use crate::adapters::{
         BoundedSystem, SimAudioSource, SimCdc, SimClock, SimDisplaySpi, SimFlash, SimFlashError,
-        SimI2c, SimLcdResetPin,
+        SimI2c, SimLcdResetPin, SimScheduler, SimUart,
     };
-    use crate::ffi::{CdcPipeModel, I2cBusModel, LCD_F072_WIDTH, LcdModel, Si5351Decode, ToneDutModel};
-    use crate::limits::{LimitExceeded, SimLimits};
+    use crate::ffi::{CdcPipeModel, I2cBusModel, LcdModel, Si5351Decode, ToneDutModel};
+    use crate::limits::{LimitExceeded, SimLimits, catch_sim_abort};
     use crate::record::sha256_hex;
     use crate::run_bounded_loop;
-    use crate::scenario::{BoardKind, parse_scenario};
+    use crate::scenario::{BoardKind, Directive, parse_scenario};
 
     #[test]
     fn lcd_ili9341_caset_raset_ramwr_ramrd_and_madctl_datasheet_facts() {
@@ -72,7 +72,8 @@ mod tests {
         }
         assert!(lcd.borrow().error().is_none());
         let fb = lcd.borrow().frame_bytes();
-        let off = (20 * LCD_F072_WIDTH + 10) * 2;
+        assert_eq!(fb.len(), lcd.borrow().width() * lcd.borrow().height() * 2);
+        let off = (20 * lcd.borrow().width() + 10) * 2;
         assert_eq!(&fb[off..off + 4], &[0xF8, 0x00, 0x07, 0xE0]);
 
         // RAMRD datasheet fact: 1 dummy byte followed by 3 RGB bytes per pixel.
@@ -85,13 +86,6 @@ mod tests {
         assert_eq!(&readback[1..4], &[0xF8, 0x00, 0x00]);
         assert_eq!(&readback[4..7], &[0x00, 0xFC, 0x00]);
 
-        // Wrong MADCTL must latch model error.
-        {
-            let mut tx = spi.select(SpiMode::DisplayWrite);
-            tx.set_display_data(false); tx.write(&[0x36]);
-            tx.set_display_data(true);  tx.write(&[0x48]);
-        }
-        assert!(lcd.borrow().error().is_some());
         // Fill 64 pixels (128 bytes > 40 us at 24 MHz SPI) so VirtualClock advances >= 4 ticks.
         {
             let mut tx = spi.select(SpiMode::DisplayWrite);
@@ -103,6 +97,15 @@ mod tests {
             tx.set_display_data(true);  tx.fill(0x001F, 64);
         }
         assert!(clock.now_us() >= 40, "TimedSpi must charge wire time to VirtualClock");
+
+        // Wrong MADCTL must immediately abort via SimAbort(ModelError) and latch C error (F3).
+        let madctl_abort = catch_sim_abort(|| {
+            let mut tx = spi.select(SpiMode::DisplayWrite);
+            tx.set_display_data(false); tx.write(&[0x36]);
+            tx.set_display_data(true);  tx.write(&[0x48]);
+        });
+        assert!(matches!(madctl_abort, Err(LimitExceeded::ModelError { model: "lcd_ili9341", .. })));
+        assert!(lcd.borrow().error().is_some());
     }
 
     #[test]
@@ -147,15 +150,52 @@ mod tests {
         let mut audio = SimAudioSource::new(dut, i2c_bus.clone(), si5351.clone(), Capture(Vec::new()));
         audio.dispatch(Ticks(25));
         assert_eq!(audio.sink().0.len(), 1);
-        let blk = &audio.sink().0[0];
-        let (mut r_re, mut r_im, mut s_re, mut s_im) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        for (i, &[rf, sg]) in blk.iter().enumerate() {
-            let w = 2.0 * std::f64::consts::PI * 12_000.0 * (i as f64) / 192_000.0;
-            r_re += (rf as f64) * w.cos(); r_im -= (rf as f64) * w.sin();
-            s_re += (sg as f64) * w.cos(); s_im -= (sg as f64) * w.sin();
-        }
-        let ratio_mag = s_re.hypot(s_im) / r_re.hypot(r_im);
+        let dft_ratio = |blk: &AudioBlock| -> (f64, f64) {
+            let (mut r_re, mut r_im, mut s_re, mut s_im) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+            for (i, &[rf, sg]) in blk.iter().enumerate() {
+                let w = 2.0 * std::f64::consts::PI * 12_000.0 * (i as f64) / 192_000.0;
+                r_re += (rf as f64) * w.cos(); r_im -= (rf as f64) * w.sin();
+                s_re += (sg as f64) * w.cos(); s_im -= (sg as f64) * w.sin();
+            }
+            let rr = r_re * r_re + r_im * r_im;
+            ((s_re * r_re + s_im * r_im) / rr, (s_im * r_re - s_re * r_im) / rr)
+        };
+        let (re_pos, im_pos) = dft_ratio(&audio.sink().0[0]);
+        let ratio_mag = re_pos.hypot(im_pos);
         assert!((ratio_mag - 0.5).abs() < 1e-4, "got ratio_mag={ratio_mag}");
+        assert!(im_pos < -0.3, "expected negative Im(Gamma) for +12kHz IF, got {im_pos}");
+
+        // F4: low-side LO (LO = RF - 12 kHz, IF = -12 kHz) must conjugate Im(Gamma),
+        // NOT produce blocks bit-identical to +12 kHz!
+        // MS0 = 832 MHz / 0.988 MHz = 842 + 104/988 -> a=842, b=104, c=988
+        // 128*104/988 = 13 rem 468 (0x1D4), P1 = 128*842 + 13 - 512 = 107277 (0x1A30D).
+        i2c.write(synth, &[42, 0x03, 0xDC, 0x01, 0xA3, 0x0D, 0x00, 0x01, 0xD4]);
+        let vna_neg = si5351.borrow().vna();
+        assert!(vna_neg.valid && (vna_neg.if_hz + 12_000.0).abs() < 5.0, "got {vna_neg:?}");
+        audio.dispatch(Ticks(50));
+        let (re_neg, im_neg) = dft_ratio(&audio.sink().0[1]);
+        assert!((re_neg - re_pos).abs() < 1e-3 && (im_neg + im_pos).abs() < 1e-3,
+            "negative IF must conjugate phase: pos=({re_pos},{im_pos}) neg=({re_neg},{im_neg})");
+
+        // F4: LO == RF (IF == 0) must emit silence (all zeros), never invent 12 kHz tone.
+        i2c.write(synth, &[42, 0x00, 0x01, 0x01, 0x9E, 0x00, 0x00, 0x00, 0x00]); // MS0 == MS1 == 832
+        audio.dispatch(Ticks(75));
+        assert!(audio.sink().0[2].iter().all(|&[l, r]| l == 0 && r == 0), "IF=0 must emit silence");
+
+        // F4: Outputs disabled must emit silence (all zeros).
+        i2c.write(synth, &[3, 0xFF]);
+        audio.dispatch(Ticks(100));
+        assert!(audio.sink().0[3].iter().all(|&[l, r]| l == 0 && r == 0), "disabled Si5351 must emit silence");
+
+        // F6: write_read on 0x60 reads latched Si5351 register; unknown address NACKs.
+        let mut reg_out = [0u8; 1];
+        i2c.write_read(synth, &[3], &mut reg_out);
+        assert_eq!(i2c.take_error(), None);
+        assert_eq!(reg_out[0], 0xFF);
+
+        let unknown = Address7::new(0x50).unwrap();
+        i2c.write(unknown, &[0x00, 0x01]);
+        assert_eq!(i2c.take_error(), Some(I2cError::Nack));
 
         // I2C fault latch contract: injected NACK latches until take_error().
         i2c.inject_error(Some(I2cError::Nack));
@@ -165,24 +205,39 @@ mod tests {
     }
 
     #[test]
-    fn flash_alignment_pgerr_and_window_bounds_match_stm32f0_contract() {
-        let clock = Rc::new(SimClock::default());
-        let mut flash = SimFlash::for_board(&H, clock, 64 * 1024);
+    fn flash_matches_board_rules_and_pointer_survives_move() {
+        let mut flash = SimFlash::for_board(&H);
+        // F8: moving SimFlash/FlashModel must leave C backing pointer valid.
+        let moved = std::hint::black_box(flash);
+        flash = moved;
         let cfg_addr = H.storage.config_start();
-        // View is 4-byte aligned in saved-data window and rejects program-flash addresses.
         let view = flash.view(cfg_addr, 16).unwrap();
         assert_eq!(view.as_ptr().align_offset(4), 0);
         assert!(view.iter().all(|&b| b == 0xFF));
         assert_eq!(flash.view(0x0800_0000, 16), Err(SimFlashError::OutOfBounds));
         assert!(flash.program_view(0x0800_0000, 16).is_ok());
-        // Program halfwords; STM32F0 PGERR rejects non-zero overwrite without erase.
+
+        // F5: erase_page(0) returns OutOfBounds (never underflow-panics).
+        assert_eq!(flash.erase_page(0), Err(SimFlashError::OutOfBounds));
+        assert_eq!(flash.erase_page(cfg_addr + 1), Err(SimFlashError::Unaligned));
+
+        // Program halfwords; board rule: identical rewrite -> Ok, 0x0000 over data -> NotErased.
         flash.program(cfg_addr, &[0x1234, 0x5678]).unwrap();
         assert_eq!(flash.view(cfg_addr, 4).unwrap(), &[0x34, 0x12, 0x78, 0x56]);
-        assert_eq!(flash.program(cfg_addr, &[0x9999]), Err(SimFlashError::ProgramError));
-        // Overwriting with 0x0000 is permitted by STM32F0 PGERR, and erase restores 0xFF.
-        flash.program(cfg_addr, &[0x0000]).unwrap();
+        assert_eq!(flash.program(cfg_addr, &[0x1234, 0x5678]), Ok(()));
+        assert_eq!(flash.program(cfg_addr, &[0x0000]), Err(SimFlashError::NotErased));
+        assert_eq!(flash.program(cfg_addr, &[0x9999]), Err(SimFlashError::NotErased));
+
+        // F5: atomic pre-check — [erased, conflicting] must write NOTHING to the first halfword.
+        let addr_pair = cfg_addr + 2; // currently 0x5678 at +2, 0xFFFF at +4 -> test +4(0xFFFF) and +2!
+        let _ = addr_pair;
+        flash.program(cfg_addr + 6, &[0xBEEF]).unwrap();
+        assert_eq!(flash.program(cfg_addr + 4, &[0xAAAA, 0x1111]), Err(SimFlashError::NotErased));
+        assert_eq!(flash.view(cfg_addr + 4, 2).unwrap(), &[0xFF, 0xFF]);
+
         flash.erase_page(cfg_addr).unwrap();
         assert_eq!(flash.view(cfg_addr, 4).unwrap(), &[0xFF; 4]);
+        assert_eq!(flash.model().erases(), 1);
     }
 
     #[test]
@@ -212,52 +267,103 @@ mod tests {
         assert_ne!(cdc.generation(), g0);
         assert_eq!(cdc.read(&mut buf), 0);
 
-        // Byte cap prevents unbounded allocation.
+        // F6: scriptable prefix chunking forces caller retry loops on both CDC and UART.
+        cdc.set_max_write_chunk(Some(3));
+        assert_eq!(cdc.write(b"abcdef", Ticks::ZERO), 3);
+        assert_eq!(pipe.borrow().tx_bytes(), b"ch> abc");
+        cdc.set_max_write_chunk(None);
+
+        let upipe = Rc::new(RefCell::new(CdcPipeModel::new(128)));
+        let mut uart = SimUart::new(upipe.clone());
+        uart.set_max_write_chunk(Some(4));
+        assert_eq!(uart.write(b"12345678", Ticks::ZERO), 4);
+        assert_eq!(upipe.borrow().tx_bytes(), b"1234");
+
+        // F3: byte cap aborts immediately via SimAbort(ConsoleBytes).
         let big = [b'X'; 200];
-        assert_eq!(cdc.write(&big, Ticks::ZERO), 0);
-        assert!(matches!(pipe.borrow().limit_error(), Some(LimitExceeded::ConsoleBytes { .. })));
+        let abort = catch_sim_abort(|| {
+            let _ = cdc.write(&big, Ticks::ZERO);
+        });
+        assert!(matches!(abort, Err(LimitExceeded::ConsoleBytes { .. })));
     }
 
     #[test]
-    fn bounded_system_enforces_1ms_wfi_bound_and_hard_caps() {
+    fn bounded_system_enforces_1ms_wfi_delay_audio_and_hard_aborts() {
         struct OneShot(Option<u64>, u64);
         impl InterruptSource for OneShot {
             fn next_us(&self) -> Option<u64> { self.0 }
             fn dispatch(&mut self, _now: Ticks) { self.0 = None; self.1 += 1; }
         }
         let clock = Rc::new(SimClock::default());
-        let mut far = OneShot(Some(5_000), 0); // 5 ms away > 1 ms bound
-        {
-            let mut sys = BoundedSystem::new(clock.clone(), vec![&mut far], [1, 2, 3], SimLimits::default());
-            // Lead decision 3: WFI advances at most 1 ms when earliest source is > 1 ms away.
-            sys.wait_for_interrupt();
-            assert_eq!(clock.now_us(), 1_000);
-            assert_eq!(sys.total_interrupts(), 0);
-            // Advance 4 more WFI calls -> hits 5 ms source on the 4th (at 5_000 us).
-            for _ in 0..4 { sys.wait_for_interrupt(); }
-            assert_eq!(clock.now_us(), 5_000);
-            assert_eq!(sys.total_interrupts(), 1);
-            // With no sources scheduled, WFI still advances by exactly 1 ms.
-            sys.wait_for_interrupt();
-            assert_eq!(clock.now_us(), 6_000);
-        }
-        assert_eq!(far.1, 1);
+        let sched = Rc::new(RefCell::new(SimScheduler::new(SimLimits::default())));
+        let far = Rc::new(RefCell::new(OneShot(Some(5_000), 0)));
+        sched.borrow_mut().add_source(far.clone());
+        let mut sys = BoundedSystem::new(clock.clone(), sched, [1, 2, 3]);
+        // Lead decision 3: WFI advances at most 1 ms when earliest source is > 1 ms away.
+        sys.wait_for_interrupt();
+        assert_eq!(clock.now_us(), 1_000);
+        assert_eq!(sys.total_interrupts(), 0);
+        for _ in 0..4 { sys.wait_for_interrupt(); }
+        assert_eq!(clock.now_us(), 5_000);
+        assert_eq!(sys.total_interrupts(), 1);
+        sys.wait_for_interrupt();
+        assert_eq!(clock.now_us(), 6_000);
+        assert_eq!(far.borrow().1, 1);
 
-        // Runaway loop cap and trace cap negative controls.
-        let tight = SimLimits { max_loop_steps: 50, max_trace_bytes: 120, ..SimLimits::default() };
+        // F6: delay(10 ms) must dispatch 40 periodic 250 us audio blocks at their true timestamps
+        // DURING delay(), NOT piled up afterwards in 0 us.
+        struct AudioTimes(u64, Vec<u64>);
+        impl InterruptSource for AudioTimes {
+            fn next_us(&self) -> Option<u64> { Some(self.0) }
+            fn dispatch(&mut self, now: Ticks) {
+                self.1.push(u64::from(now.0) * 10);
+                self.0 += 250;
+            }
+        }
+        let clock2 = Rc::new(SimClock::default());
+        let sched2 = Rc::new(RefCell::new(SimScheduler::new(SimLimits::default())));
+        let aud = Rc::new(RefCell::new(AudioTimes(250, Vec::new())));
+        sched2.borrow_mut().add_source(aud.clone());
+        let _sys2 = BoundedSystem::new(clock2.clone(), sched2, [1, 2, 3]);
+        clock2.delay(Ticks::from_ms(10));
+        assert_eq!(clock2.now_us(), 10_000);
+        assert_eq!(aud.borrow().1.len(), 40);
+        assert_eq!(aud.borrow().1[0], 250);
+        assert_eq!(aud.borrow().1[39], 10_000);
+
+        // F3: spinning WFI loop with cap 10 MUST abort at 11 calls, never spin forever;
+        // delay() past max_virtual_ticks MUST abort.
+        let tight = SimLimits {
+            max_loop_steps: 50,
+            max_interrupts_per_directive: 10,
+            max_virtual_ticks: 1_000,
+            max_trace_bytes: 120,
+            ..SimLimits::default()
+        };
+        let clock3 = Rc::new(SimClock::with_limit(tight.max_virtual_ticks));
+        let sched3 = Rc::new(RefCell::new(SimScheduler::new(tight)));
+        let aud3 = Rc::new(RefCell::new(AudioTimes(250, Vec::new())));
+        sched3.borrow_mut().add_source(aud3.clone());
+        let mut sys3 = BoundedSystem::new(clock3.clone(), sched3, [1, 2, 3]);
+        let mut spins = 0u64;
+        let wfi_err = catch_sim_abort(|| {
+            while aud3.borrow().1.len() < 20 {
+                spins += 1;
+                sys3.wait_for_interrupt();
+            }
+        });
+        assert!(matches!(wfi_err, Err(LimitExceeded::Interrupts { count: 11, cap: 10 })));
+        assert_eq!(spins, 11);
+
+        let delay_err = catch_sim_abort(|| {
+            clock3.delay(Ticks(2_000));
+        });
+        assert!(matches!(delay_err, Err(LimitExceeded::VirtualTicks { .. })));
+
         assert_eq!(
             run_bounded_loop(tight, |_| false),
             Err(LimitExceeded::LoopSteps { count: 51, cap: 50 })
         );
-        let mut bus = I2cBusModel::new(tight.max_trace_bytes);
-        let mut hit = false;
-        for i in 0..20 {
-            if bus.write(i, 0x18, &[0x00, 0x01]).is_err() {
-                hit = true;
-                break;
-            }
-        }
-        assert!(hit && matches!(bus.limit_error(), Some(LimitExceeded::TraceBytes { kind: "i2c", .. })));
     }
 
     #[test]
@@ -275,6 +381,7 @@ run for 300ms
 frame main
 send \"info\\r\"
 run until console-wait
+send \"café\\r\"
 send \"data 0\\r\"
 run until console-wait limit 10s
 expect-magnitude data s=0.5 points=101 tol=1e-4
@@ -283,7 +390,12 @@ end
         let sc = parse_scenario(good).unwrap();
         assert_eq!(sc.name, "S0_m1");
         assert_eq!(sc.board, BoardKind::F072);
-        assert_eq!(sc.directives.len(), 7);
+        assert_eq!(sc.directives.len(), 8);
+        // F9: non-ASCII UTF-8 bytes inside send string must not be double-encoded.
+        assert_eq!(
+            sc.directives[4],
+            Directive::Send { line: 9, bytes: b"caf\xc3\xa9\r".to_vec() }
+        );
         assert!(parse_scenario("scenario missing_header\nend\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 5us\nend\n").is_err());

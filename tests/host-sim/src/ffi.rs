@@ -11,29 +11,36 @@ unsafe extern "C" {
     fn shim_si5351_free(s: *mut c_void);
     fn shim_si5351_set_xtal(s: *mut c_void, xtal_hz: u32);
     fn shim_si5351_write(s: *mut c_void, b: *const u8, n: usize);
+    fn shim_si5351_read_reg(s: *const c_void, reg: u8) -> u8;
     fn shim_si5351_pll_hz(s: *const c_void, pll: c_uint) -> f64;
     fn shim_si5351_clk_hz(s: *const c_void, clk: c_uint) -> f64;
     fn shim_si5351_vna(
         s: *const c_void,
         rf_hz: *mut f64,
         if_hz: *mut f64,
+        if_num: *mut i64,
+        if_den: *mut u64,
         mul_tx: *mut u8,
         mul_lo: *mut u8,
         valid: *mut c_int,
     );
 
-    fn shim_i2c_new() -> *mut c_void;
+    fn shim_i2c_new(max_bytes: usize) -> *mut c_void;
     fn shim_i2c_free(b: *mut c_void);
     fn shim_i2c_write(b: *mut c_void, tick: u64, addr7: u8, w: *const u8, n: usize);
     fn shim_i2c_codec_input(b: *const c_void) -> c_int;
+    fn shim_i2c_error(b: *const c_void) -> *const c_char;
     fn shim_i2c_trace(b: *const c_void, len: *mut usize) -> *const c_char;
     fn shim_i2c_writes(b: *const c_void) -> u64;
 
-    fn shim_lcd_new(madctl_expected: c_int) -> *mut c_void;
+    fn shim_lcd_new(madctl_expected: c_int, max_bytes: usize) -> *mut c_void;
     fn shim_lcd_free(m: *mut c_void);
     fn shim_lcd_xfer(m: *mut c_void, tick: u64, dc: c_int, mosi: u8) -> u8;
     fn shim_lcd_deselect(m: *mut c_void);
     fn shim_lcd_reset(m: *mut c_void);
+    fn shim_lcd_width(m: *const c_void) -> usize;
+    fn shim_lcd_height(m: *const c_void) -> usize;
+    fn shim_lcd_frame_len(m: *const c_void) -> usize;
     fn shim_lcd_frame_bytes(m: *const c_void, out: *mut u8);
     fn shim_lcd_error(m: *const c_void) -> *const c_char;
     fn shim_lcd_trace(m: *const c_void, len: *mut usize) -> *const c_char;
@@ -54,26 +61,44 @@ unsafe extern "C" {
 
     fn shim_flash_new(mem: *mut u8, base: u32, size: u32, pagesize: u32) -> *mut c_void;
     fn shim_flash_free(f: *mut c_void);
-    fn shim_flash_erase_page(f: *mut c_void, tick: u64, addr: u32) -> c_int;
-    fn shim_flash_program(f: *mut c_void, tick: u64, addr: u32, src: *const u16, count: u32) -> c_int;
-    fn shim_flash_trace(f: *const c_void, len: *mut usize) -> *const c_char;
+    fn shim_flash_erase_page(f: *mut c_void, addr: u32) -> c_int;
+    fn shim_flash_program(f: *mut c_void, addr: u32, src: *const u16, count: u32) -> c_int;
+    fn shim_flash_erases(f: *const c_void) -> u64;
+    fn shim_flash_programs(f: *const c_void) -> u64;
+    fn shim_flash_errors(f: *const c_void) -> u64;
 
-    fn shim_cdc_new() -> *mut c_void;
+    fn shim_cdc_new(max_bytes: usize) -> *mut c_void;
     fn shim_cdc_free(p: *mut c_void);
     fn shim_cdc_host_send(p: *mut c_void, b: *const u8, n: usize);
     fn shim_cdc_rx_available(p: *const c_void) -> usize;
     fn shim_cdc_device_read(p: *mut c_void, b: *mut u8, n: usize) -> usize;
     fn shim_cdc_device_write(p: *mut c_void, b: *const u8, n: usize);
     fn shim_cdc_rx_reset(p: *mut c_void);
+    fn shim_cdc_error(p: *const c_void) -> *const c_char;
     fn shim_cdc_tx(p: *const c_void, len: *mut usize) -> *const u8;
     fn shim_cdc_total_bytes(p: *const c_void) -> usize;
 }
 
+/// # Safety
+/// `ptr` must either be null or point to `len` initialized bytes owned by an
+/// immutable C model buffer that outlives `'a`.
 unsafe fn slice_from_c_text<'a>(ptr: *const c_char, len: usize) -> &'a [u8] {
     if ptr.is_null() || len == 0 {
         &[]
     } else {
+        // SAFETY: caller guarantees `ptr` is valid for `len` bytes for `'a`.
         unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }
+    }
+}
+
+/// # Safety
+/// `ptr` must either be null or point to a valid NUL-terminated static/model C string.
+unsafe fn opt_c_error(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        None
+    } else {
+        // SAFETY: caller guarantees `ptr` is a valid NUL-terminated C string.
+        Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
     }
 }
 
@@ -81,6 +106,8 @@ unsafe fn slice_from_c_text<'a>(ptr: *const c_char, len: usize) -> &'a [u8] {
 pub struct Si5351VnaState {
     pub rf_hz: f64,
     pub if_hz: f64,
+    pub if_num: i64,
+    pub if_den: u64,
     pub mul_tx: u8,
     pub mul_lo: u8,
     pub valid: bool,
@@ -92,39 +119,53 @@ pub struct Si5351Decode {
 
 impl Si5351Decode {
     pub fn new(xtal_hz: u32) -> Self {
+        // SAFETY: `shim_si5351_new` allocates and initializes an owned `si5351_decode`.
         let ptr = NonNull::new(unsafe { shim_si5351_new(xtal_hz) }).expect("si5351 alloc");
         Self { ptr }
     }
     pub fn set_xtal(&mut self, xtal_hz: u32) {
+        // SAFETY: `self.ptr` is exclusively owned and initialized.
         unsafe { shim_si5351_set_xtal(self.ptr.as_ptr(), xtal_hz) };
     }
     pub fn write(&mut self, bytes: &[u8]) {
+        // SAFETY: `self.ptr` is exclusively owned; `bytes` is valid for `bytes.len()` bytes.
         unsafe { shim_si5351_write(self.ptr.as_ptr(), bytes.as_ptr(), bytes.len()) };
     }
+    pub fn read_reg(&self, reg: u8) -> u8 {
+        // SAFETY: `self.ptr` is valid and initialized; read does not mutate C state.
+        unsafe { shim_si5351_read_reg(self.ptr.as_ptr(), reg) }
+    }
     pub fn pll_hz(&self, pll: u32) -> f64 {
+        // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_si5351_pll_hz(self.ptr.as_ptr(), pll) }
     }
     pub fn clk_hz(&self, clk: u32) -> f64 {
+        // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_si5351_clk_hz(self.ptr.as_ptr(), clk) }
     }
     pub fn vna(&self) -> Si5351VnaState {
-        let (mut rf, mut if_hz, mut mul_tx, mut mul_lo, mut valid) = (0.0, 0.0, 0, 0, 0);
+        let (mut rf, mut if_hz, mut if_num, mut if_den, mut mul_tx, mut mul_lo, mut valid) =
+            (0.0, 0.0, 0i64, 0u64, 0, 0, 0);
+        // SAFETY: `self.ptr` is valid and all out-pointers point to stack locals.
         unsafe {
             shim_si5351_vna(
                 self.ptr.as_ptr(),
                 &mut rf,
                 &mut if_hz,
+                &mut if_num,
+                &mut if_den,
                 &mut mul_tx,
                 &mut mul_lo,
                 &mut valid,
             )
         };
-        Si5351VnaState { rf_hz: rf, if_hz, mul_tx, mul_lo, valid: valid != 0 }
+        Si5351VnaState { rf_hz: rf, if_hz, if_num, if_den, mul_tx, mul_lo, valid: valid != 0 }
     }
 }
 
 impl Drop for Si5351Decode {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `shim_si5351_new` and is freed exactly once.
         unsafe { shim_si5351_free(self.ptr.as_ptr()) };
     }
 }
@@ -137,35 +178,45 @@ pub struct I2cBusModel {
 
 impl I2cBusModel {
     pub fn new(max_trace_bytes: usize) -> Self {
-        let ptr = NonNull::new(unsafe { shim_i2c_new() }).expect("i2c_bus alloc");
+        // SAFETY: `shim_i2c_new` allocates and initializes an owned `i2c_bus`.
+        let ptr = NonNull::new(unsafe { shim_i2c_new(max_trace_bytes) }).expect("i2c_bus alloc");
         Self { ptr, max_trace_bytes, limit_hit: None }
     }
     pub fn write(&mut self, tick: u64, addr7: u8, bytes: &[u8]) -> Result<(), LimitExceeded> {
         if let Some(err) = &self.limit_hit {
             return Err(err.clone());
         }
-        let est = self.trace_bytes().len().saturating_add(48 + bytes.len() * 3);
-        if est > self.max_trace_bytes {
-            let err = LimitExceeded::TraceBytes {
-                kind: "i2c",
-                bytes: est,
-                cap: self.max_trace_bytes,
+        // SAFETY: `self.ptr` is exclusively owned; `bytes` is valid for `bytes.len()`.
+        unsafe { shim_i2c_write(self.ptr.as_ptr(), tick, addr7, bytes.as_ptr(), bytes.len()) };
+        // SAFETY: `shim_i2c_error` returns null or a valid static/model error string.
+        if let Some(detail) = unsafe { opt_c_error(shim_i2c_error(self.ptr.as_ptr())) } {
+            let err = if detail.contains("max_bytes") || detail.contains("limit") || detail.contains("too long") {
+                LimitExceeded::TraceBytes {
+                    kind: "i2c",
+                    bytes: self.trace_bytes().len(),
+                    cap: self.max_trace_bytes,
+                }
+            } else {
+                LimitExceeded::ModelError { model: "i2c_bus", detail }
             };
             self.limit_hit = Some(err.clone());
             return Err(err);
         }
-        unsafe { shim_i2c_write(self.ptr.as_ptr(), tick, addr7, bytes.as_ptr(), bytes.len()) };
         Ok(())
     }
     pub fn codec_input(&self) -> i32 {
+        // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_i2c_codec_input(self.ptr.as_ptr()) }
     }
     pub fn trace_bytes(&self) -> &[u8] {
         let mut len = 0usize;
+        // SAFETY: `self.ptr` is valid; `&mut len` is a valid out-pointer.
         let ptr = unsafe { shim_i2c_trace(self.ptr.as_ptr(), &mut len) };
+        // SAFETY: returned buffer is owned by `self` and lives for `&self`.
         unsafe { slice_from_c_text(ptr, len) }
     }
     pub fn writes(&self) -> u64 {
+        // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_i2c_writes(self.ptr.as_ptr()) }
     }
     pub fn limit_error(&self) -> Option<&LimitExceeded> {
@@ -175,6 +226,7 @@ impl I2cBusModel {
 
 impl Drop for I2cBusModel {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `shim_i2c_new` and is freed once.
         unsafe { shim_i2c_free(self.ptr.as_ptr()) };
     }
 }
@@ -192,19 +244,23 @@ pub struct LcdModel {
 impl LcdModel {
     pub fn new(madctl_expected: Option<u8>, max_trace_bytes: usize) -> Self {
         let exp = madctl_expected.map_or(-1, c_int::from);
-        let ptr = NonNull::new(unsafe { shim_lcd_new(exp) }).expect("lcd_ili9341 alloc");
+        // SAFETY: `shim_lcd_new` allocates and initializes an owned `lcd_ili9341`.
+        let ptr = NonNull::new(unsafe { shim_lcd_new(exp, max_trace_bytes) }).expect("lcd_ili9341 alloc");
         Self { ptr, max_trace_bytes, limit_hit: None }
     }
-    fn check_trace_cap(&mut self) -> Result<(), LimitExceeded> {
+    fn check_c_error(&mut self) -> Result<(), LimitExceeded> {
         if let Some(err) = &self.limit_hit {
             return Err(err.clone());
         }
-        let est = self.trace_bytes().len().saturating_add(96);
-        if est > self.max_trace_bytes {
-            let err = LimitExceeded::TraceBytes {
-                kind: "lcd",
-                bytes: est,
-                cap: self.max_trace_bytes,
+        if let Some(detail) = self.error() {
+            let err = if detail.contains("max_bytes") || detail.contains("limit") || detail.contains("bound") {
+                LimitExceeded::TraceBytes {
+                    kind: "lcd",
+                    bytes: self.trace_bytes().len(),
+                    cap: self.max_trace_bytes,
+                }
+            } else {
+                LimitExceeded::ModelError { model: "lcd_ili9341", detail }
             };
             self.limit_hit = Some(err.clone());
             return Err(err);
@@ -212,43 +268,54 @@ impl LcdModel {
         Ok(())
     }
     pub fn xfer(&mut self, tick: u64, data: bool, mosi: u8) -> Result<u8, LimitExceeded> {
-        if !data {
-            self.check_trace_cap()?;
-        }
-        Ok(unsafe { shim_lcd_xfer(self.ptr.as_ptr(), tick, c_int::from(data), mosi) })
+        // SAFETY: `self.ptr` is exclusively owned and initialized.
+        let r = unsafe { shim_lcd_xfer(self.ptr.as_ptr(), tick, c_int::from(data), mosi) };
+        self.check_c_error()?;
+        Ok(r)
     }
     pub fn deselect(&mut self) -> Result<(), LimitExceeded> {
-        self.check_trace_cap()?;
+        // SAFETY: `self.ptr` is exclusively owned and initialized.
         unsafe { shim_lcd_deselect(self.ptr.as_ptr()) };
-        Ok(())
+        self.check_c_error()
     }
     pub fn reset(&mut self) -> Result<(), LimitExceeded> {
-        self.check_trace_cap()?;
+        // SAFETY: `self.ptr` is exclusively owned and initialized.
         unsafe { shim_lcd_reset(self.ptr.as_ptr()) };
-        Ok(())
+        self.check_c_error()
+    }
+    pub fn width(&self) -> usize {
+        // SAFETY: `self.ptr` is valid and initialized.
+        unsafe { shim_lcd_width(self.ptr.as_ptr()) }
+    }
+    pub fn height(&self) -> usize {
+        // SAFETY: `self.ptr` is valid and initialized.
+        unsafe { shim_lcd_height(self.ptr.as_ptr()) }
     }
     pub fn frame_bytes(&self) -> Vec<u8> {
-        let mut out = vec![0u8; LCD_F072_FRAME_BYTES];
+        // SAFETY: `self.ptr` is valid and initialized; C reports exact frame byte length.
+        let len = unsafe { shim_lcd_frame_len(self.ptr.as_ptr()) };
+        let mut out = vec![0u8; len];
+        // SAFETY: `out` has capacity and length `len` matching `shim_lcd_frame_len`.
         unsafe { shim_lcd_frame_bytes(self.ptr.as_ptr(), out.as_mut_ptr()) };
         out
     }
     pub fn error(&self) -> Option<String> {
-        let ptr = unsafe { shim_lcd_error(self.ptr.as_ptr()) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
-        }
+        // SAFETY: `shim_lcd_error` returns null or a valid static/model NUL-terminated string.
+        unsafe { opt_c_error(shim_lcd_error(self.ptr.as_ptr())) }
     }
     pub fn trace_bytes(&self) -> &[u8] {
         let mut len = 0usize;
+        // SAFETY: `self.ptr` is valid; `&mut len` is a valid out-pointer.
         let ptr = unsafe { shim_lcd_trace(self.ptr.as_ptr(), &mut len) };
+        // SAFETY: returned buffer is owned by `self` and lives for `&self`.
         unsafe { slice_from_c_text(ptr, len) }
     }
     pub fn commands(&self) -> u64 {
+        // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_lcd_commands(self.ptr.as_ptr()) }
     }
     pub fn pixels_written(&self) -> u64 {
+        // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_lcd_pixels_written(self.ptr.as_ptr()) }
     }
     pub fn limit_error(&self) -> Option<&LimitExceeded> {
@@ -258,6 +325,7 @@ impl LcdModel {
 
 impl Drop for LcdModel {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `shim_lcd_new` and is freed once.
         unsafe { shim_lcd_free(self.ptr.as_ptr()) };
     }
 }
@@ -278,6 +346,7 @@ impl ToneDutModel {
         fs_hz: u32,
         first_sample: u64,
     ) {
+        // SAFETY: `dst` holds `dst.len() * 2` contiguous `i16` samples writable for the call.
         unsafe {
             shim_tone_dut_fill(
                 self.refl_mag,
@@ -296,21 +365,27 @@ impl ToneDutModel {
 
 pub struct FlashModel {
     ptr: NonNull<c_void>,
-    words: Box<[u32]>,
+    /// Raw heap allocation owned via `Box::into_raw` so moving `FlashModel`
+    /// never invalidates the pointer held by C `flash_model.mem` (F8).
+    mem: NonNull<u32>,
+    word_len: usize,
     base: u32,
     size: u32,
-    max_trace_bytes: usize,
-    limit_hit: Option<LimitExceeded>,
 }
 
 impl FlashModel {
-    pub fn new(base: u32, size: u32, pagesize: u32, max_trace_bytes: usize) -> Self {
+    pub fn new(base: u32, size: u32, pagesize: u32) -> Self {
         assert!(size % 4 == 0 && pagesize > 0 && size % pagesize == 0);
-        let mut words = vec![0xFFFF_FFFFu32; (size / 4) as usize].into_boxed_slice();
-        let mem = words.as_mut_ptr().cast::<u8>();
-        let ptr = NonNull::new(unsafe { shim_flash_new(mem, base, size, pagesize) })
-            .expect("flash_model alloc");
-        Self { ptr, words, base, size, max_trace_bytes, limit_hit: None }
+        let word_len = (size / 4) as usize;
+        let raw_slice = Box::into_raw(vec![0xFFFF_FFFFu32; word_len].into_boxed_slice());
+        // SAFETY: `Box::into_raw` returns a non-null, 4-byte-aligned pointer valid for `word_len` `u32`s.
+        let mem = NonNull::new(raw_slice.cast::<u32>()).expect("flash backing alloc");
+        // SAFETY: `mem` remains pinned on the heap until `Drop` frees the C handle first.
+        let ptr = NonNull::new(unsafe {
+            shim_flash_new(mem.as_ptr().cast::<u8>(), base, size, pagesize)
+        })
+        .expect("flash_model alloc");
+        Self { ptr, mem, word_len, base, size }
     }
     pub fn load_region(&mut self, address: u32, data: &[u8]) -> Result<(), String> {
         let off = address
@@ -322,8 +397,10 @@ impl FlashModel {
         if end > self.size as usize {
             return Err(format!("flash load end 0x{end:x} exceeds size 0x{:x}", self.size));
         }
+        // SAFETY: `&mut self` grants exclusive access to the `self.size`-byte backing buffer;
+        // C only touches `mem` during FFI calls.
         let dst = unsafe {
-            std::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.size as usize)
+            std::slice::from_raw_parts_mut(self.mem.as_ptr().cast::<u8>(), self.size as usize)
         };
         dst[off..end].copy_from_slice(data);
         Ok(())
@@ -335,54 +412,48 @@ impl FlashModel {
         self.size
     }
     pub fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.size as usize) }
+        // SAFETY: `self.mem` is initialized for `self.size` bytes and immutable for `&self`.
+        unsafe { std::slice::from_raw_parts(self.mem.as_ptr().cast::<u8>(), self.size as usize) }
     }
-    fn check_trace_cap(&mut self) -> Result<(), LimitExceeded> {
-        if let Some(err) = &self.limit_hit {
-            return Err(err.clone());
-        }
-        let est = self.trace_bytes().len().saturating_add(64);
-        if est > self.max_trace_bytes {
-            let err = LimitExceeded::TraceBytes {
-                kind: "flash",
-                bytes: est,
-                cap: self.max_trace_bytes,
-            };
-            self.limit_hit = Some(err.clone());
-            return Err(err);
-        }
-        Ok(())
+    pub fn erase_page(&mut self, addr: u32) -> bool {
+        // SAFETY: `self.ptr` and backing `self.mem` are exclusively owned for `&mut self`.
+        unsafe { shim_flash_erase_page(self.ptr.as_ptr(), addr) == 0 }
     }
-    pub fn erase_page(&mut self, tick: u64, addr: u32) -> Result<bool, LimitExceeded> {
-        self.check_trace_cap()?;
-        Ok(unsafe { shim_flash_erase_page(self.ptr.as_ptr(), tick, addr) } == 0)
-    }
-    pub fn program(&mut self, tick: u64, addr: u32, halfwords: &[u16]) -> Result<bool, LimitExceeded> {
-        self.check_trace_cap()?;
+    pub fn program(&mut self, addr: u32, halfwords: &[u16]) -> bool {
+        // SAFETY: `self.ptr` is exclusively owned; `halfwords` is valid for `halfwords.len()` `u16`s.
         let rc = unsafe {
             shim_flash_program(
                 self.ptr.as_ptr(),
-                tick,
                 addr,
                 halfwords.as_ptr(),
                 halfwords.len() as u32,
             )
         };
-        Ok(rc == 0)
+        rc == 0
     }
-    pub fn trace_bytes(&self) -> &[u8] {
-        let mut len = 0usize;
-        let ptr = unsafe { shim_flash_trace(self.ptr.as_ptr(), &mut len) };
-        unsafe { slice_from_c_text(ptr, len) }
+    pub fn erases(&self) -> u64 {
+        // SAFETY: `self.ptr` is valid and initialized.
+        unsafe { shim_flash_erases(self.ptr.as_ptr()) }
     }
-    pub fn limit_error(&self) -> Option<&LimitExceeded> {
-        self.limit_hit.as_ref()
+    pub fn programs(&self) -> u64 {
+        // SAFETY: `self.ptr` is valid and initialized.
+        unsafe { shim_flash_programs(self.ptr.as_ptr()) }
+    }
+    pub fn errors(&self) -> u64 {
+        // SAFETY: `self.ptr` is valid and initialized.
+        unsafe { shim_flash_errors(self.ptr.as_ptr()) }
     }
 }
 
 impl Drop for FlashModel {
     fn drop(&mut self) {
+        // SAFETY: free the C struct holding `self.mem` BEFORE reclaiming the Rust Box.
         unsafe { shim_flash_free(self.ptr.as_ptr()) };
+        // SAFETY: `self.mem` + `self.word_len` came from `Box::into_raw` in `FlashModel::new`.
+        unsafe {
+            let slice = std::ptr::slice_from_raw_parts_mut(self.mem.as_ptr(), self.word_len);
+            drop(Box::from_raw(slice));
+        }
     }
 }
 
@@ -394,46 +465,64 @@ pub struct CdcPipeModel {
 
 impl CdcPipeModel {
     pub fn new(max_bytes: usize) -> Self {
-        let ptr = NonNull::new(unsafe { shim_cdc_new() }).expect("cdc_pipe alloc");
+        // SAFETY: `shim_cdc_new` allocates and initializes an owned `cdc_pipe`.
+        let ptr = NonNull::new(unsafe { shim_cdc_new(max_bytes) }).expect("cdc_pipe alloc");
         Self { ptr, max_bytes, limit_hit: None }
     }
-    fn check_cap(&mut self, add: usize) -> Result<(), LimitExceeded> {
+    fn check_c_error(&mut self) -> Result<(), LimitExceeded> {
         if let Some(err) = &self.limit_hit {
             return Err(err.clone());
         }
-        let next = unsafe { shim_cdc_total_bytes(self.ptr.as_ptr()) }.saturating_add(add);
-        if next > self.max_bytes {
-            let err = LimitExceeded::ConsoleBytes { bytes: next, cap: self.max_bytes };
+        // SAFETY: `shim_cdc_error` returns null or a valid static/model error string.
+        if let Some(detail) = unsafe { opt_c_error(shim_cdc_error(self.ptr.as_ptr())) } {
+            let err = if detail.contains("out of memory") {
+                LimitExceeded::ModelError { model: "cdc_pipe", detail }
+            } else {
+                // SAFETY: `self.ptr` is valid and initialized.
+                let bytes = unsafe { shim_cdc_total_bytes(self.ptr.as_ptr()) };
+                LimitExceeded::ConsoleBytes { bytes, cap: self.max_bytes }
+            };
             self.limit_hit = Some(err.clone());
             return Err(err);
         }
         Ok(())
     }
     pub fn host_send(&mut self, bytes: &[u8]) -> Result<(), LimitExceeded> {
-        self.check_cap(bytes.len())?;
+        if let Some(err) = &self.limit_hit {
+            return Err(err.clone());
+        }
+        // SAFETY: `self.ptr` is exclusively owned; `bytes` is valid for `bytes.len()`.
         unsafe { shim_cdc_host_send(self.ptr.as_ptr(), bytes.as_ptr(), bytes.len()) };
-        Ok(())
+        self.check_c_error()
     }
     pub fn rx_available(&self) -> usize {
+        // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_cdc_rx_available(self.ptr.as_ptr()) }
     }
     pub fn device_read(&mut self, dst: &mut [u8]) -> usize {
+        // SAFETY: `self.ptr` is exclusively owned; `dst` is writable for `dst.len()`.
         unsafe { shim_cdc_device_read(self.ptr.as_ptr(), dst.as_mut_ptr(), dst.len()) }
     }
     pub fn device_write(&mut self, src: &[u8]) -> Result<(), LimitExceeded> {
-        self.check_cap(src.len())?;
+        if let Some(err) = &self.limit_hit {
+            return Err(err.clone());
+        }
+        // SAFETY: `self.ptr` is exclusively owned; `src` is valid for `src.len()`.
         unsafe { shim_cdc_device_write(self.ptr.as_ptr(), src.as_ptr(), src.len()) };
-        Ok(())
+        self.check_c_error()
     }
     pub fn rx_reset(&mut self) {
+        // SAFETY: `self.ptr` is exclusively owned and initialized.
         unsafe { shim_cdc_rx_reset(self.ptr.as_ptr()) };
     }
     pub fn tx_bytes(&self) -> &[u8] {
         let mut len = 0usize;
+        // SAFETY: `self.ptr` is valid; `&mut len` is a valid out-pointer.
         let ptr = unsafe { shim_cdc_tx(self.ptr.as_ptr(), &mut len) };
         if ptr.is_null() || len == 0 {
             &[]
         } else {
+            // SAFETY: returned buffer is owned by `self` and lives for `&self`.
             unsafe { std::slice::from_raw_parts(ptr, len) }
         }
     }
@@ -444,6 +533,7 @@ impl CdcPipeModel {
 
 impl Drop for CdcPipeModel {
     fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated by `shim_cdc_new` and is freed once.
         unsafe { shim_cdc_free(self.ptr.as_ptr()) };
     }
 }

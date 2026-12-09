@@ -3,7 +3,7 @@
 #
 #   tests/host-sim/run check                  run all C/Rust tests, C-side S0_m1,
 #                                             Si5351 trace cross-check, compare.py
-#                                             and all 5 runnable negative controls
+#                                             and all runnable negative controls
 #   tests/host-sim/run test                   compile & run C + Rust unit tests only
 #   tests/host-sim/run c-oracle SCN OUTDIR    run T12a C oracle on SCN into OUTDIR
 #   tests/host-sim/run compare C_DIR R_DIR    compare C and Rust records
@@ -19,16 +19,58 @@ sim_models="$repo/tests/sim-models"
 die() { echo "host-sim/run: $*" >&2; exit 1; }
 say() { echo "host-sim/run: $*"; }
 
-# Pinned revisions used only until T01/A10 (sync HAL) and T12a land on master.
+# Pinned revisions (resolved to full 40-char SHAs and recorded in provenance.json).
+# Never silently swapped for working-tree files: pass --use-tree or HOST_SIM_USE_TREE=1
+# to explicitly build against the working tree instead of the pinned revisions (R33 F10).
 HAL_PIN=${HOST_SIM_HAL_PIN:-80f18a9}
-T12A_PIN=${HOST_SIM_T12A_PIN:-e9d0a08}
+T12A_PIN=${HOST_SIM_T12A_PIN:-1b7af092}
+USE_TREE=${HOST_SIM_USE_TREE:-0}
+if [ "${1:-}" = "--use-tree" ]; then
+    USE_TREE=1
+    shift
+fi
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
+
+HEAD_SHA=$(git -C "$repo" rev-parse --verify HEAD)
+HAL_SHA=""
+T12A_SHA=""
+if [ "$USE_TREE" != "1" ]; then
+    HAL_SHA=$(git -C "$repo" rev-parse --verify "${HAL_PIN}^{commit}")
+    T12A_SHA=$(git -C "$repo" rev-parse --verify "${T12A_PIN}^{commit}")
+fi
 
 OUT=$(realpath -m -- "${HOST_SIM_OUT:-$HOME/.cache/build/nanovna-rust-port/t11/$(basename "$repo")}")
 for t in /tmp /var/tmp; do
     case "$OUT/" in "$(realpath -m "$t")"/*) die "build/output dir must not be under $t: $OUT" ;; esac
 done
 mkdir -p "$OUT"
+
+record_provenance() {
+    local hal_src models_src oracle_src use_tree_json
+    if [ "$USE_TREE" = "1" ]; then
+        hal_src="working-tree:$HEAD_SHA"
+        models_src="working-tree:$HEAD_SHA"
+        oracle_src="working-tree:$HEAD_SHA"
+        use_tree_json="true"
+    else
+        hal_src="pin:$HAL_SHA"
+        models_src="pin:$T12A_SHA"
+        oracle_src="pin:$T12A_SHA"
+        use_tree_json="false"
+    fi
+    cat > "$OUT/provenance.json" <<EOF
+{
+  "schema": "nanovna-host-sim-provenance/1",
+  "host_sim_head": "$HEAD_SHA",
+  "use_tree": $use_tree_json,
+  "hal_source": "$hal_src",
+  "sim_models_source": "$models_src",
+  "si5351_decode_source": "working-tree:$HEAD_SHA",
+  "c_oracle_source": "$oracle_src"
+}
+EOF
+    say "provenance: hal=$hal_src models=$models_src oracle=$oracle_src si5351=working-tree:${HEAD_SHA:0:8}"
+}
 
 run_si5351_tests() {
     local d="$OUT/si5351-test"
@@ -45,15 +87,16 @@ run_si5351_tests() {
 }
 
 stage_models_dir() {
-    if [ -f "$sim_models/lcd_ili9341.c" ]; then
+    if [ "$USE_TREE" = "1" ]; then
+        [ -f "$sim_models/lcd_ili9341.c" ] || die "--use-tree set but $sim_models/lcd_ili9341.c missing"
         echo "$sim_models"
         return
     fi
-    local d="$OUT/models-$T12A_PIN"
+    local d="$OUT/models-${T12A_SHA:0:12}"
     if [ ! -f "$d/lcd_ili9341.c" ]; then
         rm -rf "$d" && mkdir -p "$d"
-        git -C "$repo" archive "$T12A_PIN" -- tests/reference-app/models \
-            | tar -x -C "$d" --strip-components=3
+        git -C "$repo" archive "$T12A_SHA" -- tests/sim-models \
+            | tar -x -C "$d" --strip-components=2
     fi
     echo "$d"
 }
@@ -62,7 +105,7 @@ build_and_test_rust() {
     local models_dir
     models_dir=$(stage_models_dir)
     local manifest target_dir bin
-    if grep -q 'fn wait_for_interrupt' "$repo/rust/crates/vna-hal/src/lib.rs" 2>/dev/null; then
+    if [ "$USE_TREE" = "1" ]; then
         local st="$OUT/stage-tree"
         rm -rf "$st" && mkdir -p "$st"
         cp -r "$repo/rust" "$st/rust"
@@ -70,12 +113,12 @@ build_and_test_rust() {
         manifest="$st/rust/Cargo.toml"
         target_dir="$OUT/target-tree"
     else
-        local st="$OUT/stage-$HAL_PIN"
+        local st="$OUT/stage-${HAL_SHA:0:12}"
         rm -rf "$st" && mkdir -p "$st"
-        git -C "$repo" archive "$HAL_PIN" -- rust | tar -x -C "$st"
+        git -C "$repo" archive "$HAL_SHA" -- rust | tar -x -C "$st"
         cp -r "$here" "$st/rust/host-sim"
         manifest="$st/rust/Cargo.toml"
-        target_dir="$OUT/target-$HAL_PIN"
+        target_dir="$OUT/target-${HAL_SHA:0:12}"
     fi
     python3 -I -B - "$(dirname "$manifest")" <<'PY'
 import pathlib, re, sys
@@ -96,24 +139,25 @@ PY
     CARGO_TARGET_DIR="$target_dir" \
     SIM_MODELS_CANONICAL_DIR="$sim_models" \
     SIM_MODELS_DIR="$models_dir" \
-        cargo test --manifest-path "$manifest" --offline -p nanovna-host-sim
+        cargo test --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim
     CARGO_TARGET_DIR="$target_dir" \
     SIM_MODELS_CANONICAL_DIR="$sim_models" \
     SIM_MODELS_DIR="$models_dir" \
-        cargo build --manifest-path "$manifest" --offline -p nanovna-host-sim --bin nanovna-host-sim
+        cargo build --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim --bin nanovna-host-sim
     bin="$target_dir/debug/nanovna-host-sim"
     echo "$bin" > "$OUT/host-sim-bin.path"
 }
 
 prepare_t12a() {
-    if [ -x "$repo/tests/reference-app/run.sh" ]; then
+    if [ "$USE_TREE" = "1" ]; then
+        [ -x "$repo/tests/reference-app/run.sh" ] || die "--use-tree set but tests/reference-app/run.sh missing"
         echo "$repo/tests/reference-app/run.sh"
         return
     fi
-    local src="$OUT/refapp-src-$T12A_PIN"
+    local src="$OUT/refapp-src-${T12A_SHA:0:12}"
     if [ ! -x "$src/tests/reference-app/run.sh" ]; then
         rm -rf "$src" && mkdir -p "$src/rust/checks"
-        git -C "$repo" archive "$T12A_PIN" -- tests/reference-app | tar -x -C "$src"
+        git -C "$repo" archive "$T12A_SHA" -- tests/reference-app tests/sim-models | tar -x -C "$src"
         cat > "$src/rust/checks/c-baseline" <<EOF
 #!/usr/bin/env bash
 exec "$repo/rust/checks/c-baseline" "\$@"
@@ -169,11 +213,13 @@ PY
 
 case "${1:-}" in
     test)
+        record_provenance
         run_si5351_tests
         build_and_test_rust
         ;;
     c-oracle)
-        [ $# -eq 3 ] || die "usage: $0 c-oracle SCENARIO OUTDIR"
+        [ $# -eq 3 ] || die "usage: $0 [--use-tree] c-oracle SCENARIO OUTDIR"
+        record_provenance
         refsh=$(prepare_t12a)
         REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
         REFAPP_BUILD="$OUT/refapp-build" "$refsh" run O2 "$2" "$3"
@@ -183,6 +229,7 @@ case "${1:-}" in
         exec python3 -I -B "$here/py/compare.py" "$@"
         ;;
     check)
+        record_provenance
         run_si5351_tests
         build_and_test_rust
         run_c_oracle_s0_m1
@@ -197,6 +244,6 @@ case "${1:-}" in
         say "ALL M1 GROUNDWORK CHECKS PASSED"
         ;;
     *)
-        die "usage: $0 {check|test|c-oracle SCENARIO OUTDIR|compare ...}"
+        die "usage: $0 [--use-tree] {check|test|c-oracle SCENARIO OUTDIR|compare ...}"
         ;;
 esac

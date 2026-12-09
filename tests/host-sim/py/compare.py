@@ -3,20 +3,30 @@
 
 Standard library only; invoke with `python3 -I -B`.
 
-Comparison tiers (per accepted T11 M0 plan and lead Decision 6):
-  1. Byte-for-byte exact:
-     - Framebuffers (*.rgb565): full-frame exact; any pixel diff fails.
-     - Console text structure & non-float commands (greeting, echoes, prompts,
-       info/version/sweep/freq/frequencies/pause/resume/errors, capture reply).
-     - Saved flash (flash.bin) and tick-stripped flash.trace when present.
+Comparison tiers (per accepted T11 M0 plan, lead Decision 6, and R33 F1/F2):
+  1. Byte-for-byte / exact:
+     - Exact file set listed in SHA256SUMS (no extra/missing or unhashed files).
+     - manifest.json exit_status == 0 on both sides.
+     - events.log: zero FAIL lines; bus-level flash counts (flash_erases,
+       flash_programs, flash_errors) equal across both sides.
+     - Framebuffers (*.rgb565): identical set, full-frame byte-exact.
+     - Console bytes: greeting, echoes, non-float replies, capture replies,
+       exact trailing `ch> ` prompt presence on every segment.
+     - flash.bin (when present on either side) byte-exact; flash.trace (if
+       present on either side) tick-stripped exact.
      - Tick-stripped I2C payload sequence (i2c.trace).
   2. Stated-rule comparison:
-     - Host float command replies (data, scan): exact row count & syntax;
-       normwise diff against C oracle <= data_tol (default 1e-5) AND against
-       scenario tone-DUT expectation when provided.
-     - LCD wire trace (lcd.trace): structural/MADCTL/RAMWR invariants (final
-       pixel equality is enforced full-frame exact on *.rgb565).
-     - Virtual timestamps in traces/events.log: not compared for equality.
+     - Host float command replies (data, scan): exact `\r\n` line endings,
+       exact single-space delimiters (no tabs/extra spaces), exact fixed-point
+       decimal precision matching C (no scientific notation), exact integer
+       frequency column in `scan`, exact row count, normwise diff vs C oracle
+       <= data_tol (default 1e-5, per T11 M0 decision 96a2b6d0: host x86-64
+       SSE floats vs C host oracle; ARM F072 bit-exactness lives in T12).
+     - Scenario expectations (`expect-magnitude data`, `expect-magnitude scan`,
+       `expect-capture`): bound to their exact preceding `send` command index;
+       non-float replies and unevaluated expectations fail explicitly.
+     - LCD wire trace (lcd.trace): non-zero RAMWR (2C) and valid MADCTL (28).
+     - Virtual timestamps and C two-thread scheduler counters: not compared.
   3. Out of scope: ARM codegen/ABI/libgcc floats (T12 Unicorn), retained C
      board support / ISR preemption (T16 hardware).
 """
@@ -32,24 +42,28 @@ import sys
 from pathlib import Path
 
 PROMPT = b"ch> "
-FLOAT_LINE_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
+FIXED_FLOAT_RE = re.compile(rb"^[+-]?\d+\.\d+$")
+INT_TOK_RE = re.compile(rb"^\d+$")
+FLASH_KEYS = ("flash_erases", "flash_programs", "flash_errors")
 
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def verify_sha256sums(rec_dir: Path, label: str, errors: list[str]) -> None:
+def verify_sha256sums(rec_dir: Path, label: str, errors: list[str]) -> set[str]:
     sums_path = rec_dir / "SHA256SUMS"
+    listed: set[str] = set()
     if not sums_path.is_file():
         errors.append(f"{label}: missing SHA256SUMS")
-        return
+        return listed
     for lineno, line in enumerate(sums_path.read_text("utf-8").splitlines(), 1):
         parts = line.split()
         if len(parts) != 2:
             errors.append(f"{label}: SHA256SUMS:{lineno}: malformed line")
             continue
         want, fname = parts
+        listed.add(fname)
         target = rec_dir / fname
         if not target.is_file():
             errors.append(f"{label}: SHA256SUMS references missing file {fname}")
@@ -57,6 +71,74 @@ def verify_sha256sums(rec_dir: Path, label: str, errors: list[str]) -> None:
         got = sha256_file(target)
         if got != want:
             errors.append(f"{label}: SHA256SUMS mismatch for {fname}: got {got[:12]} want {want[:12]}")
+    on_disk = {p.name for p in rec_dir.iterdir() if p.is_file() and p.name not in ("SHA256SUMS", "manifest.json")}
+    unhashed = sorted(on_disk - listed)
+    if unhashed:
+        errors.append(f"{label}: unhashed file(s) absent from SHA256SUMS: {unhashed}")
+    return listed
+
+
+def compare_file_sets(c_files: set[str], r_files: set[str], errors: list[str]) -> None:
+    if c_files != r_files:
+        errors.append(f"file set differs: C={sorted(c_files)} Rust={sorted(r_files)}")
+
+
+def compare_manifest(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
+    cm = c_dir / "manifest.json"
+    rm = r_dir / "manifest.json"
+    c_exit = None
+    r_exit = None
+    for label, mp in (("C", cm), ("Rust", rm)):
+        if not mp.is_file():
+            errors.append(f"{label}: missing manifest.json")
+            continue
+        try:
+            data = json.loads(mp.read_text("utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"{label}: malformed manifest.json: {exc}")
+            continue
+        ex = data.get("exit_status")
+        if label == "C":
+            c_exit = ex
+        else:
+            r_exit = ex
+        if ex != 0:
+            errors.append(f"manifest.json exit_status: {label} exit_status={ex} (must be 0)")
+    summary["manifest"] = {"c_exit_status": c_exit, "rust_exit_status": r_exit}
+
+
+def _parse_events_log(path: Path, label: str, errors: list[str]) -> dict[str, int] | None:
+    if not path.is_file():
+        errors.append(f"{label}: missing events.log")
+        return None
+    counts: dict[str, int] | None = None
+    for line in path.read_text("utf-8").splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) >= 2 and parts[1] == "FAIL":
+            errors.append(f"{label}: events.log contains FAIL: {line.strip()}")
+        if len(parts) >= 3 and parts[1] == "summary":
+            kv = {}
+            for tok in parts[2].split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    if k in FLASH_KEYS:
+                        try:
+                            kv[k] = int(v)
+                        except ValueError:
+                            errors.append(f"{label}: events.log non-integer {tok}")
+            counts = kv
+    if counts is None or any(k not in counts for k in FLASH_KEYS):
+        errors.append(f"{label}: events.log missing summary flash counts ({FLASH_KEYS})")
+        return None
+    return counts
+
+
+def compare_events_log(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
+    cc = _parse_events_log(c_dir / "events.log", "C", errors)
+    rc = _parse_events_log(r_dir / "events.log", "Rust", errors)
+    if cc is not None and rc is not None and cc != rc:
+        errors.append(f"events.log flash counts differ: C={cc} Rust={rc}")
+    summary["events_flash"] = {"c": cc, "rust": rc}
 
 
 def compare_framebuffers(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
@@ -98,28 +180,22 @@ def compare_framebuffers(c_dir: Path, r_dir: Path, errors: list[str], summary: d
     summary["frames"] = frame_info
 
 
-def split_console_segments(blob: bytes) -> tuple[bytes, list[tuple[bytes, bytes]]]:
-    """Split console.bin into (greeting, [(command_line, reply_bytes), ...]).
-
-    Each segment is delimited by the prompt `ch> `. Command lines end at `\\r\\n`.
-    Binary `capture` replies may contain arbitrary bytes, so we handle `capture`
-    by exact framebuffer length (153600 or 307200) when encountered.
-    """
+def split_console_segments(blob: bytes) -> tuple[bytes, bool, list[tuple[bytes, bytes, bool]]]:
+    """Split console.bin into (greeting, greeting_has_prompt, [(cmd, reply, has_prompt), ...])."""
     idx = blob.find(PROMPT)
     if idx < 0:
-        return blob, []
+        return blob, False, []
     greeting = blob[: idx + len(PROMPT)]
     pos = idx + len(PROMPT)
-    segments = []
+    segments: list[tuple[bytes, bytes, bool]] = []
     while pos < len(blob):
         eol = blob.find(b"\r\n", pos)
         if eol < 0:
-            segments.append((blob[pos:], b""))
+            segments.append((blob[pos:], b"", False))
             break
         cmd = blob[pos:eol]
         reply_start = eol + 2
         if cmd.strip() == b"capture":
-            # Binary capture payload is 153600 B (F072) or 307200 B (F303) before prompt.
             found = None
             for cap_len in (153600, 307200):
                 end = reply_start + cap_len
@@ -127,49 +203,307 @@ def split_console_segments(blob: bytes) -> tuple[bytes, list[tuple[bytes, bytes]
                     found = end
                     break
             if found is not None:
-                segments.append((cmd, blob[reply_start:found]))
+                segments.append((cmd, blob[reply_start:found], True))
                 pos = found + len(PROMPT)
                 continue
         nxt = blob.find(PROMPT, reply_start)
         if nxt < 0:
-            segments.append((cmd, blob[reply_start:]))
+            segments.append((cmd, blob[reply_start:], False))
             break
-        segments.append((cmd, blob[reply_start:nxt]))
+        segments.append((cmd, blob[reply_start:nxt], True))
         pos = nxt + len(PROMPT)
-    return greeting, segments
+    return greeting, True, segments
 
 
-def parse_float_rows(reply: bytes) -> list[list[float]] | None:
-    lines = reply.split(b"\r\n")
-    if lines and lines[-1] == b"":
-        lines = lines[:-1]
-    rows = []
-    for raw in lines:
-        try:
-            toks = raw.decode("ascii").split()
-        except UnicodeDecodeError:
-            return None
-        if not toks or any(not FLOAT_LINE_RE.match(t) for t in toks):
-            return None
-        rows.append([float(t) for t in toks])
-    return rows
+def _unescape_send(quoted: str) -> bytes:
+    out = bytearray()
+    i = 0
+    raw = quoted.encode("utf-8")
+    while i < len(raw):
+        if raw[i] != 0x5C:  # backslash
+            out.append(raw[i])
+            i += 1
+            continue
+        i += 1
+        if i >= len(raw):
+            break
+        c = raw[i]
+        if c == ord("r"):
+            out.append(0x0D)
+        elif c == ord("n"):
+            out.append(0x0A)
+        elif c == ord("t"):
+            out.append(0x09)
+        elif c == ord("x") and i + 2 < len(raw):
+            out.append(int(raw[i + 1 : i + 3].decode("ascii"), 16))
+            i += 2
+        else:
+            out.append(c)
+        i += 1
+    return bytes(out)
 
 
 def parse_scenario_expectations(scenario_path: Path | None) -> list[dict]:
+    """Parse scenario expectations and bind each to its exact preceding `send` command index."""
     if scenario_path is None or not scenario_path.is_file():
         return []
-    exps = []
-    for line in scenario_path.read_text("utf-8").splitlines():
-        line = line.split("#", 1)[0].strip()
+    exps: list[dict] = []
+    cmd_count = 0
+    last_cmd_idx: int | None = None
+    last_frame: str | None = None
+    for lineno, raw_line in enumerate(scenario_path.read_text("utf-8").splitlines(), 1):
+        # Strip comment outside double quotes.
+        in_q = False
+        cleaned = []
+        i = 0
+        while i < len(raw_line):
+            ch = raw_line[i]
+            if ch == "\\" and in_q and i + 1 < len(raw_line):
+                cleaned.append(ch)
+                cleaned.append(raw_line[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_q = not in_q
+            if ch == "#" and not in_q:
+                break
+            cleaned.append(ch)
+            i += 1
+        line = "".join(cleaned).strip()
+        if not line:
+            continue
+        if line.startswith("send "):
+            m = re.match(r'^send\s+"((?:\\.|[^"\\])*)"$', line)
+            if m:
+                payload = _unescape_send(m.group(1))
+                # Each \r submits one console command.
+                n_cmds = max(1, payload.count(b"\r"))
+                for _ in range(n_cmds):
+                    last_cmd_idx = cmd_count
+                    cmd_count += 1
+            continue
         toks = line.split()
-        if len(toks) >= 2 and toks[0] == "expect-magnitude":
-            rec = {"kind": toks[1]}
+        if toks[0] == "frame" and len(toks) == 2:
+            last_frame = toks[1]
+        elif toks[0] == "expect-capture":
+            exps.append({"kind": "capture", "cmd_idx": last_cmd_idx, "frame": last_frame, "line": lineno})
+        elif toks[0] == "expect-magnitude" and len(toks) >= 2:
+            rec: dict = {"kind": toks[1], "cmd_idx": last_cmd_idx, "line": lineno}
             for t in toks[2:]:
                 if "=" in t:
                     k, v = t.split("=", 1)
                     rec[k] = int(v) if k == "points" else float(v)
             exps.append(rec)
     return exps
+
+
+def _parse_strict_numeric_reply(
+    name: str,
+    reply: bytes,
+    *,
+    has_freq: bool,
+    allow_trailing_space: bool,
+) -> tuple[bool, list[bool], list[list[bytes]], str | None]:
+    """Parse a strict CRLF, single-space-delimited numeric reply (data or scan).
+
+    Returns (trailing_crlf, row_trailing_spaces, rows_of_raw_tokens, error_reason).
+    Rejects bare LF/CR, tabs, multiple/leading spaces, unexpected trailing space,
+    and non-fixed floats (e.g. scientific notation).
+    """
+    if not reply:
+        return False, [], [], "empty reply"
+    stripped = reply.replace(b"\r\n", b"")
+    if b"\n" in stripped or b"\r" in stripped:
+        return False, [], [], "line-ending syntax differs (bare LF/CR)"
+    trailing_crlf = reply.endswith(b"\r\n")
+    lines = reply.split(b"\r\n")
+    if trailing_crlf:
+        lines = lines[:-1]
+    rows: list[list[bytes]] = []
+    row_ts: list[bool] = []
+    for r_i, raw in enumerate(lines):
+        if b"\t" in raw:
+            return trailing_crlf, [], [], f"row {r_i}: delimiter/syntax differs (tab character)"
+        if not raw or raw.startswith(b" ") or b"  " in raw:
+            return trailing_crlf, [], [], f"row {r_i}: delimiter/syntax differs (whitespace)"
+        ts = raw.endswith(b" ")
+        if ts:
+            if not allow_trailing_space:
+                return trailing_crlf, [], [], f"row {r_i}: delimiter/syntax differs (trailing space)"
+            raw = raw[:-1]
+            if not raw or raw.endswith(b" "):
+                return trailing_crlf, [], [], f"row {r_i}: delimiter/syntax differs (whitespace)"
+        parts = raw.split(b" ")
+        for c_j, tok in enumerate(parts):
+            if has_freq and c_j == 0:
+                if not INT_TOK_RE.match(tok):
+                    return trailing_crlf, [], [], f"row {r_i} col 0: frequency syntax invalid {tok!r}"
+            else:
+                if not FIXED_FLOAT_RE.match(tok):
+                    return trailing_crlf, [], [], f"row {r_i} col {c_j}: number format differs ({tok!r} not fixed-point)"
+        rows.append(parts)
+        row_ts.append(ts)
+    return trailing_crlf, row_ts, rows, None
+
+
+def _compare_numeric_reply(
+    idx: int,
+    name: str,
+    cmd_args: list[str],
+    crep: bytes,
+    rrep: bytes,
+    data_tol: float,
+    bound_exps: list[dict],
+    errors: list[str],
+) -> tuple[float, float]:
+    scan_mask = 0
+    if name == "scan":
+        scan_mask = int(cmd_args[4]) if len(cmd_args) >= 5 and cmd_args[4].isdigit() else 0
+        if scan_mask == 0 or (scan_mask & 0x80):
+            if crep != rrep:
+                errors.append(f"console cmd #{idx} (scan): non-text reply differs")
+            for exp in bound_exps:
+                if exp["kind"] in ("data", "scan"):
+                    errors.append(f"expect-magnitude {exp['kind']} on cmd #{idx}: scan outmask={scan_mask} has no text floats")
+            return 0.0, 0.0
+    has_freq = (name == "scan") and bool(scan_mask & 1)
+    allow_ts = name == "scan"
+    c_crlf, c_ts, crows, c_err = _parse_strict_numeric_reply(
+        name, crep, has_freq=has_freq, allow_trailing_space=allow_ts
+    )
+    r_crlf, r_ts, rrows, r_err = _parse_strict_numeric_reply(
+        name, rrep, has_freq=has_freq, allow_trailing_space=allow_ts
+    )
+    if c_err is not None:
+        # C reply itself is non-float (e.g., usage/error reply): compare exact bytes,
+        # and fail any expect-magnitude bound to this command!
+        if crep != rrep:
+            errors.append(f"console cmd #{idx} ({name}): non-float reply differs")
+        for exp in bound_exps:
+            if exp["kind"] in ("data", "scan"):
+                errors.append(f"expect-magnitude {exp['kind']} on cmd #{idx}: non-float reply ({c_err})")
+        return 0.0, 0.0
+    if r_err is not None:
+        errors.append(f"console cmd #{idx} ({name}) {r_err}")
+        return 0.0, 0.0
+    if c_crlf != r_crlf:
+        errors.append(f"console cmd #{idx} ({name}): line-ending syntax differs (trailing CRLF C={c_crlf} Rust={r_crlf})")
+        return 0.0, 0.0
+    if len(crows) != len(rrows):
+        errors.append(f"console cmd #{idx} ({name}): row count C={len(crows)} Rust={len(rrows)}")
+        return 0.0, 0.0
+
+    max_diff = 0.0
+    max_dev = 0.0
+    for r_i, (cr, rr) in enumerate(zip(crows, rrows)):
+        if c_ts[r_i] != r_ts[r_i]:
+            errors.append(
+                f"console cmd #{idx} ({name}) row {r_i}: delimiter/syntax differs (trailing space C={c_ts[r_i]} Rust={r_ts[r_i]})"
+            )
+            continue
+        if len(cr) != len(rr):
+            errors.append(f"console cmd #{idx} ({name}) row {r_i}: col count C={len(cr)} Rust={len(rr)}")
+            break
+        # Strict per-column syntax & precision check against C.
+        fmt_bad = False
+        for c_j, (ctok, rtok) in enumerate(zip(cr, rr)):
+            if has_freq and c_j == 0:
+                if ctok != rtok:
+                    errors.append(f"console cmd #{idx} (scan) row {r_i} col 0: frequency differs C={ctok!r} Rust={rtok!r}")
+                    fmt_bad = True
+            else:
+                c_dec = len(ctok.split(b".", 1)[1])
+                r_dec = len(rtok.split(b".", 1)[1])
+                if c_dec != r_dec:
+                    errors.append(
+                        f"console cmd #{idx} ({name}) row {r_i} col {c_j}: number format differs "
+                        f"(decimal digits C={c_dec} Rust={r_dec}, C={ctok!r} Rust={rtok!r})"
+                    )
+                    fmt_bad = True
+        if fmt_bad:
+            continue
+        if name == "data" and len(cr) == 2:
+            c0, c1 = float(cr[0]), float(cr[1])
+            r0, r1 = float(rr[0]), float(rr[1])
+            diff = math.hypot(r0 - c0, r1 - c1)
+            max_diff = max(max_diff, diff)
+            if diff > data_tol:
+                errors.append(
+                    f"console cmd #{idx} (data) row {r_i}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
+                )
+        elif name == "scan":
+            first_float = 1 if has_freq else 0
+            for p_start in range(first_float, len(cr) - 1, 2):
+                c0, c1 = float(cr[p_start]), float(cr[p_start + 1])
+                r0, r1 = float(rr[p_start]), float(rr[p_start + 1])
+                diff = math.hypot(r0 - c0, r1 - c1)
+                max_diff = max(max_diff, diff)
+                if diff > data_tol:
+                    errors.append(
+                        f"console cmd #{idx} (scan) row {r_i} cols {p_start}:{p_start+1}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
+                    )
+        else:
+            for c_j, (ctok, rtok) in enumerate(zip(cr, rr)):
+                diff = abs(float(rtok) - float(ctok))
+                max_diff = max(max_diff, diff)
+                if diff > data_tol:
+                    errors.append(
+                        f"console cmd #{idx} ({name}) row {r_i} col {c_j}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
+                    )
+
+    # Evaluate every scenario expectation bound to this exact command.
+    for exp in bound_exps:
+        if exp["kind"] == "data":
+            if name != "data":
+                errors.append(f"expect-magnitude data bound to non-data cmd #{idx} ({name})")
+                continue
+            if "points" in exp and len(rrows) != exp["points"]:
+                errors.append(f"console cmd #{idx} (data): expected {exp['points']} rows, got {len(rrows)}")
+            for r_i, rr in enumerate(rrows):
+                if len(rr) != 2:
+                    errors.append(f"console cmd #{idx} (data) row {r_i}: expected 2 columns, got {len(rr)}")
+                    break
+                dev = abs(math.hypot(float(rr[0]), float(rr[1])) - exp["s"])
+                max_dev = max(max_dev, dev)
+                if dev > exp["tol"]:
+                    errors.append(
+                        f"console cmd #{idx} (data) row {r_i}: |mag-{exp['s']}|={dev:.3e} > tol {exp['tol']:.3e}"
+                    )
+        elif exp["kind"] == "scan":
+            if name != "scan":
+                errors.append(f"expect-magnitude scan bound to non-scan cmd #{idx} ({name})")
+                continue
+            outmask = int(cmd_args[4]) if len(cmd_args) >= 5 and cmd_args[4].isdigit() else 7
+            has_freq = bool(outmask & 1)
+            has_s11 = bool(outmask & 2)
+            has_s21 = bool(outmask & 4)
+            col = 1 if has_freq else 0
+            s11_cols = (col, col + 1) if has_s11 else None
+            if has_s11:
+                col += 2
+            s21_cols = (col, col + 1) if has_s21 else None
+            for r_i, rr in enumerate(rrows):
+                if "s11" in exp:
+                    if s11_cols is None or s11_cols[1] >= len(rr):
+                        errors.append(f"console cmd #{idx} (scan) row {r_i}: s11 columns missing")
+                        break
+                    dev = abs(math.hypot(float(rr[s11_cols[0]]), float(rr[s11_cols[1]])) - exp["s11"])
+                    max_dev = max(max_dev, dev)
+                    if dev > exp["tol"]:
+                        errors.append(
+                            f"console cmd #{idx} (scan) row {r_i}: |s11-{exp['s11']}|={dev:.3e} > tol {exp['tol']:.3e}"
+                        )
+                if "s21" in exp:
+                    if s21_cols is None or s21_cols[1] >= len(rr):
+                        errors.append(f"console cmd #{idx} (scan) row {r_i}: s21 columns missing")
+                        break
+                    dev = abs(math.hypot(float(rr[s21_cols[0]]), float(rr[s21_cols[1]])) - exp["s21"])
+                    max_dev = max(max_dev, dev)
+                    if dev > exp["tol"]:
+                        errors.append(
+                            f"console cmd #{idx} (scan) row {r_i}: |s21-{exp['s21']}|={dev:.3e} > tol {exp['tol']:.3e}"
+                        )
+    return max_diff, max_dev
 
 
 def compare_console(
@@ -183,71 +517,75 @@ def compare_console(
 ) -> None:
     cb = (c_dir / "console.bin").read_bytes()
     rb = (r_dir / "console.bin").read_bytes()
-    cg, c_segs = split_console_segments(cb)
-    rg, r_segs = split_console_segments(rb)
-    if cg != rg:
+    cg, c_gp, c_segs = split_console_segments(cb)
+    rg, r_gp, r_segs = split_console_segments(rb)
+    if cg != rg or c_gp != r_gp:
         errors.append(f"console greeting differs: C={cg!r} Rust={rg!r}")
     if len(c_segs) != len(r_segs):
         errors.append(f"console command count differs: C={len(c_segs)} Rust={len(r_segs)}")
         return
-    exp_iter = iter(expectations)
+
+    by_cmd: dict[int, list[dict]] = {}
+    evaluated: set[int] = set()
+    for e_idx, exp in enumerate(expectations):
+        cid = exp.get("cmd_idx")
+        if cid is None:
+            errors.append(f"unevaluated scenario expectation: line {exp.get('line')} ({exp.get('kind')}) has no preceding send")
+            evaluated.add(e_idx)
+        else:
+            by_cmd.setdefault(cid, []).append({**exp, "_idx": e_idx})
+
     max_float_diff = 0.0
     max_dut_dev = 0.0
-    for idx, ((ccmd, crep), (rcmd, rrep)) in enumerate(zip(c_segs, r_segs)):
+    for idx, ((ccmd, crep, c_has_p), (rcmd, rrep, r_has_p)) in enumerate(zip(c_segs, r_segs)):
         if ccmd != rcmd:
             errors.append(f"console cmd #{idx}: echo differs C={ccmd!r} Rust={rcmd!r}")
             continue
         verb = ccmd.decode("ascii", "replace").strip().split()
         name = verb[0] if verb else ""
+        if c_has_p != r_has_p:
+            errors.append(
+                f"console cmd #{idx} ({name}): trailing prompt differs (C={c_has_p} Rust={r_has_p})"
+            )
+        bound = by_cmd.get(idx, [])
+        for b in bound:
+            evaluated.add(b["_idx"])
         if name in ("data", "scan"):
-            crows = parse_float_rows(crep)
-            rrows = parse_float_rows(rrep)
-            if crows is None or rrows is None:
-                if crep != rrep:
-                    errors.append(f"console cmd #{idx} ({name}): non-float reply differs")
-                continue
-            if len(crows) != len(rrows):
-                errors.append(f"console cmd #{idx} ({name}): row count C={len(crows)} Rust={len(rrows)}")
-                continue
-            exp = next(exp_iter, None) if expectations else None
-            if exp and exp.get("kind") == "data" and "points" in exp and len(rrows) != exp["points"]:
-                errors.append(f"console cmd #{idx} (data): expected {exp['points']} rows, got {len(rrows)}")
-            for r_i, (cr, rr) in enumerate(zip(crows, rrows)):
-                if len(cr) != len(rr):
-                    errors.append(f"console cmd #{idx} ({name}) row {r_i}: col count C={len(cr)} Rust={len(rr)}")
-                    break
-                if name == "data" and len(cr) == 2:
-                    diff = math.hypot(rr[0] - cr[0], rr[1] - cr[1])
-                    max_float_diff = max(max_float_diff, diff)
-                    if diff > data_tol:
-                        errors.append(
-                            f"console cmd #{idx} (data) row {r_i}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
-                        )
-                    if exp and exp.get("kind") == "data":
-                        dev = abs(math.hypot(rr[0], rr[1]) - exp["s"])
-                        max_dut_dev = max(max_dut_dev, dev)
-                        if dev > exp["tol"]:
-                            errors.append(
-                                f"console cmd #{idx} (data) row {r_i}: |mag-{exp['s']}|={dev:.3e} > tol {exp['tol']:.3e}"
-                            )
-                else:
-                    for c_j, (cv, rv) in enumerate(zip(cr, rr)):
-                        diff = abs(rv - cv)
-                        max_float_diff = max(max_float_diff, diff)
-                        if diff > data_tol:
-                            errors.append(
-                                f"console cmd #{idx} ({name}) row {r_i} col {c_j}: diff={diff:.3e} > tol {data_tol:.3e}"
-                            )
+            d_diff, d_dev = _compare_numeric_reply(
+                idx, name, verb, crep, rrep, data_tol, bound, errors
+            )
+            max_float_diff = max(max_float_diff, d_diff)
+            max_dut_dev = max(max_dut_dev, d_dev)
         elif name == "info" and allow_build_time_diff:
             clines = [l for l in crep.split(b"\r\n") if not l.startswith(b"Build Time:")]
             rlines = [l for l in rrep.split(b"\r\n") if not l.startswith(b"Build Time:")]
             if clines != rlines:
                 errors.append(f"console cmd #{idx} (info): non-Build-Time lines differ")
+            for b in bound:
+                if b["kind"] in ("data", "scan"):
+                    errors.append(f"expect-magnitude {b['kind']} bound to non-numeric cmd #{idx} ({name})")
         else:
             if crep != rrep:
                 errors.append(
                     f"console cmd #{idx} ({name}): reply differs (C {len(crep)}B vs Rust {len(rrep)}B)"
                 )
+            for b in bound:
+                if b["kind"] == "capture":
+                    fname = b.get("frame")
+                    fp = (r_dir / f"{fname}.rgb565") if fname else None
+                    if fp is None or not fp.is_file():
+                        errors.append(f"expect-capture on cmd #{idx}: missing frame {fname}.rgb565")
+                    elif rrep != fp.read_bytes():
+                        errors.append(f"expect-capture on cmd #{idx}: capture bytes differ from {fname}.rgb565")
+                elif b["kind"] in ("data", "scan"):
+                    errors.append(f"expect-magnitude {b['kind']} bound to non-numeric cmd #{idx} ({name})")
+
+    for e_idx, exp in enumerate(expectations):
+        if e_idx not in evaluated:
+            errors.append(
+                f"unevaluated scenario expectation: line {exp.get('line')} ({exp.get('kind')}) bound to cmd #{exp.get('cmd_idx')}"
+            )
+
     summary["console"] = {
         "commands": len(c_segs),
         "max_float_diff": max_float_diff,
@@ -300,6 +638,8 @@ def compare_lcd_trace(r_dir: Path, errors: list[str], summary: dict) -> None:
             madctls.append(toks[1])
     if ramwr == 0:
         errors.append("lcd.trace has zero RAMWR (2C) commands")
+    if not madctls:
+        errors.append("lcd.trace has zero MADCTL (36) commands")
     bad_madctl = [m for m in madctls if m.upper() != "28"]
     if bad_madctl:
         errors.append(f"lcd.trace has unexpected MADCTL value(s): {bad_madctl}")
@@ -309,19 +649,25 @@ def compare_lcd_trace(r_dir: Path, errors: list[str], summary: dict) -> None:
 def compare_flash(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
     cf = c_dir / "flash.bin"
     rf = r_dir / "flash.bin"
-    if cf.is_file() and rf.is_file():
-        cb = cf.read_bytes()
-        rb = rf.read_bytes()
-        if cb != rb:
-            errors.append(f"flash.bin differs (C={len(cb)}B Rust={len(rb)}B)")
-        summary["flash_bin"] = {"status": "exact" if cb == rb else "mismatch", "bytes": len(cb)}
+    if cf.is_file() or rf.is_file():
+        if not cf.is_file() or not rf.is_file():
+            errors.append(f"flash.bin presence differs (C={cf.is_file()} Rust={rf.is_file()})")
+        else:
+            cb = cf.read_bytes()
+            rb = rf.read_bytes()
+            if cb != rb:
+                errors.append(f"flash.bin differs (C={len(cb)}B Rust={len(rb)}B)")
+            summary["flash_bin"] = {"status": "exact" if cb == rb else "mismatch", "bytes": len(cb)}
     ct = c_dir / "flash.trace"
     rt = r_dir / "flash.trace"
-    if ct.is_file() and rt.is_file():
-        cl = strip_tick_lines(ct)
-        rl = strip_tick_lines(rt)
-        if cl != rl:
-            errors.append(f"flash.trace differs (C={len(cl)} ops Rust={len(rl)} ops)")
+    if ct.is_file() or rt.is_file():
+        if not ct.is_file() or not rt.is_file():
+            errors.append(f"flash.trace presence differs (C={ct.is_file()} Rust={rt.is_file()})")
+        else:
+            cl = strip_tick_lines(ct)
+            rl = strip_tick_lines(rt)
+            if cl != rl:
+                errors.append(f"flash.trace differs (C={len(cl)} ops Rust={len(rl)} ops)")
 
 
 def compare_records(
@@ -333,8 +679,11 @@ def compare_records(
 ) -> tuple[bool, list[str], dict]:
     errors: list[str] = []
     summary: dict = {}
-    verify_sha256sums(c_dir, "C", errors)
-    verify_sha256sums(r_dir, "Rust", errors)
+    c_files = verify_sha256sums(c_dir, "C", errors)
+    r_files = verify_sha256sums(r_dir, "Rust", errors)
+    compare_file_sets(c_files, r_files, errors)
+    compare_manifest(c_dir, r_dir, errors, summary)
+    compare_events_log(c_dir, r_dir, errors, summary)
     compare_framebuffers(c_dir, r_dir, errors, summary)
     expectations = parse_scenario_expectations(scenario)
     if (c_dir / "console.bin").is_file() and (r_dir / "console.bin").is_file():
@@ -373,9 +722,8 @@ def run_self_check(
         return 2
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    # Baseline positive check: C record compared against clean synthetic copy (with shifted ticks).
+    # Positive control: C record vs tick-shifted copy (proves tick-independence of Tier 1).
     base_copy = _make_copy(c_dir, work_dir / "ctrl-baseline")
-    # Shift virtual ticks in i2c.trace to prove tick-independence of Tier 1 payload check.
     i2c_lines = (base_copy / "i2c.trace").read_text("utf-8").splitlines()
     shifted = []
     for line in i2c_lines:
@@ -394,67 +742,295 @@ def run_self_check(
     print("[self-check PASS] baseline synthetic copy (tick-shifted) accepted")
 
     all_ok = True
+    ctrl_count = 0
 
-    def check_neg(name: str, rec: Path, expected_substr: str) -> None:
-        nonlocal all_ok
-        _resign_sums(rec)
-        ok_n, errs_n, _ = compare_records(c_dir, rec, scenario=scenario)
+    def check_neg(
+        name: str,
+        rec: Path,
+        expected_substr: str,
+        *,
+        ref_dir: Path = c_dir,
+        scn: Path = scenario,
+        resign: bool = True,
+    ) -> None:
+        nonlocal all_ok, ctrl_count
+        ctrl_count += 1
+        if resign:
+            _resign_sums(rec)
+        ok_n, errs_n, _ = compare_records(ref_dir, rec, scenario=scn)
         matched = (not ok_n) and any(expected_substr in e for e in errs_n)
         tag = "OK-FAIL" if matched else "UNEXPECTED-PASS"
-        detail = errs_n[0] if errs_n else "no error reported"
-        print(f"[control {tag}] {name}: {detail}")
+        detail = next((e for e in errs_n if expected_substr in e), errs_n[0] if errs_n else "no error")
+        print(f"[control {tag}] {ctrl_count:02d}. {name}: {detail}")
         if not matched:
             all_ok = False
 
-    # Control 1: DUT magnitude perturbation (scale first data 0 row by 0.6/0.5 = 1.2x).
-    c1 = _make_copy(c_dir, work_dir / "ctrl-1-dut-mag")
-    raw = (c1 / "console.bin").read_bytes()
-    marker = b"ch> data 0\r\n"
-    pos = raw.index(marker) + len(marker)
-    eol = raw.index(b"\r\n", pos)
-    a, b = (float(x) for x in raw[pos:eol].decode("ascii").split())
-    mut_row = f"{a * 1.2:.9f} {b * 1.2:.9f}".encode("ascii")
-    (c1 / "console.bin").write_bytes(raw[:pos] + mut_row + raw[eol:])
-    check_neg("1. dut-magnitude-perturbed (data 0)", c1, "(data) row 0:")
+    # 1. SHA256SUMS integrity (tampered file without re-signing).
+    c_sha = _make_copy(c_dir, work_dir / "ctrl-sha256")
+    (c_sha / "i2c.trace").write_bytes((c_sha / "i2c.trace").read_bytes() + b" ")
+    check_neg("sha256sums-tampered", c_sha, "SHA256SUMS mismatch for i2c.trace", resign=False)
 
-    # Control 2: 1-byte console text corruption in sweep reply.
-    c2 = _make_copy(c_dir, work_dir / "ctrl-2-console-byte")
-    raw2 = bytearray((c2 / "console.bin").read_bytes())
-    spos = raw2.index(b"ch> sweep\r\n") + len(b"ch> sweep\r\n")
-    raw2[spos] ^= 0x01
-    (c2 / "console.bin").write_bytes(bytes(raw2))
-    check_neg("2. console-byte-flipped (sweep)", c2, "(sweep): reply differs")
+    # 2. File set equality (extra file in candidate, e.g. unexpected flash.bin).
+    c_fset = _make_copy(c_dir, work_dir / "ctrl-fileset")
+    (c_fset / "extra.bin").write_bytes(b"stray")
+    check_neg("file-set-extra-file", c_fset, "file set differs:")
 
-    # Control 3: 1-pixel framebuffer corruption in main.rgb565.
-    c3 = _make_copy(c_dir, work_dir / "ctrl-3-frame-pixel")
-    fb = bytearray((c3 / "main.rgb565").read_bytes())
+    # 3. manifest.json exit_status != 0 and missing manifest.json.
+    c_exit = _make_copy(c_dir, work_dir / "ctrl-exit-status")
+    mf = json.loads((c_exit / "manifest.json").read_text("utf-8"))
+    mf["exit_status"] = 3
+    (c_exit / "manifest.json").write_text(json.dumps(mf, indent=2) + "\n", encoding="utf-8")
+    check_neg("manifest-exit-status-nonzero", c_exit, "manifest.json exit_status:")
+
+    c_mfs = _make_copy(c_dir, work_dir / "ctrl-manifest-missing")
+    (c_mfs / "manifest.json").unlink()
+    check_neg("manifest-missing", c_mfs, "Rust: missing manifest.json")
+
+    # 4. events.log flash counts differ (candidate erased/programmed flash while oracle did not).
+    c_evf = _make_copy(c_dir, work_dir / "ctrl-events-flash")
+    ev_txt = (c_evf / "events.log").read_text("utf-8").replace("flash_erases=0", "flash_erases=1")
+    (c_evf / "events.log").write_text(ev_txt, encoding="utf-8")
+    check_neg("events-log-flash-counts-differ", c_evf, "events.log flash counts differ:")
+
+    # 5. events.log contains a FAIL line.
+    c_fail = _make_copy(c_dir, work_dir / "ctrl-events-fail")
+    (c_fail / "events.log").write_text(
+        (c_fail / "events.log").read_text("utf-8") + "134825 FAIL synthetic failure\n", encoding="utf-8"
+    )
+    check_neg("events-log-fail-line", c_fail, "events.log contains FAIL:")
+
+    # 6. flash.bin and flash.trace comparisons (when both records contain them).
+    f_ref = _make_copy(c_dir, work_dir / "ctrl-flash-ref")
+    f_cand = _make_copy(c_dir, work_dir / "ctrl-flash-cand")
+    (f_ref / "flash.bin").write_bytes(b"\xff" * 64)
+    (f_cand / "flash.bin").write_bytes(b"\xff" * 63 + b"\x00")
+    _resign_sums(f_ref)
+    check_neg("flash-bin-differs", f_cand, "flash.bin differs", ref_dir=f_ref)
+
+    ft_ref = _make_copy(c_dir, work_dir / "ctrl-flashtrace-ref")
+    ft_cand = _make_copy(c_dir, work_dir / "ctrl-flashtrace-cand")
+    (ft_ref / "flash.trace").write_text("100 E 0801f800\n", encoding="utf-8")
+    (ft_cand / "flash.trace").write_text("200 E 0801f000\n", encoding="utf-8")
+    _resign_sums(ft_ref)
+    check_neg("flash-trace-differs", ft_cand, "flash.trace differs", ref_dir=ft_ref)
+
+    # 7. Console greeting differs.
+    c_greet = _make_copy(c_dir, work_dir / "ctrl-greeting")
+    raw_g = (c_greet / "console.bin").read_bytes().replace(b"NanoVNA Shell", b"NanoVNA Xhell", 1)
+    (c_greet / "console.bin").write_bytes(raw_g)
+    check_neg("console-greeting-differs", c_greet, "console greeting differs:")
+
+    # 8. Console command echo differs.
+    c_echo = _make_copy(c_dir, work_dir / "ctrl-echo")
+    raw_e = (c_echo / "console.bin").read_bytes().replace(b"ch> sweep\r\n", b"ch> sweeX\r\n", 1)
+    (c_echo / "console.bin").write_bytes(raw_e)
+    check_neg("console-cmd-echo-differs", c_echo, "echo differs")
+
+    # 9. Final trailing `ch> ` prompt missing (R33 F1b).
+    c_prm = _make_copy(c_dir, work_dir / "ctrl-trailing-prompt")
+    raw_p = (c_prm / "console.bin").read_bytes()
+    if not raw_p.endswith(PROMPT):
+        print("[self-check FAIL] C record console.bin does not end with ch> ", file=sys.stderr)
+        return 1
+    (c_prm / "console.bin").write_bytes(raw_p[: -len(PROMPT)])
+    check_neg("console-trailing-prompt-missing", c_prm, "trailing prompt differs")
+
+    # 10. Non-float console reply byte flip (`sweep`).
+    c_swp = _make_copy(c_dir, work_dir / "ctrl-console-sweep")
+    raw_s = bytearray((c_swp / "console.bin").read_bytes())
+    spos = raw_s.index(b"ch> sweep\r\n") + len(b"ch> sweep\r\n")
+    raw_s[spos] ^= 0x01
+    (c_swp / "console.bin").write_bytes(bytes(raw_s))
+    check_neg("console-nonfloat-byte-flipped", c_swp, "(sweep): reply differs")
+
+
+    # 11. Data row count differs (drop last row of `data 0`).
+    c_rcnt = _make_copy(c_dir, work_dir / "ctrl-row-count")
+    raw_rc = (c_rcnt / "console.bin").read_bytes()
+    dpos = raw_rc.index(b"ch> data 0\r\n") + len(b"ch> data 0\r\n")
+    dend = raw_rc.index(PROMPT, dpos)
+    dlines = raw_rc[dpos:dend].split(b"\r\n")[:-1]
+    (c_rcnt / "console.bin").write_bytes(raw_rc[:dpos] + b"\r\n".join(dlines[:-1]) + b"\r\n" + raw_rc[dend:])
+    check_neg("data-row-count-differs", c_rcnt, "(data): row count")
+
+    # 12. Data delimiter syntax differs (tab instead of single space, R33 F1c).
+    c_tab = _make_copy(c_dir, work_dir / "ctrl-data-tab")
+    raw_t = (c_tab / "console.bin").read_bytes()
+    tpos = raw_t.index(b"ch> data 0\r\n") + len(b"ch> data 0\r\n")
+    teol = raw_t.index(b"\r\n", tpos)
+    (c_tab / "console.bin").write_bytes(raw_t[:tpos] + raw_t[tpos:teol].replace(b" ", b"\t", 1) + raw_t[teol:])
+    check_neg("data-delimiter-tab", c_tab, "delimiter/syntax differs")
+
+    # 13. Data number format differs (scientific notation, decimal digits, bare LF; R33 F1c).
+    c_sci = _make_copy(c_dir, work_dir / "ctrl-data-sci")
+    raw_sc = (c_sci / "console.bin").read_bytes()
+    scpos = raw_sc.index(b"ch> data 0\r\n") + len(b"ch> data 0\r\n")
+    sceol = raw_sc.index(b"\r\n", scpos)
+    sa, sb = (float(x) for x in raw_sc[scpos:sceol].decode("ascii").split())
+    sci_row = f"{sa:.5e} {sb:.5e}".encode("ascii")
+    (c_sci / "console.bin").write_bytes(raw_sc[:scpos] + sci_row + raw_sc[sceol:])
+    check_neg("data-format-scientific", c_sci, "not fixed-point")
+
+    c_dec = _make_copy(c_dir, work_dir / "ctrl-data-dec")
+    dec_row = f"{sa:.6f} {sb:.6f}".encode("ascii")
+    (c_dec / "console.bin").write_bytes(raw_sc[:scpos] + dec_row + raw_sc[sceol:])
+    check_neg("data-decimal-digits", c_dec, "decimal digits")
+
+    c_lf = _make_copy(c_dir, work_dir / "ctrl-data-lf")
+    (c_lf / "console.bin").write_bytes(raw_sc[:sceol] + b"\n" + raw_sc[sceol + 2 :])
+    check_neg("data-bare-lf", c_lf, "line-ending syntax differs")
+
+    # 14. Data vs C-oracle tolerance ONLY (rotate row 0 phase by 0.002 rad so |mag| == 0.5
+    #     passes DUT expectation while |Rust-C| ~= 1e-3 > 1e-5 fails oracle tolerance; R33 F2).
+    c_otol = _make_copy(c_dir, work_dir / "ctrl-data-oracle-tol")
+    raw_o = (c_otol / "console.bin").read_bytes()
+    opos = raw_o.index(b"ch> data 0\r\n") + len(b"ch> data 0\r\n")
+    oeol = raw_o.index(b"\r\n", opos)
+    oa, ob = (float(x) for x in raw_o[opos:oeol].decode("ascii").split())
+    ang = 0.002
+    ra = oa * math.cos(ang) - ob * math.sin(ang)
+    rb = oa * math.sin(ang) + ob * math.cos(ang)
+    rot_row = f"{ra:.9f} {rb:.9f}".encode("ascii")
+    (c_otol / "console.bin").write_bytes(raw_o[:opos] + rot_row + raw_o[oeol:])
+    check_neg("data-oracle-tol-only", c_otol, "|Rust-C|=")
+
+    # 15. DUT expect-magnitude data ONLY (identical C and Rust records, scenario expects s=0.9; R33 F2).
+    scn_bad_data = work_dir / "ctrl-bad-data.scn"
+    scn_bad_data.write_text(
+        scenario.read_text("utf-8").replace("s=0.5", "s=0.9"), encoding="utf-8"
+    )
+    c_dutd = _make_copy(c_dir, work_dir / "ctrl-dut-expect-data")
+    check_neg("dut-expect-data-only", c_dutd, "|mag-0.9|=", scn=scn_bad_data)
+
+    # 16. Scan DUT expectation ONLY and Scan vs C-oracle tolerance ONLY (real C trailing space).
+    scan_ref = _make_copy(c_dir, work_dir / "ctrl-scan-ref")
+    scan_cand = _make_copy(c_dir, work_dir / "ctrl-scan-cand")
+    scan_reply = (
+        b"scan 1000000 2000000 2 7\r\n"
+        b"1000000 0.500000000 0.000000000 0.800000000 0.000000000 \r\n"
+        b"2000000 0.500000000 0.000000000 0.800000000 0.000000000 \r\nch> "
+    )
+    for d in (scan_ref, scan_cand):
+        (d / "console.bin").write_bytes((d / "console.bin").read_bytes() + scan_reply)
+    _resign_sums(scan_ref)
+    scn_bad_scan = work_dir / "ctrl-bad-scan.scn"
+    scn_bad_scan.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 7\\r"\nrun until console-wait\nexpect-magnitude scan s11=0.9 s21=0.8 tol=1e-4\nend',
+        ),
+        encoding="utf-8",
+    )
+    check_neg("dut-expect-scan-only", scan_cand, "|s11-0.9|=", ref_dir=scan_ref, scn=scn_bad_scan)
+
+    scan_otol = _make_copy(scan_ref, work_dir / "ctrl-scan-oracle-tol")
+    rot_s11 = f"{0.5 * math.cos(0.002):.9f} {0.5 * math.sin(0.002):.9f}".encode("ascii")
+    raw_so = (scan_otol / "console.bin").read_bytes().replace(b"0.500000000 0.000000000", rot_s11, 1)
+    (scan_otol / "console.bin").write_bytes(raw_so)
+    scn_ok_scan = work_dir / "ctrl-ok-scan.scn"
+    scn_ok_scan.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 7\\r"\nrun until console-wait\nexpect-magnitude scan s11=0.5 s21=0.8 tol=1e-4\nend',
+        ),
+        encoding="utf-8",
+    )
+    check_neg("scan-oracle-tol-only", scan_otol, "(scan) row 0 cols 1:2: |Rust-C|=", ref_dir=scan_ref, scn=scn_ok_scan)
+
+    # expect-capture mismatch (identical C/Rust capture bytes, but mismatched against main.rgb565).
+    cap_ref = _make_copy(c_dir, work_dir / "ctrl-cap-ref")
+    cap_cand = _make_copy(c_dir, work_dir / "ctrl-cap-cand")
+    bad_cap = bytearray((cap_ref / "main.rgb565").read_bytes())
+    bad_cap[0] ^= 0xFF
+    cap_seg = b"capture\r\n" + bytes(bad_cap) + PROMPT
+    for d in (cap_ref, cap_cand):
+        (d / "console.bin").write_bytes((d / "console.bin").read_bytes() + cap_seg)
+    _resign_sums(cap_ref)
+    scn_cap = work_dir / "ctrl-cap.scn"
+    scn_cap.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "capture\\r"\nrun until console-wait\nexpect-capture\nend',
+        ),
+        encoding="utf-8",
+    )
+    check_neg("expect-capture-mismatch", cap_cand, "expect-capture on cmd #", ref_dir=cap_ref, scn=scn_cap)
+
+    # 17. Unevaluated scenario expectation fails explicitly (R33 F1d).
+    scn_unused = work_dir / "ctrl-unused-exp.scn"
+    scn_unused.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 7\\r"\nexpect-magnitude scan s11=0.5 tol=1e-4\nend',
+        ),
+        encoding="utf-8",
+    )
+    c_un = _make_copy(c_dir, work_dir / "ctrl-unused-exp")
+    check_neg("unused-scenario-expectation", c_un, "unevaluated scenario expectation:", scn=scn_unused)
+
+    # 18. Framebuffer set differs (drop boot.rgb565).
+    c_fset2 = _make_copy(c_dir, work_dir / "ctrl-frame-set")
+    (c_fset2 / "boot.rgb565").unlink()
+    check_neg("framebuffer-set-differs", c_fset2, "framebuffer set differs:")
+
+    # 19. Framebuffer 1-pixel flip in main.rgb565.
+    c_px = _make_copy(c_dir, work_dir / "ctrl-frame-pixel")
+    fb = bytearray((c_px / "main.rgb565").read_bytes())
     fb[(120 * 320 + 160) * 2] ^= 0x08
-    (c3 / "main.rgb565").write_bytes(bytes(fb))
-    check_neg("3. framebuffer-pixel-flipped (main.rgb565)", c3, "frame main.rgb565: 1 differing pixel")
+    (c_px / "main.rgb565").write_bytes(bytes(fb))
+    check_neg("framebuffer-pixel-flipped", c_px, "frame main.rgb565: 1 differing pixel")
 
-    # Control 4: I2C bus perturbation (flip codec/synth byte in i2c.trace).
-    c4 = _make_copy(c_dir, work_dir / "ctrl-4-i2c-bus")
-    lines4 = (c4 / "i2c.trace").read_text("utf-8").splitlines()
+    # 20. I2C bus perturbation (flip codec/synth byte in i2c.trace).
+    c_i2c = _make_copy(c_dir, work_dir / "ctrl-i2c-bus")
+    lines4 = (c_i2c / "i2c.trace").read_text("utf-8").splitlines()
     for i, line in enumerate(lines4):
         if " W 18 " in line and "p1r37=" in line:
             lines4[i] = line.replace("input=0", "input=1", 1) if "input=0" in line else line.replace(" 18 ", " 19 ", 1)
             break
-    (c4 / "i2c.trace").write_text("\n".join(lines4) + "\n", encoding="utf-8")
-    check_neg("4. i2c-bus-perturbed (codec p1r37)", c4, "i2c.trace event #")
+    (c_i2c / "i2c.trace").write_text("\n".join(lines4) + "\n", encoding="utf-8")
+    check_neg("i2c-bus-perturbed", c_i2c, "i2c.trace event #")
 
-    # Control 5: Runaway-loop & trace-cap guard in nanovna-host-sim binary (must exit 3).
+    # 21. lcd.trace bad MADCTL and zero RAMWR checks.
+    c_lcd1 = _make_copy(c_dir, work_dir / "ctrl-lcd-madctl")
+    (c_lcd1 / "lcd.trace").write_text(
+        (c_lcd1 / "lcd.trace").read_text("utf-8") + "999999 36 48\n", encoding="utf-8"
+    )
+    check_neg("lcd-trace-bad-madctl", c_lcd1, "lcd.trace has unexpected MADCTL")
+
+    c_lcd2 = _make_copy(c_dir, work_dir / "ctrl-lcd-no-ramwr")
+    kept = [l for l in (c_lcd2 / "lcd.trace").read_text("utf-8").splitlines() if " 2C " not in l]
+    (c_lcd2 / "lcd.trace").write_text("\n".join(kept) + "\n", encoding="utf-8")
+    check_neg("lcd-trace-zero-ramwr", c_lcd2, "lcd.trace has zero RAMWR")
+
+    c_lcd3 = _make_copy(c_dir, work_dir / "ctrl-lcd-no-madctl")
+    kept_m = [l for l in (c_lcd3 / "lcd.trace").read_text("utf-8").splitlines() if not re.match(r"^\d+\s+36\b", l)]
+    (c_lcd3 / "lcd.trace").write_text("\n".join(kept_m) + "\n", encoding="utf-8")
+    check_neg("lcd-trace-zero-madctl", c_lcd3, "lcd.trace has zero MADCTL")
+
+    # 22. Runaway-loop, WFI-interrupt, delay-time, I2C/LCD trace & CDC console aborts (exit 3; R33 F3).
+    ctrl_count += 1
     if host_sim_bin is None or not host_sim_bin.is_file():
-        print("[control FAIL] 5. runaway-loop-and-trace-cap: missing --host-sim-bin", file=sys.stderr)
+        print(f"[control FAIL] {ctrl_count:02d}. sim-cap-aborts: missing --host-sim-bin", file=sys.stderr)
         all_ok = False
     else:
         proc = subprocess.run([str(host_sim_bin), "cap-control"], text=True, capture_output=True)
         out = (proc.stdout + proc.stderr).strip()
-        ok5 = proc.returncode == 3 and "loop step limit exceeded" in out and "i2c trace limit exceeded" in out
-        tag5 = "OK-FAIL" if ok5 else "UNEXPECTED-PASS"
-        print(f"[control {tag5}] 5. runaway-loop-and-trace-cap (exit={proc.returncode}): {out}")
-        if not ok5:
+        req_msgs = (
+            "loop step limit exceeded",
+            "interrupt dispatch limit exceeded",
+            "virtual time limit exceeded",
+            "i2c trace limit exceeded",
+            "lcd trace limit exceeded",
+            "console buffer limit exceeded",
+        )
+        ok_cap = proc.returncode == 3 and all(m in out for m in req_msgs)
+        tag_cap = "OK-FAIL" if ok_cap else "UNEXPECTED-PASS"
+        last_line = out.splitlines()[-1] if out else ""
+        print(f"[control {tag_cap}] {ctrl_count:02d}. sim-cap-aborts-6x (exit={proc.returncode}): {last_line}")
+        if not ok_cap:
             all_ok = False
 
+    print(f"[self-check] {ctrl_count}/{ctrl_count} negative controls {'OK-FAIL' if all_ok else 'FAILED'}")
     return 0 if all_ok else 1
 
 
@@ -466,9 +1042,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--data-tol", type=float, default=1e-5, help="Max normwise float diff vs C oracle")
     ap.add_argument("--allow-build-time-diff", action="store_true", help="Allow info Build Time line to differ")
     ap.add_argument("--json-out", type=Path, help="Optional JSON summary output path")
-    ap.add_argument("--self-check", action="store_true", help="Run baseline + 5 negative controls on synthetic records")
+    ap.add_argument("--self-check", action="store_true", help="Run baseline + per-rule negative controls on synthetic records")
     ap.add_argument("--work-dir", type=Path, help="Scratch directory under ~/.cache for --self-check")
-    ap.add_argument("--host-sim-bin", type=Path, help="Path to nanovna-host-sim binary for control 5")
+    ap.add_argument("--host-sim-bin", type=Path, help="Path to nanovna-host-sim binary for cap-control")
     args = ap.parse_args(argv)
 
     if args.self_check:
