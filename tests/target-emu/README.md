@@ -63,6 +63,9 @@ each produce a new `FAIL` in `verify.py` (any unexpected `PASS` fails the run):
   `math.sincos` on both `F072` and `F303`, plus `storage.device` and
   `storage.device_fields` on `F072`), alongside the `F303Accumulator`-on-`F072`
   and two `F303` ABI controls; each requires a new `FAIL` in `verify.py`
+  (`storage.layout` and `storage.device_fields` patch shim functions
+  `emu_layout_entry`/`emu_device_read_config_field`, showing re-execution rather
+  than a production-code mutation)
 - Harness-invariant controls: unwritten declared output buffer rejected
   (`storage.checksum` F072/F303) and wrong named-callee entry count rejected
   (`storage.checksum` and `math.sincos` F072/F303)
