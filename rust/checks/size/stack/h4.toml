@@ -1,10 +1,14 @@
 # Assumptions of bound.py for the H4 instrument image (package nanovna-h4, --features instrument,
 # thumbv7em-none-eabihf, release): the roots, the targets of the register calls that the tool cannot
 # resolve by itself, bounded recursion, interrupt masking, and the two stacks.
-# Every entry states its evidence from the 805ddb2cde release ELF (nanovna-h4.elf, sha256
-# 525fb5c266eea3946654324740d7e922e4b932071859fed3cd3a5c7284b67f47) with the full-DWARF build of
-# 805ddb2cde as --dwarf (sha256 2e302cde9f04b3913429ba3bf64b2f9b70b8f0fb8f7213ee6afc2fc56ac5b287)
-# and the pinned C baseline (cb6427c9c20002ebe26efd55808e50daee837bce).
+# Every changed entry states its evidence from the combined 11d62c1e3e release ELF (nanovna-h4,
+# SOURCE_DATE_EPOCH=1796855210, default VERSION, sha256
+# 388277b3058c0f28d107b74a479a2af5b464d8de38c189f0cb5caaf0354adb1e) with the matching full-DWARF
+# build of 11d62c1e3e as --dwarf (sha256
+# dd9c0ad8179590d634be9be55c9116db5b4bbc8c522e096a34feeb7fba799a0e; 1026/1026 demangled
+# non-outlined functions match) and pinned C baseline cb6427c9c20002ebe26efd55808e50daee837bce.
+# Unchanged site descriptions preserve baseline provenance established on 805ddb2cde and
+# re-verified on 11d62c1e3e (all 31 prior offset-keyed register calls audited against disassembly).
 # When bound.py stops on a stale key, a changed call count, stale callers or an unknown function,
 # re-establish that entry from the new image and its sources; do not widen it to make the run pass.
 
@@ -165,8 +169,14 @@ why = "touchstone::stream (files/touchstone.rs) receives the pre-loaded OpenFile
 [site."vna_core::files::read_full"]
 calls = 1
 targets = ["<vna_fatfs::fs::File<vna_fatfs::bindings::v303::Variant303> as vna_core::files::OpenFile>::read"]
-callers = ["vna_core::files::calibration::read_pass", "vna_core::files::image::read_image"]
-why = "read_full (files/mod.rs:141) receives the pre-loaded OpenFile::read method pointer from its two callers (calibration::read_pass+0x34 and image::read_image+0x4) and calls blx r5 at +0xc (0x801361c). Sole OpenFile vtable 0x801c558 has File<Variant303>::read (0x8013ce9) at +12."
+callers = ["vna_core::files::calibration::read_pass", "vna_core::files::image::read_image", "vna_core::files::shell::read::{closure#0}"]
+why = "read_full @ 0x8013fac (files/mod.rs:141) receives the pre-loaded OpenFile::read method pointer in r1 from its three direct callers (calibration::read_pass+0x34 0x8013ec0, image::read_image+0x4 0x8014220, and files::shell::read::{closure#0}+0x56 0x80144c2 loading [r6,#12] at +0x26; 0 non-.text refs) and calls blx r5 at +0xc (0x8013fb8). Sole OpenFile vtable 0x801cf88 has File<Variant303>::read (0x80146f1) at +12."
+
+[site."<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::read"]
+calls = 1
+targets = ["vna_core::console::file::read::{closure#0}"]
+callers = ["vna_core::console::handlers::sd_read"]
+why = "SdFiles::read @ 0x800e300 (vna-app/src/files.rs:73-89, inlined files::shell::read:71-76) loads stack arg emit: &mut dyn FnMut(&[u8]) -> bool from [r7,#8] (+0x54), spills (data, vtable) to [sp,#68] (+0x58), reloads at +0x122/+0x132/+0x140, loads slot +16, and calls blx r3 at +0x14a (0x800e44a). Sole caller handlers::sd_read @ 0x800f700 (via Backend supertrait -> SdFiles slot +20 at +0x50 0x800f750) passes vtable literal 0x801de74 (0x800f79c) via strd r4, r6, [sp] (+0x4c); sole FnMut<(&[u8]), Output=bool> vtable 0x801de74+16 = 0x8011a89 (vna_core::console::file::read::{closure#0}|1)."
 
 [site."vna_core::files::image::save_bmp+0x2a"]
 targets = ["<vna_app::browser::FileDevice<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::files::image::Screen>::prepare_save"]
@@ -301,18 +311,22 @@ why = "Compressed capture view.palette() (file.rs:101): slot +16 of ScreenRead v
 targets = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::row"]
 why = "Compressed capture view.row(y) (file.rs:117): slot +20 of ScreenRead vtable 0x801b218 = Device::row, blx r3 at +0x14e (0x800fbae)."
 
+[site."vna_core::console::handlers::data+0x6a"]
+targets = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::SweepControl>::data"]
+why = "handlers::data @ 0x800f174 (console/handlers.rs:55-74) loads (backend_data, backend_vtable) into (r4, r9) via ldrd r4, r9, [r0] at +0xa (0x800f17e). Across the point loop (+0x56..+0x96), LLVM shuffles r9 -> r6 (+0x68 0x800f1dc) and r6 -> r9 (+0x94 0x800f208), exceeding bound.py's 8-step chain trace; ldr.w r5, [r9, #40] at +0x62 (0x800f1d6) -> blx r5 at +0x6a (0x800f1de) reads slot +40 of the sole Backend vtable 0x801b394 (+24 acquisition_status 0x800c509, +32 point_count 0x800c3e1, +40 SweepControl::data 0x800c521)."
+
 # ---- console command dispatch
 [site."vna_core::console::run"]
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
-callers = ["<vna_core::console::Console>::poll"]
-why = "console::run (console/mod.rs:290-308, sole caller Console::poll+0xbe, 0 address-taken refs) invokes CommandSpec::run (dispatch.rs:158-160, blx r4 at +0x2a 0x8011ce2); every CommandSpec comes from COMMANDS."
+callers = ["<vna_core::console::Console>::poll_once"]
+why = "console::run @ 0x80124d0 (console/mod.rs:337-366, sole caller Console::poll_once @ 0x80123bc +0xc0 = 0x801247c via inlined Console::admit::<false>, 0 non-.text address-taken refs) invokes CommandSpec::run (dispatch.rs:158-160, blx r4 at +0x2a 0x80124fa); every CommandSpec comes from COMMANDS."
 
 [site."<vna_app::sweep_port::Port<nanovna_h4::plain::TargetHal, 401: usize>>::service_at::<false: bool>"]
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
 callers = ["vna_rust_main"]
-why = "Sole caller vna_rust_main+0x9e (0x800e676): Console::dispatch is inlined into service_at::<false> and invokes the pending CommandSpec's handler at +0xf8 (0x800234c, blx r12); every pending CommandSpec comes from COMMANDS. (The direct-arm run stays out of line in Console::poll -> console::run.)"
+why = "Sole caller vna_rust_main+0x118 (0x800eba0): Console::dispatch is inlined into service_at::<false> @ 0x8002254 and invokes the pending CommandSpec's handler at +0x104 (0x8002358, blx r12); every pending CommandSpec comes from COMMANDS. (The direct-arm run stays out of line in Console::poll_once -> console::run.)"
 
 [site."vna_core::console::run_script_line::{closure#0}"]
 calls = 1
