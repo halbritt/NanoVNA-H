@@ -1,6 +1,6 @@
 /* I2C bus trace with TLV320AIC3204 input-channel decode.
  *
- * Bus-level model for the whole-application host oracle (T12a). Plain C: no
+ * Shared bus-level model (tests/sim-models/README.md). Plain C: no
  * firmware header, no global state, no enum types.
  *
  * Every write transaction becomes one trace line:
@@ -15,8 +15,8 @@
  * The firmware's tlv320aic3204_select(0) routes IN3R and select(1) routes
  * IN1R (tlv320aic3204.c at cb6427c), so the input number is the firmware's
  * channel number. */
-#ifndef REFAPP_I2C_BUS_H
-#define REFAPP_I2C_BUS_H
+#ifndef SIM_MODELS_I2C_BUS_H
+#define SIM_MODELS_I2C_BUS_H
 
 #include <stddef.h>
 #include <stdint.h>

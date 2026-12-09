@@ -17,6 +17,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 top=$(git -C "$here" rev-parse --show-toplevel)
+models=$top/tests/sim-models # the shared device models and their tests
 die() { echo "run.sh: $*" >&2; exit 1; }
 say() { echo "run.sh: $*"; }
 
@@ -41,8 +42,8 @@ CHIBIOS_7Z_SHA256=11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21
 FW_SRCS=(common.c si5351.c tlv320aic3204.c dsp.c plot.c ui.c lcd.c data_storage.c vna_math.c
          chprintf.c numfont16x22.c fonts/Font5x7.c fonts/Font6x10.c fonts/Font7x11b.c
          fonts/Font11x14.c FatFs/ff.c FatFs/ffunicode.c)
-HOST_SRCS=(glue/os.c glue/runner.c models/cdc_pipe.c models/flash.c models/i2c_bus.c
-           models/lcd_ili9341.c models/tone_dut.c)
+HOST_SRCS=("$here/glue/os.c" "$here/glue/runner.c" "$models/cdc_pipe.c" "$models/flash.c"
+           "$models/i2c_bus.c" "$models/lcd_ili9341.c" "$models/tone_dut.c")
 DEFINES=(-DARM_MATH_CM0 "-DVERSION=\"$VERSION_STR\"" -DVNA_AUTO_SELECT_RTC_SOURCE)
 FW_FLAGS=(-std=c11 -funsigned-char -fshort-enums -fsingle-precision-constant -ffp-contract=off
           -fno-strict-aliasing -fno-common -fno-stack-protector -fcf-protection=none
@@ -116,7 +117,7 @@ compile_variant() { # compile_variant VARIANT FARM OUT [extra flags...]
   [ "$v" = san ] && hf+=("${SAN_FLAGS[@]}")
   for f in "${HOST_SRCS[@]}"; do
     o=$out/obj/host_$(basename "$f" .c).o
-    gcc "${hf[@]}" -I"$here/glue" -MD -MF "$o.d" -c "$here/$f" -o "$o" 2> "$o.log" || { cat "$o.log" >&2; die "compile failed: $f"; }
+    gcc "${hf[@]}" -I"$here/glue" -I"$models" -MD -MF "$o.d" -c "$f" -o "$o" 2> "$o.log" || { cat "$o.log" >&2; die "compile failed: $f"; }
   done
   local lf=(-pthread)
   [ "$v" = san ] && lf+=(-fsanitize=address,undefined)
@@ -344,14 +345,9 @@ compare_sums() { # compare_sums A B LABEL
   return 1
 }
 
-# The models' own tests, with the sanitizers.
+# The shared models' own tests (tests/sim-models/check.sh, with the sanitizers).
 model_tests() {
-  local o=$B/model-tests
-  rm -rf "$o"; mkdir -p "$o"
-  gcc "${HOST_FLAGS[@]}" "${SAN_FLAGS[@]}" -I"$here/models" -o "$o/test_limits" "$here/models/test_limits.c" \
-    "$here/models/cdc_pipe.c" "$here/models/i2c_bus.c" "$here/models/lcd_ili9341.c" -lm || die "model tests: build failed"
-  scoped env -i PATH=/usr/bin:/bin ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 \
-    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$o/test_limits" || die "model tests failed"
+  "$models/check.sh" "$B/sim-models" || die "model tests failed"
 }
 
 cmd_check() {

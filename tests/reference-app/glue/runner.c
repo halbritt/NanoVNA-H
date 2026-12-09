@@ -21,12 +21,12 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 
-#include "../models/cdc_pipe.h"
-#include "../models/flash.h"
-#include "../models/i2c_bus.h"
-#include "../models/lcd_ili9341.h"
-#include "../models/tone_dut.h"
+#include "cdc_pipe.h" /* the shared models: tests/sim-models/ */
+#include "flash.h"
+#include "i2c_bus.h"
+#include "lcd_ili9341.h"
 #include "os.h"
+#include "tone_dut.h"
 
 #define TICKS_PER_SECOND 100000u /* CH_CFG_ST_FREQUENCY, chconf.h:51 */
 #define DEFAULT_LIMIT_TICKS (60u * TICKS_PER_SECOND)

@@ -1,6 +1,6 @@
 /* Tone device-under-test model: the audio sample blocks the codec delivers.
  *
- * Bus-level model for the whole-application host oracle (T12a). Plain C: no
+ * Shared bus-level model (tests/sim-models/README.md). Plain C: no
  * firmware header, no global state, no enum types. Build it with strict IEEE
  * flags (no -ffast-math, no -fsingle-precision-constant, -ffp-contract=off),
  * whatever flags the firmware uses.
@@ -14,8 +14,8 @@
  * phi = -f_rf / 1 MHz rad; for input 1 m = trans_mag, phi = -f_rf / 2 MHz rad
  * (the V6 spike's model). w n is reduced exactly: (f_if * n) mod fs in
  * integers, so a long run loses no phase accuracy. */
-#ifndef REFAPP_TONE_DUT_H
-#define REFAPP_TONE_DUT_H
+#ifndef SIM_MODELS_TONE_DUT_H
+#define SIM_MODELS_TONE_DUT_H
 
 #include <stdint.h>
 

@@ -1,6 +1,6 @@
 /* ILI9341 panel subset on the SPI bus, with the D/C line.
  *
- * Bus-level model for the whole-application host oracle (T12a). Plain C: no
+ * Shared bus-level model (tests/sim-models/README.md). Plain C: no
  * firmware header, no global state, no enum types.
  *
  * Modelled: CASET (2A), RASET (2B), RAMWR (2C), RAMRD (2E) and RDDID (04). The
@@ -24,8 +24,8 @@
  * with the tick of the command byte in decimal and bytes in hex. For RAMWR
  * the CRC-32 (IEEE) covers the pixel bytes received; for RAMRD the bytes sent
  * after the dummy byte. Parameter bytes beyond 16 are counted, not listed. */
-#ifndef REFAPP_LCD_ILI9341_H
-#define REFAPP_LCD_ILI9341_H
+#ifndef SIM_MODELS_LCD_ILI9341_H
+#define SIM_MODELS_LCD_ILI9341_H
 
 #include <stddef.h>
 #include <stdint.h>

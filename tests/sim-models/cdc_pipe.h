@@ -1,11 +1,11 @@
 /* CDC (USB serial) byte pipe between the host and the firmware console.
  *
- * Bus-level model for the whole-application host oracle (T12a). Plain C: it
+ * Shared bus-level model (tests/sim-models/README.md). Plain C: it
  * includes no firmware header and has no global state, so another simulator
  * can use it through this header. No enum types (the firmware side is built
  * with -fshort-enums). */
-#ifndef REFAPP_CDC_PIPE_H
-#define REFAPP_CDC_PIPE_H
+#ifndef SIM_MODELS_CDC_PIPE_H
+#define SIM_MODELS_CDC_PIPE_H
 
 #include <stddef.h>
 #include <stdint.h>

@@ -1,6 +1,6 @@
 /* STM32F0 internal flash: page erase and half-word programming.
  *
- * Bus-level model for the whole-application host oracle (T12a). Plain C: no
+ * Shared bus-level model (tests/sim-models/README.md). Plain C: no
  * firmware header, no global state, no enum types. The caller provides the
  * memory, mapped at the flash's own address, so firmware pointers into flash
  * work unchanged.
@@ -9,8 +9,8 @@
  * half-word that is not 0xFFFF fails with a programming error unless the new
  * value is 0x0000 (STM32F0 PGERR). The model keeps counts, no trace: nothing
  * grows, and the flash content itself is the state a caller compares. */
-#ifndef REFAPP_FLASH_H
-#define REFAPP_FLASH_H
+#ifndef SIM_MODELS_FLASH_H
+#define SIM_MODELS_FLASH_H
 
 #include <stddef.h>
 #include <stdint.h>

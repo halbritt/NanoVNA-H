@@ -26,7 +26,7 @@ tests/reference-app/run.sh arm
 |---|---|
 | `build` | Source farm from the pinned copy plus `patches/series`; macro rule, `bridge.h` rule, ABI probe, `CHPRINTF_USE_FLOAT`; builds `O0`, `O2` and `san`; dependency rule on every object; negative controls of the source rule |
 | `run VARIANT SCENARIO OUTDIR` | One scenario with one build; writes the outputs, `SHA256SUMS` and `manifest.json`; `OUTDIR.stderr` beside it |
-| `check` | `build`; the run scope check; the model tests (with the sanitizers); S1 at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/S1.SHA256SUMS`; 19 scenario controls; the limit controls; the 2 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
+| `check` | `build`; the run scope check; the shared models' tests (`tests/sim-models/check.sh`, with the sanitizers); S1 at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/S1.SHA256SUMS`; 19 scenario controls; the limit controls; the 2 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
 | `arm` | The ARM object comparison of each patch entry |
 
 Build output: `~/.cache/build/nanovna-rust-port/reference-app/<worktree>/` (`REFAPP_BUILD`
@@ -48,7 +48,7 @@ names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the rep
 | `glue/os.c`, `glue/os.h` | The two-thread hand-off and virtual time (host flags) |
 | `glue/runner.c` | Scenario reader, bus wiring, checks and outputs (host flags) |
 | `glue/abi_probe.c` | The ABI probe |
-| `models/` | `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`: one `.c` and one plain `.h` each, no firmware header |
+| `../sim-models/` | The device models, shared with T11: `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`, each with its own test against datasheet facts (`tests/sim-models/README.md`) |
 | `scenarios/S1.scn` | Scenario S1 |
 | `expected/S1.SHA256SUMS` | The expected outputs of S1; a change is reviewed like a fixture change |
 | `controls/*.patch` | Seeded firmware changes for the negative controls, each naming the outputs it must change |
@@ -70,7 +70,8 @@ read-only `git archive` of cb6427c. `run.sh` never reads firmware C from the wor
    - a firmware source may read the pinned copy (not a file that has a patched copy), the
      patched copies (sha256 checked again), `shim/` and `/usr` headers;
    - `glue/app.c` may also read itself and `glue/bridge.h`;
-   - `os.c`, `runner.c` and the models may read only `glue/`, `models/` and `/usr` headers.
+   - `os.c`, `runner.c` and the models may read only `glue/`, `tests/sim-models/` and `/usr`
+     headers.
 5. Negative controls in every `build`: a changed copy of `lcd.c` in the farm, and an edited
    patched `plot.c`, must both be refused.
 
@@ -211,8 +212,8 @@ use it. `refapp --limits` prints the limits as JSON, and the manifest records th
 
 The models latch their first error (`max_bytes` reached, or a request a model does not handle).
 From then on they drop every record write, so a trace never has a gap or a partial last line.
-The runner checks the models after each bus access. `models/test_limits.c` tests this for
-`cdc_pipe`, `i2c_bus` and `lcd_ili9341`. The flash model keeps counts and no trace.
+The runner checks the models after each bus access. `tests/sim-models/test_limits.c` tests
+this for `cdc_pipe`, `i2c_bus` and `lcd_ili9341`. The flash model keeps counts and no trace.
 
 **Run scope.** `run.sh` runs every program it builds through `scoped`: refapp, the ABI probes
 and the model tests. `scoped` is `systemd-run --user --scope --collect` with `MemoryMax=6G`,
@@ -300,36 +301,29 @@ The LCD model fails the run on a MADCTL write other than 0x28, the value init wr
 - `x % 0` elsewhere: patch 0003 covers the zero-span grid only. Any other remainder or division
   by zero that a later scenario reaches traps on x86-64 and needs its own patch entry.
 - The DUT sees the frequency in firmware state (`si5351_get_frequency()`, `config._IF_freq`),
-  not one decoded from the Si5351 register writes (see "Known limits of the models").
+  not one decoded from the Si5351 register writes (`tests/sim-models/README.md`, "Known
+  limits").
 - Hardware behaviour of the panel, codec, synthesizer and USB beyond the models; I2C reads
   (none occur in the compiled code); RTC advance.
 - Anything outside slice 1: SD card, touch, buttons, the preemptive scheduler, F303.
 
-## Known limits of the models
+## Known limits of the models and the glue
 
-T11 shares these models (see `tests/sim-models/` once they move there), so their gaps matter
-to both simulators. Each model accepts some requests that the hardware refuses (review R26,
-Low notes; not fixed in slice 1):
+The device models' own gaps are listed in `tests/sim-models/README.md`, "Known limits". T11
+shares those models, so the gaps matter to both simulators. Two more gaps belong to this
+oracle (review R26, Low notes; not fixed in slice 1):
 
 - SPI (`glue/app.c`): the CR1 and CR2 control bits (SPE, BR, CPOL, CPHA, MSTR, DS, TXDMAEN)
   are ignored, and BSY and OVR are never set.
-- `lcd_ili9341`: SLPOUT, DISPON and COLMOD are recorded but change nothing. Traffic with RESET
-  low is accepted. MADCTL need not be written. col0 > col1, row0 > row1 and an odd number of
-  RAMWR bytes are accepted.
-- `i2c_bus`: every address acknowledges. There is no start or stop condition.
-- Flash (`bus_flash_map`, `flash`): all 128 KiB are mapped read-write. Stray writes succeed,
-  and so do erases and programs of the code region (0x08000000 to 0x08017FFF).
-- `tone_dut`: there is no 16-bit clamp. A `refl` or `trans` above 3.2767 overflows the samples.
-- The DUT sees the frequency in firmware state, not the Si5351 register writes. A port that
-  updates its state but programs the Si5351 wrongly still passes `scan` and `data`. A
-  simulator built on these models must also compare `i2c.trace`.
-- `expect-capture` compares the capture reply with the model's own framebuffer. Only the
-  panel model's own tests check that framebuffer against the panel.
+- `expect-capture` compares the capture reply with the panel model's own framebuffer. The
+  model's tests check that framebuffer against the ILI9341 datasheet; nothing here compares it
+  with a real panel.
 
 ## Line counts (R26 fix)
 
-`shim/` 434 (with `override/`), `models/` 655 and its test 129, `glue/` 1637 (`runner.c` 871,
-`app.c` 375, `os.c` 279, the rest 112), `run.sh` 502, `tools/checks.py` 291.
+`shim/` 434 (with `override/`), `glue/` 1637 (`runner.c` 871, `app.c` 375, `os.c` 279, the
+rest 112), `run.sh` 498, `tools/checks.py` 291. The shared models in `tests/sim-models/`: 655,
+their tests 500, `check.sh` 39.
 
 ## Slice 2 proposals (not in this slice)
 

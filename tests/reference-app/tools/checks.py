@@ -72,8 +72,8 @@ def cmd_deps(args):
       has a patched copy), the farm's patched copies, shim/ and system headers.
     app: glue/app.c, compiled with the firmware flags: as firmware, plus
       glue/app.c and glue/bridge.h.
-    host: os.c, runner.c and the models: glue/, models/ and system headers,
-      never a firmware header or shim/.
+    host: os.c, runner.c and the shared models: glue/, ../sim-models/ and
+      system headers, never a firmware header or shim/.
     Every patched copy must still have its recorded sha256."""
     i = args.index("--")
     klass, base, farm, here, patched_list = args[:i]
@@ -100,7 +100,7 @@ def cmd_deps(args):
                 continue
             if klass == "host":
                 if not (real.startswith(os.path.join(here, "glue") + os.sep)
-                        or real.startswith(os.path.join(here, "models") + os.sep)):
+                        or real.startswith(os.path.join(os.path.dirname(here), "sim-models") + os.sep)):
                     bad.append(f"{df}: host code reads {real}")
                 continue
             if real.startswith(base + os.sep):

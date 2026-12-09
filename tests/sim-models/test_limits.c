@@ -3,23 +3,14 @@
  * For each model: the default limit after init, a write exactly at the limit
  * accepted, the first write past it dropped with `error` latched, every later
  * write dropped (no hole in the record, no partial last line), and capacity
- * never above max_bytes. Host flags; built and run by run.sh check. */
-#include <stdio.h>
+ * never above max_bytes. These are the model's own rules (README, "Byte
+ * limits"), not device facts. */
 #include <string.h>
 
 #include "cdc_pipe.h"
 #include "i2c_bus.h"
 #include "lcd_ili9341.h"
-
-static int failures, checks;
-#define CHECK(c)                                                       \
-  do {                                                                 \
-    checks++;                                                          \
-    if (!(c)) {                                                        \
-      fprintf(stderr, "test_limits.c:%d: failed: %s\n", __LINE__, #c); \
-      failures++;                                                      \
-    }                                                                  \
-  } while (0)
+#include "test_check.h"
 
 static const uint8_t bytes[17] = "0123456789abcdef";
 
@@ -120,10 +111,5 @@ int main(void) {
   cdc_transcript();
   i2c_trace();
   lcd_trace();
-  if (failures) {
-    fprintf(stderr, "test_limits: %d of %d checks failed\n", failures, checks);
-    return 1;
-  }
-  printf("model limits: %d checks passed (cdc_pipe, i2c_bus, lcd_ili9341)\n", checks);
-  return 0;
+  return test_report("byte limits (cdc_pipe, i2c_bus, lcd_ili9341)");
 }
