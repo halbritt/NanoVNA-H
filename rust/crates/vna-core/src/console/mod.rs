@@ -52,7 +52,7 @@ impl Console {
             self.clear_connection();
             self.connected = Some(connection);
             self.generation = generation;
-            wire.begin_reply();
+            wire.begin_reply_for(generation);
             wire.write(GREETING)?;
             wire.write(PROMPT)?;
         }
@@ -67,7 +67,7 @@ impl Console {
                 break;
             };
             let echo = self.line.push(byte);
-            wire.begin_reply();
+            wire.begin_reply_in_session();
             match echo {
                 Echo::None => (),
                 Echo::Byte(byte) => wire.write(&[byte])?,
@@ -112,7 +112,7 @@ impl Console {
                 break;
             }
             let mut words = Tokens::default();
-            wire.begin_reply();
+            wire.begin_reply_in_session();
             let result = if words.parse(self.line.bytes()) == Ok(true) {
                 run(backend, wire, board, command, words.args())
             } else {
@@ -137,7 +137,7 @@ impl Console {
             self.clear_connection();
             return Ok(());
         }
-        wire.begin_reply();
+        wire.begin_reply_in_session();
         let result = wire.write(BUSY);
         self.finish(backend, wire, result)
     }
@@ -148,7 +148,7 @@ impl Console {
         wire: &mut Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
-        wire.begin_reply();
+        wire.begin_reply_in_session();
         let mut words = Tokens::default();
         let result = match parse(self.line.bytes(), &mut words, wire) {
             Ok(Some(command)) => match command.admission(backend.activity()) {
@@ -202,7 +202,7 @@ impl Console {
 }
 
 fn blocked(activity: Activity) -> bool {
-    activity.workspace_busy || activity.remote_modal || activity.measurement_io
+    activity.workspace_busy | activity.remote_modal | activity.measurement_io
 }
 
 fn run(
@@ -293,13 +293,15 @@ pub fn execute_script(
     let Some(command) = script_command(input, &mut words) else {
         return Ok(());
     };
-    let mut wire = wire.quiet();
-    command.run(
+    let quiet = wire.set_quiet(true);
+    let result = command.run(
         &mut Context {
             backend,
-            wire: &mut wire,
+            wire,
             board,
         },
         words.args(),
-    )
+    );
+    wire.set_quiet(quiet);
+    result
 }
