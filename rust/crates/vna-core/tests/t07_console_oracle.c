@@ -6,6 +6,7 @@ static int oracle_frequency(uint32_t, uint8_t);
 static void oracle_offset(int32_t);
 static void oracle_tcxo(uint32_t);
 static void oracle_rtc_set_time(uint32_t, uint32_t);
+static void oracle_rtc_set_cal(float);
 static void oracle_message(const char *, const char *, uint32_t);
 static void oracle_touch(uint16_t, int16_t, int16_t);
 static int oracle_flash_erase(uint32_t, uint32_t);
@@ -52,6 +53,7 @@ static size_t serial_sent_length;
 static bool command_effects;
 static uint32_t set_frequency_hz, set_tcxo_hz;
 static int32_t set_offset_hz;
+static float set_rtc_ppm;
 static bool message_seen, message_has_text, message_has_header;
 static uint32_t message_delay;
 static char message_text[VNA_SHELL_MAX_LENGTH], message_header[VNA_SHELL_MAX_LENGTH];
@@ -77,6 +79,11 @@ static void oracle_tcxo(uint32_t hz) {
 static void oracle_rtc_set_time(uint32_t date, uint32_t time) {
     host_rtc.DR = date;
     host_rtc.TR = time;
+}
+
+static void oracle_rtc_set_cal(float ppm) {
+    set_rtc_ppm = ppm;
+    rtc_set_cal(ppm);
 }
 
 static void oracle_message(const char *header, const char *text, uint32_t delay) {
@@ -207,6 +214,7 @@ static void effects_fixture(void) {
     set_frequency_hz = 0;
     set_offset_hz = 12000;
     set_tcxo_hz = 26000000;
+    set_rtc_ppm = 0.0f;
     message_seen = touch_seen = file_opened = file_closed = false;
     file_exists = true;
     sd_load_bytes("abc123", 6);
@@ -280,11 +288,13 @@ static bool observe_command_effect(const char *line) {
         capture_u32(get_sweep_frequency(ST_START));
         capture_u32(get_sweep_frequency(ST_STOP));
         capture_u32(sweep_points);
+        capture_u32(var_freq);
     } else if (strcmp(line, "@tcxo") == 0) capture_u32(set_tcxo_hz);
     else if (strcmp(line, "@threshold") == 0) capture_u32(config._harmonic_freq_threshold);
     else if (strcmp(line, "@time") == 0) {
         capture_u32(rtc_get_dr_bcd());
         capture_u32(rtc_get_tr_bcd());
+        capture_float_bits(set_rtc_ppm);
     } else if (strcmp(line, "@trace") == 0) {
         capture_u32(trace[0].enabled);
         capture_u32(trace[0].type);
