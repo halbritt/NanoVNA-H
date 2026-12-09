@@ -1503,6 +1503,8 @@ fn every_menu_item_matches_c() {
     // matrix: UI-CAL H,H4 [query,set,effect]
     // matrix: UI-SLOTS H,H4 [query,set,effect]
     // matrix: UI-MEASURE H,H4 [query,set]
+    // matrix: MEAS-CABLE H,H4 [query,set]
+    // matrix: MEAS-XTAL H,H4 [query,set]
     // matrix: UI-CONFIG H,H4 [query,set,effect]
     // matrix: UI-EXPERT H,H4 [query,set,effect]
     // matrix: UI-BRIGHT H4 [query,set]
@@ -1650,6 +1652,8 @@ fn every_trace_type_matches_c() {
 #[test]
 fn every_measure_and_band_mode_matches_c() {
     // matrix: UI-MEASURE H,H4 [query,set]
+    // matrix: MEAS-CABLE H,H4 [query,set]
+    // matrix: MEAS-XTAL H,H4 [query,set]
     // matrix: UI-EXPERT H,H4 [query,set]
     let _one = one_at_a_time();
     const CALLBACKS: [&str; 3] = ["menu_measure_cb", "menu_measure_acb", "menu_band_sel_acb"];
@@ -2968,6 +2972,8 @@ fn keypad_matches_c() {
     // matrix: UI-STIMULUS H,H4 [set]
     // matrix: UI-TIME H,H4 [set]
     // matrix: UI-MEASURE H,H4 [set]
+    // matrix: MEAS-CABLE H,H4 [set]
+    // matrix: MEAS-XTAL H,H4 [set]
     // matrix: UI-CONFIG H,H4 [set]
     // matrix: UI-EXPERT H,H4 [set]
     let _one = one_at_a_time();

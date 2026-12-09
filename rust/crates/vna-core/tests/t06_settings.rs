@@ -1185,6 +1185,5 @@ fn h_bad_cal_points_reject_like_bad_checksum() {
 fn h4_bad_cal_points_reject_like_bad_checksum() {
     // matrix: P-CONFIG H4 [error,effect]
     // matrix: P-SLOTS H4 [error,effect]
-    // matrix: P-SLOTS-EXT H4 [error,effect]
     check_cal_points_recall::<H4_POINTS>("F303", H4, &H4_DEFAULT_CONFIG);
 }

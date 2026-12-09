@@ -735,9 +735,15 @@ fn cal_points_recall_bounds_match_c<const POINTS: usize>(target: &str, layout: L
         }
     }
     assert!(c.is_empty());
+}
 
-    // Rejected counts (0, 1, POINTS + 1): valid checksum & sweep_points, rejected
-    // identically to a bad checksum (slot detached, live properties unchanged).
+fn cal_points_out_of_range_contract<const POINTS: usize>(layout: Layout<POINTS>) {
+    let mut flash = TestFlash::new(layout);
+    let mut storage = Storage::new(layout);
+
+    // Contract (compat-cal-points-recall, VERIFICATION.md §3.7): counts 0, 1,
+    // and POINTS + 1 with a valid checksum and sweep_points are rejected identically
+    // to a bad checksum (slot detached, live properties unchanged).
     let mut live = Properties::<POINTS>::default();
     live.sweep_start = 123_456;
     live.sweep_points = 51;
@@ -754,7 +760,7 @@ fn cal_points_recall_bounds_match_c<const POINTS: usize>(target: &str, layout: L
         assert_eq!(
             storage.recall_slot(&flash, 0, &mut live),
             Err(Error::Image(ImageError::CalibrationPoints)),
-            "{target} cal_points={bad}"
+            "POINTS={POINTS} cal_points={bad}"
         );
         assert_eq!(storage.last_slot(), None);
         assert_eq!(live.encode(), sentinel.as_slice());
@@ -763,19 +769,36 @@ fn cal_points_recall_bounds_match_c<const POINTS: usize>(target: &str, layout: L
 
 #[test]
 fn h_cal_points_recall_bounds_match_c() {
-    // matrix: P-PROPS H [query,set,error,effect]
-    // matrix: P-SLOTS H [query,set,error,effect]
-    // matrix: P-CHECKSUM H [query,set,error,effect]
-    // matrix: UI-CAL H [query,set,error,effect]
+    // matrix: P-PROPS H [query,set,effect]
+    // matrix: P-SLOTS H [query,set,effect]
+    // matrix: P-CHECKSUM H [query,set,effect]
+    // matrix: UI-CAL H [query,set,effect]
     cal_points_recall_bounds_match_c("F072", H);
 }
 
 #[test]
+fn h_cal_points_out_of_range_contract() {
+    // matrix: P-PROPS H [error]
+    // matrix: P-SLOTS H [error]
+    // matrix: P-CHECKSUM H [error]
+    // matrix: UI-CAL H [error]
+    cal_points_out_of_range_contract(H);
+}
+
+#[test]
 fn h4_cal_points_recall_bounds_match_c() {
-    // matrix: P-PROPS H4 [query,set,error,effect]
-    // matrix: P-SLOTS H4 [query,set,error,effect]
-    // matrix: P-SLOTS-EXT H4 [query,set,error,effect]
-    // matrix: P-CHECKSUM H4 [query,set,error,effect]
-    // matrix: UI-CAL H4 [query,set,error,effect]
+    // matrix: P-PROPS H4 [query,set,effect]
+    // matrix: P-SLOTS H4 [query,set,effect]
+    // matrix: P-CHECKSUM H4 [query,set,effect]
+    // matrix: UI-CAL H4 [query,set,effect]
     cal_points_recall_bounds_match_c("F303", H4);
+}
+
+#[test]
+fn h4_cal_points_out_of_range_contract() {
+    // matrix: P-PROPS H4 [error]
+    // matrix: P-SLOTS H4 [error]
+    // matrix: P-CHECKSUM H4 [error]
+    // matrix: UI-CAL H4 [error]
+    cal_points_out_of_range_contract(H4);
 }
