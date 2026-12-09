@@ -1,3 +1,8 @@
+#[path = "t07_console/effects.rs"]
+mod effects;
+
+use effects::CommandEffects;
+
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
@@ -140,6 +145,7 @@ struct Fixture<'io> {
     uart_read_timeouts: Vec<Ticks>,
     uart_write_timeouts: Vec<Ticks>,
     oracle_info: Option<String>,
+    effects: Option<CommandEffects>,
 }
 impl Fixture<'_> {
     fn new(mode: u8, compressed: bool) -> Self {
@@ -189,6 +195,7 @@ impl Fixture<'_> {
             uart_read_timeouts: Vec::new(),
             uart_write_timeouts: Vec::new(),
             oracle_info: None,
+            effects: None,
         }
     }
     fn change(&self) {
@@ -222,7 +229,9 @@ impl DispatchControl for Fixture<'_> {
 }
 impl SweepControl for Fixture<'_> {
     fn grid(&self) -> SweepGrid {
-        self.grid.get()
+        self.effects
+            .as_ref()
+            .map_or_else(|| self.grid.get(), CommandEffects::grid)
     }
     fn point_count(&self) -> u16 {
         self.grid().points
@@ -244,13 +253,13 @@ impl SweepControl for Fixture<'_> {
         }
     }
     fn bandwidth(&self) -> u16 {
-        0
+        self.effects.as_ref().map_or(0, |e| e.app.config.bandwidth)
     }
     fn power(&self) -> u8 {
         self.power
     }
     fn smoothing(&self) -> u8 {
-        0
+        self.effects.as_ref().map_or(0, |e| e.app.smooth_factor())
     }
     fn electrical_delay(&self, channel: u8) -> f32 {
         self.delay[usize::from(channel)]
@@ -259,6 +268,9 @@ impl SweepControl for Fixture<'_> {
         self.offset_db
     }
     fn change_sweep(&mut self, change: SweepChange) {
+        if let Some(effects) = &mut self.effects {
+            effects.change_sweep(change);
+        }
         match change {
             SweepChange::Frequency { mode, hz } => self.last_frequency_change = Some((mode, hz)),
             SweepChange::Power(power) => self.power = power,
@@ -287,16 +299,28 @@ impl SweepControl for Fixture<'_> {
 }
 impl StorageControl for Fixture<'_> {
     fn cal_flags(&self) -> u16 {
-        0
+        self.effects
+            .as_ref()
+            .map_or(0, |e| e.app.props.calibration_status)
     }
-    fn calibrate(&mut self, _: u8) {
+    fn calibrate(&mut self, operation: u8) {
+        if let Some(effects) = &mut self.effects {
+            effects.calibrate(operation);
+        }
         self.change();
     }
     fn save_config(&mut self) -> bool {
         self.flash_written = true;
+        if let Some(effects) = &mut self.effects {
+            effects.config_saved = true;
+        }
         true
     }
     fn clear_config_and_slots(&mut self) -> bool {
+        if let Some(effects) = &mut self.effects {
+            effects.config_saved = false;
+            self.saved_slots.fill(None);
+        }
         true
     }
     fn save_slot(&mut self, slot: u8) -> bool {
@@ -333,6 +357,9 @@ impl UiControl for Fixture<'_> {
         0
     }
     fn change_plot(&mut self, change: PlotChange) {
+        if let Some(effects) = &mut self.effects {
+            effects.change_plot(change);
+        }
         if let PlotChange::Scale { trace: 0, scale } = change {
             self.trace_scale = scale;
         }
@@ -345,7 +372,10 @@ impl UiControl for Fixture<'_> {
         self.touch_test_requested = true;
         self.change();
     }
-    fn message(&mut self, delay: u32, _: Option<&[u8]>, _: Option<&[u8]>) {
+    fn message(&mut self, delay: u32, text: Option<&[u8]>, header: Option<&[u8]>) {
+        if let Some(effects) = &mut self.effects {
+            effects.message = Some((delay, text.map(<[u8]>::to_vec), header.map(<[u8]>::to_vec)));
+        }
         self.message_active = Some(self.activity.intersects(Activity::CONSOLE_COMMAND_ACTIVE));
         self.change();
         if delay == 0
@@ -366,31 +396,48 @@ impl UiControl for Fixture<'_> {
         }
         self.change();
     }
-    fn remote_touch(&mut self, pressed: bool, _: i16, _: i16) {
+    fn remote_touch(&mut self, pressed: bool, x: i16, y: i16) {
+        if let Some(effects) = &mut self.effects {
+            effects.touch = Some((pressed, x, y));
+        }
         self.remote_events.push(pressed);
         self.change();
     }
 }
 impl SynthControl for Fixture<'_> {
     fn offset(&self) -> i32 {
-        12000
+        self.effects.as_ref().map_or(12000, |e| e.offset)
     }
     fn tcxo(&self) -> u32 {
-        26_000_000
+        self.effects.as_ref().map_or(26_000_000, |e| e.tcxo)
     }
     fn threshold(&self) -> u32 {
-        300_000_110
+        self.effects
+            .as_ref()
+            .map_or(300_000_110, |e| e.app.config.harmonic_threshold)
     }
-    fn set_frequency(&mut self, _: u32) {
+    fn set_frequency(&mut self, hz: u32) {
+        if let Some(effects) = &mut self.effects {
+            effects.frequency = hz;
+        }
         self.change();
     }
-    fn set_offset(&mut self, _: i32) {
+    fn set_offset(&mut self, hz: i32) {
+        if let Some(effects) = &mut self.effects {
+            effects.offset = hz;
+        }
         self.change();
     }
-    fn set_tcxo(&mut self, _: u32) {
+    fn set_tcxo(&mut self, hz: u32) {
+        if let Some(effects) = &mut self.effects {
+            effects.tcxo = hz;
+        }
         self.change();
     }
-    fn set_threshold(&mut self, _: u32) {
+    fn set_threshold(&mut self, hz: u32) {
+        if let Some(effects) = &mut self.effects {
+            effects.app.config.harmonic_threshold = hz;
+        }
         self.change();
     }
 }
@@ -414,15 +461,21 @@ impl System for Fixture<'_> {
         self.change();
     }
     fn rtc_bcd(&self) -> (u32, u32) {
-        (0, 0)
+        self.effects.as_ref().map_or((0, 0), |e| e.rtc)
     }
-    fn set_rtc_bcd(&mut self, _: u32, _: u32) {
+    fn set_rtc_bcd(&mut self, date: u32, time: u32) {
+        if let Some(effects) = &mut self.effects {
+            effects.rtc = (date, time);
+        }
         self.change();
     }
     fn set_rtc_ppm(&mut self, _: f32) {
         self.change();
     }
-    fn configure(&mut self, _: u8, _: u32) {
+    fn configure(&mut self, mode: u8, operation: u32) {
+        if let Some(effects) = &mut self.effects {
+            effects.configure(mode, operation);
+        }
         self.change();
     }
     fn request_reset(&mut self, dfu: bool) {
@@ -454,7 +507,10 @@ impl SdFiles for Fixture<'_> {
         }
         Ok(())
     }
-    fn read(&mut self, _: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), SdError> {
+    fn read(&mut self, name: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), SdError> {
+        if let Some(effects) = &mut self.effects {
+            return effects.read_file(name, emit);
+        }
         self.file_offset = 0;
         let data = b"abc123";
         if emit(&(data.len() as u32).to_le_bytes()) {
@@ -468,7 +524,10 @@ impl SdFiles for Fixture<'_> {
         self.change();
         Ok(())
     }
-    fn remove(&mut self, _: &[u8]) -> Result<(), SdError> {
+    fn remove(&mut self, name: &[u8]) -> Result<(), SdError> {
+        if let Some(effects) = &mut self.effects {
+            return effects.delete_file(name);
+        }
         Ok(())
     }
 }
@@ -603,10 +662,20 @@ fn c_oracle(target: &str) -> Oracle {
     // peripheral boundaries so modal commands can return and be observed.
     let main_include = "#include \"../../main.c\"";
     assert_eq!(c_fixture.matches(main_include).count(), 1);
-    c_fixture = c_fixture.replace(
-        main_include,
-        r#"
+    let main_hooks = r#"
 #define NVIC_SystemReset oracle_reset
+#define si5351_set_frequency oracle_frequency
+#define si5351_set_frequency_offset oracle_offset
+#define si5351_set_tcxo oracle_tcxo
+#define remote_touch_set oracle_touch
+#define rtc_set_time oracle_rtc_set_time
+#define ui_message_box oracle_message
+static FRESULT oracle_sd_open(FIL *, const TCHAR *, BYTE);
+static FRESULT oracle_sd_close_file(void);
+static FRESULT oracle_sd_unlink(const TCHAR *);
+#define f_open oracle_sd_open
+#define sd_close_file oracle_sd_close_file
+#define f_unlink oracle_sd_unlink
 #define ui_enter_dfu oracle_enter_dfu
 #define ui_touch_cal_exec oracle_touchcal
 #define ui_touch_draw_test oracle_touchtest
@@ -614,7 +683,8 @@ fn c_oracle(target: &str) -> Oracle {
 #define sdWriteTimeout oracle_serial_write
 #define streamWrite oracle_stream_write
 #define draw_all oracle_draw_all
-#include "../../main.c"
+"#;
+    let main_unhooks = r#"
 #undef draw_all
 #undef streamWrite
 #undef sdWriteTimeout
@@ -622,8 +692,26 @@ fn c_oracle(target: &str) -> Oracle {
 #undef ui_touch_draw_test
 #undef ui_touch_cal_exec
 #undef ui_enter_dfu
+#undef f_unlink
+#undef sd_close_file
+#undef f_open
+#undef ui_message_box
+#undef rtc_set_time
+#undef remote_touch_set
+#undef si5351_set_tcxo
+#undef si5351_set_frequency_offset
+#undef si5351_set_frequency
 #undef NVIC_SystemReset
-"#,
+"#;
+    c_fixture = c_fixture.replace(
+        main_include,
+        &format!("{main_hooks}\n{main_include}\n{main_unhooks}"),
+    );
+    let storage_include = "#include \"../../data_storage.c\"";
+    assert_eq!(c_fixture.matches(storage_include).count(), 1);
+    c_fixture = c_fixture.replace(
+        storage_include,
+        "#define flash_erase_pages oracle_flash_erase\n#include \"../../data_storage.c\"\n#undef flash_erase_pages",
     );
     let empty_findnext =
         "FRESULT f_findnext(DIR *dp, FILINFO *fno) { (void)dp; (void)fno; return FR_NO_FILE; }";
@@ -994,6 +1082,13 @@ fn extended_fixture(board: &vna_hal::board::Capabilities) -> Fixture<'static> {
 // An @ line reports a host-boundary effect as a separate transcript frame.
 // Neither side sends the observation through firmware's command parser.
 fn observe_effect(fixture: &Fixture<'_>, line: &[u8]) -> Option<Vec<u8>> {
+    if let Some(effect) = fixture
+        .effects
+        .as_ref()
+        .and_then(|e| e.observe(line, fixture.saved_slots[1].is_some()))
+    {
+        return Some(effect);
+    }
     Some(match line {
         b"@resume" => vec![u8::from(fixture.sweeping)],
         b"@refresh" => vec![u8::from(fixture.refresh_enabled)],
@@ -1157,6 +1252,220 @@ fn extended_command_replies_match_c() {
         );
     }
     assert_eq!(failures, 0, "added C console oracle failures or mismatches");
+}
+
+#[test]
+fn command_effects_match_c() {
+    const EFFECTS_MODE: u8 = 6;
+    let cases: &[(&str, &[&str])] = &[
+        // matrix: CMD-bandwidth H,H4 [set,effect]
+        (
+            "bandwidth",
+            &["bandwidth 3", "@bandwidth", "bandwidth 0 hz", "@bandwidth"],
+        ),
+        // matrix: CMD-cal H,H4 [usage,set,effect]
+        ("cal", &["cal load", "@cal", "cal bad", "@cal"]),
+        // matrix: CMD-clearconfig H,H4 [error,set,effect]
+        (
+            "clearconfig",
+            &[
+                "saveconfig",
+                "save 1",
+                "@clear",
+                "clearconfig 1233",
+                "@clear",
+                "clearconfig 1234",
+                "@clear",
+            ],
+        ),
+        // matrix: CMD-color H,H4 [set,effect]
+        (
+            "color",
+            &["color 31 0x12abef", "@color", "color 32 0xffffff", "@color"],
+        ),
+        // matrix: CMD-config H,H4 [set,effect]
+        (
+            "config",
+            &["config dot 1", "@config", "config dot 2", "@config"],
+        ),
+        // matrix: CMD-freq H,H4 [set,effect]
+        (
+            "freq",
+            &[
+                "resume",
+                "freq 12500000",
+                "@freq",
+                "resume",
+                "freq 0",
+                "@freq",
+            ],
+        ),
+        // matrix: CMD-marker H,H4 [set,effect]
+        (
+            "marker",
+            &["marker 1 5", "@marker", "marker 1 21", "@marker"],
+        ),
+        // matrix: CMD-measure H,H4 [usage,set,effect]
+        (
+            "measure",
+            &["measure lc", "@measure", "measure unknown", "@measure"],
+        ),
+        // matrix: CMD-msg H,H4 [set,effect]
+        (
+            "msg",
+            &[
+                "msg 2 \"ready now\" Header",
+                "@message",
+                "msg 0",
+                "@message",
+            ],
+        ),
+        // matrix: CMD-offset H,H4 [set,effect]
+        (
+            "offset",
+            &["offset -3000", "@offset", "offset 0", "@offset"],
+        ),
+        // matrix: CMD-pause H,H4 [set,effect]
+        (
+            "pause",
+            &[
+                "resume",
+                "pause",
+                "@pause",
+                "resume",
+                "pause extra",
+                "@pause",
+            ],
+        ),
+        // matrix: CMD-release H,H4 [set,effect]
+        ("release", &["release 15 22", "@touch", "release", "@touch"]),
+        // matrix: CMD-sd_delete H,H4 [error,set,effect]
+        (
+            "sd_delete",
+            &[
+                "sd_delete sample.bin",
+                "@file",
+                "sd_delete sample.bin",
+                "@file",
+            ],
+        ),
+        // matrix: CMD-sd_read H,H4 [error,set,effect]
+        (
+            "sd_read",
+            &[
+                "sd_read sample.bin",
+                "@file",
+                "sd_read missing.bin",
+                "@file",
+            ],
+        ),
+        // matrix: CMD-smooth H,H4 [set,effect]
+        ("smooth", &["smooth 3", "@smooth", "smooth 9", "@smooth"]),
+        // matrix: CMD-sweep H,H4 [set,effect]
+        (
+            "sweep",
+            &[
+                "sweep 2000000 22000000 41",
+                "@sweep",
+                "sweep 100000 22000000 1",
+                "@sweep",
+            ],
+        ),
+        // matrix: CMD-tcxo H,H4 [set,effect]
+        ("tcxo", &["tcxo 26000200", "@tcxo", "tcxo 0", "@tcxo"]),
+        // matrix: CMD-threshold H,H4 [set,effect]
+        (
+            "threshold",
+            &[
+                "threshold 280000000",
+                "@threshold",
+                "threshold 259999999",
+                "@threshold",
+            ],
+        ),
+        // matrix: CMD-time H,H4 [usage,set,effect]
+        (
+            "time",
+            &["time b 0x261208 0x123456", "@time", "time sec 100", "@time"],
+        ),
+        // matrix: CMD-touch H,H4 [set,effect]
+        (
+            "touch",
+            &[
+                "touch 12 34",
+                "@touch",
+                "touch 32767 -32768",
+                "@touch",
+                "touch 12",
+                "@touch",
+            ],
+        ),
+        // matrix: CMD-trace H,H4 [usage,set,effect]
+        (
+            "trace",
+            &["trace 0 phase 1", "@trace", "trace 0 phase 2", "@trace"],
+        ),
+        // matrix: CMD-transform H,H4 [usage,set,effect]
+        (
+            "transform",
+            &[
+                "transform on step maximum",
+                "@transform",
+                "transform off unknown",
+                "@transform",
+            ],
+        ),
+    ];
+    let mut failed_cases = Vec::new();
+    for (target, board) in [("F072", &H), ("F303", &H4)] {
+        let oracle = c_oracle(target);
+        for &(command, steps) in cases {
+            let input: Vec<_> = steps
+                .iter()
+                .enumerate()
+                .map(|(i, step)| {
+                    let mode = if i == 0 { EFFECTS_MODE } else { CONTINUE_MODE };
+                    (mode, step.as_bytes())
+                })
+                .collect();
+            let output = oracle.run(&input);
+            if !output.status.success() {
+                report_oracle_failure(target, command.as_bytes(), &output);
+                failed_cases.push((target, command));
+                continue;
+            }
+            let mut fixture = extended_fixture(board);
+            fixture.effects = Some(CommandEffects::new(board));
+            let mut unread = output.stdout.as_slice();
+            let mut preceding_command = "";
+            let mut matching = true;
+            for &step in steps {
+                let expected = take_transcript(&mut unread);
+                let bytes = step.as_bytes();
+                let (result, actual) = if let Some(effect) = observe_effect(&fixture, bytes) {
+                    (Ok(()), effect)
+                } else {
+                    preceding_command = step;
+                    run_command_with_fixture(&mut fixture, board, bytes)
+                };
+                if !report_transcript(target, bytes, expected, &actual, result) {
+                    eprintln!(
+                        "{target} {command}: mismatch after {preceding_command:?} at {step:?}"
+                    );
+                    matching = false;
+                }
+            }
+            assert!(unread.is_empty());
+            if !matching {
+                failed_cases.push((target, command));
+            }
+        }
+        println!("{target}: {} console effect cases run", cases.len());
+    }
+    assert!(
+        failed_cases.is_empty(),
+        "C/Rust effect cases failed: {failed_cases:?}"
+    );
 }
 
 #[test]
