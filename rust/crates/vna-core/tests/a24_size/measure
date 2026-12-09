@@ -52,6 +52,6 @@ probe() { # name [feature]
     NF == 4 && ($4 in want) { size = strtonum("0x" $2); total += size; found++; delete want[$4]
         if (show) printf "  %5d %s\n", size, $4 }
     END { for (name in want) missing = missing " " name
-        printf "C baseline H.elf, data_storage.c: total %d in %d symbols%s\n", total, found, missing ? "; not in image:" missing : "" }'
+        printf "C baseline H.elf, the storage functions: total %d in %d symbols%s\n", total, found, missing ? "; not in image:" missing : "" }'
 probe "Rust, C layout"
 probe "Rust, layout A24" a24
