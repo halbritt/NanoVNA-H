@@ -102,9 +102,10 @@ class FnInfo:
     tags: list[TagSpec]
 
 
-def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]], list[int]]:
-    """Blank comments and string/char literals while preserving lines, collecting // matrix: tags and flagging /* matrix: */."""
-    out: list[str] = []
+def _scan_rust(text: str) -> tuple[str, str, dict[int, list[TagSpec]], list[int]]:
+    """Scan Rust source once, returning (cleaned_no_comments_or_strings, no_comments_with_strings, tags_by_line, block_tag_lines)."""
+    out_clean: list[str] = []
+    out_nocmt: list[str] = []
     tags_by_line: dict[int, list[TagSpec]] = {}
     block_tag_lines: list[int] = []
     i, n, lineno = 0, len(text), 1
@@ -117,12 +118,14 @@ def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]], list[int
         if block_depth:
             if nxt == "/*":
                 block_depth += 1
-                out.append("  ")
+                out_clean.append("  ")
+                out_nocmt.append("  ")
                 block_buf.append("  ")
                 i += 2
             elif nxt == "*/":
                 block_depth -= 1
-                out.append("  ")
+                out_clean.append("  ")
+                out_nocmt.append("  ")
                 block_buf.append("  ")
                 i += 2
                 if block_depth == 0:
@@ -134,18 +137,21 @@ def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]], list[int
                     block_buf.clear()
             else:
                 if ch == "\n":
-                    out.append("\n")
+                    out_clean.append("\n")
+                    out_nocmt.append("\n")
                     block_buf.append("\n")
                     lineno += 1
                 else:
-                    out.append(" ")
+                    out_clean.append(" ")
+                    out_nocmt.append(" ")
                     block_buf.append(ch)
                 i += 1
             continue
         if nxt == "//":
             start = i
             while i < n and text[i] != "\n":
-                out.append(" ")
+                out_clean.append(" ")
+                out_nocmt.append(" ")
                 i += 1
             comment = text[start:i]
             for m in TAG_RE.finditer(comment):
@@ -157,7 +163,8 @@ def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]], list[int
             block_depth = 1
             block_start_line = lineno
             block_buf = ["  "]
-            out.append("  ")
+            out_clean.append("  ")
+            out_nocmt.append("  ")
             i += 2
             continue
         raw_prefix = 0
@@ -175,34 +182,39 @@ def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]], list[int
                 end = text.find(end_marker, j + 1)
                 end = n if end < 0 else end + len(end_marker)
                 for k in range(i, end):
+                    out_nocmt.append(text[k])
                     if text[k] == "\n":
-                        out.append("\n")
+                        out_clean.append("\n")
                         lineno += 1
                     else:
-                        out.append(" ")
+                        out_clean.append(" ")
                 i = end
                 continue
         if nxt == 'b"' or ch == '"':
             if nxt == 'b"':
-                out.append("  ")
+                out_clean.append("  ")
+                out_nocmt.append('b"')
                 i += 2
             else:
-                out.append(" ")
+                out_clean.append(" ")
+                out_nocmt.append('"')
                 i += 1
             while i < n:
                 c = text[i]
+                out_nocmt.append(c)
                 if c == "\n":
-                    out.append("\n")
+                    out_clean.append("\n")
                     lineno += 1
                 else:
-                    out.append(" ")
+                    out_clean.append(" ")
                 i += 1
                 if c == "\\" and i < n:
+                    out_nocmt.append(text[i])
                     if text[i] == "\n":
-                        out.append("\n")
+                        out_clean.append("\n")
                         lineno += 1
                     else:
-                        out.append(" ")
+                        out_clean.append(" ")
                     i += 1
                 elif c == '"':
                     break
@@ -211,29 +223,78 @@ def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]], list[int
             if i + 1 < n and text[i + 1] == "\\":
                 end = text.find("'", i + 2)
                 if end > 0 and "\n" not in text[i:end]:
-                    out.append(" " * (end + 1 - i))
+                    out_clean.append(" " * (end + 1 - i))
+                    out_nocmt.append(text[i : end + 1])
                     i = end + 1
                     continue
             elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
-                out.append("   ")
+                out_clean.append("   ")
+                out_nocmt.append(text[i : i + 3])
                 i += 3
                 continue
         if ch == "\n":
             lineno += 1
-        out.append(ch)
+        out_clean.append(ch)
+        out_nocmt.append(ch)
         i += 1
-    return "".join(out), tags_by_line, block_tag_lines
+    return "".join(out_clean), "".join(out_nocmt), tags_by_line, block_tag_lines
+
+
+def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]], list[int]]:
+    """Blank comments and string/char literals while preserving lines, collecting // matrix: tags and flagging /* matrix: */."""
+    cleaned, _, tags_by_line, block_tag_lines = _scan_rust(text)
+    return cleaned, tags_by_line, block_tag_lines
+
+
+def _parse_attr(
+    cleaned: str,
+    no_comments: str,
+    i: int,
+    lineno: int,
+) -> tuple[bool, str, int, int] | None:
+    """Parse an outer (#[...]) or inner (#![...]) Rust attribute token sequence starting at `#`."""
+    n = len(cleaned)
+    k = i + 1
+    end_line = lineno
+    while k < n and cleaned[k].isspace():
+        if cleaned[k] == "\n":
+            end_line += 1
+        k += 1
+    is_inner = False
+    if k < n and cleaned[k] == "!":
+        is_inner = True
+        k += 1
+        while k < n and cleaned[k].isspace():
+            if cleaned[k] == "\n":
+                end_line += 1
+            k += 1
+    if k >= n or cleaned[k] != "[":
+        return None
+    j, bdepth = k + 1, 1
+    while j < n and bdepth > 0:
+        if cleaned[j] == "[":
+            bdepth += 1
+        elif cleaned[j] == "]":
+            bdepth -= 1
+        elif cleaned[j] == "\n":
+            end_line += 1
+        j += 1
+    body_end = j - 1 if bdepth == 0 else j
+    body = " ".join(no_comments[k + 1 : body_end].split())
+    prefix = "#![" if is_inner else "#["
+    return is_inner, f"{prefix}{body}]", j, end_line
 
 
 def index_rust_functions(
     source: str,
     file_path: Path | None = None,
 ) -> dict[str, FnInfo]:
-    """Index Rust module-scoped `fn` definitions, attributes (incl. enclosing mods/file), and // matrix: tags."""
-    cleaned, tags_by_line, block_tag_lines = scan_rust_tokens(source)
+    """Index Rust module-scoped `fn` definitions, attributes (incl. enclosing mods/file and fn-body inner attrs), and // matrix: tags."""
+    cleaned, no_comments, tags_by_line, block_tag_lines = _scan_rust(source)
     if block_tag_lines:
         raise MatrixError("block-comment-tag", file_path or Path("unknown.rs"), block_tag_lines[0], "matrix: tag inside block comment is not allowed (use // matrix:)")
     funcs: dict[str, FnInfo] = {}
+    attached_tag_lines: set[int] = set()
     i, n, lineno = 0, len(cleaned), 1
     brace_depth = 0
     mod_stack: list[tuple[str, int, list[str]]] = []
@@ -273,38 +334,19 @@ def index_rust_functions(
                 pending_attrs.clear()
             i += 1
             continue
-        if cleaned[i : i + 3] == "#![" and brace_depth == mod_depth:
-            j, bdepth = i + 3, 1
-            while j < n and bdepth > 0:
-                if cleaned[j] == "[":
-                    bdepth += 1
-                elif cleaned[j] == "]":
-                    bdepth -= 1
-                elif cleaned[j] == "\n":
-                    lineno += 1
-                j += 1
-            inner_attr = " ".join(source[i:j].split())
-            if inner_attr.startswith("#![cfg"):
-                if mod_stack:
-                    mod_stack[-1][2].append(inner_attr)
+        if ch == "#" and brace_depth == mod_depth:
+            parsed = _parse_attr(cleaned, no_comments, i, lineno)
+            if parsed is not None:
+                is_inner, attr, i, lineno = parsed
+                if is_inner:
+                    if attr.startswith("#![cfg"):
+                        if mod_stack:
+                            mod_stack[-1][2].append(attr)
+                        else:
+                            file_disallowed_attrs.append(attr)
                 else:
-                    file_disallowed_attrs.append(inner_attr)
-            i = j
-            continue
-        if cleaned[i : i + 2] == "#[" and brace_depth == mod_depth:
-            j, bdepth = i + 2, 1
-            while j < n and bdepth > 0:
-                if cleaned[j] == "[":
-                    bdepth += 1
-                elif cleaned[j] == "]":
-                    bdepth -= 1
-                elif cleaned[j] == "\n":
-                    lineno += 1
-                j += 1
-            attr = " ".join(source[i:j].split())
-            pending_attrs.append(attr)
-            i = j
-            continue
+                    pending_attrs.append(attr)
+                continue
         m = IDENT_RE.match(cleaned, i)
         if m:
             word = m.group(0)
@@ -346,10 +388,11 @@ def index_rust_functions(
                     qual = "::".join([*(p for p, _, _ in mod_stack), fn_name])
                     has_test = any(ATTR_TEST_RE.fullmatch(a) for a in pending_attrs)
                     enclosing_disallowed = [*file_disallowed_attrs, *(da for _, _, das in mod_stack for da in das)]
-                    disallowed = enclosing_disallowed + [a for a in pending_attrs if not ATTR_TEST_RE.fullmatch(a)]
+                    fn_outer_disallowed = [a for a in pending_attrs if not ATTR_TEST_RE.fullmatch(a)]
                     pending_attrs.clear()
                     i = nm.end()
                     start_line, end_line = lineno, lineno
+                    fn_inner_attrs: list[str] = []
                     b_start = cleaned.find("{", i)
                     semi = cleaned.find(";", i)
                     if b_start != -1 and (semi == -1 or b_start < semi):
@@ -361,24 +404,52 @@ def index_rust_functions(
                         while k < n and bdepth > 0:
                             if cleaned[k] == "{":
                                 bdepth += 1
+                                k += 1
                             elif cleaned[k] == "}":
                                 bdepth -= 1
-                            elif cleaned[k] == "\n":
-                                end_line += 1
-                            k += 1
+                                k += 1
+                            elif cleaned[k] == "#" and bdepth == 1:
+                                parsed = _parse_attr(cleaned, no_comments, k, end_line)
+                                if parsed is not None:
+                                    is_inner, attr, k, end_line = parsed
+                                    if is_inner:
+                                        fn_inner_attrs.append(attr)
+                                else:
+                                    k += 1
+                            else:
+                                if cleaned[k] == "\n":
+                                    end_line += 1
+                                k += 1
                         i = k
                         lineno = end_line
                     else:
                         i = (semi + 1) if semi != -1 else i
                     fn_tags: list[TagSpec] = []
                     for ln in range(start_line, end_line + 1):
-                        fn_tags.extend(tags_by_line.get(ln, ()))
-                    funcs[qual] = FnInfo(has_test=has_test, disallowed_attrs=disallowed, tags=fn_tags)
+                        if ln in tags_by_line:
+                            fn_tags.extend(tags_by_line[ln])
+                            attached_tag_lines.add(ln)
+                    funcs[qual] = FnInfo(
+                        has_test=has_test,
+                        disallowed_attrs=enclosing_disallowed + fn_outer_disallowed + fn_inner_attrs,
+                        tags=fn_tags,
+                    )
                 continue
             pending_attrs.clear()
             pending_mod = None
             continue
         i += 1
+    for ln in sorted(tags_by_line):
+        if ln not in attached_tag_lines:
+            first_tag = tags_by_line[ln][0]
+            raise MatrixError(
+                "orphan-matrix-tag",
+                file_path or Path("unknown.rs"),
+                ln,
+                f"// matrix: tag for {first_tag.row_id} is outside every fn body",
+                row_id=first_tag.row_id,
+                board=first_tag.boards[0] if first_tag.boards else None,
+            )
     return funcs
 
 
@@ -1154,6 +1225,10 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 "mod nested_inner_cfg {\n    #![cfg(any())]\n    #[test]\n    fn hidden_inner_mod() { // matrix: CMD-scan H [usage]\n    }\n}\n"
                 "#[test]\nfn sibling_after_inner_cfg() {\n    // matrix: CMD-scan H [usage]\n}\n"
                 "#[should_panic]\n#[test]\nfn should_panic_test() {\n    // matrix: CMD-scan H [usage]\n}\n"
+                "#[test]\nfn inner_should_panic_fn() {\n    #![should_panic]\n    // matrix: CMD-scan H [usage]\n    panic!(\"boom\");\n}\n"
+                "#[test]\nfn inner_cfg_attr_should_panic_fn() {\n    #![cfg_attr(all(), should_panic)]\n    // matrix: CMD-scan H [usage]\n    panic!(\"boom\");\n}\n"
+                "# [should_panic]\n#[test]\nfn space_should_panic_fn() {\n    // matrix: CMD-scan H [usage]\n    panic!(\"boom\");\n}\n"
+                "#/*c*/[should_panic]\n#[test]\nfn comment_space_should_panic_fn() {\n    // matrix: CMD-scan H [usage]\n    panic!(\"boom\");\n}\n"
                 "#[test]\nfn build_only_test() {\n    // matrix: UI-ONLYH H [effect]\n    // matrix: UI-SDBLD H [effect]\n}\n"
                 "// #[test]\nfn commented_test() {}\n"
                 "fn plain_helper() {\n    /* The S-parameter matrix: see INVENTORY. */\n}\n"
@@ -1187,7 +1262,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 power_h: str | None = None,
                 absent_h: str = "UNIMPLEMENTED",
                 dac_cells: tuple[str, ...] = ("NOT APPLICABLE",) * 8,
-                dac_reason: str = "No classes apply. Disabled.",
+                dac_reason: str = "No classes apply: disabled.",
                 disp_h: str | None = None,
                 disp_h4: str | None = None,
                 disp_reason: str = "Classes: query, effect.",
@@ -1286,6 +1361,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
             assert st3.refs_checked == 11
             parsed_sib = index_rust_functions(rust_v2, root / test_rel)
             assert parsed_sib["sibling_after_inner_cfg"].disallowed_attrs == []
+            assert '#[cfg(target_os = "linux")]' in parsed_sib["cfg_true_fn_test"].disallowed_attrs
             assert "#![cfg(any())]" in parsed_sib["nested_inner_cfg::hidden_inner_mod"].disallowed_attrs
             assert index_rust_functions("mod m { #![cfg(any())] }\n#[test]\nfn later() {}\n")["later"].disallowed_attrs == []
             write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::inline_test [usage]", power_h=f"CONTRACT {head_hash} {test_rel}::contract_power")
@@ -1350,6 +1426,10 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("na-on-both-row", "applies-mismatch", "CMD-dump", None, lambda: write_files(dump_h4="NOT APPLICABLE")),
                 ("ignored-test-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::ignored_test [usage]")),
                 ("should-panic-test-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::should_panic_test [usage]")),
+                ("inner-should-panic-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::inner_should_panic_fn [usage]")),
+                ("inner-cfg-attr-should-panic", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::inner_cfg_attr_should_panic_fn [usage]")),
+                ("space-between-hash-bracket-should-panic", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::space_should_panic_fn [usage]")),
+                ("comment-between-hash-bracket-should-panic", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::comment_space_should_panic_fn [usage]")),
                 ("cfg-gated-test-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::cfg_gated_test [usage]")),
                 ("cfg-gated-enclosing-mod", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::gated_mod::hidden_in_mod [usage]")),
                 ("cfg-gated-file-inner-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {file_cfg_rel}::hidden_in_file [usage]")),
@@ -1359,7 +1439,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("shadow-fn-in-mod", "missing-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::shadow [usage]")),
                 ("fn-in-raw-string", "missing-test", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::fake_in_raw [usage]")),
                 ("partial-unknown-class", "r-scope-unknown-class", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage,query]")),
-                ("partial-usage-on-noncmd", "r-scope-unknown-class", "UI-DISP", "H", lambda: write_files(disp_h=f"PARTIAL {head_hash[:7]} {test_rel}::disp_query [usage]")),
+                ("partial-usage-on-noncmd", "r-scope-unknown-class", "UI-ONLYH", "H", lambda: write_files(onlyh_h=f"PARTIAL {head_hash[:7]} {test_rel}::only_h_test [usage]")),
                 ("partial-unknown-class-no-row-classes", "r-scope-unknown-class", "UI-ONLYH", "H", lambda: write_files(onlyh_h=f"PARTIAL {head_hash[:7]} {test_rel}::only_h_test [banana]")),
                 ("partial-untested-class", "r-scope-untested-class", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage,set]")),
                 ("contract-untested-class", "r-scope-untested-class", "CMD-power", "H", lambda: write_files(power_h=f"CONTRACT {head_hash[:7]} {test_rel}::contract_power [usage,set]")),
@@ -1411,7 +1491,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
             m2_cases = [
                 ("tag-unknown-class", "UI-DISP", "H", "// matrix: UI-DISP H [banana]"),
                 ("tag-unknown-class-no-row-classes", "UI-ONLYH", "H", "// matrix: UI-ONLYH H [banana]"),
-                ("tag-usage-on-noncmd", "UI-DISP", "H", "// matrix: UI-DISP H [usage]"),
+                ("tag-usage-on-noncmd", "UI-ONLYH", "H", "// matrix: UI-ONLYH H [usage]"),
                 ("tag-outside-row-classes", "CMD-scan", "H", "// matrix: CMD-scan H [usage,query]"),
                 ("tag-empty-classes", "UI-DISP", "H", "// matrix: UI-DISP H []"),
             ]
@@ -1439,22 +1519,56 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 else:
                     sys.exit(f"matrix: self-test {m2_label} unexpectedly succeeded")
 
-            # Uncited committed test file carrying tag triggers stale rule (A5/M10c).
+            # Uncited committed test file carrying tag for a row/board untagged by any cited file triggers stale rule (A5/M10c).
             assert run_git(root, "reset", "--hard", head_hash).returncode == 0
             assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
             uncited_tag_rel = "rust/crates/sample_crate/tests/uncited_stale.rs"
-            (root / uncited_tag_rel).write_text("#[test]\nfn uncited_tagged() {\n    // matrix: UI-DISP H [query]\n}\n", encoding="utf-8")
+            (root / uncited_tag_rel).write_text("#[test]\nfn uncited_tagged() {\n    // matrix: UI-SDBLD H4 [effect]\n}\n", encoding="utf-8")
             assert run_git(root, "add", uncited_tag_rel).returncode == 0
             assert run_git(root, "commit", "-m", "uncited-stale").returncode == 0
-            write_files(disp_h="IMPLEMENTED, NOT VERIFIED")
+            write_files()
             try:
                 verify_matrix(root)
             except MatrixError as err:
-                assert err.code == "stale-implemented-not-verified" and err.row_id == "UI-DISP" and err.board == "H", err
+                assert err.code == "stale-implemented-not-verified" and err.row_id == "UI-SDBLD" and err.board == "H4", err
                 seen_codes.add(err.code)
                 reports.append(f"PASS stale-implemented-uncited-file -> [{err.code}] {err.detail}")
             else:
                 sys.exit("matrix: self-test stale-implemented-uncited-file unexpectedly succeeded")
+
+            # Uncited committed file carrying a bad // matrix: tag must fail post-scan validation (L1a).
+            assert run_git(root, "reset", "--hard", head_hash).returncode == 0
+            assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
+            uncited_bad_rel = "rust/crates/sample_crate/tests/uncited_bad_tag.rs"
+            (root / uncited_bad_rel).write_text("#[test]\nfn uncited_bad() {\n    // matrix: UI-DISP H [banana]\n}\n", encoding="utf-8")
+            assert run_git(root, "add", uncited_bad_rel).returncode == 0
+            assert run_git(root, "commit", "-m", "uncited-bad-tag").returncode == 0
+            write_files()
+            try:
+                verify_matrix(root)
+            except MatrixError as err:
+                assert err.code == "r-scope-unknown-class" and err.row_id == "UI-DISP" and err.board == "H", err
+                seen_codes.add(err.code)
+                reports.append(f"PASS uncited-bad-tag -> [{err.code}] {err.detail}")
+            else:
+                sys.exit("matrix: self-test uncited-bad-tag unexpectedly succeeded")
+
+            # // matrix: tag outside every fn body must be refused with orphan-matrix-tag (L1b).
+            assert run_git(root, "reset", "--hard", head_hash).returncode == 0
+            assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
+            orphan_rel = "rust/crates/sample_crate/tests/orphan_tag.rs"
+            (root / orphan_rel).write_text("// matrix: UI-DISP H [query]\n#[test]\nfn orphan_holder() {}\n", encoding="utf-8")
+            assert run_git(root, "add", orphan_rel).returncode == 0
+            assert run_git(root, "commit", "-m", "orphan-tag").returncode == 0
+            write_files()
+            try:
+                verify_matrix(root)
+            except MatrixError as err:
+                assert err.code == "orphan-matrix-tag" and err.row_id == "UI-DISP" and err.board == "H", err
+                seen_codes.add(err.code)
+                reports.append(f"PASS orphan-matrix-tag -> [{err.code}] {err.detail}")
+            else:
+                sys.exit("matrix: self-test orphan-matrix-tag unexpectedly succeeded")
 
             # Single-board Console rows pass on in-scope board and refuse invalid states there (A6).
             assert run_git(root, "reset", "--hard", head_hash).returncode == 0
