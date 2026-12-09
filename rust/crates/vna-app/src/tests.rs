@@ -43,6 +43,102 @@ fn saved_boot_updates_markers_and_draws_the_flipped_panel_before_the_first_step(
     );
 }
 #[test]
+fn boot_restores_rtc_settings_with_the_selected_slot_or_slot_zero() {
+    fn check<B: Profile<P>, const P: usize>() {
+        let mode = 1 << vna_mode::BACKUP;
+        let words = [
+            41 | 23 << 9 | 1 << 18 | 2 << 22 | 37 << 25,
+            11_000_000,
+            13_000_000,
+            250_000,
+            1 << vna_mode::FLIP_DISPLAY,
+        ];
+        for (saved_config, enabled, valid_slot, has_backup) in [
+            (true, true, true, true),
+            (true, true, false, true),
+            (true, false, true, true),
+            (false, true, true, true),
+            (true, true, true, false),
+        ] {
+            with_backup_board::<B, P>(
+                if has_backup { words } else { [0; 5] },
+                |app, flash| {
+                    let mut storage = Storage::new(B::LAYOUT);
+                    let mut config = B::DEFAULT;
+                    config.mode = if enabled { mode } else { 0 };
+                    config.bandwidth = 5;
+                    config.brightness = 18;
+                    if saved_config {
+                        storage.save_config(flash, &mut config).unwrap();
+                    }
+                    app.load_default_properties();
+                    app.props.sweep_start = 7_000_000;
+                    app.props.sweep_stop = 8_000_000;
+                    app.props.sweep_points = 21;
+                    app.props.frequency_step = 50_000;
+                    storage.save_slot(flash, 0, &mut app.props).unwrap();
+                    if valid_slot {
+                        app.props.power = 2;
+                        storage.save_slot(flash, 1, &mut app.props).unwrap();
+                    }
+                },
+                |app, port, io| {
+                    let use_rtc = saved_config && enabled && has_backup;
+                    let use_slot = use_rtc && valid_slot;
+                    assert_eq!(port.storage.last_slot(), Some(u16::from(use_slot)));
+                    assert_eq!(app.props.sweep_points, if use_slot { 41 } else { 21 });
+                    assert_eq!(
+                        app.props.sweep_start,
+                        if use_slot { words[1] } else { 7_000_000 }
+                    );
+                    assert_eq!(
+                        app.props.sweep_stop,
+                        if use_slot { words[2] } else { 8_000_000 }
+                    );
+                    assert_eq!(
+                        app.props.frequency_step,
+                        if use_slot { words[3] } else { 50_000 }
+                    );
+                    if use_slot {
+                        assert_eq!(app.props.power, 2);
+                    }
+                    let expected_brightness = if use_rtc {
+                        37
+                    } else if saved_config {
+                        18
+                    } else {
+                        B::DEFAULT.brightness
+                    };
+                    assert_eq!(app.config.brightness, expected_brightness);
+                    assert_eq!(
+                        app.config.bandwidth,
+                        if use_rtc {
+                            23
+                        } else if saved_config {
+                            5
+                        } else {
+                            B::DEFAULT.bandwidth
+                        }
+                    );
+                    assert_eq!(port.panel.is_flipped(), use_rtc);
+                    if use_rtc {
+                        assert_eq!(app.config.lever_mode, 2);
+                    }
+                    if B::CAPS.backlight_dac {
+                        assert_eq!(
+                            io.backlight.get(),
+                            Some(700 + (u32::from(expected_brightness) * 3390 / 100) as u16)
+                        );
+                    }
+                },
+            );
+        }
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
 fn lcd_boot_clears_gram_after_display_on_and_before_backlight_and_rf() {
     fn check<B: Profile<P>, const P: usize>() {
         with_board::<B, P>(

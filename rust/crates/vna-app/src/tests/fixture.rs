@@ -44,6 +44,7 @@ pub struct Signals {
     pub battery: Cell<i16>,
     pub backlight: Cell<Option<u16>>,
     pub year: Cell<u16>,
+    pub backup: Cell<[u32; app::BACKUP_WORDS]>,
     pub display_writes: Cell<usize>,
     screen_pixels: usize,
     pub full_screen_fills: Cell<usize>,
@@ -74,6 +75,7 @@ impl Model {
                 battery: Cell::new(3700),
                 backlight: Cell::new(None),
                 year: Cell::new(2026),
+                backup: Cell::new([0; app::BACKUP_WORDS]),
                 display_writes: Cell::new(0),
                 screen_pixels,
                 full_screen_fills: Cell::new(0),
@@ -308,10 +310,13 @@ impl RtcControl for Model {
         false
     }
     fn set_output_512hz(&mut self, _: bool) {}
-    fn backup_word(&self, _: u8) -> Result<u32, ()> {
-        Ok(0)
+    fn backup_word(&self, index: u8) -> Result<u32, ()> {
+        self.0.backup.get().get(index as usize).copied().ok_or(())
     }
-    fn set_backup_word(&mut self, _: u8, _: u32) -> Result<(), ()> {
+    fn set_backup_word(&mut self, index: u8, value: u32) -> Result<(), ()> {
+        let mut words = self.0.backup.get();
+        *words.get_mut(index as usize).ok_or(())? = value;
+        self.0.backup.set(words);
         Ok(())
     }
 }
@@ -435,7 +440,15 @@ pub fn with_board<B: Profile<N>, const N: usize>(
     prepare: impl FnOnce(&mut AppState<N>, &mut Memory),
     run: impl FnOnce(&mut AppState<N>, &mut Port<'_, TestHal<B>, N>, &Signals),
 ) {
+    with_backup_board::<B, N>([0; app::BACKUP_WORDS], prepare, run);
+}
+pub fn with_backup_board<B: Profile<N>, const N: usize>(
+    words: [u32; app::BACKUP_WORDS],
+    prepare: impl FnOnce(&mut AppState<N>, &mut Memory),
+    run: impl FnOnce(&mut AppState<N>, &mut Port<'_, TestHal<B>, N>, &Signals),
+) {
     let m = Model::new((B::LCD_WIDTH * B::LCD_HEIGHT) as usize);
+    m.0.backup.set(words);
     let mut flash = Memory {
         start: storage::FLASH_BASE,
         bytes: vec![0xff; (B::CAPS.storage.flash_end - storage::FLASH_BASE) as usize],
