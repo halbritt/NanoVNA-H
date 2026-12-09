@@ -44,6 +44,10 @@ impl TraceState {
     }
 
     fn xfer_byte(&mut self, tx: u8) -> u8 {
+        if self.fault {
+            self.time_us += self.tick_per_rx_us;
+            return 0xFF;
+        }
         if let Some(left) = self.fail_after_bytes.as_mut() {
             if *left == 0 {
                 self.fault = true;
@@ -81,22 +85,43 @@ impl Drop for StubTx<'_> {
 }
 
 impl SpiTransaction for StubTx<'_> {
+    fn faulted(&self) -> bool {
+        self.0.borrow().fault
+    }
     fn set_display_data(&mut self, _data: bool) {}
     fn write(&mut self, data: &[u8]) {
         let mut s = self.0.borrow_mut();
+        if s.fault {
+            return;
+        }
         for &b in data {
             let _ = s.xfer_byte(b);
+            if s.fault {
+                break;
+            }
         }
     }
     fn read(&mut self, dst: &mut [u8]) {
         let mut s = self.0.borrow_mut();
+        if s.fault {
+            s.time_us += s.tick_per_rx_us;
+            dst.fill(0xFF);
+            return;
+        }
         for slot in dst.iter_mut() {
             *slot = s.xfer_byte(0xFF);
+            if s.fault {
+                break;
+            }
         }
     }
     fn fill(&mut self, _word: u16, _count: usize) {}
     fn transfer_in_place(&mut self, data: &mut [u8]) {
         let mut s = self.0.borrow_mut();
+        if s.fault {
+            data.fill(0xFF);
+            return;
+        }
         for b in data.iter_mut() {
             *b = s.xfer_byte(*b);
         }
@@ -131,6 +156,9 @@ impl SpiBus for StubBus<'_> {
 
     fn idle_clocks(&mut self, bytes: usize, max_hz: u32) {
         let mut s = self.0.borrow_mut();
+        if s.fault {
+            return;
+        }
         let spd = if max_hz <= 400_000 { 256 } else { 2 };
         s.cur_speed = spd;
         s.bus_ops.push((None, max_hz));
@@ -233,6 +261,23 @@ fn sha256_hex(data: &[u8]) -> String {
     )
 }
 
+fn c_baseline_dir() -> &'static PathBuf {
+    use std::sync::OnceLock;
+    static BASELINE_DIR: OnceLock<PathBuf> = OnceLock::new();
+    BASELINE_DIR.get_or_init(|| {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let out = Command::new(manifest_dir.join("../../checks/c-baseline"))
+            .output()
+            .expect("run checks/c-baseline");
+        assert!(
+            out.status.success(),
+            "checks/c-baseline failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+    })
+}
+
 fn compile_oracle(use_crc: bool) -> &'static PathBuf {
     use std::sync::OnceLock;
     static STD_BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -240,8 +285,8 @@ fn compile_oracle(use_crc: bool) -> &'static PathBuf {
     let slot = if use_crc { &CRC_BIN } else { &STD_BIN };
     slot.get_or_init(|| {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let repo_root = manifest_dir.join("../../../");
-        let lcd_bytes = fs::read(repo_root.join("lcd.c")).expect("read lcd.c bytes");
+        let baseline = c_baseline_dir();
+        let lcd_bytes = fs::read(baseline.join("lcd.c")).expect("read lcd.c from c-baseline");
         assert_eq!(
             sha256_hex(&lcd_bytes),
             CB6427C_LCD_C_SHA256,
@@ -975,6 +1020,11 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
             !st.borrow().cs_low,
             "CS left low on init error at {fail_at}"
         );
+        assert!(
+            st.borrow().time_us < 50_000,
+            "faulted init at {fail_at} spun timeout ({} us)",
+            st.borrow().time_us
+        );
     }
     let rx_ready = sdv2_init_script(true, false, 0);
     for op_kind in 0..5 {
@@ -1001,6 +1051,107 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
                 !st.borrow().cs_low,
                 "CS left low on op {op_kind} at {fail_at}"
             );
+            assert!(
+                st.borrow().time_us < 50_000,
+                "faulted op {op_kind} at {fail_at} spun timeout ({} us)",
+                st.borrow().time_us
+            );
         }
     }
+
+    // 6. Fault mid-way through first data block aborts multi-sector read/write via tx.faulted()
+    let mut multi_rx = sdv2_init_script(true, false, 0);
+    multi_rx.extend(cmd_reply(0x00, &[])); // CMD18
+    multi_rx.push(0xFE);
+    multi_rx.extend(vec![0xAAu8; 514]);
+    let st_m = RefCell::new(TraceState::new(multi_rx, 100));
+    let mut bus_m = StubBus(&st_m);
+    let clock_m = StubClock(&st_m);
+    let mut card_m = SdCard::c_compat();
+    assert_eq!(card_m.initialize(&mut bus_m, &clock_m), Ok(0));
+    // Fault right inside block 0 payload, before block 1 or CMD12.
+    st_m.borrow_mut().fail_after_bytes = Some(20);
+    let t_before = st_m.borrow().time_us;
+    let mut two_sectors = [0u8; 1024];
+    assert_eq!(
+        card_m.read_sectors(&mut bus_m, &clock_m, 0, &mut two_sectors),
+        Err(SdError::Bus)
+    );
+    assert!(!st_m.borrow().cs_low);
+    assert!(st_m.borrow().time_us - t_before < 10_000);
+
+    // 7. R08b A2: fault inside the SDv2 ACMD41 exchange after a good CMD8/R7, and inside a
+    //    data-token wait, each terminating rapidly without hitting 1 s / 200 ms timeouts.
+    let mut acmd41_script = vec![0xFF; 10]; // 80 idle clocks
+    acmd41_script.extend(cmd_reply(0x01, &[])); // CMD0 -> idle
+    acmd41_script.extend(cmd_reply(0x01, &[0x00, 0x00, 0x01, 0xAA])); // CMD8 -> SDv2 2.7-3.6V
+    acmd41_script.extend(cmd_reply(0x01, &[])); // CMD55 -> R1=0x01 before ACMD41
+    acmd41_script.extend(std::iter::repeat_n(0xFFu8, 64));
+    let st_acmd = RefCell::new(TraceState::new(acmd41_script, 10));
+    // 10 idle + 8 CMD0 + 12 CMD8/R7 + 8 CMD55 = 38 bytes; latch fault inside ACMD41 itself.
+    st_acmd.borrow_mut().fail_after_bytes = Some(41);
+    let mut bus_acmd = StubBus(&st_acmd);
+    let clock_acmd = StubClock(&st_acmd);
+    let mut card_acmd = SdCard::c_compat();
+    assert_eq!(
+        card_acmd.initialize(&mut bus_acmd, &clock_acmd),
+        Err(vna_drivers::sd::BusFault)
+    );
+    assert!(!st_acmd.borrow().cs_low);
+    assert!(
+        st_acmd
+            .borrow()
+            .tx_bytes
+            .windows(6)
+            .any(|w| w == [0x48, 0x00, 0x00, 0x01, 0xAA, 0x87]),
+        "fault fired before good CMD8/R7 exchange"
+    );
+    assert!(
+        st_acmd
+            .borrow()
+            .tx_bytes
+            .windows(6)
+            .any(|w| w == [0x77, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        "fault fired before ACMD41 prefix (CMD55)"
+    );
+    assert!(
+        st_acmd.borrow().tx_bytes.contains(&0x69),
+        "fault fired before ACMD41 wire frame"
+    );
+    assert!(
+        st_acmd.borrow().time_us < 10_000,
+        "ACMD41 loop spun after fault ({} us)",
+        st_acmd.borrow().time_us
+    );
+
+    let mut tok_rx = sdv2_init_script(true, false, 0);
+    tok_rx.extend(cmd_reply(0x00, &[])); // CMD17 -> R1=0
+    tok_rx.extend(std::iter::repeat_n(0xFFu8, 64)); // never sends 0xFE before fault
+    let st_tok = RefCell::new(TraceState::new(tok_rx, 10));
+    let mut bus_tok = StubBus(&st_tok);
+    let clock_tok = StubClock(&st_tok);
+    let mut card_tok = SdCard::c_compat();
+    assert_eq!(card_tok.initialize(&mut bus_tok, &clock_tok), Ok(0));
+    // CMD17 consumes 8 bytes; fault mid-way through `DATA_TOKEN_TIMEOUT` wait_byte loop.
+    st_tok.borrow_mut().fail_after_bytes = Some(11);
+    let t_tok = st_tok.borrow().time_us;
+    let mut sec = [0u8; 512];
+    assert_eq!(
+        card_tok.read_sectors(&mut bus_tok, &clock_tok, 0, &mut sec),
+        Err(SdError::Bus)
+    );
+    assert!(!st_tok.borrow().cs_low);
+    assert!(
+        st_tok
+            .borrow()
+            .tx_bytes
+            .windows(6)
+            .any(|w| w == [0x51, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        "fault fired before CMD17 data-token wait"
+    );
+    assert!(
+        st_tok.borrow().time_us - t_tok < 5_000,
+        "token wait spun after fault ({} us)",
+        st_tok.borrow().time_us - t_tok
+    );
 }

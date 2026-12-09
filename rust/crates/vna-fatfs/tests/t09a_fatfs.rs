@@ -774,6 +774,9 @@ struct SpiImgBus<'a, 'b>(&'a RefCell<ImageSpiCard<'b>>);
 struct SpiImgTx<'a, 'b>(&'a RefCell<ImageSpiCard<'b>>);
 
 impl SpiTransaction for SpiImgTx<'_, '_> {
+    fn faulted(&self) -> bool {
+        false
+    }
     fn set_display_data(&mut self, _data: bool) {}
     fn write(&mut self, data: &[u8]) {
         let mut c = self.0.borrow_mut();
@@ -990,6 +993,14 @@ fn abandoning_1mib_written_file_closes_cleanly_on_fat12() {
     }));
     assert!(res.is_err());
     assert_fsck_clean(&img_path, &disk.sectors, false);
+
+    // OPEN 5: prove `CloseGuard::drop` actually closed and committed `UNWIND.BIN` (262,144 B vs 0 B no-op).
+    let mut storage = ws.storage();
+    let mut vol = f072::MountedVolume::mount(&mut storage, &mut disk).unwrap();
+    let mut unwind_info = f072::FileInfo::empty();
+    vol.stat(&mut disk, b"UNWIND.BIN", &mut unwind_info)
+        .unwrap();
+    assert_eq!(unwind_info.size, 64 * 4096);
 }
 
 #[test]
@@ -1014,7 +1025,16 @@ fn arm_fatfs_objects_match_firmware_flags() {
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_dir = manifest_dir.join("../../");
-    let fatfs_dir = manifest_dir.join("../../../FatFs");
+    let baseline_out = Command::new(workspace_dir.join("checks/c-baseline"))
+        .output()
+        .expect("run checks/c-baseline");
+    assert!(
+        baseline_out.status.success(),
+        "checks/c-baseline failed: {}",
+        String::from_utf8_lossy(&baseline_out.stderr)
+    );
+    let fatfs_dir =
+        PathBuf::from(String::from_utf8(baseline_out.stdout).unwrap().trim()).join("FatFs");
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_dir.join("target"));

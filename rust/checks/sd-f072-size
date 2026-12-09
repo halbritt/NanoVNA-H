@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-workspace=$(basename "$(git rev-parse --show-toplevel)")
+workspace=$(basename "$(cd .. && pwd)")
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/$workspace}
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 target=thumbv6m-none-eabi
@@ -46,6 +46,10 @@ struct ProbeBus;
 struct ProbeTx;
 
 impl SpiTransaction for ProbeTx {
+    #[inline(never)]
+    fn faulted(&self) -> bool {
+        black_box(false)
+    }
     #[inline(never)]
     fn set_display_data(&mut self, data: bool) {
         let _ = black_box(data);
@@ -166,7 +170,7 @@ rustc --edition 2024 --target "$target" \
 
 syms=$("$arm_bin/arm-none-eabi-nm" -S --size-sort "$elf")
 echo "$syms" | awk '
-/SdDisk|HookSlot|on_disk_|disk_initialize|disk_status|disk_read|disk_write|disk_ioctl|get_fattime|write_u32_le/ {
+/SdDisk|HookSlot|sd_to_disk_result|on_disk_|disk_initialize|disk_status|disk_read|disk_write|disk_ioctl|get_fattime|write_u32_le/ {
     hooks += strtonum("0x" $2);
     printf("  DISK %5d B  %s\n", strtonum("0x" $2), $4);
     next;

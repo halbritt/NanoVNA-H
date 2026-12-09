@@ -513,10 +513,22 @@ const uint16_t abi_table[] = {
 };
 "#;
 
+    fn fatfs_baseline_dir() -> PathBuf {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let out = Command::new(manifest_dir.join("../../checks/c-baseline"))
+            .output()
+            .expect("run checks/c-baseline");
+        assert!(
+            out.status.success(),
+            "checks/c-baseline failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim()).join("FatFs")
+    }
+
     #[test]
     fn c_abi_struct_layouts_match_ff_h() {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let fatfs_dir = manifest_dir.join("../../../FatFs");
+        let fatfs_dir = fatfs_baseline_dir();
         let tmp = PathBuf::from(env!("OUT_DIR")).join("abi_probe");
         fs::create_dir_all(&tmp).unwrap();
 
@@ -553,7 +565,7 @@ const uint16_t abi_table[] = {
     fn arm_abi_struct_layouts_match_arm_gcc_and_rustc() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let workspace_dir = manifest_dir.join("../../");
-        let fatfs_dir = manifest_dir.join("../../../FatFs");
+        let fatfs_dir = fatfs_baseline_dir();
         let tmp = PathBuf::from(env!("OUT_DIR")).join("arm_abi_probe");
         fs::create_dir_all(&tmp).unwrap();
 
