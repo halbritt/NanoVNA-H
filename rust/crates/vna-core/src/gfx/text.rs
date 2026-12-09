@@ -152,22 +152,24 @@ pub struct TextStream<'a, 'b, 'c, D: DisplayTarget> {
 impl<D: DisplayTarget> TextSink for TextStream<'_, '_, '_, D> {
     #[inline(never)]
     fn push_byte(&mut self, ch: u8) {
-        if self.ctrl_state != 0 {
-            if self.ctrl_state == CTRL_BG_COLOR {
-                self.gfx.set_background(ch);
-            } else if self.ctrl_state == CTRL_FG_COLOR {
-                self.gfx.set_foreground(ch);
-            }
+        let state = self.ctrl_state;
+        if state != 0 {
             self.ctrl_state = 0;
+            let color = self.gfx.colors.palette_color(ch);
+            if state == CTRL_BG_COLOR {
+                self.gfx.colors.background = color;
+            } else if state == CTRL_FG_COLOR {
+                self.gfx.colors.foreground = color;
+            }
         } else if ch < 0x09 {
             self.ctrl_state = ch;
         } else if ch == b'\n' {
             self.x = self.start_x;
             let str_height = u16::from(self.gfx.fonts.get(self.gfx.active_font).str_height);
-            self.y = self.y.saturating_add(str_height);
+            self.y = self.y.wrapping_add(str_height);
         } else {
             let adv = self.gfx.draw_char(self.ctx, ch, self.x, self.y);
-            self.x = self.x.saturating_add(adv);
+            self.x = self.x.wrapping_add(adv);
         }
     }
 }

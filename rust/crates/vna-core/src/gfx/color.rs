@@ -143,8 +143,8 @@ impl<'a> ColorState<'a> {
         }
     }
 
-    #[inline]
-    pub const fn palette_color(&self, idx: u8) -> Pixel {
+    #[inline(never)]
+    pub fn palette_color(&self, idx: u8) -> Pixel {
         let i = idx as usize;
         if i < MAX_PALETTE {
             Pixel(self.palette[i])
