@@ -174,9 +174,9 @@ name = "vna-core"
 version = "0.1.0"
 dependencies = [
  "critical-section",
- "vna-drivers",
  "vna-fatfs",
  "vna-hal",
+ "vna-sd",
 ]
 
 [[package]]
