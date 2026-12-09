@@ -100,9 +100,12 @@ python="$out/venv/bin/python"
     uv venv --quiet --python 3.12 "$out/venv"
     uv pip install --quiet --python "$python" unicorn==2.1.4
 }
+# The compiler's own addr2line (binutils 2.31) cannot read all of the probe's
+# debug data, and then names a libgcc file for Rust code: take the host's.
+host_addr2line=$(command -v addr2line) || { echo "need the host's addr2line (binutils)" >&2; exit 2; }
 # -B: no __pycache__ in the checkout.
 export ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" READELF="$arm_bin/arm-none-eabi-readelf" \
-    ADDR2LINE="$arm_bin/arm-none-eabi-addr2line" OBJDUMP="$arm_bin/arm-none-eabi-objdump"
+    ADDR2LINE="$host_addr2line" OBJDUMP="$arm_bin/arm-none-eabi-objdump"
 case "$command" in
     check) "$python" -B "$here/check.py" "$@" ;;
     stale) "$python" -B "$here/check.py" --stale "$@" ;;
