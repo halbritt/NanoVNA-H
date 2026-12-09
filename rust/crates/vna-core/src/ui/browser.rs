@@ -196,10 +196,18 @@ fn draw_page<const POINTS: usize, H: Host<POINTS>>(host: &mut H, page: u16) {
         ui.file_count = count;
     }
     let pages = page_count(board, ui.file_count);
-    // Erase the slots after the buttons actually drawn on this page. With
-    // `count < first`, `drawn` is 0 so the whole page is erased cleanly
-    // without C's negative `cnt - start_file` (vna_browser.c:253-259).
-    let mut place = drawn;
+    // Erase the slots after the buttons drawn on this page (vna_browser.c:253-259).
+    // When `drawn > 0`, preserve every button painted on this page (including
+    // if an adapter wrapped `count`). When `drawn == 0` and `count < first`, C
+    // is defined for 1 to 4 files short (`idx = 0..=3` in `browser_btn[]`) and
+    // reads before `browser_btn[]` only from 5 files short; clamping at
+    // `-key::FILE` matches pinned C at `-4..=-1` and stays in bounds from `-5`
+    // down.
+    let mut place = if drawn > 0 {
+        drawn
+    } else {
+        (count as i32 - first as i32).clamp(-key::FILE, 0)
+    };
     while place < per_page {
         let [x, y, width, height, _] = button_position(board, key::FILE + place);
         host.lcd_fill(x as i16, y as i16, width as i16, height as i16);

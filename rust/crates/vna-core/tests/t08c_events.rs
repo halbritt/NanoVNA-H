@@ -3337,14 +3337,15 @@ fn inputs_without_a_defined_c_result() {
             .count();
         assert_eq!(labels, 1, "h4 {H4}: {:?}", host.log);
 
-        // `browser_draw_page` with fewer files than the current page starts at
-        // (`count < first`, vna_browser.c:253-259): for `first - count > 4` C
-        // reads outside `browser_btn`; for `1 <= first - count <= 4` C indexes
-        // bottom buttons (`LEFT..=DEL`) and issues extra fills before the
-        // footer. The port tracks `page_drawn` (= 0 here) and erases only the
-        // `files_per_page` file slots cleanly without panic.
+        // `browser_draw_page` with 5 or more files fewer than the current page
+        // starts at (`count - first <= -5`, vna_browser.c:253-259): C reads
+        // before `browser_btn[]` (undefined). The port clamps `place` at
+        // `-key::FILE` (-4) so it fills `browser_btn[0..=3]` and then every
+        // file slot `0..per_page` in order without out-of-bounds access.
+        // (`count - first` in `-4..=-1` is defined in C and compared line for
+        // line in `browser_matches_c`.)
         let per_page = browser::files_per_page(&board);
-        for shrunk in [3, per_page - 1] {
+        for shrunk in [per_page - 5, 3] {
             let mut host = new();
             host.command("poke card 1");
             host.command(&format!("poke card_files {}", per_page + 2));
@@ -3390,26 +3391,23 @@ fn inputs_without_a_defined_c_result() {
                 "h4 {H4} shrunk {shrunk}: {state}"
             );
             assert_eq!(field(state, "pg"), "2", "h4 {H4} shrunk {shrunk}: {state}");
-            for place in 0..per_page {
-                let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
-                let fill = format!("fill {x} {y} {w} {h}");
-                assert!(
-                    host.log.contains(&fill),
-                    "h4 {H4} shrunk {shrunk}: missing erase {fill} for place {place}"
-                );
-            }
-            // Footer fill comes right after the `per_page` file-slot erases
-            // (no extra bottom-button fills before the footer at distance 1..=4).
+            // Exact ordered erase fills before the footer: `browser_btn[0..=3]`
+            // followed by all `per_page` file slots (no extra negative-index
+            // fills, killing an unclamped `count - first`).
             let footer = format!("fill 0 {} {} 20", board.lcd_height - 20, board.lcd_width);
             let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
-            let fills_before_footer = host.log[..footer_at]
+            let fills: Vec<&str> = host.log[..footer_at]
                 .iter()
                 .filter(|line| line.starts_with("fill "))
-                .count();
-            assert_eq!(
-                fills_before_footer, per_page as usize,
-                "h4 {H4} shrunk {shrunk}"
-            );
+                .map(String::as_str)
+                .collect();
+            let expected_fills: Vec<String> = (-4..per_page)
+                .map(|place| {
+                    let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                    format!("fill {x} {y} {w} {h}")
+                })
+                .collect();
+            assert_eq!(fills, expected_fills, "h4 {H4} shrunk {shrunk}");
             // Only the four bottom buttons and the `- 2 | 1 -` page indicator
             // are drawn as text; no file name is drawn on the empty page.
             let texts: Vec<&String> = host
@@ -3988,6 +3986,28 @@ fn browser_matches_c() {
         let r_opendirs = r_stale.iter().filter(|l| l.starts_with("opendir ")).count();
         let c_opendirs = c_stale.iter().filter(|l| l.starts_with("opendir ")).count();
         assert_eq!((r_opendirs, c_opendirs), (5, 6), "{target} stale opendirs");
+
+        // `count < first` for 1 to 4 files short (`count - first` in `-4..=-1`,
+        // vna_browser.c:253-259 with `browser_get_button_pos` :50): C indexes
+        // `browser_btn[0..=3]` (defined) and fills those bottom button
+        // rectangles before the file slots and footer; the port matches C line
+        // for line on both boards.
+        for short in 1..=4 {
+            let shrunk = per_page - short;
+            let mut script = open(0, per_page + 2);
+            script += "poke selection 1\n";
+            lever(&mut script, 2);
+            script += &format!("poke card_files {shrunk}\npoke selection 3\n");
+            lever(&mut script, 2);
+            script += "poke selection 4\n";
+            lever(&mut script, 2);
+            script += "state\n";
+            bench.check(
+                &format!("{target} browser count below first -{short}"),
+                &script,
+                &mut reached,
+            );
+        }
 
         // Negative controls: the picture viewer without its 100 ms service wait
         // (`vna_browser.c:188`), and `ui_browser_touch` without a 1 ms release
