@@ -528,6 +528,21 @@ impl Si5351 {
         self.set_frequency(i2c, clock, XTAL_FREQ_DEFAULT, DriveStrength::Ma2)
     }
 
+    /// Bring up the codec clock without addressing the codec before its reset.
+    pub fn init_h4<B: I2c, M: Monotonic>(
+        &mut self,
+        i2c: &mut B,
+        clock: &M,
+    ) -> Result<(), I2cError> {
+        self.reset_cache();
+        write_len_prefixed(i2c, INIT_SEQ);
+        self.finish_i2c(i2c)?;
+        self.program_frequency(i2c, clock, XTAL_FREQ_DEFAULT, DriveStrength::Ma2, false)?;
+        // The first measurement or generator request must apply the band gain.
+        self.current_band = 0;
+        Ok(())
+    }
+
     /// Disable CLK0..2 outputs and power them down, resetting the cache.
     pub fn disable_output<B: I2c>(&mut self, i2c: &mut B) -> Result<(), I2cError> {
         write_len_prefixed(i2c, DISABLE_SEQ);
@@ -563,6 +578,17 @@ impl Si5351 {
         freq: u32,
         drive_strength: DriveStrength,
     ) -> Result<DelayClass, I2cError> {
+        self.program_frequency(i2c, clock, freq, drive_strength, true)
+    }
+
+    fn program_frequency<B: I2c, M: Monotonic>(
+        &mut self,
+        i2c: &mut B,
+        clock: &M,
+        freq: u32,
+        drive_strength: DriveStrength,
+        apply_gain: bool,
+    ) -> Result<DelayClass, I2cError> {
         if freq == 0 {
             return Ok(DelayClass::None);
         }
@@ -586,7 +612,7 @@ impl Si5351 {
             self.reset_cache();
             self.current_power = ds_raw;
         }
-        if freq == self.current_freq {
+        if freq == self.current_freq && self.current_band != 0 {
             return Ok(DelayClass::ChannelChange);
         }
 
@@ -599,7 +625,10 @@ impl Si5351 {
         };
         let band_changed = self.current_band != band;
 
-        if band_changed && (cur.l_gain != next.l_gain || cur.r_gain() != next.r_gain()) {
+        if apply_gain
+            && band_changed
+            && (cur.l_gain != next.l_gain || cur.r_gain() != next.r_gain())
+        {
             i2c.write(
                 crate::tlv320aic3204::ADDRESS,
                 &[0x3B, next.l_gain, next.r_gain()],

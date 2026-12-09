@@ -85,6 +85,10 @@ pub trait Instrument<const POINTS: usize> {
 
     /// `si5351_set_frequency(hz, power)`, si5351.c:532: the settle delay.
     fn set_frequency(&mut self, hz: u32, power: u8) -> u32;
+    /// The synth or codec needs reinitialization before taking samples.
+    fn rf_failed(&self) -> bool {
+        false
+    }
     /// `si5351_get_harmonic_lvl`, si5351.c:505.
     fn harmonic_level(&self, hz: u32) -> u32;
     /// `tlv320aic3204_select`: 0 is the reflection input, 1 the transmission input.
@@ -157,6 +161,10 @@ fn wait_acquisition<const POINTS: usize, P: Instrument<POINTS>>(
 ) -> bool {
     loop {
         port.poll_console(app);
+        if port.rf_failed() {
+            port.acquisition().cancel_pending();
+            return false;
+        }
         if port.acquisition().pending() == 0 {
             return true;
         }
@@ -317,18 +325,24 @@ fn sweep_with_wait<const POINTS: usize, P: Instrument<POINTS>>(
     let mut start_delay = P::SWEEP_START_DELAY;
     let mut delay = 0;
     let mut bar_start = 0;
-    let mut timed_out = false;
+    let mut acquisition_failed = false;
     'points: while app.sweep_point() < app.props.sweep_points {
         let point = app.sweep_point();
         let frequency = app.frequency(point);
         if mask & MEASURE != 0 {
             delay = port.set_frequency(frequency, app.props.power);
         }
+        if port.rf_failed() {
+            break;
+        }
         for channel in 0..2 {
             if mask & (sweep_mask::CH0_MEASURE << channel) == 0 {
                 continue;
             }
             port.select_channel(channel as u8);
+            if port.rf_failed() {
+                break 'points;
+            }
             let bandwidth = app.config.bandwidth;
             let now = port.now();
             let settling = delay.wrapping_add(start_delay);
@@ -367,7 +381,7 @@ fn sweep_with_wait<const POINTS: usize, P: Instrument<POINTS>>(
                 0
             };
             if !wait_acquisition(app, port, deadline, recovery_poll) {
-                timed_out = true;
+                acquisition_failed = true;
                 break 'points;
             }
             let mut sample = port.acquisition().gamma();
@@ -426,7 +440,7 @@ fn sweep_with_wait<const POINTS: usize, P: Instrument<POINTS>>(
         port.erase_progress(app, bar_start as u16);
     }
     port.scanning(false);
-    if timed_out {
+    if acquisition_failed || port.rf_failed() {
         app.defer_grid(app.sweep_mode() & sweep_mode::SCAN_GRID != 0);
         return false;
     }
@@ -576,6 +590,8 @@ pub trait Frontend<const POINTS: usize>: Instrument<POINTS> {
         false
     }
 
+    fn recover_rf(&mut self, _app: &mut AppState<POINTS>) {}
+
     /// The safe point of the loop, main.c:300–307: run each command that the
     /// console queued for the sweep thread, and answer the console.
     fn run_console_commands(&mut self, app: &mut AppState<POINTS>);
@@ -614,7 +630,12 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
     port: &mut P,
 ) {
     let mask = app.sweep_mask();
-    if P::BOUND_DMA && app.acquisition_unavailable() {
+    if port.rf_failed() {
+        port.poll_console(app);
+        if !port.console_break_pending() {
+            port.recover_rf(app);
+        }
+    } else if P::BOUND_DMA && app.acquisition_unavailable() {
         if !port.console_break_pending() {
             recover_dma(app, port);
         }

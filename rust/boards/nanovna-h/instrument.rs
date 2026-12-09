@@ -78,6 +78,10 @@ impl vna_app::Hal<POINTS> for TargetHal {
     ) -> Result<bool, vna_core::console::wire::Error> {
         console.send_display_record(wire, &TargetHal, header, pixels)
     }
+    #[cfg(board_h4)]
+    fn initial_i2c(i2c: &mut Self::I2c) {
+        i2c.use_initial_timing();
+    }
     fn working_i2c(i2c: &mut Self::I2c) {
         i2c.use_working_timing();
     }

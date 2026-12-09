@@ -14,7 +14,6 @@ use vna_drivers::{
     lcd::{H4Panel, HPanel, Lcd, PanelFamily},
     sd::SdCard,
     si5351::{BandMode, Si5351, Target},
-    tlv320aic3204::Tlv320Aic3204,
 };
 use vna_hal::{self as hal, Flash, Monotonic, RtcControl, Ticks, board};
 
@@ -191,6 +190,7 @@ pub trait Hal<const N: usize> {
     fn start_touch_timer(_adc: &mut Self::Adc) {}
     /// Drive the status pin on HALs that expose a physical scan indicator.
     fn drive_scan_led(_system: &mut Self::System, _high: bool) {}
+    fn initial_i2c(_i2c: &mut Self::I2c) {}
     fn working_i2c(_i2c: &mut Self::I2c) {}
     fn rtc_on_crystal() -> bool {
         false
@@ -304,6 +304,8 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         storage,
         panel: Lcd::with_panel(H::Board::panel(), hw.lcd_reset),
         synth,
+        rf_failed: false,
+        rf_requested_hz: vna_drivers::si5351::XTAL_FREQ_DEFAULT,
         flash: hw.flash,
         rtc: hw.rtc,
         adc: hw.adc,
@@ -326,10 +328,10 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
             brightness,
         );
     }
-    let _ = port.synth.init(&mut port.i2c, port.clock, mode);
+    port.init_rf_synth();
     H::start_console(port.clock);
     let _ = port.card.initialize(&mut port.spi, port.clock);
-    let _ = Tlv320Aic3204::init(&mut port.i2c);
+    port.init_rf_codec();
     port.clock.delay(Ticks::from_ms(200));
     port.audio.start();
     H::working_i2c(&mut port.i2c);

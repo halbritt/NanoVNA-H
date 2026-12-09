@@ -5,6 +5,8 @@ use critical_section::Mutex;
 use vna_hal::*;
 
 unsafe extern "C" {
+    #[cfg(all(board_h4, feature = "instrument"))]
+    fn vna_i2c_initial_timing();
     fn vna_i2c_working_timing();
     fn vna_i2c_transfer(addr: u8, tx: *const u8, wn: usize, rx: *mut u8, rn: usize) -> u8;
     fn vna_gpio_mode(id: u8, mode: u8);
@@ -50,6 +52,11 @@ pub struct I2cPort {
     error: Option<I2cError>,
 }
 impl I2cPort {
+    #[cfg(all(board_h4, feature = "instrument"))]
+    pub fn use_initial_timing(&mut self) {
+        unsafe { vna_i2c_initial_timing() }
+    }
+
     /// Switch from initialization timing to the board's working timing after codec setup.
     pub fn use_working_timing(&mut self) {
         unsafe { vna_i2c_working_timing() }

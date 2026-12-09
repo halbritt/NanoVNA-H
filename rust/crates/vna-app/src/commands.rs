@@ -132,11 +132,7 @@ impl<H: Hal<N>, const N: usize> SweepControl for Device<'_, '_, H, N> {
             SweepChange::Bandwidth(n) => self.state.set_bandwidth(n),
             SweepChange::Power(p) => {
                 if let Some(strength) = self.state.set_power(p) {
-                    let _ = self.port.synth.set_power(
-                        &mut self.port.i2c,
-                        self.port.clock,
-                        vna_drivers::si5351::DriveStrength::from_raw(strength),
-                    );
+                    self.port.set_rf_power(strength);
                 }
             }
             SweepChange::Smoothing(n) => self.state.set_smooth_factor(n.min(8) as u8),
@@ -162,6 +158,9 @@ impl<H: Hal<N>, const N: usize> SweepControl for Device<'_, '_, H, N> {
     fn dump(&mut self, lane: Option<bool>) -> Option<&[[u8; 2]; 192]> {
         use sweep::Instrument;
         self.port.select_channel(0);
+        if self.port.rf_failed() {
+            return None;
+        }
         let (scratch, _) = self.port.workspace.as_deref_mut()?.cells();
         let (pairs, _) = scratch.as_chunks_mut::<2>();
         let samples = pairs.first_chunk_mut::<192>()?;

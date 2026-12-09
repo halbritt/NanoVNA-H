@@ -1,9 +1,10 @@
 use crate::{Audio, Hal, Profile, commands::Device};
 use vna_core::{
-    app::{AppState, sweep_mode},
+    app::{AppState, DmaRecovery, sweep_mode},
     console::{Console, wire::Wire},
     plot::Board as _,
-    sweep::{self, Acquisition},
+    storage::H4_POINTS,
+    sweep::{self, Acquisition, Instrument as _},
     ui,
 };
 use vna_drivers::{
@@ -11,7 +12,7 @@ use vna_drivers::{
     si5351::{DriveStrength, Si5351, sweep_start_delay},
     tlv320aic3204::{Channel, Tlv320Aic3204},
 };
-use vna_hal::{InputEdges, Monotonic, SystemControl};
+use vna_hal::{InputEdges, Monotonic, SystemControl, Ticks};
 pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) measurements: &'io mut crate::Measurements,
     pub(crate) graph: &'io mut crate::Graph<H::Board, N>,
@@ -39,6 +40,8 @@ pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) spi: H::Spi,
     pub(crate) panel: Lcd<H::Pin, <H::Board as Profile<N>>::Panel>,
     pub(crate) synth: Si5351,
+    pub(crate) rf_failed: bool,
+    pub(crate) rf_requested_hz: u32,
     pub(crate) system: H::System,
     pub(crate) inputs: H::Inputs,
 }
@@ -54,6 +57,44 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
             self.synth.reset_cache();
         }
     }
+    fn latch_rf_failure(&mut self) {
+        if N == H4_POINTS {
+            self.rf_failed = true;
+            self.synth.reset_cache();
+        }
+    }
+
+    pub(crate) fn init_rf_synth(&mut self) {
+        if N == H4_POINTS {
+            if self.synth.init_h4(&mut self.i2c, self.clock).is_err() {
+                self.latch_rf_failure();
+            }
+        } else {
+            let mode = self.synth.band_mode();
+            let _ = self.synth.init(&mut self.i2c, self.clock, mode);
+        }
+    }
+
+    pub(crate) fn init_rf_codec(&mut self) {
+        if N == H4_POINTS {
+            if !self.rf_failed && Tlv320Aic3204::init_h4(&mut self.i2c, self.clock).is_err() {
+                self.latch_rf_failure();
+            }
+        } else {
+            let _ = Tlv320Aic3204::init(&mut self.i2c);
+        }
+    }
+
+    pub(crate) fn set_rf_power(&mut self, power: u8) {
+        if N == H4_POINTS {
+            self.set_frequency(self.rf_requested_hz, power);
+        } else {
+            let _ = self
+                .synth
+                .set_power(&mut self.i2c, self.clock, DriveStrength::from_raw(power));
+        }
+    }
+
     fn progress(&mut self, app: &mut AppState<N>, from: u16, width: u16, color: u16) {
         // OFFSETX + CELLOFFSETX, main.c:1366.
         self.fill(
@@ -72,7 +113,7 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
     const SWEEP_START_DELAY: u32 = sweep_start_delay(H::Board::TARGET).0;
     const CHANNEL_CHANGE_DELAY: u32 = 20;
     const PLOT_WIDTH: u16 = H::Board::WIDTH as u16;
-    const BOUND_DMA: bool = N == vna_core::storage::H4_POINTS;
+    const BOUND_DMA: bool = N == H4_POINTS;
 
     fn acquisition(&self) -> &Acquisition<Self::Accumulator> {
         self.audio.gate()
@@ -89,15 +130,31 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
             .is_some_and(|(console, _)| console.waiting_for_point())
     }
 
+    fn rf_failed(&self) -> bool {
+        N == H4_POINTS && self.rf_failed
+    }
+
     fn set_frequency(&mut self, hz: u32, power: u8) -> u32 {
-        self.synth
-            .set_frequency(
-                &mut self.i2c,
-                self.clock,
-                hz,
-                DriveStrength::from_raw(power),
-            )
-            .map_or(0, |delay| delay.systime_ticks(H::Board::TARGET))
+        if N == H4_POINTS {
+            if hz != 0 {
+                self.rf_requested_hz = hz;
+            }
+            if self.rf_failed {
+                return 0;
+            }
+        }
+        match self.synth.set_frequency(
+            &mut self.i2c,
+            self.clock,
+            hz,
+            DriveStrength::from_raw(power),
+        ) {
+            Ok(delay) => delay.systime_ticks(H::Board::TARGET),
+            Err(_) => {
+                self.latch_rf_failure();
+                0
+            }
+        }
     }
 
     fn harmonic_level(&self, hz: u32) -> u32 {
@@ -109,7 +166,9 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
         } else {
             Channel::Transmission
         };
-        let _ = Tlv320Aic3204::select(&mut self.i2c, channel);
+        if !self.rf_failed() && Tlv320Aic3204::select(&mut self.i2c, channel).is_err() {
+            self.latch_rf_failure();
+        }
     }
 
     fn scanning(&mut self, active: bool) {
@@ -151,6 +210,31 @@ impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
     fn console_break_pending(&self) -> bool {
         self.console
             .is_some_and(|(console, _)| console.break_pending())
+    }
+
+    #[inline(never)]
+    fn recover_rf(&mut self, app: &mut AppState<N>) {
+        if N == H4_POINTS && app.try_begin_measurement_io() {
+            app.prepare_rf_recovery();
+            // The failed synth may have stopped MCLK, so the retry cannot
+            // require a DMA callback. Discard readiness from before the reset.
+            self.acquisition().take_idle_callback();
+            self.rf_failed = false;
+            H::initial_i2c(&mut self.i2c);
+            self.init_rf_synth();
+            self.init_rf_codec();
+            if !self.rf_failed {
+                self.clock.delay(Ticks::from_ms(200));
+            }
+            H::working_i2c(&mut self.i2c);
+            if app.dma_recovery() == DmaRecovery::Verify
+                && app.sweep_mode() & sweep_mode::ENABLE == 0
+            {
+                self.set_rf_power(app.props.power);
+            }
+            app.end_measurement_io();
+        }
+        self.clock.delay(Ticks::from_ms(10));
     }
 
     fn run_console_commands(&mut self, app: &mut AppState<N>) {
