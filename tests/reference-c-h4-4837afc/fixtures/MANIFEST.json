@@ -1,0 +1,33 @@
+{
+  "schema": "nanovna-h4-recovery-manifest/1",
+  "c_commit": "4837afc9748ef1850fb997988d2f70001d916ee9",
+  "c_tree": "8e81689fb06cd855bce55076b574ec30bb1f3799",
+  "c_listing_sha256": "b31bda249d07b31781be4e0897513c0efcb4abb7ca0c19ce9d6046834610ac02",
+  "target": "NANOVNA_F303",
+  "covered_commits": [
+    "f091a82",
+    "95247c4",
+    "c373b72",
+    "0a0134a",
+    "5e425ac"
+  ],
+  "compiler": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+  "files": {
+    "c-4837afc.pin": "b6fff40511bbba1a4886c41070b245861f3af0a247ac740441ac3d7e36c0d9d3",
+    "pin-source.sh": "509a0821a94c412d2ca946beb7c63bbffe5a2dd5aefaa3db11d8fa047fd1d202",
+    "run.sh": "3fc63b2e6f925fe897053f6486d0944c72032a46ef3d532b981e1a6ca116d4d6",
+    "stubs/ch.h": "7c8baa56c48c4075c683cd0f91a4ff7919e1406e49d44446acc8face3f5c57e1",
+    "stubs/chprintf.h": "497c6efff57abe963e469442cc63d49a62cfe5b960b18ccb98083df1f148b556",
+    "stubs/hal.h": "9542705ac3a712b3aaaeaa555e3abab0d57c9f4f0bc3948760c169fdd413e21c",
+    "stubs/halconf.h": "30e5563aa466b09f3f43e8af6ea8f43da8edb4a0c437fad177cf81d2f6592aff",
+    "src/i2c_v2_oracle.c": "8a662f686ce99b7a7e187b9b7c69d4c09cad5b6f701a9d7634ae2002cb78257e",
+    "src/h4_includes.h": "2f182248ea9e8aff7fb2c2cddfd5a9e9a79e2ae93cb791f0bb7427f110ec9511",
+    "src/h4_mocks_io.h": "c04e51a9ac1480e3b5eb65abc273d9e4f563a586dca3c66459f33ea24d91ac47",
+    "src/h4_mocks_rf.h": "47dd7ac2f44f35d87e35b7b0af3f4454ea91586dcd5aed78099409572be98683",
+    "src/rf_dma_recovery_oracle.c": "f65a697f4a72bb1e91007b532d3be020fa24d6394f1af8d595189587a45fff4f",
+    "py/verify.py": "5a75fc9f338977365ff871c3eb3f36cf65097947db21f6e81bfdb9d1813b2197",
+    "py/controls.py": "82764a7780ed46ccba13710dd69e33df678151db8226b4519aa4caf356b5ac02",
+    "fixtures/h4-4837afc-i2c-v2.json": "0c6838dd4f99347c2ce07a5f036dc656032f9c09ed32d4cae19504d92a1a4dd7",
+    "fixtures/h4-4837afc-rf-dma-recovery.json": "4e228a932160e9b6268e9325f02aa7e8df8ce5edab4680d24acb6d4f9976c4e5"
+  }
+}

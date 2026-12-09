@@ -1,0 +1,35 @@
+title = "E7 display driver without async (lcd.c display driver)"
+task = "E7"
+branch = "wt/rp-e7-lcd"
+commit = "3e42c24"
+crates = ["vna-drivers", "vna-hal"]
+# vna_drivers::lcd as Lcd<_, _, HPanel> on an infallible hook bus: init,
+# send_register, set_rotation, set_flip, fill, bulk, fill_hline_spans,
+# stream_cells, read_memory. See the header of the source for what is left out.
+source = "e7-lcd-driver.rs"
+# The display-driver functions of lcd.c in the F072 image that the Rust driver
+# replaces (the driver half of t08a_lcd_oracle.rs: init sequence, fill, bulk,
+# cell stream, read-back, rotation and flip): lcd_init with its "Starting..."
+# string, lcd_send_command, lcd_send_register, lcd_set_rotation with
+# lcd_rotation_const, lcd_set_flip, lcd_setWindow, lcd_fill, lcd_bulk and
+# lcd_bulk_buffer, the cell stream (lcd_get_cell_buffer, lcd_bulk_continue,
+# lcd_bulk_finish), lcd_read_memory, and the two H init sequences.
+# These whole functions hold code the Rust driver does not replace: lcd_init
+# has spi_init inlined (about 70 B with literals) and the splash (about 62 B with
+# the string); lcd_fill and lcd_bulk_buffer forward to the remote desktop (about
+# 94 B); and the C functions program DMA and SPI registers inline where the Rust
+# driver calls the bus hooks. The Rust side in turn has fill_hline_spans, whose
+# C counterpart is inside lcd_line (e7-lcd-text), and the cell-stream loop,
+# which C has in plot.c's draw_all_cells and draw_cell.
+# Not in the set: spi_TxByte, spi_TxBuffer, spi_RxByte, spi_RxBuffer, spi_DropRx,
+# dmaChannelWaitCompletionRxTx and dummy_tx (SPI and DMA primitives, shared with
+# the SD card code, kept in the board support: hooks on the Rust side); the
+# SD_* and disk_* functions (T09a); lcd_line, lcd_clear_screen and the colour
+# setters (in e7-lcd-text, as vna_core::gfx replaces them).
+c_symbols = ["lcd_init", "lcd_send_command", "lcd_send_register", "lcd_set_rotation", "lcd_rotation_const",
+             "lcd_set_flip", "lcd_setWindow", "lcd_fill", "lcd_bulk", "lcd_bulk_buffer", "lcd_get_cell_buffer",
+             "lcd_bulk_continue", "lcd_bulk_finish", "lcd_read_memory", "ili9341_init_seq", "ST7789V_init_seq"]
+
+[author]
+figure = "LCD_net 1,434 B at 3e42c24 (s01..s09; the driver is the same at dae4b59 and cf197d7) against about 1,300 B of C (R09 reviewer: lcd.c driver and SPI 1,536 B, minus about 236 B of SPI and DMA kept in C). INDEX.md: about +134; ledger size-debt revision 3: display driver +130"
+method = "Cumulative thumbv6m probe binaries on a fake bus (opt-level z, fat LTO, panic abort; deleted, not committed): s01_cmd +156, s02_reg +140, s03_init +200, s04_ctrl +152 (with set_inversion, set_sleep and set_display_on), s05_fill +264, s06_bulk +164, s07_hline +44, s08_stream +218, s09_readmem +96; code = Berkeley text - .rodata - __aeabi helpers (s09: text 1,896, ro 116, ae 30) minus the 316 B empty probe, so the init sequences are not counted. C: the R09 reviewer's nm sizes; 1,536 B matches the 18 driver and SPI functions (1,324) + lcd_clear_screen and the colour setters (106) + ili9341_init_seq, ST7789V_init_seq and dummy_tx (106)"

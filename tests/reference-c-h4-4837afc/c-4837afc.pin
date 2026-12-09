@@ -1,0 +1,9 @@
+# Explicitly versioned later-C reference pin for the offline H4 (NANOVNA_F303)
+# RF/DMA recovery oracle. This pin is separate from rust/checks/c-baseline.pin
+# (which stays at cb6427c9c20002ebe26efd55808e50daee837bce).
+#
+# Target C release 1.2.50-h1 combines the five carry-forward RF/DMA recovery
+# commits on H4: f091a82, 95247c4, c373b72, 0a0134a, and 5e425ac.
+commit 4837afc9748ef1850fb997988d2f70001d916ee9
+tree 8e81689fb06cd855bce55076b574ec30bb1f3799
+listing b31bda249d07b31781be4e0897513c0efcb4abb7ca0c19ce9d6046834610ac02

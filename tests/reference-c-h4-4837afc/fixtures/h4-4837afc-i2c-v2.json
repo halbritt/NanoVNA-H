@@ -1,0 +1,831 @@
+{
+    "schema": "nanovna-h4-recovery-oracle/1",
+    "suite": "i2c_v2_f303",
+    "c_commit": "4837afc9748ef1850fb997988d2f70001d916ee9",
+    "target": "NANOVNA_F303",
+    "constants": {
+        "ch_cfg_st_frequency_hz": 100000,
+        "stm32_i2c1_clock_mhz": 72,
+        "stm32_i2c_speed_khz": 900,
+        "stm32_i2c_init_t": "0x01545064",
+        "stm32_i2c_timingr": "0x00aa2841",
+        "deadline_ms": 20,
+        "deadline_ticks": 2000,
+        "rx_buf_sentinel": "0xaa"
+    },
+    "cases": [
+        {
+            "id": "tx_normal_wrap",
+            "source_commit": "c373b72",
+            "ok": true,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 2,
+            "tx_bytes": [
+                "0x21",
+                "0x67"
+            ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": true,
+            "pe_low_apb_reads": 0,
+            "recovery_retry": null
+        },
+        {
+            "id": "rx_repeated_start",
+            "source_commit": "c373b72",
+            "ok": true,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 2,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                },
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "read",
+                    "nbytes": 1,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x78"
+            ],
+            "rx_bytes": [
+                "0x78"
+            ],
+            "berr_clears": 0,
+            "pe_enabled_after": true,
+            "pe_low_apb_reads": 0,
+            "recovery_retry": null
+        },
+        {
+            "id": "rx_only_single_start",
+            "source_commit": "c373b72",
+            "ok": true,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "read",
+                    "nbytes": 1,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 0,
+            "tx_bytes": [],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x78"
+            ],
+            "rx_bytes": [
+                "0x78"
+            ],
+            "berr_clears": 0,
+            "pe_enabled_after": true,
+            "pe_low_apb_reads": 0,
+            "recovery_retry": null
+        },
+        {
+            "id": "invalid_len_rejected",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 0,
+            "elapsed_ticks": 0,
+            "starts": 0,
+            "start_events": [],
+            "bytes_sent": 0,
+            "tx_bytes": [],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": true,
+            "pe_low_apb_reads": 0,
+            "recovery_retry": null
+        },
+        {
+            "id": "timeout_busy_20ms",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 0,
+            "start_events": [],
+            "bytes_sent": 0,
+            "tx_bytes": [],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
+            ],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "timeout_txis_20ms",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                }
+            ],
+            "bytes_sent": 0,
+            "tx_bytes": [],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
+            ],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "timeout_tc_20ms",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
+            ],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "timeout_rxne_20ms",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 2,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                },
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "read",
+                    "nbytes": 1,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
+            ],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "timeout_stopf_20ms",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 2,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                },
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "read",
+                    "nbytes": 1,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x78"
+            ],
+            "rx_bytes": [
+                "0x78"
+            ],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "timeout_stopf_20ms_rx_zero",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 2,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                },
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "read",
+                    "nbytes": 1,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x00"
+            ],
+            "rx_bytes": [
+                "0x00"
+            ],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "timeout_rxne_20ms_partial_prefix",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 2,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                },
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "read",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa",
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0x00",
+                "0xaa"
+            ],
+            "rx_bytes": [
+                "0x00"
+            ],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "shared_single_deadline_busy_then_txis",
+            "source_commit": "c373b72",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 0,
+            "tx_bytes": [],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "spurious_berr_on_txis_succeeds",
+            "source_commit": "0a0134a",
+            "ok": true,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 2,
+            "tx_bytes": [
+                "0x21",
+                "0x67"
+            ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 2,
+            "pe_enabled_after": true,
+            "pe_low_apb_reads": 0,
+            "recovery_retry": null
+        },
+        {
+            "id": "spurious_berr_on_stopf_succeeds",
+            "source_commit": "0a0134a",
+            "ok": true,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 2,
+            "tx_bytes": [
+                "0x21",
+                "0x67"
+            ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 1,
+            "pe_enabled_after": true,
+            "pe_low_apb_reads": 0,
+            "recovery_retry": null
+        },
+        {
+            "id": "spurious_berr_does_not_extend_deadline",
+            "source_commit": "0a0134a",
+            "ok": false,
+            "polls": 2001,
+            "elapsed_ticks": 2001,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 0,
+            "tx_bytes": [],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 2000,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "late_final_byte_nack_stopf",
+            "source_commit": "c373b72+0a0134a",
+            "ok": false,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 2,
+            "tx_bytes": [
+                "0x21",
+                "0x67"
+            ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "late_final_byte_arlo_stopf",
+            "source_commit": "c373b72+0a0134a",
+            "ok": false,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 2,
+            "tx_bytes": [
+                "0x21",
+                "0x67"
+            ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "late_final_byte_ovr_stopf",
+            "source_commit": "c373b72+0a0134a",
+            "ok": false,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 2,
+            "tx_bytes": [
+                "0x21",
+                "0x67"
+            ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "berr_with_nack_stopf_aborts",
+            "source_commit": "c373b72+0a0134a",
+            "ok": false,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x60",
+                    "dir": "write",
+                    "nbytes": 2,
+                    "autoend": true
+                }
+            ],
+            "bytes_sent": 2,
+            "tx_bytes": [
+                "0x21",
+                "0x67"
+            ],
+            "rx_buf_init": [],
+            "rx_buf_after": [],
+            "rx_bytes": [],
+            "berr_clears": 1,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        },
+        {
+            "id": "nack_on_tc_before_repeated_start",
+            "source_commit": "c373b72+0a0134a",
+            "ok": false,
+            "polls": 1,
+            "elapsed_ticks": 1,
+            "starts": 1,
+            "start_events": [
+                {
+                    "addr_7bit": "0x18",
+                    "dir": "write",
+                    "nbytes": 1,
+                    "autoend": false
+                }
+            ],
+            "bytes_sent": 1,
+            "tx_bytes": [
+                "0x21"
+            ],
+            "rx_buf_init": [
+                "0xaa"
+            ],
+            "rx_buf_after": [
+                "0xaa"
+            ],
+            "rx_bytes": [],
+            "berr_clears": 0,
+            "pe_enabled_after": false,
+            "pe_low_apb_reads": 3,
+            "recovery_retry": {
+                "ok": true,
+                "start_events": [
+                    {
+                        "addr_7bit": "0x60",
+                        "dir": "write",
+                        "nbytes": 2,
+                        "autoend": true
+                    }
+                ],
+                "tx_bytes": [
+                    "0x21",
+                    "0x67"
+                ],
+                "pe_enabled_after": true
+            }
+        }
+    ]
+}

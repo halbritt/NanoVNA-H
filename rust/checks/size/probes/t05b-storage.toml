@@ -1,0 +1,18 @@
+title = "Flash storage records (data_storage.c)"
+task = "T05b"
+branch = "wt/rp-t05"
+commit = "b6e9a4a"
+crates = ["vna-core"]
+# agent-3611's direct-call probe (E1 module probes); the storage feature only.
+source = "t05b.rs"
+probe_features = ["storage"]
+probe_features_declared = ["storage", "cal", "h4", "emulate"]
+# data_storage.o as linked in F072 (654 B, BASELINE.md). The page erase and
+# half-word programming stay board code (hardware.c, board glue) on both sides:
+# the probe's Flash backend is probe glue.
+c_symbols = ["properties_checksum_step", "properties_checksum", "config_save", "config_recall",
+             "caldata_save", "get_properties", "caldata_recall", "clear_all_config_prop_data"]
+
+[author]
+figure = "storage +404 against C (ledger size-debt); agent-3611's probe: 1,514 B linked text with storage (48 B empty probe)"
+method = "agent-3611: linked bin with probe.x, arm-none-eabi-size text, compiler-builtins included, no C side; the T05b author's C set is not recorded"
