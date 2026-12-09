@@ -270,6 +270,23 @@ fn threshold_keypad_updates_the_next_sweep_and_console_query() {
 }
 
 #[test]
+fn consuming_input_also_clears_the_console_sweep_break() {
+    use sweep::Instrument;
+    use vna_core::ui::Host;
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            io.input.borrow_mut().extend(b"touch 7 8\r");
+            port.service(app, false);
+            assert!(port.command_break);
+            assert!(port.operation_requested());
+            Host::clear_requests(&mut Device::new(app, port));
+            assert!(!port.operation_requested());
+        },
+    );
+}
+
+#[test]
 fn invalid_rtc_year_is_unavailable() {
     with_board::<H, N>(
         |_, _| {},

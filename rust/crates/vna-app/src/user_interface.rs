@@ -60,6 +60,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     }
     fn clear_requests(&mut self) {
         self.port.input_bits = 0;
+        self.port.command_break = false;
     }
     fn ui_claim(&mut self, flag: u8) {
         self.state.set_sweep_mode(flag);
