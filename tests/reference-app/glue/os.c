@@ -198,6 +198,15 @@ void os_audio_start(void) {
 
 /* ---- scheduler side ---- */
 
+static int stop_event;
+
+void os_stop_here(void) {
+  os_thread *t = self("os_stop_here");
+  if (t->lock) die("os_stop_here inside the system lock");
+  stop_event = 1;
+  block(t, ST_READY);
+}
+
 void os_console_arrived(void) {
   for (uint32_t i = 0; i < nthreads; i++)
     if (th[i].state == ST_CONSOLE || th[i].state == ST_WFI) th[i].state = ST_READY; /* USB interrupt */
@@ -231,6 +240,10 @@ int os_run(uint64_t until, int stop_at_console_wait) {
     if (i >= 0) {
       if (switches >= switch_limit) return OS_STOP_LIMIT;
       run_thread(i);
+      if (stop_event) {
+        stop_event = 0;
+        return OS_STOP_EVENT;
+      }
       continue;
     }
     uint64_t next = UINT64_MAX;

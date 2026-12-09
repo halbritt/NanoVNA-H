@@ -438,6 +438,15 @@ scenario_controls() {
     "synth-wrong-drive|1|${head}"$'run until console-wait\nsend "freq 10000000\\r"\nrun until console-wait\nexpect-synth rf=10000000 if=12000 harmonic=1/1 drive=8/8 tol=0.5\nend\n'
     "tone-no-freq|1|${head}"$'run until console-wait\nsend "scan 1000000 21000000 21 6\\r"\nrun until console-wait\nexpect-tone scan tol=1e-4\nend\n'
     "tone-other-dut|1|${head}"$'run until console-wait\nsend "scan 1000000 21000000 21 7\\r"\nrun until console-wait\ndut tone refl=0.4 trans=0.8\nexpect-tone scan tol=1e-4\nend\n'
+    "sweeps-zero|2|${head}"$'run until sweeps 0\nend\n'
+    "sweeps-too-many|2|${head}"$'run until sweeps 1001\nend\n'
+    "sweeps-not-count|2|${head}"$'run until sweeps 1x\nend\n'
+    "reply-extra|2|${head}"$'run until reply now\nend\n'
+    "sweeps-paused|1|${head}"$'run until console-wait\nsend "pause\\r"\nrun until reply\nrun until sweeps 1 limit 2s\nend\n'
+    "reply-mid-line|1|${head}"$'run until console-wait\nsend "vers"\nrun until reply\nend\n'
+    "sweeps-stop-point|0|${head}"$'run until console-wait\nrun until sweeps 1\nexpect-synth rf=900000000 if=12000 harmonic=3/5 tol=0.001\nend\n'
+    "sweeps-then-reply|0|${head}"$'run until console-wait\nrun until sweeps 1\nsend "version\\r"\nrun until reply\nexpect-synth rf=900000000 if=12000 harmonic=3/5 tol=0.001\nend\n'
+    "sweeps-scan|0|${head}"$'run until console-wait\nsend "scan 1000000 10000000 11 7\\r"\nrun until sweeps 1\nexpect-synth rf=10000000 if=12000 harmonic=1/1 tol=0.001\nrun until reply\nend\n'
   )
   mkdir -p "$r/neg"
   for c in "${cases[@]}"; do

@@ -57,7 +57,7 @@ names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the rep
 | `glue/runner.c` | Scenario reader, bus wiring, checks and outputs (host flags) |
 | `glue/abi_probe.c` | The ABI probe |
 | `../sim-models/` | The device models, shared with T11: `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`, each with its own test against datasheet facts (`tests/sim-models/README.md`); and T11's `si5351_decode` (AN619), which feeds the tone DUT (below) |
-| `scenarios/S1.scn` to `scenarios/S3.scn` | The scenarios; `check` runs every `scenarios/*.scn` |
+| `scenarios/S1.scn` to `scenarios/S4.scn` | The scenarios; `check` runs every `scenarios/*.scn` |
 | `expected/NAME.SHA256SUMS` | The expected outputs of each scenario; a change is reviewed like a fixture change |
 | `controls/*.patch` | Seeded firmware changes for the negative controls. Each names the outputs it must change (`# must-change:`); optional `# scenario: NAME` (default S1) and `# must-exit: N` |
 
@@ -410,11 +410,13 @@ C behaviour that S4 checks, which a port must keep:
   when the frequency is already set, so 295 MHz stays on 1/1 after `threshold 100000000`.
 - `power` above 3 is automatic, and below band 1's 32 kHz the drive is 2 mA, not the table's.
 
-C evidence for the MATRIX rows CMD-sweep, CMD-frequencies, CMD-freq, CMD-power, CMD-offset,
-CMD-tcxo, CMD-threshold, CMD-bandwidth, CMD-pause, CMD-resume, CMD-scan, CMD-data, ACQ-SWEEP
-(the synthesizer settings and the restored grid after `resume`), ACQ-RANGE (the range ends and
-the threshold clamp), ACQ-DSP (the IF table follows the offset, a negative one too) and RET-I2C
-(the register writes, decoded).
+C evidence for the MATRIX rows CMD-sweep (the query, a bad keyword and the positional
+arguments), CMD-frequencies, CMD-freq, CMD-power, CMD-offset, CMD-tcxo, CMD-threshold,
+CMD-bandwidth, CMD-pause, CMD-resume, CMD-scan, CMD-data, ACQ-SWEEP (the synthesizer settings
+decoded from the register writes, and the restored grid after `resume`), ACQ-RANGE (the range
+ends, and the threshold clamp at its lower end only) and ACQ-DSP (the IF table follows the
+offset, a negative one too). S4 is no evidence for RET-I2C: that is the retained STM32 I2C
+driver, which `glue/app.c` replaces.
 
 Controls on S4, each with exit 1:
 - `synth-lo-below`: `si5351_set_frequency` puts the LO below the RF, while the DSP table stays

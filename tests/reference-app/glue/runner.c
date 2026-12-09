@@ -248,12 +248,15 @@ int32_t bus_flash_program(uint32_t addr, const uint16_t *src, uint32_t count) {
 #define D_EXPECT_FLASH_ERASED 11
 #define D_DUT 12
 #define D_EXPECT_SYNTH 13
+#define D_RUN_SWEEPS 14
+#define D_RUN_REPLY 15
 
 typedef struct {
   int kind;
   int line;
   char text[1024];     /* the directive as written, for events.log */
   uint64_t ticks;      /* run for / limit */
+  uint32_t sweeps;     /* run until sweeps */
   uint8_t *bytes;      /* send; expect-reply */
   size_t nbytes;
   char name[64];       /* frame */
@@ -540,6 +543,16 @@ static void parse_scenario(const char *path) {
     } else if (word(&t, 0, "run") && word(&t, 1, "until") && word(&t, 2, "console-wait") && (t.n == 3 || (t.n == 5 && word(&t, 3, "limit") && !t.quoted[4]))) {
       d->kind = D_RUN_UNTIL;
       d->ticks = t.n == 5 ? duration(t.tok[4], line) : DEFAULT_LIMIT_TICKS;
+    } else if (word(&t, 0, "run") && word(&t, 1, "until") && word(&t, 2, "sweeps") && !t.quoted[3] && (t.n == 4 || (t.n == 6 && word(&t, 4, "limit") && !t.quoted[5]))) {
+      d->kind = D_RUN_SWEEPS;
+      const char *c = t.tok[3];
+      size_t nc = strspn(c, "0123456789");
+      if (!nc || c[nc] || nc > 4 || c[0] == '0' || atoi(c) > 1000) bad(line, "run until sweeps needs a count from 1 to 1000");
+      d->sweeps = (uint32_t)atoi(c);
+      d->ticks = t.n == 6 ? duration(t.tok[5], line) : DEFAULT_LIMIT_TICKS;
+    } else if (word(&t, 0, "run") && word(&t, 1, "until") && word(&t, 2, "reply") && (t.n == 3 || (t.n == 5 && word(&t, 3, "limit") && !t.quoted[4]))) {
+      d->kind = D_RUN_REPLY;
+      d->ticks = t.n == 5 ? duration(t.tok[4], line) : DEFAULT_LIMIT_TICKS;
     } else if (word(&t, 0, "send") && t.n == 2 && t.quoted[1]) {
       d->kind = D_SEND;
       d->nbytes = t.qlen[1];
@@ -646,6 +659,25 @@ static void parse_scenario(const char *path) {
   fclose(f);
   if (stage < 4) bad(line, "incomplete header");
   if (!ended) bad(line, "missing 'end' (truncated scenario?)");
+}
+
+/* ---------------- sweeps ---------------- */
+static uint64_t sweeps_done;  /* sweeps that ended with every point measured */
+static uint64_t sweep_target; /* run until sweeps stops when sweeps_done reaches it; 0: off */
+
+void bus_sweep_done(void) {
+  sweeps_done++;
+  if (sweep_target && sweeps_done >= sweep_target) {
+    sweep_target = 0;
+    os_stop_here(); /* nothing after the LED write runs before the next run */
+  }
+}
+
+/* The firmware's prompt, VNA_SHELL_PROMPT_STR (main.c:46). */
+static int ends_with_prompt(void) {
+  static const char p[] = "ch> ";
+  size_t n = sizeof p - 1;
+  return console.tx_len >= n && !memcmp(console.tx + console.tx_len - n, p, n);
 }
 
 /* ---------------- replies ---------------- */
@@ -876,6 +908,32 @@ static void run_directives(void) {
         last.tx_after = console.tx_len;
       }
       event("%s -> console-wait", d->text);
+      break;
+    }
+    case D_RUN_SWEEPS: {
+      int cut;
+      uint64_t from = sweeps_done;
+      sweep_target = from + d->sweeps;
+      int r = os_run(deadline(d->ticks, &cut), 0);
+      sweep_target = 0;
+      stopped_by_limit(d, r, cut);
+      if (r != OS_STOP_EVENT)
+        fail_run(1, "%s: %llu of %u sweeps done within the limit", d->text,
+                 (unsigned long long)(sweeps_done - from), d->sweeps);
+      event("%s -> %u sweeps done", d->text, d->sweeps);
+      break;
+    }
+    case D_RUN_REPLY: {
+      int cut, r = os_run(deadline(d->ticks, &cut), 1);
+      stopped_by_limit(d, r, cut);
+      if (r != OS_STOP_CONSOLE) fail_run(1, "%s: no console wait within the limit", d->text);
+      if (!ends_with_prompt())
+        fail_run(1, "%s: the firmware waits for input, but its output does not end with the prompt", d->text);
+      if (last.line && !last.valid) {
+        last.valid = 1;
+        last.tx_after = console.tx_len;
+      }
+      event("%s -> reply", d->text);
       break;
     }
     case D_SEND:

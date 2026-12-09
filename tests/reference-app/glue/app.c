@@ -153,6 +153,9 @@ void refapp_gpio_write(GPIO_TypeDef *port, uint32_t pad, uint32_t level) {
   if (port == GPIOB && pad == GPIOB_LCD_CD) bus_lcd_dc(level);
   if (port == GPIOB && pad == GPIOB_SD_CS) bus_sd_cs(level);
   if (port == GPIOA && pad == GPIOA_LCD_RESET) bus_lcd_reset(level);
+  /* sweep() sets the LED as it ends; every point is measured when p_sweep
+   * reached sweep_points (main.c:1378-1380). No other live code drives it. */
+  if (port == GPIOC && pad == GPIOC_LED && level && p_sweep == sweep_points) bus_sweep_done();
 }
 void initPal(void) {}
 void palSetPadMode(GPIO_TypeDef *port, int bit, uint32_t mode) { (void)port; (void)bit; (void)mode; }

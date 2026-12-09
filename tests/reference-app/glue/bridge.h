@@ -33,6 +33,8 @@ void bus_lcd_cs(uint32_t level);
 void bus_lcd_dc(uint32_t level);
 void bus_lcd_reset(uint32_t level);
 void bus_sd_cs(uint32_t level);
+/* The LED write that ends a sweep with every point measured (main.c:1378). */
+void bus_sweep_done(void);
 uint8_t bus_spi_xfer(uint8_t mosi);    /* one SPI1 byte: returns MISO */
 void bus_i2c_write(uint8_t addr7, const uint8_t *w, size_t n);
 int32_t bus_codec_input(void);
