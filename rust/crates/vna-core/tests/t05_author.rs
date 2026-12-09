@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::cal::{
     APPLY, ENHANCED_RESPONSE, Grid, Sample, Standard, TERM_COUNT, can_apply, correct_reflection,
@@ -44,7 +45,9 @@ fn compile_oracle_source(
     let repo = c_baseline();
     let test_binary = std::env::current_exe().unwrap();
     let output_dir = test_binary.parent().unwrap();
-    let scratch = output_dir.join(format!("t05-{tag}-{target}-{}", std::process::id()));
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let scratch = output_dir.join(format!("t05-{tag}-{target}-{}-{seq}", std::process::id()));
     fs::create_dir(&scratch).unwrap();
     let scratch = Scratch(scratch);
     sources(&repo, &scratch.0);

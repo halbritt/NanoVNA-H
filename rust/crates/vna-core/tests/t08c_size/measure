@@ -26,6 +26,15 @@ probe() { # board target [feature]
     work=$(mktemp -d "$CARGO_TARGET_DIR/probe.XXXXXXXX")
     object=$("$arm_bin/arm-none-eabi-ar" t "$archive" | grep '^t08c_size')
     (cd "$work" && "$arm_bin/arm-none-eabi-ar" x "$archive" "$object")
+    if "$arm_bin/arm-none-eabi-nm" --defined-only -g "$work/$object" | awk -v allow="^${fatfs_hook_sym}$" '
+        $NF !~ /^t08c_/ && $NF !~ allow { print > "/dev/stderr"; bad = 1 }
+        END { exit bad }'; then
+        :
+    else
+        echo "$1: the probe links an unexpected defined global symbol (unlisted export)" >&2
+        rm -r "$work"
+        exit 1
+    fi
     if "$arm_bin/arm-none-eabi-nm" "$work/$object" | awk -v allow="^${fatfs_hook_sym}$" '
         $NF ~ /vna_fatfs/ && $NF !~ allow { print > "/dev/stderr"; bad = 1 }
         END { exit bad }'; then
