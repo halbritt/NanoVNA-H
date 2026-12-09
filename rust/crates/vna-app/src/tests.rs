@@ -998,6 +998,33 @@ fn capture_returns_every_lcd_pixel_and_the_following_prompt() {
 }
 
 #[test]
+fn transform_resets_the_lever_only_when_the_domain_changes() {
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |app, port, io| {
+                app.props.mode &= !app::props_mode::DOMAIN_MODE;
+                for (arguments, lever) in [
+                    (&b"transform off"[..], app::LM_FREQ_1),
+                    (b"transform on", app::LM_MARKER),
+                    (b"transform on step maximum", app::LM_FREQ_1),
+                    (b"transform bandpass minimum", app::LM_FREQ_1),
+                    (b"transform off", app::LM_MARKER),
+                    (b"transform on off", app::LM_MARKER),
+                ] {
+                    app.config.lever_mode = app::LM_FREQ_1;
+                    let reply = shell(app, port, io, arguments);
+                    assert_eq!(&reply[arguments.len()..], b"\r\nch> ");
+                    assert_eq!(app.config.lever_mode, lever, "{arguments:?}");
+                }
+            },
+        );
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
 fn console_info_matches_the_version_screen_and_transform_sets_the_live_mode() {
     use vna_core::{app::props_mode, ui::Host};
     with_board::<H, N>(
