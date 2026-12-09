@@ -26,11 +26,15 @@
 //! * The sweep itself does not use the display/SD workspace. Its progress line
 //!   is a display fill, so a caller that holds the SD card selected must not
 //!   start a sweep; C has the same rule through `SWEEP_UI_BUSY` (main.c:3482).
+//!   The time-domain transform does use the workspace, as its FFT scratch
+//!   (main.c:478–482): [`Frontend::transform_domain`].
 
 mod acquire;
+mod domain;
 mod process;
 
 pub use acquire::{Accumulator, Acquisition};
+pub use domain::{remeasure_import_grid, restore_domain_mode, transform_domain};
 
 use crate::app::{
     AppState, BANDWIDTH_100, PlotHooks, capture, props_mode, redraw, sweep_mask, sweep_mode,
@@ -384,7 +388,8 @@ pub fn reacquire_sweep<const POINTS: usize, P: Instrument<POINTS>>(
 pub enum TouchstoneCapture {
     /// `measured` holds the required channels in the frequency domain.
     Ready,
-    /// As `Ready`; the caller restores the time-domain display after the export.
+    /// As `Ready`; the caller restores the time-domain display after the
+    /// export, with [`restore_domain_mode`].
     RestoreTime,
     /// A frozen capture lacks a required channel. Nothing was measured.
     MissingChannel,
@@ -489,6 +494,13 @@ pub trait Frontend<const POINTS: usize>: Instrument<POINTS> {
     fn request_battery_redraw(&mut self, app: &mut AppState<POINTS>);
     /// `draw_all`, plot.c:1783.
     fn draw_all(&mut self, app: &mut AppState<POINTS>);
+    /// Transform the channels of `mask` to the time domain: call
+    /// [`transform_domain`] with the board's FFT scratch, `FFT_SIZE` values
+    /// (256 on the H, 512 on the H4), lent from the display workspace for this
+    /// call. [`loop_step`] and [`restore_domain_mode`] call it, on the main
+    /// thread, when neither a display transfer nor a file holds the workspace.
+    /// It must not skip the transform.
+    fn transform_domain(&mut self, app: &mut AppState<POINTS>, mask: u16);
 }
 
 /// `thread1_loop_step`, main.c:286: one sweep or one wait, the queued console
@@ -503,8 +515,8 @@ pub trait Frontend<const POINTS: usize>: Instrument<POINTS> {
 ///
 /// A single sweep is `sweep_mode::ONCE`: it runs while the sweep is paused and
 /// the bit is cleared after one call. A completed sweep is smoothed with the
-/// smooth factor before the plot is redrawn (main.c:314–321); the time-domain
-/// transform that follows in C (main.c:322) is not here yet.
+/// smooth factor and, when the time domain is selected, transformed, before the
+/// plot is redrawn (main.c:314–326).
 pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
     app: &mut AppState<POINTS>,
     port: &mut P,
@@ -525,6 +537,9 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
     if app.capture_flags() & capture::PENDING_DISPLAY != 0 {
         app.set_capture_flags(app.capture_flags() & !capture::PENDING_DISPLAY);
         process::smooth(app, mask);
+        if app.props.mode & props_mode::DOMAIN_MODE == props_mode::DOMAIN_TIME {
+            port.transform_domain(app, mask);
+        }
         app.request_to_redraw(redraw::PLOT);
     }
     port.request_battery_redraw(app);

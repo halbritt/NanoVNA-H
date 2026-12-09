@@ -1,12 +1,18 @@
-//! The electrical delay, the S21 offset and the smoothing, bit for bit against
-//! `t06_process_vectors.txt`. `t06_process_oracle/run vectors` takes those from
-//! the unchanged firmware images by running their own `sweep` and sweep thread;
-//! no expected value comes from Rust. The cases run through the public
-//! [`sweep::sweep`] and [`sweep::loop_step`].
+//! The electrical delay, the S21 offset, the smoothing and the time-domain
+//! transform, bit for bit against `t06_process_vectors.txt`.
+//! `t06_process_oracle/run vectors` takes those from the firmware images by
+//! running their own `sweep`, sweep thread and `transform_domain`; no expected
+//! value comes from Rust. The cases run through the public [`sweep::sweep`],
+//! [`sweep::loop_step`] and [`sweep::transform_domain`].
+//!
+//! The H's transform cases come from the F072 image with the bit-reversal table
+//! of its `fft` corrected (docs/rust-port/COMPAT.md, "F072 time-domain FFT");
+//! the H4's from the F303 image without fused multiply-add. `fft` itself is
+//! checked against a DFT in `math_golden.rs`.
 
-use vna_core::app::{AppState, H_DEFAULT_CONFIG, sweep_mode, vna_mode};
+use vna_core::app::{AppState, H_DEFAULT_CONFIG, props_mode, sweep_mode, vna_mode};
 use vna_core::cal::Sample;
-use vna_core::storage::H_POINTS;
+use vna_core::storage::{H_POINTS, H4_POINTS};
 use vna_core::sweep::{self, Accumulator, Acquisition, Frontend, Instrument};
 
 const VECTORS: &str = include_str!("t06_process_vectors.txt");
@@ -79,6 +85,9 @@ impl Frontend<H_POINTS> for Port {
     fn ui_process(&mut self, _: &mut AppState<H_POINTS>) {}
     fn request_battery_redraw(&mut self, _: &mut AppState<H_POINTS>) {}
     fn draw_all(&mut self, _: &mut AppState<H_POINTS>) {}
+    fn transform_domain(&mut self, _: &mut AppState<H_POINTS>, _: u16) {
+        panic!("these cases are in the frequency domain");
+    }
 }
 
 fn hex(word: &str) -> u32 {
@@ -194,7 +203,10 @@ fn differences(kind: &str, fault: Fault) -> (usize, usize) {
         let got = replay(&case, fault);
         assert_eq!(got.len(), case.results.len());
         count += 1;
-        let first = got.iter().zip(&case.results).position(|(a, b)| !same(*a, *b));
+        let first = got
+            .iter()
+            .zip(&case.results)
+            .position(|(a, b)| !same(*a, *b));
         if let Some(word) = first {
             wrong += 1;
             if fault == Fault::None {
@@ -223,4 +235,92 @@ fn smoothing_matches_the_firmware() {
     assert_eq!(differences("smooth", Fault::None), (94, 0));
     let (count, wrong) = differences("smooth", Fault::Mean);
     assert!(wrong > count / 2, "only {wrong} of {count} cases notice");
+}
+
+/// The input of a transform case, as `generated` of the vector script: all
+/// entries of both arrays, each part a multiple of 2^-23 in [-1, 1).
+fn generate<const POINTS: usize>(seed: u32, measured: &mut [[Sample; POINTS]; 2]) {
+    let mut state = u64::from(seed);
+    for part in measured.as_flattened_mut().as_flattened_mut() {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *part = ((state >> 40) as i32 - (1 << 23)) as f32 / (1 << 23) as f32;
+    }
+}
+
+/// FNV-1a over the bytes of an array.
+fn fnv(samples: &[Sample]) -> u64 {
+    samples
+        .as_flattened()
+        .iter()
+        .flat_map(|part| part.to_bits().to_le_bytes())
+        .fold(0xCBF2_9CE4_8422_2325, |value, byte| {
+            (value ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3)
+        })
+}
+
+/// Run one transform case and hash the two arrays.
+fn transform<const POINTS: usize, const FFT: usize>(
+    points: u16,
+    mode: u16,
+    mask: u16,
+    seed: u32,
+) -> [u64; 2] {
+    let mut app = Box::new(AppState::<POINTS>::zeroed());
+    app.init(&H_DEFAULT_CONFIG);
+    app.props.sweep_points = points;
+    app.props.mode = mode;
+    generate(seed, &mut app.measured);
+    // The scratch is lent with whatever the display left in it.
+    sweep::transform_domain(&mut *app, mask, &mut [[f32::NAN; 2]; FFT]);
+    [fnv(&app.measured[0]), fnv(&app.measured[1])]
+}
+
+/// The transform cases that differ from the file, of all, when `mode` is changed
+/// by `fault`.
+fn transform_differences(fault: u16) -> (usize, usize) {
+    let mut count = 0;
+    let mut wrong = 0;
+    for line in VECTORS.lines().filter(|l| l.starts_with("transform ")) {
+        let (input, results) = line.split_once(" | ").unwrap();
+        let words: Vec<&str> = input.split(' ').collect();
+        let number = |index: usize| words[index].parse::<u32>().unwrap();
+        let (points, mode, mask, seed) = (
+            number(2) as u16,
+            number(3) as u16,
+            number(4) as u16,
+            number(5),
+        );
+        let got = match words[1] {
+            "H" => transform::<H_POINTS, 256>(points, mode ^ fault, mask, seed),
+            "H4" => transform::<H4_POINTS, 512>(points, mode ^ fault, mask, seed),
+            board => panic!("no board {board}"),
+        };
+        let want: Vec<u64> = results
+            .split(' ')
+            .map(|word| u64::from_str_radix(word, 16).unwrap())
+            .collect();
+        count += 1;
+        if got[..] != want[..] {
+            wrong += 1;
+            assert!(
+                fault != 0,
+                "{line}: Rust gives {:016x} {:016x}",
+                got[0],
+                got[1]
+            );
+        }
+    }
+    (count, wrong)
+}
+
+#[test]
+fn transform_matches_the_firmware() {
+    assert_eq!(transform_differences(0), (68, 0));
+    // The cases tell another window apart.
+    assert_eq!(
+        transform_differences(props_mode::TD_WINDOW_MINIMUM),
+        (68, 68)
+    );
 }

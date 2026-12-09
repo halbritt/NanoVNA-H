@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Golden vectors of the electrical delay, the S21 offset and the smoothing
-# (../t06_process.rs), from the unchanged firmware images under Unicorn.
+# Golden vectors of the electrical delay, the S21 offset, the smoothing and the
+# time-domain transform (../t06_process.rs), from the firmware images under
+# Unicorn.
 #
 #   run vectors            rewrite ../t06_process_vectors.txt
 #   run vectors --check    fail unless the file equals a regeneration

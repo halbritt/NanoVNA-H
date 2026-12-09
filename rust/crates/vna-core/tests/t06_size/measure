@@ -40,7 +40,9 @@ reacquire_sweep;^reacquire_sweep$;15reacquire_sweepK|14reacquire_mask
 prepare_touchstone_export;^prepare_touchstone_export$;[.]t06_prepare_touchstone_export$
 cal_collect + calibration_set;^(cal_collect|calibration_set[.][0-9]+)$;[.]t06_cal_collect$|11cal_collectK
 (part of cmd_scan);^cmd_scan$;[.]t06_scan$|8vna_core5sweep4scanK|9scan_mask
-(part of Thread1);^Thread1$;[.]t06_loop_step$|9loop_stepK'
+(part of Thread1);^Thread1$;[.]t06_loop_step$|9loop_stepK
+transform_domain + window + FFT;^(transform_domain|kaiser_window_ext|bessel_I0_ext|fft)$;16transform_domain|5sweep6domain9transform|4math3fft|4math6window
+restore_domain_mode + remeasure_import_grid;^(restore_domain_mode|remeasure_import_grid)$;[.]t06_(restore_domain_mode|remeasure_import_grid)$|19restore_domain_mode|21remeasure_import_grid'
 # Settings rows. load_settings is inline in the C main: its row counts the
 # instructions from the call of load_default_properties to the call of
 # plot_set_measure_mode, without the literal pool. The Rust side of each row
@@ -52,7 +54,7 @@ load_properties;^load_properties$;[.]t06_load_properties$|15load_properties
 restore_after_cal_read_error;^restore_after_cal_read_error$;[.]t06_restore_after_cal_read_error$|28restore_after_cal_read_error
 config_recall caldata_recall get_properties;^(config_recall|caldata_recall|get_properties)$;11recall_slot|13recall_config|23apply_loaded_properties|8vna_core7storage'
 settings_rust='[.]t06_(load_settings|load_properties|restore_after_cal_read_error|update_backup)$|8settings|8vna_core7storage'
-sweep_rust='[.]t06_(audio_block|sweep|sweep_mask|reacquire_sweep|prepare_touchstone_export|scan|cal_collect|loop_step|dump_start)$|8vna_core5sweep'
+sweep_rust='[.]t06_(audio_block|sweep|sweep_mask|reacquire_sweep|prepare_touchstone_export|scan|cal_collect|loop_step|dump_start|restore_domain_mode|remeasure_import_grid)$|8vna_core5sweep'
 
 probe() { # board target [feature]
     cargo build --locked --release --target "$2" ${3:+--features "$3"} >&2

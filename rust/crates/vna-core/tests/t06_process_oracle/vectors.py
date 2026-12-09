@@ -1,17 +1,26 @@
-"""Write ../t06_process_vectors.txt from the unchanged firmware images.
+"""Write ../t06_process_vectors.txt from the firmware images.
 
-The code that runs is the image's own `sweep` and its own sweep thread
-(`Thread1`, with `measurementDataSmooth` inlined in it). Calls into the
-hardware and the UI are replaced at their entry; the samples of a sweep come
-from `calculate_gamma`. No value comes from Rust.
+The code that runs is the image's own `sweep`, its own sweep thread (`Thread1`,
+with `measurementDataSmooth` inlined in it) and its own `transform_domain`.
+Calls into the hardware and the UI are replaced at their entry; the samples of a
+sweep come from `calculate_gamma`. No value comes from Rust.
+
+One image is changed, for the transforms only: in the F072 the bit-reversal
+table of `fft` gets its correct entries (docs/rust-port/COMPAT.md, "F072
+time-domain FFT"). The unchanged F072 image runs the same cases to show that
+every one of them depends on those entries.
 
 One line is one case, words in hexadecimal:
 
-    sweep  points start stop delay11 delay21 offset mask  samples | results
-    smooth points factor arithmetic                       samples | results
+    sweep     points start stop delay11 delay21 offset mask  samples | results
+    smooth    points factor arithmetic                       samples | results
+    transform board points mode mask seed                    | hash11 hash21
 
 `samples` and `results` are four words a point: S11 and S21, real and
 imaginary. A channel that the mask does not measure stays 0 in the results.
+
+A transform's input is `generated(seed)`, all entries of both arrays; its
+results are the FNV-1a hashes of the two whole arrays after the transform.
 """
 
 import hashlib
@@ -41,7 +50,10 @@ LIMIT = 100_000_000
 # The functions whose code the vectors record. A hash of main.o would change with
 # every build, which compiles the build date into it.
 RUN = ("sweep", "Thread1", "applyEDelay", "arifmetic_mean", "geometry_mean", "vna_sincosf",
-       "vna_expf", "vna_cbrtf")
+       "vna_expf", "vna_cbrtf", "transform_domain", "kaiser_window_ext", "bessel_I0_ext", "fft")
+# Entries 10 to 13 of the table of `reverse_bits` (vna_math.c:211): as in the
+# C source, and as a bit reversal has them.
+NIBBLES_C, NIBBLES = bytes([0x3, 0xB, 0x5, 0xD]), bytes([0x5, 0xD, 0x3, 0xB])
 # Calls into hardware and the UI: they return 0 at their entry.
 STUBS = ("si5351_set_frequency", "tlv320aic3204_select", "lcd_set_background", "lcd_fill",
          "lcd_set_flip", "ui_init", "plot_init", "ui_process", "chThdDequeueNextI",
@@ -150,6 +162,26 @@ class Firmware:
         assert not self.feed
         return self.measured(points)
 
+    def correct_table(self):
+        """The bit-reversal table of the F072 `fft`."""
+        table, = [name for name in self.img.symbols if name.split(".")[0] == "rev_nibble"]
+        address, size = self.img.symbols[table]
+        assert size == 16 and self.img.read(address + 10, 4) == NIBBLES_C
+        self.img.write(address + 10, NIBBLES)
+
+    def transform(self, points, mode, mask, seed):
+        """The two whole arrays after `transform_domain`."""
+        img = self.img
+        base = img.addr("measured")
+        half = img.symbols["measured"][1] // 2
+        words = generated(seed, half // 2)
+        img.put_words(base, words[:half // 4])
+        img.put_words(base + half, words[half // 4:])
+        self.put("current_props", self.props, "_sweep_points", "H", points)
+        self.put("current_props", self.props, "_mode", "H", mode)
+        img.call("transform_domain", ints=(mask,), count=LIMIT)
+        return img.words(base, half // 4), img.words(base + half, half // 4)
+
     def smooth(self, points, factor, arithmetic, samples):
         img = self.img
         self.reset(points)
@@ -214,6 +246,35 @@ def smooth_cases(rng):
         yield [points, factor, arithmetic], samples
 
 
+def generated(seed, points):
+    """The input of a transform case: 2 words for each of `points` entries of
+    both arrays, S11 first. Every value is a multiple of 2**-23 in [-1, 1)."""
+    state, words = seed, []
+    for _ in range(4 * points):
+        state = (state * 6364136223846793005 + 1442695040888963407) % 2 ** 64
+        words.append(bits(((state >> 40) - 2 ** 23) / 2 ** 23))
+    return words
+
+
+def fnv(words):
+    value = 0xCBF29CE484222325
+    for byte in struct.pack("<%dI" % len(words), *words):
+        value = (value ^ byte) * 0x100000001B3 % 2 ** 64
+    return value
+
+
+def transform_cases(longest, counts):
+    """Points, mode and mask. Neighbours mostly differ in one setting, which
+    would show a window that the firmware keeps from the case before."""
+    # TD_FUNC in bits 1 and 2, TD_WINDOW in bits 3 and 4, also the unused codes.
+    for func in range(4):
+        for window in ((0, 1, 2, 3) if func % 2 == 0 else (3, 2, 1, 0)):
+            yield longest, 1 | func << 1 | window << 3, 3
+    for number, points in enumerate(counts):
+        for func in (1, 2, 0):
+            yield points, 1 | func << 1, (1, 2, 3)[(number + func) % 3]
+
+
 def same(a, b):
     return all(x == y or (is_nan(x) and is_nan(y)) for x, y in zip(a, b))
 
@@ -227,6 +288,8 @@ def main():
         link.unlink(missing_ok=True)
         link.symlink_to(OUT / build / (elf + ".elf"))
     f072 = Firmware("F072", "F072.elf", "m0")
+    corrected = Firmware("F072", "F072.elf", "m0")
+    corrected.correct_table()
     f303 = Firmware("F303-unfused", "F303-unfused.elf", "m4f")
     fused = Firmware("F303", "F303.elf", "m4f")
 
@@ -252,8 +315,31 @@ def main():
             text = [("%08x" % v) if i in floats else str(v) for i, v in enumerate(head)]
             lines.append(" ".join([kind] + text + ["%08x" % v for v in samples] + ["|"]
                                   + ["%08x" % v for v in results]))
-    text = "\n".join(lines) + "\n"
     print("F072 and F303 without fused multiply-add give the same words.")
+    transforms = (("H", corrected, 101, (21, 51, 64, 100)),
+                  ("H4", f303, 401, (21, 101, 201, 255, 256, 257, 301, 400)))
+    seed = 0
+    for board, firmware, longest, counts in transforms:
+        ran = defective = fused_words = fused_total = 0
+        for points, mode, mask in transform_cases(longest, counts):
+            seed += 1
+            s11, s21 = firmware.transform(points, mode, mask, seed)
+            ran += 1
+            if board == "H":
+                defective += f072.transform(points, mode, mask, seed) != (s11, s21)
+            else:
+                other = fused.transform(points, mode, mask, seed)
+                fused_total += len(s11) + len(s21)
+                fused_words += sum(a != b for a, b in zip(s11 + s21, other[0] + other[1]))
+            lines.append("transform %s %d %d %d %d | %016x %016x" % (board, points, mode, mask, seed,
+                                                                   fnv(s11), fnv(s21)))
+        if board == "H":
+            assert defective == ran, (defective, ran)
+            lines.append("# H: the unchanged F072 image differs in all %d transform cases" % ran)
+            print("H: the unchanged F072 image differs in %d of %d transform cases" % (defective, ran))
+        else:
+            print("shipped F303, transform: %d of %d result words differ" % (fused_words, fused_total))
+    text = "\n".join(lines) + "\n"
     for kind in total:
         print("shipped F303, %s: %d of %d result words differ" % (kind, differing[kind], total[kind]))
     if check:
