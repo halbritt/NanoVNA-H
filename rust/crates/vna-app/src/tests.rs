@@ -570,6 +570,49 @@ fn stored_version_is_refused_when_dispatch_observes_a_remote_modal() {
 }
 
 #[test]
+fn version_screen_refuses_an_immediate_query_and_accepts_remote_touch_and_release() {
+    use vna_core::sweep::Instrument;
+    use vna_core::ui::{input, screens};
+
+    fn check<B: Profile<P>, const P: usize>() {
+        for already_stored in [false, true] {
+            with_board::<B, P>(
+                |_, _| {},
+                |app, port, io| {
+                    port.service_nested(app);
+                    io.output.borrow_mut().clear();
+                    app.set_sweep_mode(sweep_mode::UI_MODE);
+                    io.input.borrow_mut().extend(b"version\r");
+                    if already_stored {
+                        assert!(port.poll_console(app));
+                    }
+                    io.input.borrow_mut().extend(b"touch 140 60\rrelease\r");
+                    // A late physical press bounds a regression that would otherwise
+                    // strand the screen. The remote press must close it first.
+                    io.touch_samples.borrow_mut().extend([0; 12]);
+                    io.touch_samples.borrow_mut().extend([4095; 4]);
+
+                    let mut device = Device::new(app, port);
+                    screens::show_version(&mut device);
+                    device.port.service_nested(device.state);
+                    assert!(io.touch_samples.borrow().len() > 4);
+                    assert_eq!(input::touch_check(&mut device), input::touch::RELEASED);
+                    let (x, y, _, _, _) = device.port.ui.touch_state();
+                    assert_eq!((x, y), (140, 60));
+                    assert!(!device.port.idle_console().unwrap().0.has_pending());
+                    assert_eq!(
+                        &*io.output.borrow(),
+                        b"version\r\nerr: busy\r\nch> touch 140 60\r\nch> release\r\nch> "
+                    );
+                },
+            );
+        }
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
 fn two_console_flips_coalesce_at_the_next_draw_point() {
     with_board::<H, N>(
         |_, _| {},

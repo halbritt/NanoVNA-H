@@ -304,60 +304,62 @@ fn next_picture<const POINTS: usize, H: Host<POINTS>>(
     mut selected: i32,
     files: i32,
 ) -> Option<i32> {
-    loop {
-        let status = input::btn_check(host);
-        let mut pressed = -1;
-        if status & event::DOWN != 0 {
-            pressed = 0;
-        }
-        if status & event::UP != 0 {
-            pressed = 1;
-        }
-        if status & event::CLICK != 0 {
-            pressed = 2;
-        }
-        let status = input::touch_check(host);
-        if status == touch::PRESSED || status == touch::DOWN {
-            let (x, _) = input::touch_position(host);
-            let lcd_width = H::BOARD.lcd_width as i32;
-            pressed = if (x as i32) < lcd_width / 3 {
-                0
-            } else if (x as i32) < lcd_width * 2 / 3 {
-                2
-            } else {
-                1
-            };
-            input::touch_wait_release(host);
-        }
-        // C spins in `delayMilliseconds(100)` (`_delay_8t`, vna_browser.c:188)
-        // after commenting out `chThdSleepMilliseconds(100)` ("Device hang
-        // after ~2min in this place, not switch thread back",
-        // vna_browser.c:187). Lead decision (`compat-viewer-wait`): keep
-        // `Host::wait` of 100 ms here; hardware gate requires BMP and TIFF
-        // viewer idle for at least 10 minutes, with and without console
-        // traffic.
-        host.wait(100 * TICKS_PER_MS);
-        let old = selected;
-        match pressed {
-            0 => {
-                selected -= 1;
-                if selected < 0 {
-                    selected = files - 1;
-                }
+    input::until_input(host, |host| {
+        loop {
+            let status = input::btn_check(host);
+            let mut pressed = -1;
+            if status & event::DOWN != 0 {
+                pressed = 0;
             }
-            1 => {
-                selected += 1;
-                if selected > files - 1 {
-                    selected = 0;
-                }
+            if status & event::UP != 0 {
+                pressed = 1;
             }
-            2 => return None,
-            _ => {}
+            if status & event::CLICK != 0 {
+                pressed = 2;
+            }
+            let status = input::touch_check(host);
+            if status == touch::PRESSED || status == touch::DOWN {
+                let (x, _) = input::touch_position(host);
+                let lcd_width = H::BOARD.lcd_width as i32;
+                pressed = if (x as i32) < lcd_width / 3 {
+                    0
+                } else if (x as i32) < lcd_width * 2 / 3 {
+                    2
+                } else {
+                    1
+                };
+                input::touch_wait_release(host);
+            }
+            // C spins in `delayMilliseconds(100)` (`_delay_8t`, vna_browser.c:188)
+            // after commenting out `chThdSleepMilliseconds(100)` ("Device hang
+            // after ~2min in this place, not switch thread back",
+            // vna_browser.c:187). Lead decision (`compat-viewer-wait`): keep
+            // `Host::wait` of 100 ms here; hardware gate requires BMP and TIFF
+            // viewer idle for at least 10 minutes, with and without console
+            // traffic.
+            host.wait(100 * TICKS_PER_MS);
+            let old = selected;
+            match pressed {
+                0 => {
+                    selected -= 1;
+                    if selected < 0 {
+                        selected = files - 1;
+                    }
+                }
+                1 => {
+                    selected += 1;
+                    if selected > files - 1 {
+                        selected = 0;
+                    }
+                }
+                2 => return None,
+                _ => {}
+            }
+            if old != selected {
+                return Some(selected);
+            }
         }
-        if old != selected {
-            return Some(selected);
-        }
-    }
+    })
 }
 
 /// `browser_key_press`, vna_browser.c:268.
