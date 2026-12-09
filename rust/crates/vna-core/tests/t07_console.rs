@@ -891,6 +891,7 @@ fn run_command_with_fixture(
 
 #[test]
 fn dump_replies_and_lanes_match_c() {
+    // matrix: CMD-dump H,H4 [query,set]
     let cases: [(&[u8], Option<bool>); 3] = [
         (b"dump", None),
         (b"dump 1", Some(false)),
@@ -986,6 +987,38 @@ fn report_transcript(
 
 #[test]
 fn command_replies_match_c() {
+    // matrix: CMD-scan H,H4 [usage,query,error]
+    // matrix: CMD-scan_bin H,H4 [query]
+    // matrix: CMD-data H,H4 [query,error]
+    // matrix: CMD-frequencies H,H4 [query]
+    // matrix: CMD-freq H,H4 [usage]
+    // matrix: CMD-sweep H,H4 [usage,query]
+    // matrix: CMD-offset H,H4 [usage,query]
+    // matrix: CMD-bandwidth H,H4 [query]
+    // matrix: CMD-time H,H4 [usage,query,admission]
+    // matrix: CMD-sd_read H,H4 [usage]
+    // matrix: CMD-sd_delete H,H4 [usage]
+    // matrix: CMD-clearconfig H,H4 [usage,error]
+    // matrix: CMD-pause H,H4 [admission]
+    // matrix: CMD-msg H,H4 [usage]
+    // matrix: CMD-cal H,H4 [usage,query]
+    // matrix: CMD-trace H,H4 [usage]
+    // matrix: CMD-marker H,H4 [usage]
+    // matrix: CMD-capture H,H4 [query,admission]
+    // matrix: CMD-measure H,H4 [usage]
+    // matrix: CMD-touch H,H4 [admission]
+    // matrix: CMD-release H,H4 [admission]
+    // matrix: CMD-vbat H,H4 [query]
+    // matrix: CMD-tcxo H,H4 [usage,query]
+    // matrix: CMD-smooth H,H4 [usage,query]
+    // matrix: CMD-config H,H4 [usage,admission]
+    // matrix: CMD-usart_cfg H,H4 [query]
+    // matrix: CMD-vbat_offset H,H4 [query]
+    // matrix: CMD-transform H,H4 [usage]
+    // matrix: CMD-threshold H,H4 [usage,query]
+    // matrix: CMD-help H,H4 [query,admission]
+    // matrix: CMD-version H,H4 [query]
+    // matrix: CMD-color H,H4 [usage,query]
     let cases: &[(u8, &[u8])] = &[
         (0, b"help"),
         (0, b"dac"),
@@ -1210,6 +1243,20 @@ fn saturated_trace_comparison_allows_a_different_integer_width() {
 
 #[test]
 fn extended_command_replies_match_c() {
+    // matrix: CMD-power H,H4 [query,set,effect]
+    // matrix: CMD-sd_list H,H4 [query]
+    // matrix: CMD-saveconfig H,H4 [set,effect]
+    // matrix: CMD-touchcal H,H4 [query]
+    // matrix: CMD-touchtest H,H4 [effect]
+    // matrix: CMD-resume H,H4 [effect]
+    // matrix: CMD-save H,H4 [effect]
+    // matrix: CMD-recall H,H4 [effect]
+    // matrix: CMD-edelay H,H4 [query,set,effect]
+    // matrix: CMD-s21offset H,H4 [query,set,effect]
+    // matrix: CMD-refresh H,H4 [set,effect]
+    // matrix: CMD-reset H,H4 [set,effect]
+    // matrix: CMD-usart H,H4 [query,effect]
+    // matrix: CMD-info H,H4 [query]
     // COMPAT.md, "Float formatting exceeds the 32-bit integer range":
     // C's conversion in chprintf.c:175-188 is undefined for this scale.
     let trace_saturation: &[&[u8]] = &[b"trace 0 scale 1e10", b"trace"];
@@ -1357,7 +1404,7 @@ fn command_effects_match_c() {
             "offset",
             &["offset -3000", "@offset", "offset 0", "@offset"],
         ),
-        // matrix: CMD-pause H,H4 [set,effect]
+        // matrix: CMD-pause H,H4 [effect]
         (
             "pause",
             &[
@@ -1381,7 +1428,7 @@ fn command_effects_match_c() {
                 "@file",
             ],
         ),
-        // matrix: CMD-sd_read H,H4 [error,set,effect]
+        // matrix: CMD-sd_read H,H4 [query,error]
         (
             "sd_read",
             &[
