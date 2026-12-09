@@ -43,6 +43,9 @@ impl Console {
             .is_some_and(|command| command.flags & dispatch::WAIT == 0)
     }
 
+    // On the hard-float H4, inlining keeps the next line parser's scratch
+    // on the stack throughout the current SD command.
+    #[cfg_attr(target_abi = "eabihf", inline(never))]
     pub fn poll(
         &self,
         backend: &mut dyn Backend,
@@ -95,8 +98,8 @@ impl Console {
                 return Ok(false);
             }
         }
-        if self.pending.get().is_some() {
-            if blocked(backend.activity()) {
+        if let Some(command) = self.pending.get() {
+            if refuse_pending(command, backend.activity()) {
                 self.cancel_pending(backend, wire)?;
                 return Ok(false);
             }
@@ -194,7 +197,7 @@ impl Console {
                 break;
             }
             let activity = backend.activity();
-            if blocked(activity) {
+            if refuse_pending(command, activity) {
                 return self.cancel_pending(backend, wire);
             }
             if activity.intersects(Activity::UI) {
@@ -308,6 +311,11 @@ impl Console {
         self.line.borrow_mut().reset();
         self.connected.set(None);
     }
+}
+
+fn refuse_pending(command: &CommandSpec, activity: Activity) -> bool {
+    blocked(activity)
+        || (activity.intersects(Activity::INPUT_WAIT) && !command.retains_wait(activity))
 }
 
 fn blocked(activity: Activity) -> bool {

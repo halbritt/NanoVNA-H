@@ -1461,6 +1461,7 @@ fn nested_service_admits_only_input_for_every_command_and_activity() {
         for state in [
             Activity::default(),
             Activity::UI,
+            Activity::UI | Activity::INPUT_WAIT,
             Activity::UI | Activity::WORKSPACE_BUSY,
             Activity::UI | Activity::REMOTE_MODAL,
             Activity::MEASUREMENT_IO,
@@ -1496,7 +1497,9 @@ fn nested_service_admits_only_input_for_every_command_and_activity() {
                 let input = matches!(spec.command, Command::Touch | Command::Release) && !denied;
                 let busy = !input
                     && (denied
-                        || state.intersects(Activity::WORKSPACE_BUSY | Activity::REMOTE_MODAL));
+                        || state.intersects(Activity::WORKSPACE_BUSY | Activity::REMOTE_MODAL)
+                        || (state.intersects(Activity::INPUT_WAIT)
+                            && matches!(spec.admission(state), Admission::Direct { .. })));
                 if busy {
                     expected.extend_from_slice(b"err: busy\r\n");
                 }

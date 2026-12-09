@@ -228,11 +228,26 @@ pub fn touch_check<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u8 {
     if down { touch::DOWN } else { touch::NONE }
 }
 
+/// Keep remote input serviceable across the entire wait, including lever debounce.
+/// The picture viewer can enter a second wait for the release of its touch.
+#[inline]
+pub(super) fn until_input<const POINTS: usize, H: Host<POINTS>, T>(
+    host: &mut H,
+    wait: impl FnOnce(&mut H) -> T,
+) -> T {
+    host.ui().input_wait_depth += 1;
+    let result = wait(host);
+    host.ui().input_wait_depth -= 1;
+    result
+}
+
 /// `touch_wait_release`, ui.c:517. C spins here; each pass is a service point.
 pub fn touch_wait_release<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
-    while touch_check(host) != touch::RELEASED {
-        host.wait(IDLE_WAIT);
-    }
+    until_input(host, |host| {
+        while touch_check(host) != touch::RELEASED {
+            host.wait(IDLE_WAIT);
+        }
+    });
 }
 
 /// One axis of `touch_position`, ui.c:609-612: the calibrated pixel, clamped.

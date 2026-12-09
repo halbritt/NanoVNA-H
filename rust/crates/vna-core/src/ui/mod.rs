@@ -503,6 +503,8 @@ pub struct Ui {
     /// `draw_page` pass; preserved through the erase loop. Fits in alignment
     /// padding (0 B growth).
     pub(crate) page_drawn: u8,
+    /// Active untimed waits that can advance on remote touch or release.
+    pub(crate) input_wait_depth: u8,
     /// `file_count`, vna_browser.c:20: the files of the format on the card,
     /// zero until the first page is drawn. `page_count` follows from it.
     pub(crate) file_count: u16,
@@ -536,6 +538,7 @@ impl Ui {
             kp_buf: [0; keypad::BUFFER],
             file_flags: 0,
             page_drawn: 0,
+            input_wait_depth: 0,
             file_count: 0,
             page: 0,
         }
@@ -574,6 +577,11 @@ impl Ui {
     /// [`input::button`].
     pub const fn last_buttons(&self) -> u8 {
         self.buttons
+    }
+
+    /// A remote finger must be able to reach the UI during an untimed input wait.
+    pub fn waiting_for_input(&self) -> bool {
+        self.input_wait_depth != 0
     }
 
     /// The last touch: x, y, the remote state of [`input::remote`], whether

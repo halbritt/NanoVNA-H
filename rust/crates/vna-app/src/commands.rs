@@ -37,11 +37,13 @@ pub(super) fn connection<const N: usize>(state: &AppState<N>) -> Connection {
 
 impl<H: Hal<N>, const N: usize> DispatchControl for Device<'_, '_, H, N> {
     fn activity(&self) -> Activity {
-        Activity::from_sweep_mode(
+        let mut activity = Activity::from_sweep_mode(
             self.state.sweep_mode(),
             self.state.measurement_io_active(),
             self.state.direct_command_active(),
-        )
+        );
+        activity.set(Activity::INPUT_WAIT, self.port.ui.waiting_for_input());
+        activity
     }
     fn break_sweep(&mut self) {
         self.port.command_break = true;
