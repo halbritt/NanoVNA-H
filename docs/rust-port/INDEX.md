@@ -1,50 +1,50 @@
 # Rust port campaign index
 
-**Latest status page:** https://artifact.harm.org/0mtvv6/index.html (public snapshot, 2026-12-09 04:44 PST)
+**Latest status page:** https://artifact.harm.org/hx1c26/index.html (public snapshot, 2026-12-09 11:55 PST)
 
 Cairn campaign: `nanovna-rust-port`. Lead: `role/nanovna-rust-port/root`.
 Assignments, blockers and decisions are tracked in the Cairn campaign ledger (`cairn ledger get --campaign nanovna-rust-port`).
 This file is the status record of the campaign. The documentarian keeps it current on `master`. It is not a reviewed scope.
 
-Snapshot: 2026-12-09 04:44 PST, covers `master` up to `30c446e`.
+Snapshot: 2026-12-09 11:55 PST, covers `master` up to `868d816`.
 
-- Milestone: whole-instrument integration landed on `master` at `203a46a` (`63e2229`..`203a46a`, 35 commits, tree `bb13ef21`, record `88f63c35`, landed 04:29 PST; 241 tests passed / 3 ignored, 16 linked scenarios, C source guard 277 files / 0 faults) and simulator harness `T11-M2` landed at `30c446e`. Static H stack bound (1,764 of 1,792 B) is under re-verification (`R46k`) after `fadc5db6` found 7 H / 3 H4 silent mis-resolutions in `bound.py`; measured worst stack is unchanged (H 1,680 B, H4 1,720 B; H4 provisional static 2,156 of 2,304 B).
-- Owner decision pending: how to fit the NanoVNA-H (`f072-scope`). At landed `203a46a` (`025df21d`), H flash is 125,060 B (+26,756 B over 98,304 B) and H4 is 124,044 B (21,364 B spare). Measured `FIT2` table (`5cd5427`): stable fits no feature-drop set; nightly (115,992 B) + A24 (103,782 B) + 4 slots is still 9,674 B over with every feature kept; `R68` (`12d6c8ef`) estimates ~5,000 B neutral cuts net of nightly. Lead recommends A24 and nightly; no feature is dropped before an owner decision.
-- Open console defect (`console-direct-repoll`, record `647a386e`): `Console::dispatch()` does not re-poll after a top-level direct command (`CONSOLE-REPOLL`, `R79` ordered; not waived). Root (`agent-3647`) is near the end of its subscription quota and will pause; reviews and rebases continue while landings wait for a GO.
+- Master head: `868d816` (`LOW-NOTES` landed `5e1aded`..`868d816`, `R80` delta APPROVE record `013c7e45`; `T06p-H4` landed `2e629ee`..`bb7787d`, `R77b`/`R77c`; 247 passed / 3 ignored, 16 linked scenarios, C source guard 0 faults). Campaign resumed at 11:27 PST under lead `agent-3652` (`4a48890d`).
+- Owner F072 decision (`57469c32`, settling `f072-scope` and `storage-layout`): keep C shipping on NanoVNA-H (F072), continue Rust toward release on NanoVNA-H4 (F303), and run one offline measured H fit attempt (`H-fit-owner-attempt`, `agent-3619`, pinned `nightly-2026-12-07`, `A24`, 4 slots; preserve SD calibration import/export, console, measurement; remove TIFF then BMP only if needed; retain C if it still misses) plus offline A24 migration verification (`H-A24-migration`, `agent-3617`).
+- LIMIT and exact-image verified bounds (`805ddb2` / `203a46a`, `R46k` `7dfc5829`, `R46j` `56a3c756`): normal F072 instrument still fails flash by 26,756 B (125,060 / 98,304 B); H4 links cleanly at 124,044 B (21,364 B free). Static PSP/MSP verified for that exact `805ddb2` image only: H 1,764 / 1,792 B PSP & 388 / 640 B MSP (`c7a4fcc` + `a1698ec`, 175/175 sites); H4 2,156 / 2,304 B PSP & 464 / 640 B MSP (`c7a4fcc` + `955315a`, 175/175 sites). Measured worst PSP across 16 scenarios: H 1,680 B, H4 1,720 B. Physical qualification remains open.
+- Follow-on queue: `T07y-delta` (`5f3aaca`, record `b617b7f4`) APPROVED and awaits lead GO; `CONSOLE-REPOLL` (`541efb9`, `R79` APPROVE) reconciling `t07_console.rs` with `LOW-NOTES`; `T09b-FU` (`8a0516e`) rebasing; `Q1-guard` (`agent-3611`) clearing 5 `c-source-guard` diagnostics before tool landing; `MX4-d` matrix scoping follows.
 - Architecture: [DECISION.md](DECISION.md) revision 5 is approved (R09b) and on `master` as `3aadba7`: one thread, blocking calls, no executor.
 - Process: a different model reviews a change at a pinned commit before it lands (Gemini 4 Neon and Gemini 4 Hydrogen are distinct models; a model never reviews its own work). Commits that landed earlier are reviewed on `master` and fixed forward.
 - Baseline C source: `cb6427c9c20002ebe26efd55808e50daee837bce`, pinned (`baseline-rule`). `master` has fourteen newer C commits that are not ported (see C changes after the baseline).
-- Integration revision: `203a46a` (`63e2229`..`203a46a` on `master`; see `git log -1 master -- rust/`).
+- Integration revision: `203a46a` (`63e2229`..`203a46a` on `master`; latest `master` `868d816`).
 
 ## Owner decision: how to fit the NanoVNA-H (F072)
 
-At the landed integration head `203a46a` (`025df21d`, `88f63c35`), the linked NanoVNA-H image is 125,060 B with stable (26,756 B over the 98,304 B application area; C firmware is 96,404 B) and NanoVNA-H4 links cleanly at 124,044 B (21,364 B spare). The check accepts the H production link only as this known overflow until the owner F072 decision. Measured `FIT2` table by `agent-3622` at earlier pin `5cd5427` (121,200 B stable / 115,992 B nightly; limit with storage layout A24 is 103,782 B): with the stable compiler, no set of removed features fits. The earlier drop recommendation is withdrawn.
+LIMIT: on integrated `805ddb2` (`203a46a`, current `master` `868d816`), the normal NanoVNA-H (F072) instrument image still fails flash by 26,756 B (125,060 B vs 98,304 B application area; C firmware is 96,404 B). NanoVNA-H4 (F303) links cleanly at 124,044 B with 21,364 B free. Owner decision `57469c32` (2026-12-09, settling `f072-scope` and `storage-layout`): keep C as the shipping NanoVNA-H firmware, continue Rust toward release on NanoVNA-H4, and run one offline measured NanoVNA-H fit attempt on pinned `nightly-2026-12-07`, `A24`, and 4 calibration slots (retaining SD calibration import/export, console, and measurement; removing TIFF first and BMP second only if needed; retaining C on H if it still misses).
 
-| Configuration | Compiler | Measured / vs A24 (103,782 B) | Status |
+| Target | Flash | Static PSP / MSP | Status |
 |---|---|---|---|
-| Landed head `203a46a`, full features, no A24 | Stable | 125,060 B (+26,756 B vs 98,304 B) | Known overflow on `master` |
-| `FIT2` (`5cd5427`) any listed drop set with A24 | Stable | Over 103,782 B | No drop set fits |
-| `FIT2` (`5cd5427`) all features kept, A24 + 5 slots | Nightly | 115,992 B (+13,770 B margin needed) | Does not fit |
-| `FIT2` (`5cd5427`) all features kept, A24 + 4 slots | Nightly | +9,674 B margin needed | Does not fit without cuts |
-| `FIT2` (`5cd5427`) drop BMP, TIFF, measure, browser, SD load + A24 + 4 slots | Nightly | 143 B under 103,782 B | Only measured drop set that fits |
+| NanoVNA-H (F072, `805ddb2`) | 125,060 B (+26,756 B) | 1,764/1,792; 388/640 B (`R46k`) | LIMIT: fails flash; C ships |
+| NanoVNA-H4 (F303, `805ddb2`) | 124,044 B (21,364 B free) | 2,156/2,304; 464/640 B (`R46j`) | Links; Rust continues |
+| Offline H fit trial (`57469c32`) | nightly + A24 + 4 slots | Re-measured on trial | Ordered (`agent-3619`) |
+| Offline A24 migration check | C export -> A24 restore | Cal integrity check | Ordered (`agent-3617`) |
 
-- Size-work review (`R68`, `agent-3626` Opus, commit `5cd5427`, record `12d6c8ef`): spot check of `SIZE-CMP` (`agent-3641`, record `917c1dae`) lowered estimated behavior-neutral savings to about 5,000 B net of nightly (still short of A24 + 4 slots before the +3,860 B of repairs landed between `5cd5427` and `203a46a`).
-- A24 moves storage and changes slot layout, so calibrations must be exported first. `R24d` approved the A24 core delta (`e2a7218`); board `0x0000` write and hardware retention stay open.
-- RAM and stack (`025df21d`, `fadc5db6`): the static stack bound of the H (1,764 of 1,792 B) is under re-verification after `agent-3641` found `bound.py` silently mis-resolved 7 indirect calls on H and 3 on H4 without a message (record `fadc5db6`; author corrected run gives the same H figure; independent check `R46k` ordered). Measured worst stack across 16 linked scenarios is unchanged: 1,680 B on H and 1,720 B on H4. H4 provisional static figure: 2,156 of 2,304 B.
+- Exact-image verified stack bounds (`R46k` `7dfc5829`, `R46j` `56a3c756`, `agent-3620` Hydrogen): replace the provisional page 18 status for that exact `805ddb2` image only. Repaired fail-closed `bound.py` (`c7a4fcc`, 38/38 controls, 112 H & 103 H4 auto-resolved sites audited) verified 175/175 sites with 0 unresolved on both H (`a1698ec`) and H4 (`955315a`). Measured worst stack across 16 linked scenarios: H 1,680 B, H4 1,720 B.
+- Landed verification (`868d816`, `R80` delta `013c7e45`): `T06p-H4` (`bb7787d`) and `LOW-NOTES` (`868d816`) are on `master` (247 passed / 3 ignored, 16 linked scenarios, C source guard 0 faults). `T07y-delta` (`5f3aaca`, record `b617b7f4`) is APPROVED and awaits lead GO.
+- Previous `FIT2` (`5cd5427`) and `R68` (`12d6c8ef`) fit tables were estimates; acceptance evidence under `57469c32` is an actual normal-link instrument build with intact storage assertions.
 
-Choices and next step:
+Authorized trial order (`57469c32`):
 
-1. Storage layout A24 + nightly compiler: Necessary baseline (no tested path fits on stable or without A24).
-2. Code-size cuts first: Recover as much of the gap as possible; `R68` estimates about 5,000 B of behavior-neutral savings net of nightly.
-3. If size work cannot close the gap: Choose between a reduced Rust image on the NanoVNA-H (for example, without measurement, file browser, and SD loading) or keeping the NanoVNA-H on C.
+1. Measure full configuration first: Integrated `868d816` built on pinned `nightly-2026-12-07` with `A24` and 4 calibration slots, assertions intact.
+2. Cut only if required, in order: Remove TIFF first and BMP second only if needed; preserve SD calibration import/export, console, and measurement functions.
+3. Retain C on H if it misses: Normal-link overflow is an honest result; no further feature cuts if the reduced configuration still misses flash.
 
-Lead recommendation so far: yes to A24 and nightly; nobody drops a feature before an owner decision.
+C remains shipping on NanoVNA-H while Rust continues toward release on NanoVNA-H4; no Rust hardware write is authorized.
 
 Limits of these figures:
 
-- Landed `203a46a` adds +3,860 B on stable H over the `5cd5427` `FIT2` table (125,060 B vs 121,200 B); nightly and drop-set links have not been re-measured on `203a46a`.
-- Behavior-neutral savings of about 5,000 B net of nightly (`R68`, record `12d6c8ef`) are an estimate until builds measure them.
-- No hardware test ran and no Rust image was flashed.
+- LIMIT: normal F072 instrument image at `805ddb2` (`203a46a`) still fails flash by 26,756 B (125,060 / 98,304 B).
+- Verified static PSP/MSP figures (`R46k` H 1,764/1,792 & 388/640; `R46j` H4 2,156/2,304 & 464/640) apply ONLY to the exact `805ddb2` ELFs and must be re-run on any changed release ELF.
+- Physical qualification remains open: no Rust hardware write was authorized (`hw-rust-write-auth`), no NanoVNA-H4 board exists on the bench (`hw-h4-absent`), and no hardware test has run.
 ## Model pool
 
 | Requested | Runner | Resolved identifier | Note |
@@ -74,19 +74,20 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | agent-3642 | Lead (19:51 to 21:28 PST) | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
 | agent-3644 | Lead (21:28 to 23:04 PST) | Claude Fable 5.2 | claude-harm | primary checkout |
 | agent-3646 | Lead (23:04 to 00:25 PST) | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
-| agent-3647 | Lead (since 00:25 PST, record `5a8e07c2`; near quota pause) | Claude Fable 5.2 | claude-harm | primary checkout |
+| agent-3647 | Lead (00:25 to 11:27 PST, record `5a8e07c2`; paused at 04:43 PST) | Claude Fable 5.2 | claude-harm | primary checkout |
+| agent-3652 | Lead (since 11:27 PST, record `4a48890d`) | GPT-6 Astra | codex | primary checkout |
 | agent-3609 | T02 verification owner | Claude Opus 5.5, max | claude | rp-t02 |
-| agent-3610 | T03 inventory and baseline, T07 formatter and console | GPT-6.2 Sol, xhigh | codex | rp-t03 |
-| agent-3611 | T01 board layer, A10, T13 integration | GPT-6.2 Astra, max | codex | rp-t01-a10, rp-t13 |
-| agent-3613 | Reviewer 1, read-only | Gemini 4 Neon, xhigh | gemini | primary checkout |
+| agent-3610 | T03 inventory and baseline, T07 formatter and console, T07y-integration | GPT-6 Astra | codex | rp-t03, rp-t07y-low-notes |
+| agent-3611 | T01 board layer, A10, T13 integration, Q1-guard | GPT-6 Astra | codex | rp-t01-a10, rp-t13 |
+| agent-3613 | Reviewer 1, read-only (R78-A, R80, Q1-review) | Gemini 4 Neon, xhigh | gemini | primary checkout |
 | agent-3614 | T04 math and DSP, T08d measurement | Claude Sonnet 5.5, max | claude-harm | rp-t04, rp-t08d |
-| agent-3615 | T05b storage and calibration, T09b files | GPT-6.2 Sol, xhigh | codex-harm | rp-t05 |
+| agent-3615 | T05b storage and calibration, T09b files, T09b-FU-delta | GPT-6 Astra | codex-harm | rp-t05 |
 | agent-3616 | Reviewer, read-only | Claude Opus 5.5, max | claude-harm | primary checkout |
-| agent-3617 | T06 application state and sweep engine | Claude Fable 5.2, xhigh | claude | rp-t06 |
+| agent-3617 | T06 application state and sweep engine, H-A24-migration | Claude Fable 5.2, xhigh | claude | rp-t06 |
 | agent-3618 | T08b plot | Claude Sonnet 5.5, max | claude | rp-t08b |
-| agent-3619 | T10, T09a, E10-SD, T16, T02b-FU, T05c, T04f-FU, T06p-H4, T10-PIPE, R78-C, T13 landing | Gemini 4 Hydrogen, high | gemini | rp-t10, rp-t05c, rp-t04f-fu, rp-t06p-h4, rp-t10-pipe |
-| agent-3620 | T08a, E10-LCD, Documentarian (pages 11-14), plot rebase, MX3/MX4, T08d-x, R46h | Gemini 4 Hydrogen, high | gemini | rp-t08a, rp-e10-lcd, rp-docs, rp-matrix, rp-t08d-x |
-| agent-3621 | Reviewer 2 (read-only, R78-B, R77c), Documentarian (pages 15-18) | Gemini 4 Neon, xhigh | gemini | primary checkout, rp-docs |
+| agent-3619 | T10, T09a, E10-SD, T16, T02b-FU, T05c, T04f-FU, T06p-H4, T10-PIPE, R78-C, T13/T06p-H4/LOW-NOTES landings, H-fit-owner-attempt | Gemini 4 Hydrogen, high | gemini | rp-t10, rp-t06p-h4, t13-lows |
+| agent-3620 | T08a, E10-LCD, Documentarian (pages 11-14), MX3/MX4, T08d-x, R46h/k/j, R79 | Gemini 4 Hydrogen, high | gemini | rp-t08a, rp-matrix, rp-t08d-x |
+| agent-3621 | Reviewer 2 (read-only, R78-B, R77c, T07y-delta), Documentarian (pages 15-19) | Gemini 4 Neon, xhigh | gemini | primary checkout, rp-docs |
 | agent-3622 | T13a size tool and projection | Claude Opus 5.5, max | claude-harm | rp-t13a |
 | agent-3623 | Documentarian (until 20:17 PST) | Claude Sonnet 5.5, max | claude | rp-docs |
 | agent-3625 | Reviewer 3, read-only | Claude Fable 5.2 | UNKNOWN | primary checkout |
@@ -111,25 +112,25 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | T04 | Math and signal processing | T01 workspace | agent-3614 | landed | On `master` (`fa85aba`). `T04f` landed (`989f7dc`, `55850e2`; `R69`) and follow-up `T04f-FU` landed as `7c6e1b2` (`R75` APPROVE at `c9f4319`, record `2f6aa15e`). |
 | T05 | First storage and calibration port | T01 workspace | agent-3615 | landed | Landed before review (`c981549`, `5a64e72`, `238eeb0`). T05b replaced it. |
 | T05b | Storage and calibration at the size of C | T05 | agent-3615 | landed | On `master` (`50ca6c3`). `T05c` landed as `81f2608` (`R71`, commit `f74dd6d`, record `ca7ab84c`): 2,839 calibration fixture rows verified on both boards, 0 mismatches. |
-| T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | landed | Settings (`e696818`), sweep part 1 (`545668d`, `R48`), part 2 transform (`6d8bb15`, `03f10bd`, `R50`), follow-up (`4961787`, `R55`), and nits (`bc4fe1f`, `R55b`) on `master`. `T06p-H4` (`cc08438` on `origin/wt/rp-t06p-h4-rebase`, `R77b`/`R77c` APPROVE, record `5d8137dd`; 90 H4 delay/offset/smoothing cases, `compat-edelay-unfused`) waits for landing GO. |
-| T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | landed | On `master` as `eeedb6d` (`R28g`). Console tests `T07y` (`2a39074`, `R59`), `T07z` (commit `9988c13`, record `405c0d3c`, `R66`), and `T07z-FU` (commit `b3734b6`, record `8894e8e3`, `R66b`) approved; ready to rebase and land. Open defect `console-direct-repoll` (`CONSOLE-REPOLL`, `R79`) ordered after `T11-I2C` (`647a386e`). |
+| T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | landed | Settings (`e696818`), sweep part 1 (`545668d`, `R48`), part 2 transform (`6d8bb15`, `03f10bd`, `R50`), follow-up (`4961787`, `R55`), nits (`bc4fe1f`, `R55b`), and `T06p-H4` (`2e629ee`..`bb7787d`, `R77b`/`R77c` APPROVE; 90 H4 delay/offset/smoothing cases, `compat-edelay-unfused`) on `master`. |
+| T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | landed | On `master` as `eeedb6d` (`R28g`), plus `LOW-NOTES` wait-preservation test (`868d816`, `R80`). Console test line `T07y`/`T07z`/`T07z-FU` reconciled on `868d816` at `5f3aaca` (`origin/wt/rp-t07y-low-notes`, `T07y-delta` APPROVE record `b617b7f4`; 31/31 `t07_console` tests on both boards) awaits landing GO. `CONSOLE-REPOLL` (`541efb9`, `R79` APPROVE) is reconciling its `t07_console.rs` conflict with `LOW-NOTES`. |
 | T08a | Display driver, text and drawing | T01 boundary | agent-3620 | landed | On `master` (`54c9140`, `R32m`, `R32n`). |
 | T08b | Plot | T04, T07 formatter, T08a | agent-3618 | landed | On `master` (`0ec8841`..`cd51207`, 15 commits, `R19h` approved at `9040ec7`; includes `E9`). |
 | T08c | User interface and menus | T06, T08a, T08b | agent-3641 (after agent-3627) | landed | M2 (`8cfdc13`), lever repair (`82f2278`..`bbf0121`, `R47`), M3 browser/save milestone (`7dc1d0e`, `R51b`, `R51c` at `551a09c`), and `R51c` text fixes (`a236a98`, `R58`) on `master`. |
 | T08d | Measurement functions | T04, T08b | agent-3614, agent-3620 | landed | On `master` (`45dbef0`, `R16c`). `T08d-x` H4 measurement vectors (modes 1 to 7) and hardened guard approved whole (`R63d` `826779e`, `R63e` `a3d4a39`, record `287e4535`) and landed (`5839824`..`6f307b0`). |
 | T09a | SD card driver and FatFs wrapper | T01 boundary | agent-3619 | landed | On `master` (`0eb8a3a`). Moved unchanged into leaf crate `vna-sd` (`4188e4d`). |
-| T09b | Touchstone and calibration files | T05b | agent-3615 | landed | On `master` (`4188e4d`..`dd8fe8d`, `R23c`, `R23d`). `T09b-FU` (`8a0516e`) approved in `R23g`; lands after integration. |
+| T09b | Touchstone and calibration files | T05b | agent-3615 | landed | On `master` (`4188e4d`..`dd8fe8d`, `R23c`, `R23d`). `T09b-FU` (`8a0516e`, `R23g`) is rebasing onto landed `master` (`t05_author.rs` merge) for `T09b-FU-delta` (`agent-3615`). |
 | T10 | Synthesizer and audio codec drivers | T01 boundary | agent-3619 | landed | On `master` (`92a025b`). Pipe-deadlock fix `T10-PIPE` (`d3348ed`, `R76` APPROVE, record `3abee023`) landed as `bcd5380`, resolving `check-pipe-deadlock`. |
 | T11 | Host instrument simulator | T01 boundary, T02 | agent-3629 | landed | Groundwork (`1c913fe`, `a9cbeb4`, `88687f3`) and `T11-M2` harness (`a592020`..`30c446e`, 17 commits, tree `a57ce51d`; `R53g` APPROVE at `cc80ccf`, record `e48d3396`) on `master`. `T11-I2C` (`647a386e`) traced all 64 extra F072 I2C writes at `805ddb2` to 0 driver defects, Group 1 boot `+4 ms` phase, and Group 2 `console-direct-repoll` defect. |
 | T12 | Target code under a CPU emulator | T02, T04 | agent-3629 | landed | On `master`, with its follow-up (`88b9b30`). |
 | T12a | Whole-application C oracle | T02 | agent-3626 | landed | Slices S1-S4 on `master` (`e46b490`, `658fa92`, `4af2e8c`, `7f4f7f4`..`04d317e`, `R49`, `R52`). |
-| T13 | NanoVNA-H image integration | T01, E1, E5 | agent-3611 | landed | Landed on `master` at `203a46a` (`63e2229`..`203a46a`, 35 commits, tree `bb13ef21`, record `88f63c35`; `R78-A`/`B`/`C`, `R74` APPROVE at `805ddb2`). H flash 125,060 B (+26,756 B over 98,304 B, accepted only as known overflow pending `f072-scope`). Measured worst PSP 1,680 B. Static H stack bound (1,764 / 1,792 B PSP) is under re-verification (`R46k`) after `fadc5db6` found 7 silent call mis-resolutions in `bound.py`. |
-| T13a | Size tool and whole-image size projection | T01 | agent-3622 | changes required | Soundness defect found at 04:39 (record `fadc5db6`): `bound.py` (`91d052b` and `82e0953`) silently mis-resolved 7 indirect calls on H and 3 on H4 without a message. Repair and independent re-verification (`R46k`) ordered; author corrected run gives H 1,764 / 1,792 B PSP and H4 provisional 2,156 / 2,304 B PSP. `R68` (`12d6c8ef`) estimates ~5,000 B neutral flash savings net of nightly. |
-| E8 | Experiment: storage layout on the NanoVNA-H | none | agent-3615 | approved, not landed | `R24d` approved A24 core delta (`e2a7218`); board `0x0000` write and hardware retention stay open. A24 stays off. |
+| T13 | NanoVNA-H image integration | T01, E1, E5 | agent-3611 | landed | Landed on `master` at `203a46a` (`63e2229`..`203a46a`, 35 commits, tree `bb13ef21`, record `88f63c35`) plus `LOW-NOTES` (`5e1aded`..`868d816`, `R80` delta APPROVE `013c7e45`). LIMIT: normal H flash is 125,060 B (+26,756 B over 98,304 B). Owner decision `57469c32` keeps C shipping on H and orders one measured offline nightly/A24/4-slot trial (`H-fit-owner-attempt`, `agent-3619`). Exact-image `805ddb2` static H bound independently verified by `R46k` (`7dfc5829`): PSP 1,764 / 1,792 B, MSP 388 / 640 B (175/175 sites, 0 unresolved); measured worst PSP 1,680 B. |
+| T13a | Size tool and whole-image size projection | T01 | agent-3622 | approved, not landed | Bound tool repair (`c7a4fcc`) and `805ddb2` H/H4 assumptions (`a1698ec`, `955315a`) APPROVED in `R46k` (`7dfc5829`) and `R46j` (`56a3c756`): exact-image bounds H PSP 1,764 / 1,792 B (MSP 388 / 640 B) and H4 PSP 2,156 / 2,304 B (MSP 464 / 640 B). Tool landing waits for `Q1-guard` (`agent-3611`, 5 `c-source-guard` diagnostics in `size.py`/`levers.sh`; `Q1-review` `agent-3613`). |
+| E8 | Experiment: storage layout on the NanoVNA-H | none | agent-3615 | in progress | Owner decision `57469c32` authorizes one offline measured A24 + 4-slot H fit attempt (`H-fit-owner-attempt`, `agent-3619`) and offline A24 calibration export/restore verification (`H-A24-migration`, `agent-3617`, `e2a7218`). No Rust hardware write is authorized. |
 | E9 | Experiment: smaller plot cache | none | agent-3618 | landed | Approved (`R19f`, `R19g`, `R19h`); on `master` in plot line (`0ec8841`..`cd51207`). |
 | E10-SD | Size pass on the SD code | T09a | agent-3619 | landed | On `master` (`ceb554c`). |
 | E10-LCD | Size pass on display text and cell drawing | T08a | agent-3620 | landed | On `master` (`54c9140`). |
-| T14 | NanoVNA-H4 image integration | T13 | agent-3611 (after T13) | landed | Landed on `master` in `63e2229`..`203a46a` (`203a46a`, record `88f63c35`): production H4 ELF links cleanly at 124,044 B (21,364 B spare; static RAM 37,176 B; measured worst PSP 1,720 of 2,304 B across 16 linked scenarios). H4 provisional static figure: 2,156 of 2,304 B PSP (record `fadc5db6`; under tool repair and independent verification for H4 hardware handoff). |
+| T14 | NanoVNA-H4 image integration | T13 | agent-3611 (after T13) | landed | Landed on `master` in `63e2229`..`203a46a` (`203a46a`, record `88f63c35`): production H4 ELF links cleanly at 124,044 B (21,364 B free; static RAM 37,176 B; measured worst PSP 1,720 of 2,304 B across 16 linked scenarios). Exact-image `805ddb2` static H4 stack bound independently verified by `R46j` (`56a3c756`, `c7a4fcc` + `955315a`): PSP 2,156 / 2,304 B, MSP 464 / 640 B (175/175 sites, 0 unresolved). Continues toward release on H4 (`57469c32`); physical H4 qualification remains open (`hw-h4-absent`). |
 | T15 | Whole-microcontroller emulation | T13 or T14 image | not assigned | planned | Only if a test needs it. |
 | T16 | Hardware qualification | T13, T14 | agent-3619 | landed | The bench handoff fixes are on `master` (`7468c68`). |
 
@@ -279,7 +280,6 @@ One row per review. Approval is bound to the commit shown.
 | R46 | Stack bound gate tool | `04e06cd` | Claude Opus 5.5 | Gemini 4 Neon | Reject | Tool repair ordered (`R46b`) |
 | R46b | Closing check of stack bound tool | `f9786258` | Claude Opus 5.5 | UNKNOWN | Changes required (2 defects; reproduced H at `58405c5`) | No |
 | R46c | Stack bound tool repair (record `c6197e65`) | `a4c865f` | Claude Opus 5.5 | Gemini 4 Neon | Changes required (3 medium, 2 low; pin H bound 2,340 B / MSP 388 B reproduced) | Repaired at `cd624f7` (`R46e`) |
-| R46e | Stack bound tool T13a-FIX2 closing check | `cd624f7` | Claude Opus 5.5 | Gemini 4 Neon | In review | No |
 | R47 | UI lever rule and dt >= 500 ms boundary | `1d5b164` | Gemini 4 Hydrogen, Claude Fable 5.2 | Claude Sonnet 5.5 | Approve | `82f2278`..`bbf0121` |
 | R48 | Sweep pipeline milestone 2 part 1 | `91e2f04` | Claude Sonnet 5.5 | Gemini 4 Neon | Approve | `545668d` |
 | R49 | Whole-application C oracle slice S3 | `4a3ee4e` | Claude Opus 5.5 | Gemini 4 Neon | Approve | `4af2e8c` |
@@ -334,21 +334,25 @@ One row per review. Approval is bound to the commit shown.
 | R46f | T13a-LIVE entry-read dataflow attempt (record `0d187771`) | `12fa6a8` | Gemini 4 Hydrogen | Gemini 4 Neon | Changes required (3 soundness holes; line stopped) | Stopped |
 | R46g | Stack tool [site] entry boot+0x43c proof at 9fbf6b0 (record `aaacdfe4`) | `9fbf6b0` | GPT-6.2 Astra | Gemini 4 Neon | Approve (PSP 1,788 / 1,792 B, 176/176 resolved) | Re-checked in `R46i` |
 | R46h | H4 stack bound tool pin (record `92baab5f`) | `82e0953` | Gemini 4 Neon | Gemini 4 Hydrogen | Approve (outlined inlining, vmov, cycle widening; 36/36 controls) | H4 tool pin (not landed) |
-| R46i | Final H stack gate bound at 805ddb2 (record `5e0a39fe`) | `805ddb2` | GPT-6.2 Astra | Gemini 4 Neon | Approve (PSP 1,764 / 1,792 B on tool 91d052b; under re-verification `R46k` per `fadc5db6`) | Re-verifying (`R46k`) |
+| R46i | Final H stack gate bound at 805ddb2 (record `5e0a39fe`) | `805ddb2` | GPT-6.2 Astra | Gemini 4 Neon | Approve (PSP 1,764 / 1,792 B on tool 91d052b; tool basis replaced by `R46k`) | Superseded by `R46k` |
+| R46k | Repaired bound.py & H 805ddb2 static stack bound (record `7dfc5829`) | `c7a4fcc, a1698ec` | Gemini 4 Neon | Gemini 4 Hydrogen | Approve (exact `805ddb2` H ELF only: PSP 1,764 / 1,792 B, MSP 388 / 640 B, 175/175 sites, 38/38 controls) | Tool waits for `Q1` |
+| R46j | H4 805ddb2 static stack bound with repaired bound.py (record `56a3c756`) | `c7a4fcc, 955315a` | Gemini 4 Neon | Gemini 4 Hydrogen | Approve (exact `805ddb2` H4 ELF only: PSP 2,156 / 2,304 B, MSP 464 / 640 B, 175/175 sites, 72 explicit) | Tool waits for `Q1` |
 | R77 | T06p-H4 delay, S21 offset & smoothing H4 vectors (record `e997f5c3`) | `34a9fdf` | Gemini 4 Hydrogen | Gemini 4 Neon | Changes required (HIGH subnormal bound, MED coeff 8.0, LOW control) | Repaired in `e370cce` (`R77b`) |
 | R77b | T06p-H4 R77 repair (record `d511cdc0`) | `e370cce` | Gemini 4 Hydrogen | Gemini 4 Neon | Approve (counterexample cases 30-31; control fails at 1.5x) | Rebased in `cc08438` (`R77c`) |
-| R77c | T06p-H4 rebase delta check onto 203a46a (record `5d8137dd`) | `cc08438` | Gemini 4 Hydrogen | Gemini 4 Neon | Approve (2-line conflict hunk only; oracle/vectors/bounds byte-identical; 8/8 pass) | Waits for landing GO |
+| R77c | T06p-H4 rebase delta check onto 203a46a (record `5d8137dd`) | `cc08438` | Gemini 4 Hydrogen | Gemini 4 Neon | Approve (2-line conflict hunk only; oracle/vectors/bounds byte-identical; 8/8 pass) | `2e629ee`..`bb7787d` |
 | R78-A | Integration final head stack, mirror & gate commits (record `25d26639`) | `805ddb2` | GPT-6.2 Astra | Gemini 4 Neon | Approve (833a2cb, 9fbf6b0, 1380296, bc1923d, d9c12f0; 0 findings) | `63e2229`..`203a46a` |
 | R78-B | Integration final head console & remote-input commits (record `2e6365c9`) | `805ddb2` | GPT-6.2 Astra | Gemini 4 Neon | Approve (c5e2d92, a3980c2, 4a34454, 9a987ec, 5c93ae2; 1 non-blocking LOW) | `63e2229`..`203a46a` |
 | R78-C | Integration final head 6 small commits (record `adeb0638`) | `805ddb2` | GPT-6.2 Astra | Gemini 4 Hydrogen | Approve (f8c06fb, cf9e41c, 36f1b9f, a140e7c, f109c9d, 805ddb2; 2 non-blocking LOW) | `63e2229`..`203a46a` |
+| R79 | CONSOLE-REPOLL dispatch re-poll loop, COMPAT & compare.py rule | `541efb9` | Gemini 4 Neon | Gemini 4 Hydrogen | Approve (citation fixed at `541efb9`; reconciling `t07_console.rs` with `LOW-NOTES`) | Reconciling delta |
+| R80 | LOW-NOTES docs and H4 palette / refuse_pending tests (records `cd2c809b`, `013c7e45`) | `868d816` | Gemini 4 Hydrogen | Gemini 4 Neon | Approve on delta (`5e1aded`, `868d816`; 0 findings; 247 passed / 3 ignored, 16 scenarios) | `5e1aded`..`868d816` |
+| T07y-delta | T07y/T07z/T07z-FU conflict resolution over LOW-NOTES (record `b617b7f4`) | `5f3aaca` | GPT-6 Astra | Gemini 4 Neon | Approve (0 findings; R66b + LOW-NOTES intact; 31/31 `t07_console` on F072 & F303, 8/8 `t07_fmt`, 278/0 guard) | Awaits lead GO |
 
 Main findings:
 
-- Bound-tool soundness & R46k re-verification (`fadc5db6`): The static stack bound of the H (1,764 of 1,792 B) is under re-verification. At 04:39 the H4 extension author (`agent-3641`) found that `bound.py` (`91d052b` and `82e0953`) silently resolved 7 indirect calls on the H and 3 on the H4 to the wrong callee without a message (record `fadc5db6`). Its own corrected run gives the same H figure (1,764 of 1,792 B PSP, 388 of 640 B MSP) and H4 provisional static figure 2,156 of 2,304 B PSP; repair and independent check (`R46k`) are ordered. Measured worst stack is unchanged: 1,680 B on H and 1,720 B on H4.
-- T13 landing & R78-A/B/C: Integration landed on `master` at `203a46a` (`63e2229`..`203a46a`, 35 commits, tree `bb13ef21`, record `88f63c35`) after `R78-A`, `R78-B`, `R78-C`, and `R74` all APPROVED `805ddb2`. Three non-blocking LOW notes (`R78-B` `COMPAT.md` rows 50/52 for script `msg 0` `resume`; `R78-C` H4 palette test and `INTEGRATION.md` sizes) plus `r62-low2-flip-not-repaired` (`COMPAT.md:73`) go into one later commit.
-- console-direct-repoll, T11-I2C: Strict simulator I2C trace analysis (`T11-I2C`, `agent-3629`, record `647a386e`) verified 0 driver/register/order defects across 8,977 Rust writes at `805ddb2` and found one real defect: `Console::dispatch()` (`vna-core/src/console/mod.rs:194-218`) does not poll once more after a top-level direct command. Fix ordered (`CONSOLE-REPOLL`, `R79`), not waived.
-- R68, f072-flash-fit: At landed `203a46a` (`025df21d`), NanoVNA-H flash is 125,060 B (+26,756 B over 98,304 B application area) and NanoVNA-H4 is 124,044 B (21,364 B spare). `R68` (`5cd5427`, record `12d6c8ef`) lowered estimated behavior-neutral H flash savings to about 5,000 B net of nightly; owner decision `f072-scope` remains open.
-- R76, R77c, R70c, R53g: `T10-PIPE` (`bcd5380`, `R76`) and simulator harness `T11-M2` (`a592020`..`30c446e`, `R53g` at `cc80ccf`) landed on `master`. `T06p-H4` rebased at `cc08438` passed `R77c` (`5d8137dd`, APPROVE) and waits for a landing GO. Matrix checker `MX4-a5` (`c14628f`, `R70c`) follows.
+- R46k & R46j verified exact-image bounds (`7dfc5829`, `56a3c756`): Independent reviews by `agent-3620` (Hydrogen) APPROVED repaired fail-closed `bound.py` (`c7a4fcc`, 38/38 controls, 112/112 H and 103/103 H4 auto-resolved sites audited) and `805ddb2` assumptions (`a1698ec`, `955315a`), replacing page 18 provisional figures for that exact `805ddb2` image only: H PSP 1,764 / 1,792 B and MSP 388 / 640 B (175/175 sites); H4 PSP 2,156 / 2,304 B and MSP 464 / 640 B (175/175 sites). Both must be re-run on any changed release ELF; `Q1` (`Q1-guard`, `agent-3611`) clears 5 pre-existing `c-source-guard` diagnostics before tool landing.
+- Owner F072 decision (`57469c32`) & flash LIMIT: Normal NanoVNA-H (F072) integrated image `805ddb2` (`203a46a`) still fails flash by 26,756 B (125,060 / 98,304 B); NanoVNA-H4 links cleanly at 124,044 B with 21,364 B free. Owner decision `57469c32` keeps C as shipping F072 firmware, continues Rust toward release on H4, and authorizes one offline measured H fit attempt (`H-fit-owner-attempt`, `agent-3619`, pinned `nightly-2026-12-07`, `A24`, 4 slots, TIFF then BMP cut only if needed; retain C if it still misses) plus offline A24 export/restore verification (`H-A24-migration`, `agent-3617`).
+- LOW-NOTES (`868d816`, `R80`) & T06p-H4 (`bb7787d`, `R77c`) landed: Both verified branches landed cleanly on `master`: `T06p-H4` (`2e629ee`..`bb7787d`, 246 tests) and `LOW-NOTES` (`5e1aded`..`868d816`, `R80` delta APPROVE record `013c7e45`, closing `R78-B`/`R78-C`/`R62` LOW notes with zero product code; 247 passed / 3 ignored, 16 linked scenarios, tree `7eb33dd8`).
+- Console delta reviews (`T07y-delta`, `R79`): `T07y-delta` (`5f3aaca` above `868d816`, record `b617b7f4`) passed independent delta review (`agent-3621` Neon, APPROVE, 31/31 `t07_console` tests on F072 & F303, 8/8 `t07_fmt`, 278/0 C source guard) and awaits lead GO. `CONSOLE-REPOLL` (`541efb9`, `R79` APPROVE) is reconciling its `t07_console.rs` conflict with `LOW-NOTES` before a narrow delta check and H4 stack bound check (`H4-repoll-bound`).
 
 These landed before the review-first rule: the workspace skeleton, the first hardware boundary, the first board boot and the first storage port. The baseline and inventory documents also landed first. R04 reviewed them later.
 
@@ -406,12 +410,13 @@ Settled:
 - `r62-low2-flip-not-repaired`: `R62` LOW-2 (deferred `config flip` redraw during keypad/browser/non-menu modal) is not repaired (costs 24 B of 28 B static H PSP headroom and 124 B flash); documented in `COMPAT.md:73` in a later commit.
 - `h4-stack-bound-scope`: H4 static stack bound gates the H4 hardware handoff and final report, not the integration landing (measured H4 worst 1,720 of 2,304 B across 16 linked scenarios, stays under reserve even with 212 B worst FPU preemption).
 - `not in ledger`: Model review rule (`agent-3647`): Gemini 4 Neon and Gemini 4 Hydrogen are distinct models, so one can review the other; a model never reviews its own work.
+- `f072-scope`: Owner decision (`57469c32`, 2026-12-09): keep C as the shipping NanoVNA-H (F072) firmware, continue Rust toward release on NanoVNA-H4 (F303), and run one offline measured H fit attempt (pinned `nightly-2026-12-07`, `A24`, 4 calibration slots; preserve SD calibration import/export, console, and measurement; remove TIFF first and BMP second only if needed; retain C on H if it still misses; no Rust hardware write authorized).
+- `storage-layout`: Owner decision (`57469c32`, 2026-12-09): authorizes `A24` and 4 calibration slots for the offline NanoVNA-H fit trial. Verify calibration export, restoration, and calibration integrity (`H-A24-migration`) before any A24 device adoption; existing C and H4 storage remain supported.
+- `lead-resume-3652`: Owner ended the quota pause at 11:27 PST (`4a48890d`): `agent-3652` (`GPT-6 Astra`, `codex`) assumed campaign lead; any subscribed account with live quota may work (`agent-3611` and `agent-3610` active again); review and landing authority unchanged.
 
 Open:
 
-- `f072-scope`: Owner decision pending: `A24` yes and `nightly` yes (no path fits without both); at landed `203a46a` (`025df21d`) H flash is 125,060 B (+26,756 B over 98,304 B); `R68` (`12d6c8ef`) estimates ~5,000 B neutral cuts net of nightly. No feature is dropped before an owner decision.
-- `storage-layout`: Part of that decision (`R24d` approved A24 core `e2a7218`; board zero-write and hardware retention stay open; A24 stays off).
-- `size-debt`: F072 size excess per module, Rust minus C. `SIZE-CMP` (`agent-3641`, record `917c1dae`) spot-checked by `R68` (`agent-3626`, record `12d6c8ef`).
+- `size-debt`: F072 size excess per module, Rust minus C. `SIZE-CMP` (`agent-3641`, record `917c1dae`) spot-checked by `R68` (`agent-3626`, record `12d6c8ef`); authoritative F072 acceptance evidence is the measured offline trial ordered in `57469c32` (`H-fit-owner-attempt`).
 
 ## Sizes
 
@@ -467,7 +472,7 @@ The first projection used the older figure, so it was too low. The first partial
 
 Kept in [MATRIX.md](MATRIX.md). States: PASS, FAIL, UNIMPLEMENTED, BLOCKED, NOT APPLICABLE.
 
-133 feature rows and 16 retained-C rows (1,192 evidence cells). With integration (`203a46a`) and simulator harness `T11-M2` (`a592020`..`30c446e`) landed on `master`, the approved verification matrix branch (`wt/rp-matrix`, `MX4-a5` commit `c14628f`, `R70c` APPROVE record `8de89cbd`; 84 negative controls / 37 error codes, 297 references) is queued to rebase and land alongside `T07y`/`T07z` (`2a39074`, `9988c13`, `b3734b6`), `T09b-FU` (`8a0516e`), and `T06p-H4` (`cc08438`, `R77b`/`R77c` APPROVE, waits for landing GO). On `master`, `T02b` (`a698268`), `T04f`/`T04f-FU` (`989f7dc`, `55850e2`, `7c6e1b2`), `T05c` (`81f2608`), `T08d-x` (`5839824`..`6f307b0`), `T10-PIPE` (`bcd5380`), integration (`63e2229`..`203a46a`: 241 tests, 16 linked scenarios, 277 C source guard files / 0 faults), and `T11-M2` (`a592020`..`30c446e`) are landed.
+133 feature rows and 16 retained-C rows (1,192 evidence cells). On `master` at `868d816`: `T02b` (`a698268`), `T04f`/`T04f-FU` (`989f7dc`, `55850e2`, `7c6e1b2`), `T05c` (`81f2608`), `T08d-x` (`5839824`..`6f307b0`), `T10-PIPE` (`bcd5380`), integration (`63e2229`..`203a46a`), simulator harness `T11-M2` (`a592020`..`30c446e`), `T06p-H4` (`2e629ee`..`bb7787d`), and `LOW-NOTES` (`5e1aded`..`868d816`: 247 tests passed / 3 ignored, 16 linked scenarios, C source guard 0 faults) are landed. Next in line: `T07y`/`T07z`/`T07z-FU` (`5f3aaca`, `T07y-delta` APPROVE record `b617b7f4`, awaits lead GO), `CONSOLE-REPOLL` (`541efb9`, reconciling over `868d816`), `T09b-FU` (`8a0516e`, rebasing), and verification matrix `MX4-a5` (`c14628f`, `R70c` APPROVE record `8de89cbd`; `MX4-d` scoping follows `R79-delta`).
 
 ## Hardware availability and qualification
 
@@ -480,23 +485,22 @@ Kept in [MATRIX.md](MATRIX.md). States: PASS, FAIL, UNIMPLEMENTED, BLOCKED, NOT 
 
 | Ledger key | Item | Owner |
 |---|---|---|
-| `console-direct-repoll` | `Console::dispatch()` (`vna-core/src/console/mod.rs:194-218`) leaves after a top-level direct command without polling once more (`DECISION.md` invariant 2), delaying a queued next command by one sweep service point (`T11-I2C`, record `647a386e`). Fix ordered (`CONSOLE-REPOLL`, `R79`), not waived. | agent-3629 |
-| `f072-flash-fit` | Landed `203a46a` (`025df21d`): H flash 125,060 B (+26,756 B over 98,304 B application area; check accepts H production link only as this known overflow); H4 links cleanly at 124,044 B (21,364 B spare); C image 96,404 B. `FIT2` (`5cd5427`) nightly + A24 + 4 slots is +9,674 B with all features kept (`R68` estimates ~5,000 B neutral cuts net of nightly). | lead |
-| `h-stack-bound` | Under re-verification (`R46k`): static H stack bound (1,764 of 1,792 B PSP, 388 of 640 B MSP) cannot be treated as verified after `agent-3641` found `bound.py` silently mis-resolved 7 indirect calls on H and 3 on H4 without a message (record `fadc5db6`). Author corrected run gives the same H figure; independent check with the repaired tool is ordered (`R46k`). Measured worst H stack is unchanged at 1,680 B. | agent-3641 |
-| `h4-stack-bound` | Re-scoped (`h4-stack-bound-scope`): gates H4 hardware handoff and final report, not integration landing. H4 provisional static figure: 2,156 of 2,304 B PSP (464 of 640 B MSP, record `fadc5db6`); `bound.py` repair for the 3 silent H4 mis-resolutions and independent check (`R46j`/`R46k`) are in work. Measured worst H4 stack is unchanged at 1,720 B. | agent-3641 |
-| `hw-h4-absent` | No NanoVNA-H4 (F303) board. Every F303 hardware check is BLOCKED. A handoff is required. | lead |
-| `hw-rust-write-auth` | The approval covers only one C candidate window on the F072 unit. A Rust image needs a new approval. | owner |
+| `console-direct-repoll` | `Console::dispatch()` (`vna-core/src/console/mod.rs:194-218`) leaves after a top-level direct command without polling once more (`DECISION.md` invariant 2), delaying a queued next command by one sweep service point (`T11-I2C`, record `647a386e`). Fix approved in `R79` at `541efb9`, now reconciling its `t07_console.rs` test conflict with landed `LOW-NOTES` (`CONSOLE-REPOLL-INTEGRATE`). | agent-3629 |
+| `f072-flash-fit` | LIMIT: on integrated `805ddb2` (`203a46a`), normal NanoVNA-H (F072) flash is 125,060 B (+26,756 B over 98,304 B application area; check accepts H only as this known overflow); H4 links cleanly at 124,044 B (21,364 B free); C image 96,404 B. Owner decision `57469c32` keeps C shipping on H and authorizes one offline measured `nightly-2026-12-07` / `A24` / 4-slot trial (`H-fit-owner-attempt`, TIFF then BMP cut only if needed; retain C on failed trial). | lead |
+| `hw-h4-absent` | No NanoVNA-H4 (F303) board. Every F303 hardware check is BLOCKED; physical qualification remains open and a handoff is required. | lead |
+| `hw-rust-write-auth` | Owner approval covers only one C candidate window on the F072 unit; owner decision `57469c32` authorized no Rust hardware write. A Rust image needs separate owner approval. | owner |
 
 Decisions open to the owner:
 
-- How to fit the NanoVNA-H? At landed `203a46a` (`025df21d`), NanoVNA-H flash is 125,060 B (+26,756 B over 98,304 B); NanoVNA-H4 is 124,044 B (21,364 B spare). Measured `FIT2` table at `5cd5427`: stable fits no drop set; nightly (115,992 B) + A24 (103,782 B limit) + 4 slots is still 9,674 B short with every feature kept. `R68` (`agent-3626`, record `12d6c8ef`) lowered estimated behavior-neutral savings to about 5,000 B net of nightly. Lead recommendation: yes to A24 and nightly, no feature dropped before an owner decision (ledger `f072-scope`).
-- May the lead use the second Claude subscription (`claude`)? Root (`agent-3647`) is near the end of its `claude-harm` subscription quota and will pause; reviews and rebases continue while landings wait for a GO. Resuming Claude leadership before quota reset requires owner approval to use the second Claude subscription (`claude`).
-- Approve writing a Rust image to the NanoVNA-H unit? The current approval covers one C firmware candidate only. The lead recommends approval. It is necessary before the first Rust hardware test. Ledger: `hw-rust-write-auth`.
+- NanoVNA-H4 hardware handoff / physical board (`hw-h4-absent`)? No physical NanoVNA-H4 (F303) board is on the bench; all F303 hardware checks are BLOCKED and physical qualification remains open.
+- Approve writing a Rust image to the NanoVNA-H unit (`hw-rust-write-auth`)? The current approval covers one C firmware candidate only. Owner decision `57469c32` authorized no Rust hardware write; a separate approval is required before any physical Rust hardware test.
+- Approve A24 device adoption if the offline NanoVNA-H fit trial succeeds? Per owner decision `57469c32`, offline calibration export, restoration, and calibration integrity must be verified (`H-A24-migration`) before any A24 device adoption; if the trial misses flash, C remains shipping on H.
 
 Owner actions:
 
-- Renew the `claude` sign-in: the lead reported at 15:32 that it expires in 2 days.
-- Renew the sign-in of the `claude-harm` account: new sessions report the login expires in about 3 days.
+- Physical qualification remains open: no Rust hardware write is authorized (`hw-rust-write-auth`) and no NanoVNA-H4 board is on the bench (`hw-h4-absent`).
+- Renew the `claude` sign-in: reported at 15:32 yesterday as expiring in 2 days.
+- Renew the sign-in of the `claude-harm` account: reported yesterday as expiring in about 3 days.
 
 Known differences from the C firmware:
 
