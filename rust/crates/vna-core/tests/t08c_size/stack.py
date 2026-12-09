@@ -67,8 +67,12 @@ def call_target(name, code, at, register, literals):
 
 
 def short(symbol):
-    """`vna_core::ui::draw::menu` for the mangled name of a crate function."""
-    path = re.search(r"8vna_core((?:\d+[A-Za-z_][A-Za-z_0-9]*?(?=\d|K|N|C|E|$))+)", symbol)
+    """`vna_core::ui::draw::menu` for the mangled name of a crate function.
+
+    A method has the path of its module, then its type, then its own name:
+    `vna_core::app::stimulus::set_sweep_frequency`, `vna_core::ui::draw::Button::new`.
+    """
+    path = re.search(r"8vna_core((?:\d+[A-Za-z_][A-Za-z_0-9]*?(?=\d|K|N|C|E|I|$))+)", symbol)
     if not path:
         return symbol
     names, rest = ["vna_core"], path.group(1)
@@ -77,6 +81,17 @@ def short(symbol):
         start = length.end()
         names.append(rest[start:start + int(length.group(0))])
         rest = rest[start + int(length.group(0)):]
+    # A method of a type with a constant parameter: the name follows the
+    # parameter, and the parameters of the method follow the name.
+    method = re.search(r"Kj[0-9a-f]+_E(\d+)", symbol)
+    if method:
+        name = symbol[method.end():method.end() + int(method.group(1))]
+        if re.fullmatch(r"[a-z_][a-z_0-9]*", name):
+            names.append(name)
+    # A method of a type without parameters: the type, then the name.
+    plain = re.search(r"_(\d+)([A-Z][A-Za-z0-9]*?)(\d+)([a-z_][a-z_0-9]*)$", symbol)
+    if plain and [int(plain.group(1)), int(plain.group(3))] == [len(plain.group(2)), len(plain.group(4))]:
+        names += [plain.group(2), plain.group(4)]
     return "::".join(names)
 
 

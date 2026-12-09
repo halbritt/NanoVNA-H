@@ -53,10 +53,15 @@ pub mod layout {
 
 /// The keypad modes that the UI names, ui.c:112.
 pub mod km {
+    pub const START: u8 = 0;
+    pub const STOP: u8 = 1;
+    pub const CENTER: u8 = 2;
+    pub const SPAN: u8 = 3;
     pub const VAR: u8 = 6;
     pub const TOP: u8 = 8;
     pub const BOTTOM: u8 = 10;
     pub const SCALE: u8 = 12;
+    pub const EDELAY: u8 = 15;
     pub const VAR_DELAY: u8 = 16;
     pub const RTC_DATE: u8 = 24;
     pub const RTC_TIME: u8 = 25;
@@ -181,6 +186,9 @@ pub fn name(mode: Mode) -> &'static [u8] {
         .unwrap_or(&[])
 }
 
+// Out of line: its callers are smaller with a call than with the table read
+// (36 B on the H).
+#[inline(never)]
 fn current<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> Mode {
     let at = host.ui().keypad_mode as usize;
     MODES
@@ -286,7 +294,9 @@ fn draw_button<const POINTS: usize, H: Host<POINTS>>(host: &mut H, id: i32) {
     }
 }
 
-/// `draw_numeric_input`, ui.c:3615: the digits in groups of three.
+/// `draw_numeric_input`, ui.c:3615: the digits in groups of three. Out of
+/// line as in C: the probe is 8 B smaller on the H.
+#[inline(never)]
 fn draw_numeric_input<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     let ui = host.ui();
     let buffer = ui.kp_buf;

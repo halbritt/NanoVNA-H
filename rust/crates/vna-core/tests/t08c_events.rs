@@ -26,7 +26,8 @@ use vna_core::cal;
 use vna_core::fmt::Decimal;
 use vna_core::storage::{Config, H_POINTS, H4_POINTS, Trace};
 use vna_core::ui::{
-    self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui, callbacks, draw, input, keypad, menu,
+    self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui, callbacks, draw, input, keypad,
+    menu, screens,
 };
 
 /// Limits of one script on both sides. An input that the script never gives
@@ -59,6 +60,8 @@ struct PlotTables {
     type_names: Vec<&'static [u8]>,
     smith_names: Vec<&'static [u8]>,
     smith_type_names: Vec<&'static [u8]>,
+    /// The lines of `info_about`.
+    info: Vec<&'static [u8]>,
 }
 
 fn leak(hex: &str) -> &'static [u8] {
@@ -122,6 +125,9 @@ struct TestHost<const POINTS: usize, const H4: bool> {
     rtc_cal: f32,
     rtc_tr: u32,
     rtc_dr: u32,
+    /// `RCC->BDCR`, which names the clock of the RTC.
+    bdcr: u32,
+    battery: i16,
     cable: f32,
     /// The marker index of each `marker_search_dir`. The record leaves it
     /// out where C reads it outside the marker array.
@@ -263,6 +269,8 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             rtc_cal: 0.0,
             rtc_tr: 0x0012_3456,
             rtc_dr: 0x0024_a915,
+            bdcr: 0,
+            battery: 4123,
             cable: 0.0,
             search_from: Vec::new(),
             waited: Vec::new(),
@@ -298,7 +306,11 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
                 }
                 Some(Input::Untouch) => self.touch_down = false,
                 Some(Input::Remote(state, x, y)) => {
-                    input::remote_touch_set(self, state, x, y);
+                    // The console commands `touch` (1) and `release` (2).
+                    // Each raises the touch request, as C does in
+                    // `handle_touch_interrupt`.
+                    assert!(state == 1 || state == 2, "remote {state}");
+                    self.requests |= ui::remote_touch(self, state == 1, x, y);
                 }
                 None => {}
             }
@@ -346,6 +358,8 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             config.measurement_resistance.to_bits(),
             config.brightness,
         );
+        let [x0, y0, x1, y1] = config.touch_calibration;
+        line += &format!(" tc={x0},{y0},{x1},{y1}");
         line += &format!(
             " | f0={} f1={} pts={} cs={:04x} pm={:04x} ct={} am={} pv={} pw={} cpw={} ms={} vf={} ed={:08x},{:08x} \
              vd={:08x} s21={:08x} vq={} sf={} ls={} cable={:08x} st={} rtc={}",
@@ -434,6 +448,13 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
                 self.app.request_to_redraw(value as u16);
             }
             "selection" => self.ui.set_selection(value as i8),
+            "bdcr" => self.bdcr = value as u32,
+            "vbat_mv" => self.battery = value as i16,
+            "xtal" => config.crystal_frequency = value as u32,
+            "f0" => props.sweep_start = value as u32,
+            "f1" => props.sweep_stop = value as u32,
+            "edelay0" => props.electrical_delay[0] = float,
+            "edelay1" => props.electrical_delay[1] = float,
             "var_delay" => props.delay_step = float,
             "cable" => self.cable = float,
             "rtc_cal" => self.rtc_cal = float,
@@ -528,8 +549,22 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
                 } else {
                     Some(b"Text")
                 };
-                draw::message_box(self, Some(b"Head"), text, (a & 0xffff) as u32);
+                ui::message(self, (a & 0xffff) as u32, text, Some(b"Head"));
             }
+            "touchcal" => {
+                let calibration = ui::touch_calibration(self);
+                assert_eq!(calibration, self.app.config.touch_calibration);
+                let state = self.state();
+                self.record(state);
+            }
+            "touchtest" => {
+                ui::touch_test(self);
+                let state = self.state();
+                self.record(state);
+            }
+            // `lcd_setBrightness` is a function of the H4 image only.
+            "brightness" if H4 => screens::set_brightness(self, number(1) as u8),
+            "brightness" => {}
             "apply_mode" => callbacks::apply_vna_mode(self, number(1) as u16, number(2) as u8),
             "advance" => {
                 self.now += number(1) as u32 * 100;
@@ -542,6 +577,14 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             other => panic!("no command {other}"),
         }
     }
+}
+
+/// The plot of both test hosts, as `host_distance_model` of the oracle:
+/// point `index` of trace `trace` is at x = 2 * index + 5 * trace and
+/// y = 60 + 40 * trace in the plot area. The result is the squared distance.
+fn plot_model(trace: i32, index: i32, x: i32, y: i32) -> i32 {
+    let (dx, dy) = (x - (2 * index + 5 * trace), y - (60 + 40 * trace));
+    dx * dx + dy * dy
 }
 
 fn line_name(line: TouchLine) -> &'static str {
@@ -686,6 +729,28 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
     fn lcd_set_flip(&mut self, flip: bool) {
         self.record(format!("flip {}", flip as u8));
     }
+    fn lcd_print(&mut self, x: i16, y: i16, pattern: &[u8], args: &[Arg<'_>]) {
+        // As `format`: the formatter of the firmware accepts the pattern
+        // with these arguments, and the record takes the stand-in.
+        let mut real = [0; 128];
+        let accepted = vna_core::fmt::format_buf(&mut real, pattern, args, Decimal::Dot);
+        assert!(
+            accepted.is_ok(),
+            "{:?}: {accepted:?}",
+            String::from_utf8_lossy(pattern)
+        );
+        self.record(format!("text {x} {y} {}", hex(&render(pattern, args))));
+    }
+    fn lcd_clear(&mut self) {
+        self.record("clear".to_owned());
+    }
+    fn lcd_line(&mut self, x0: i16, y0: i16, x1: i16, y1: i16) {
+        self.record(format!("line {x0} {y0} {x1} {y1}"));
+    }
+    fn backlight(&mut self, code: u16) {
+        assert!(H4, "the H board has no backlight control");
+        self.record(format!("backlight {code}"));
+    }
 
     fn format(&mut self, out: &mut [u8], pattern: &[u8], args: &[Arg<'_>]) -> usize {
         // The formatter of the firmware accepts the pattern with these
@@ -758,6 +823,27 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         } else {
             self.record(format!("marker_search_dir {from} {direction}"));
         }
+    }
+    fn distance_to_index(&mut self, trace: u8, index: u16, x: i16, y: i16) -> i32 {
+        let distance = plot_model(trace as i32, index as i32, x as i32, y as i32);
+        self.record(format!("distance {trace} {index} {x} {y} {distance}"));
+        distance
+    }
+    fn search_nearest_index(&mut self, x: i16, y: i16, trace: i8) -> i32 {
+        let mut nearest = -1;
+        let mut least = Self::BOARD.marker_pickup as i32 * Self::BOARD.marker_pickup as i32;
+        for index in 0..self.app.props.sweep_points as i32 {
+            let distance = plot_model(trace as i32, index, x as i32, y as i32);
+            if distance < least {
+                least = distance;
+                nearest = index;
+            }
+        }
+        self.record(format!("nearest {x} {y} {trace} {nearest}"));
+        nearest
+    }
+    fn redraw_marker(&mut self, marker: i8) {
+        self.record(format!("redraw_marker {marker}"));
     }
     fn stored_traces(&mut self) -> u8 {
         self.stored
@@ -840,6 +926,27 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
     fn system_reset(&mut self) {
         self.record("system_reset".to_owned());
     }
+    fn enter_dfu(&mut self) {
+        self.record("dfu".to_owned());
+    }
+    fn info_line(&mut self, index: u8) -> Option<&'static [u8]> {
+        self.tables.info.get(index as usize).copied()
+    }
+    fn battery_millivolts(&mut self) -> i16 {
+        self.record("battery".to_owned());
+        self.battery
+    }
+    fn rtc_binary(&mut self) -> (u32, u32) {
+        // `rtc_get_tr_bin` and `rtc_get_dr_bin`, rtc_v2.c:22-33, as the oracle.
+        let (tr, dr) = (self.rtc_tr, self.rtc_dr);
+        let time = (tr & 0x000f_0f0f) + ((tr & 0x0070_7070) >> 1) + ((tr & 0x0070_7070) >> 3);
+        let date = (dr & 0x000f_0f0f) + ((dr & 0x00f0_1030) >> 1) + ((dr & 0x00f0_1030) >> 3);
+        (date, time)
+    }
+    fn rtc_on_crystal(&mut self) -> bool {
+        // `STM32_RTCSEL_MASK` and `STM32_RTCSEL_LSE` as the oracle has them.
+        self.bdcr & (3 << 8) == 1 << 8
+    }
     fn rtc_output(&mut self) -> bool {
         self.rtc_output
     }
@@ -900,6 +1007,10 @@ impl Bench {
                 "smith" => {
                     tables.smith_names.push(leak(fields[2]));
                     tables.smith_type_names.push(leak(fields[3]));
+                }
+                "info" => {
+                    assert_eq!(fields[1].parse(), Ok(tables.info.len()));
+                    tables.info.push(leak(fields[2]));
                 }
                 _ => {}
             }
@@ -1092,13 +1203,39 @@ const PRESETS: [&str; 5] = [
 /// Menu items whose action is a screen or flow of a later milestone.
 fn later_milestone(menu: &str, callback_data: (&str, u8)) -> bool {
     let _ = menu;
-    matches!(
-        callback_data,
-        ("menu_config_cb", 0..=2)
-            | ("menu_dfu_cb", _)
-            | ("menu_brightness_acb", _)
-            | ("menu_sdcard_browse_cb", _)
-    )
+    matches!(callback_data, ("menu_sdcard_browse_cb", _))
+}
+
+/// A menu item that opens a screen which lasts until an input: the inputs
+/// that end the screen, scheduled before the click that opens it. The push
+/// that opens the screen is released and pushed again for a new click.
+fn screen_inputs(callback_data: (&str, u8), calibration: [i16; 4]) -> String {
+    let [x0, y0, x1, y1] = calibration;
+    match callback_data {
+        // The touch calibration: a touch of each of the two marks.
+        ("menu_config_cb", 0) => format!(
+            "at 100 touch {} {}\nat 300 untouch\nat 500 touch {} {}\nat 700 untouch\n",
+            x0 + 40,
+            y0 + 30,
+            x1 - 50,
+            y1 - 20
+        ),
+        // The touch test, the version screen and the brightness item.
+        ("menu_config_cb", 1 | 2) | ("menu_brightness_acb", _) => {
+            "at 200 buttons 0\nat 400 buttons 2\nat 600 buttons 0\n".to_owned()
+        }
+        _ => String::new(),
+    }
+}
+
+/// The menu and the position of the button with a C callback and data.
+fn find_button(bench: &Bench, callback: &str, data: u8) -> Option<(String, usize)> {
+    menu_buttons(bench).into_iter().find_map(|(name, buttons)| {
+        let position = buttons
+            .iter()
+            .position(|(c, d)| c == callback && *d == data)?;
+        Some((name, position))
+    })
 }
 
 /// The C callback name and data of each button of a menu, from the oracle
@@ -1126,7 +1263,7 @@ fn menu_buttons(bench: &Bench) -> Vec<(String, Vec<(String, u8)>)> {
 #[test]
 fn every_menu_item_matches_c() {
     let _one = one_at_a_time();
-    for (target, _, _) in BOARDS {
+    for (target, _, calibration) in BOARDS {
         let bench = Bench::new(target);
         let menus = menu_buttons(&bench);
         let mut reached = BTreeSet::new();
@@ -1142,6 +1279,7 @@ fn every_menu_item_matches_c() {
                     script += &format!(
                         "{setup}mode_normal\nset {name}\nmode_menu\npoke selection {position}\n"
                     );
+                    script += &screen_inputs((callback, *data), calibration);
                     lever(&mut script, 2);
                 }
                 bench.check(
@@ -1158,10 +1296,13 @@ fn every_menu_item_matches_c() {
             &[
                 "area",
                 "band_mode",
+                "battery",
                 "cal_collect",
                 "cal_done",
                 "cells_behind_menu",
+                "clear",
                 "clear_config",
+                "dfu",
                 "eterm_defaults",
                 "flip",
                 "freq_offset",
@@ -1304,6 +1445,603 @@ fn every_measure_and_band_mode_matches_c() {
         }
         assert!(scripts >= 8 * 7, "{target}: {scripts} scripts");
         assert_reached(target, &reached, &["band_mode", "measure_mode"]);
+    }
+}
+
+/// The default number of sweep points of a board, from the C state line.
+fn default_points(bench: &Bench) -> i32 {
+    let record = bench.c_record("state\n");
+    let state = record.last().unwrap();
+    let at = state
+        .find(" pts=")
+        .expect("the state line names the points")
+        + 5;
+    state[at..].split(' ').next().unwrap().parse().unwrap()
+}
+
+/// The index of the first line at or after `from` that is `line` and comes
+/// directly after a line that starts with `after`.
+fn line_after(record: &[String], from: usize, after: &str, line: &str) -> usize {
+    (from.max(1)..record.len())
+        .find(|&i| record[i] == line && record[i - 1].starts_with(after))
+        .unwrap_or_else(|| panic!("no {line:?} after {after:?}"))
+}
+
+/// The lever over the plot (`ui_normal_lever`): the marker with its held
+/// repeat, the two frequencies in both sweep notations with every branch of
+/// the 1-2-5 step and every limit, the electrical delay, and the click.
+#[test]
+fn normal_lever_matches_c() {
+    use vna_core::app::{
+        FREQUENCY_MAX, FREQUENCY_MIN, LM_EDELAY, LM_FREQ_0, LM_FREQ_1, LM_MARKER, LM_SEARCH,
+        props_mode,
+    };
+    let _one = one_at_a_time();
+    for (target, _, _) in BOARDS {
+        let bench = Bench::new(target);
+        let mut reached = BTreeSet::new();
+        let last = default_points(&bench) - 1;
+
+        // The marker. The two directions are masks 1 and 4.
+        let mut script = format!(
+            "poke lever_mode {LM_MARKER}\nmarker 0 enabled 1\npoke active_marker 0\nstate\n"
+        );
+        for start in [2, last - 2] {
+            for masks in [[1, 1, 1, 4, 5], [4, 4, 4, 1, 5]] {
+                script += &format!("marker 0 index {start}\n");
+                for mask in masks {
+                    lever(&mut script, mask);
+                }
+            }
+        }
+        // Held: the step grows with the passes, up to and against each end.
+        for start in [0, last / 2, last] {
+            for mask in [1, 4] {
+                script += &format!(
+                    "marker 0 index {start}\nbuttons {mask}\nat 2600 buttons 0\nprocess 1\nprocess 1\n"
+                );
+            }
+        }
+        // Another marker is the active one.
+        script += "marker 2 enabled 1\nmarker 2 index 7\npoke active_marker 2\n";
+        lever(&mut script, 1);
+        lever(&mut script, 4);
+        // Without an active marker, and with one that is off, nothing moves
+        // and the handler does not wait for the release.
+        script += "poke active_marker -1\n";
+        lever(&mut script, 1);
+        script += "advance 100\npoke active_marker 0\nmarker 0 enabled 0\n";
+        lever(&mut script, 4);
+        script += "advance 100\nmarker 0 enabled 1\n";
+        // A click opens the menu, with a direction or without.
+        lever(&mut script, 2);
+        script += "mode_normal\nbuttons 3\nat 60 buttons 0\nprocess 1\nprocess 1\nmode_normal\n";
+        script += "buttons 6\nat 700 buttons 0\nprocess 1\nprocess 1\nmode_normal\n";
+        // Lever modes without a handler in this build.
+        for mode in [LM_SEARCH, LM_EDELAY + 1, 255] {
+            script += &format!("poke lever_mode {mode}\n");
+            lever(&mut script, 1);
+            script += "advance 100\n";
+        }
+        // The display flipped: the two directions change places.
+        script += &format!("poke vna_mode 0x90\npoke lever_mode {LM_MARKER}\nmarker 0 index 10\n");
+        lever(&mut script, 1);
+        lever(&mut script, 4);
+        bench.check(&format!("{target} lever marker"), &script, &mut reached);
+        assert_reached(target, &reached, &["redraw_marker", "sleep"]);
+
+        // The frequencies. `step_round` takes a quarter of the span, so the
+        // spans give it each decade and each side of its 1, 2 and 5 limits.
+        let quarters = [
+            0u32,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            9,
+            10,
+            11,
+            19,
+            20,
+            21,
+            49,
+            50,
+            51,
+            99,
+            100,
+            101,
+            341,
+            6_791,
+            10_942,
+            399_999_999,
+            400_000_000,
+            400_000_001,
+            (FREQUENCY_MAX - FREQUENCY_MIN) / 4,
+        ];
+        let mut ranges: Vec<(u32, u32)> = quarters
+            .iter()
+            .map(|quarter| (FREQUENCY_MIN, FREQUENCY_MIN + 4 * quarter))
+            .collect();
+        ranges.extend([
+            (50_000, 900_000_000),
+            (FREQUENCY_MIN, FREQUENCY_MAX),
+            (FREQUENCY_MAX, FREQUENCY_MAX),
+            (FREQUENCY_MAX - 3, FREQUENCY_MAX),
+            (1_000_000_000, 1_000_010_000),
+        ]);
+        let mut script = String::new();
+        let start_stop = 0;
+        let centre_span = props_mode::TD_CENTER_SPAN;
+        let step = |script: &mut String, mode: u16, lever_mode: u8, jog: u32, f0: u32, f1: u32| {
+            for mask in [1, 4, 5] {
+                *script += &format!(
+                    "poke props_mode {mode}\npoke lever_mode {lever_mode}\npoke var_freq {jog}\n\
+                     poke f0 {f0}\npoke f1 {f1}\n"
+                );
+                lever(script, mask);
+            }
+        };
+        for lever_mode in [LM_FREQ_0, LM_FREQ_1] {
+            // The jog steps: none, a usual one, one that passes each limit
+            // from the range in use, and one above the highest frequency.
+            for jog in [0, 12_500, 700, FREQUENCY_MAX - FREQUENCY_MIN, 3_000_000_000] {
+                for &(f0, f1) in &ranges {
+                    if jog != 0 && f1 - f0 > 40 && f1 != FREQUENCY_MAX && f0 != 50_000 {
+                        continue;
+                    }
+                    step(&mut script, start_stop, lever_mode, jog, f0, f1);
+                }
+            }
+        }
+        // Centre and span. Without a jog step the span itself goes through
+        // `step_round`: four times up, and down to the next step below.
+        let spans = [
+            0u32,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            10,
+            11,
+            20,
+            21,
+            50,
+            51,
+            100,
+            101,
+            341,
+            6_791,
+            10_942,
+            123_456_789,
+            400_000_000,
+            499_999_999,
+            500_000_000,
+            500_000_001,
+            1_600_000_000,
+        ];
+        for lever_mode in [LM_FREQ_0, LM_FREQ_1] {
+            for jog in [0, 12_500, 2_100_000_000] {
+                for span in spans {
+                    let f0 = 1_000_000_000 - span / 2;
+                    step(&mut script, centre_span, lever_mode, jog, f0, f0 + span);
+                }
+                step(
+                    &mut script,
+                    centre_span,
+                    lever_mode,
+                    jog,
+                    FREQUENCY_MIN,
+                    FREQUENCY_MAX,
+                );
+                step(
+                    &mut script,
+                    centre_span,
+                    lever_mode,
+                    jog,
+                    FREQUENCY_MIN,
+                    FREQUENCY_MIN + 8,
+                );
+            }
+        }
+        // A held lever changes the frequency once, at its release.
+        script += &format!(
+            "poke props_mode 0\npoke lever_mode {LM_FREQ_0}\npoke var_freq 0\npoke f0 50000\n\
+             poke f1 900000000\nbuttons 1\nat 900 buttons 0\nprocess 1\nprocess 1\n"
+        );
+        bench.check(&format!("{target} lever frequency"), &script, &mut reached);
+
+        // The electrical delay: a fifth of the value, or the jog step, on
+        // the channel of the current trace.
+        let mut script = format!("poke lever_mode {LM_EDELAY}\n");
+        for trace in [
+            "poke current_trace 0\ntrace 0 channel 0\n",
+            "poke current_trace 0\ntrace 0 channel 1\n",
+            "poke current_trace -1\n",
+            "poke current_trace 1\ntrace 1 channel 1\n",
+        ] {
+            // 1 ns, -1 ns, zero, minus zero and 250 ps; jog steps of 0 and 100 ps.
+            for delay in [0x3089_705fu32, 0xb089_705f, 0, 0x8000_0000, 0x2f89_705f] {
+                for jog in [0u32, 0x2edb_e6ff] {
+                    for mask in [1, 4, 5] {
+                        script += &format!(
+                            "{trace}poke edelay0 {delay}\npoke edelay1 {}\npoke var_delay {jog}\n",
+                            delay ^ 0x8000_0000
+                        );
+                        lever(&mut script, mask);
+                    }
+                }
+            }
+        }
+        script += "buttons 4\nat 900 buttons 0\nprocess 1\nprocess 1\n";
+        bench.check(&format!("{target} lever delay"), &script, &mut reached);
+    }
+}
+
+/// The touch panel over the plot (`ui_normal_touch`): a marker picked up and
+/// dragged, the screenshot, the lever mode with its keypads, and the menu.
+#[test]
+fn normal_touch_matches_c() {
+    use vna_core::app::{LM_EDELAY, LM_FREQ_0, LM_FREQ_1, LM_MARKER, props_mode};
+    let _one = one_at_a_time();
+    for (target, board, calibration) in BOARDS {
+        let bench = Bench::new(target);
+        let mut reached = BTreeSet::new();
+        let (width, height) = (board.lcd_width as i32, board.lcd_height as i32);
+        let (ox, pickup) = (board.offset_x as i32, board.marker_pickup as i32);
+        // Two traces with two markers. In the plot of the test hosts marker
+        // 0 is at (40, 60) and (45, 100), marker 1 at (80, 60) and (85, 100).
+        let setup = "mode_normal\ntrace 0 enabled 1\ntrace 1 enabled 1\ntrace 2 enabled 0\n\
+                     trace 3 enabled 0\nmarker 0 enabled 1\nmarker 0 index 20\nmarker 1 enabled 1\n\
+                     marker 1 index 40\nmarker 2 enabled 0\nmarker 3 enabled 0\npoke active_marker 0\n\
+                     poke previous_marker -1\npoke current_trace 0\npoke sweep_mode 1\n";
+        let panel = |x: i32, y: i32, flip: bool| {
+            let (x, y) = if flip {
+                (width - 1 - x, height - 1 - y)
+            } else {
+                (x, y)
+            };
+            format!(
+                "{} {}",
+                raw(x, calibration[0], calibration[2], board.lcd_width),
+                raw(y, calibration[1], calibration[3], board.lcd_height)
+            )
+        };
+
+        // A marker picked up and dragged by the console: along its trace,
+        // away from it, back, and held in one place.
+        let mut script = format!(
+            "{setup}poke lever_mode {LM_FREQ_0}\npoke props_mode {}\nremote 1 {} 63\n\
+             at 120 remote 1 {} 61\nat 300 remote 1 {} 200\nat 500 remote 1 {} 58\n\
+             at 700 remote 2 -1 -1\nprocess 2\nprocess 2\n",
+            props_mode::TD_MARKER_TRACK,
+            ox + 42,
+            ox + 60,
+            ox + 60,
+            ox + 7
+        );
+        // The nearest marker is another one, on the second trace.
+        script += &format!(
+            "{setup}remote 1 {} 103\nat 150 remote 1 {} 99\nat 400 remote 2 -1 -1\nprocess 2\nprocess 2\n",
+            ox + 86,
+            ox + 120
+        );
+        // Two markers at the same distance: the first one is taken.
+        script += &format!("{setup}marker 1 index 22\n");
+        tap(&mut script, ox + 42, 65);
+        script += "process 2\n";
+        // The pickup distance is a strict limit, in each direction.
+        for (dx, dy) in [
+            (pickup, 0),
+            (pickup - 1, 0),
+            (0, -pickup),
+            (0, 1 - pickup),
+            (-pickup, 0),
+        ] {
+            script += &format!("{setup}marker 1 enabled 0\n");
+            tap(&mut script, ox + 40 + dx, 60 + dy);
+            script += "process 2\nmode_normal\n";
+        }
+        // No marker is on, and the first trace is off.
+        script += &format!("{setup}marker 0 enabled 0\nmarker 1 enabled 0\n");
+        tap(&mut script, ox + 41, 61);
+        script += &format!("process 2\n{setup}trace 0 enabled 0\n");
+        tap(&mut script, ox + 41, 61);
+        script += "process 2\nmode_normal\n";
+        // The panel, with the display normal and flipped: picked up, dragged
+        // and released; and a touch that ends before the drag loop reads it.
+        for flip in [false, true] {
+            script += &format!("{setup}poke vna_mode {}\n", if flip { 0x90 } else { 0x10 });
+            script += &format!(
+                "touch {}\nat 200 touch {}\nat 380 touch {}\nat 600 untouch\nprocess 2\nprocess 2\n",
+                panel(ox + 43, 58, flip),
+                panel(ox + 90, 64, flip),
+                panel(ox + 90, 150, flip)
+            );
+            script += &format!(
+                "{setup}touch {}\nat 3 untouch\nprocess 2\nprocess 2\n",
+                panel(ox + 84, 97, flip)
+            );
+        }
+        script += "poke vna_mode 0x10\n";
+        bench.check(&format!("{target} touch marker"), &script, &mut reached);
+        assert_reached(
+            target,
+            &reached,
+            &["distance", "nearest", "redraw_marker", "sleep", "adc"],
+        );
+
+        // Negative control: the drag without the wait of a pass that moved
+        // the marker is found at that pass.
+        let c = bench.c_record(&script);
+        let mut rust = bench.rust_record(&script, Fault::None);
+        assert_eq!(first_difference(&c, &rust), None);
+        let wait = line_after(&rust, 0, "redraw_marker", "sleep 1");
+        rust.remove(wait);
+        assert_eq!(first_difference(&c, &rust), Some(wait), "{target}");
+
+        // The frequency line: a screenshot between the two frequencies, the
+        // lever mode on each of them, and the limits of the three areas.
+        let (grid, x2, x3) = (
+            board.grid_height as i32,
+            board.frequencies_x2 as i32,
+            board.frequencies_x3 as i32,
+        );
+        let mut script = String::new();
+        for (mode, sweep) in [(0x10, 1), (0x11, 1), (0x11, 0)] {
+            for (x, y) in [
+                (x3 - 1, grid),
+                (x3, grid),
+                (x3, grid - 1),
+                ((x2 + x3) / 2, grid + 3),
+                (x2, grid),
+                (x2 + 1, grid),
+                (x3 - 1, grid + 1),
+                (x2 + 1, grid + 1),
+                (x2, height - 1),
+            ] {
+                script += &format!(
+                    "{setup}poke vna_mode {mode}\npoke sweep_mode {sweep}\npoke lever_mode {LM_MARKER}\n"
+                );
+                tap(&mut script, x, y);
+                script += "process 2\n";
+            }
+        }
+        // The lever mode: the first touch gives the lever to a value, the
+        // second opens its keypad. Frequency and time domain, both sweep
+        // notations, with an electrical delay and without one.
+        for mode in [
+            0,
+            props_mode::TD_CENTER_SPAN,
+            props_mode::DOMAIN_TIME,
+            props_mode::DOMAIN_TIME | props_mode::TD_CENTER_SPAN,
+        ] {
+            for delay in [0u32, 0x3089_705f] {
+                for (x, y) in [
+                    (x3 - 2, grid + 2),
+                    (x2 + 2, grid + 2),
+                    (5, 10),
+                    (width - 5, 10),
+                    (width / 2 - 1, 29),
+                    (width / 2, 29),
+                    (width / 2 - 1, 30),
+                ] {
+                    for lever_mode in [LM_MARKER, LM_FREQ_0, LM_FREQ_1, LM_EDELAY] {
+                        script += &format!(
+                            "{setup}marker 0 enabled 0\nmarker 1 enabled 0\npoke props_mode {mode}\n\
+                             poke edelay0 {delay}\npoke lever_mode {lever_mode}\npoke vna_mode 0x10\n"
+                        );
+                        tap(&mut script, x, y);
+                        script += "process 2\n";
+                        tap(&mut script, x, y);
+                        script += "process 2\n";
+                    }
+                }
+            }
+        }
+        // Anywhere else: the menu, after the release. By the console, also
+        // while a console command waits for the UI, and by the panel with
+        // the display normal and flipped.
+        script += setup;
+        tap(&mut script, ox + 150, 150);
+        script += &format!("process 2\n{setup}poke sweep_mode 0x81\n");
+        tap(&mut script, ox + 150, 150);
+        script += "process 2\npoke sweep_mode 1\n";
+        for flip in [false, true] {
+            script += &format!("{setup}poke vna_mode {}\n", if flip { 0x90 } else { 0x10 });
+            script += &format!(
+                "touch {}\nat 300 untouch\nprocess 2\nprocess 2\n",
+                panel(ox + 150, 150, flip)
+            );
+            script += &format!(
+                "{setup}touch {}\nat 300 untouch\nprocess 2\nprocess 2\n",
+                panel(x3 - 3, grid + 3, flip)
+            );
+        }
+        bench.check(&format!("{target} touch areas"), &script, &mut reached);
+        assert_reached(target, &reached, &["pending", "digit", "area", "claim"]);
+    }
+}
+
+/// The screens: touch calibration, touch test, version and, on the H4, the
+/// brightness. The DFU screen is an item of `every_menu_item_matches_c`.
+#[test]
+fn screens_match_c() {
+    let _one = one_at_a_time();
+    for (target, board, calibration) in BOARDS {
+        let bench = Bench::new(target);
+        let mut reached = BTreeSet::new();
+        let (width, height) = (board.lcd_width as i32, board.lcd_height as i32);
+        let panel = |x: i32, y: i32| {
+            format!(
+                "{} {}",
+                raw(x, calibration[0], calibration[2], board.lcd_width),
+                raw(y, calibration[1], calibration[3], board.lcd_height)
+            )
+        };
+
+        // The touch calibration, as the console command starts it: by the
+        // panel with the display normal and flipped, and by the console.
+        for (name, flip, inputs) in [
+            (
+                "panel",
+                false,
+                "at 100 touch 611 702\nat 300 untouch\nat 500 touch 3312 3207\nat 700 untouch\n",
+            ),
+            (
+                "panel flipped",
+                true,
+                "at 100 touch 3312 3207\nat 250 touch 3300 3200\nat 300 untouch\nat 500 touch 611 702\n\
+                 at 700 untouch\n",
+            ),
+            (
+                "console",
+                false,
+                "at 100 remote 1 33 44\nat 200 remote 2 -1 -1\nat 300 remote 1 280 200\n\
+                 at 400 remote 2 -1 -1\n",
+            ),
+        ] {
+            let mut script = String::from("state\n");
+            if flip {
+                script += "poke vna_mode 0x90\n";
+            }
+            script += inputs;
+            // A touch with the new calibration follows.
+            script += &format!(
+                "touchcal\ntouch {}\nat 200 untouch\nprocess 2\nprocess 2\n",
+                panel(100, 100)
+            );
+            bench.check(
+                &format!("{target} touch calibration {name}"),
+                &script,
+                &mut reached,
+            );
+        }
+        assert_reached(target, &reached, &["clear", "bitmap", "text", "adc"]);
+
+        // The touch test: lines of a drag by the panel and by the console, a
+        // click that comes during a drag and is not seen, and the click
+        // that ends the test.
+        let mut script = String::new();
+        for flip in [false, true] {
+            script += &format!("poke vna_mode {}\n", if flip { 0x90 } else { 0x10 });
+            script += &format!(
+                "at 100 touch {}\nat 260 touch {}\nat 420 touch {}\nat 600 untouch\n\
+                 at 800 touch {}\nat 860 buttons 2\nat 930 buttons 0\nat 1000 untouch\n\
+                 at 1200 remote 1 50 60\nat 1400 remote 1 80 90\nat 1600 remote 2 -1 -1\n\
+                 at 1800 buttons 2\nat 1900 buttons 0\ntouchtest\n",
+                panel(40, 50),
+                panel(120, 90),
+                panel(width - 30, height - 40),
+                panel(10, 10)
+            );
+        }
+        // A click with no touch before it, and a direction, which is no click.
+        script +=
+            "at 100 buttons 1\nat 200 buttons 0\nat 300 buttons 2\nat 400 buttons 0\ntouchtest\n";
+        bench.check(&format!("{target} touch test"), &script, &mut reached);
+        assert_reached(target, &reached, &["line"]);
+
+        // Negative control: the outer loop of the touch test without the
+        // wait of one pass is found at that pass.
+        let c = bench.c_record(&script);
+        let mut rust = bench.rust_record(&script, Fault::None);
+        assert_eq!(first_difference(&c, &rust), None);
+        let start = rust
+            .iter()
+            .position(|line| line.ends_with("touchtest"))
+            .unwrap();
+        let wait = (start..rust.len()).find(|&i| rust[i] == "sleep 1").unwrap();
+        rust.remove(wait);
+        assert_eq!(first_difference(&c, &rust), Some(wait), "{target}");
+
+        // The version screen, from its menu item: the clock and the battery
+        // about three times a second, until a click, a touch of the panel
+        // or a touch by the console.
+        let (menu, position) = find_button(&bench, "menu_config_cb", 2).unwrap();
+        let open = format!("mode_normal\nset {menu}\nmode_menu\npoke selection {position}\n");
+        let mut script = String::new();
+        for (pokes, inputs, after) in [
+            (
+                "",
+                "at 200 buttons 0\nat 1100 buttons 2\nat 1200 buttons 0\n".to_owned(),
+                "",
+            ),
+            (
+                "poke bdcr 0x100\npoke vbat_mv -5\npoke rtc_tr 0x235959\npoke rtc_dr 0x99f231\n\
+                 poke xtal 26000123\n",
+                format!("at 700 touch {}\nat 900 untouch\n", panel(100, 100)),
+                "advance 300\nprocess 2\n",
+            ),
+            (
+                "poke bdcr 0x200\npoke vbat_mv 32767\npoke rtc_tr 0\npoke rtc_dr 0x2101\n",
+                "at 500 remote 1 10 10\nat 600 remote 2 -1 -1\n".to_owned(),
+                "advance 300\nprocess 2\n",
+            ),
+            (
+                "poke bdcr 0x300\npoke vbat_mv 999\npoke vna_mode 0x90\n",
+                "at 200 buttons 0\nat 250 buttons 2\nat 300 buttons 0\n".to_owned(),
+                "",
+            ),
+        ] {
+            script += pokes;
+            script += &open;
+            script += &inputs;
+            lever(&mut script, 2);
+            script += after;
+        }
+        bench.check(&format!("{target} version"), &script, &mut reached);
+        assert_reached(target, &reached, &["battery", "textsize"]);
+
+        // `lcd_setBrightness`, as the start-up of the H4 image calls it.
+        let mut script = String::new();
+        for percent in [0, 1, 50, 99, 100, 255] {
+            script += &format!("brightness {percent}\n");
+        }
+        // The brightness item of the H4 menu: steps in both directions, a
+        // held lever to each end, a click together with a direction, which
+        // is a step, and the click that ends it.
+        let item = find_button(&bench, "menu_brightness_acb", 0);
+        assert_eq!(item.is_some(), board.h4, "{target}");
+        if let Some((menu, position)) = &item {
+            for (start, inputs) in [
+                (
+                    95,
+                    "at 300 buttons 1\nat 360 buttons 0\nat 700 buttons 1\nat 760 buttons 0\n\
+                      at 1100 buttons 4\nat 1160 buttons 0\nat 1500 buttons 2\nat 1600 buttons 0\n",
+                ),
+                (
+                    10,
+                    "at 300 buttons 4\nat 2200 buttons 0\nat 2600 buttons 1\nat 6000 buttons 0\n\
+                      at 6400 buttons 3\nat 6460 buttons 0\nat 6800 buttons 6\nat 6860 buttons 0\n\
+                      at 7200 buttons 5\nat 7260 buttons 0\nat 7600 buttons 2\nat 7700 buttons 0\n",
+                ),
+                (0, "at 300 buttons 2\nat 400 buttons 0\n"),
+            ] {
+                script += &format!(
+                    "poke brightness {start}\nmode_normal\nset {menu}\nmode_menu\npoke selection {position}\n\
+                     at 200 buttons 0\n{inputs}"
+                );
+                lever(&mut script, 2);
+            }
+        }
+        bench.check(&format!("{target} brightness"), &script, &mut reached);
+        if board.h4 {
+            assert_reached(target, &reached, &["backlight"]);
+            // Negative control: the outer loop of the brightness item
+            // without the wait of one pass is found at that pass.
+            let c = bench.c_record(&script);
+            let mut rust = bench.rust_record(&script, Fault::None);
+            assert_eq!(first_difference(&c, &rust), None);
+            let wait = rust.iter().position(|line| line == "sleep 1").unwrap();
+            rust.remove(wait);
+            assert_eq!(first_difference(&c, &rust), Some(wait), "{target}");
+        } else {
+            assert!(!reached.contains("backlight"), "{target}");
+        }
     }
 }
 
