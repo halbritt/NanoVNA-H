@@ -81,7 +81,7 @@ Build output goes under `~/.cache/build/nanovna-rust-port/reference-c/`, and
 `run.sh` refuses a build directory under `/tmp`.
 
 Results for this revision: `run.sh check` exits 0 on the shared build host. It
-writes 30 fixture files (6,521,430 bytes, 7,749 rows), and 191 of 191 controls
+writes 30 fixture files (6,623,094 bytes, 7,751 rows), and 197 of 197 controls
 behave as designed.
 
 ## 2. Oracles and what each build proves
@@ -714,45 +714,53 @@ instruction bytes to `H.elf` (`0x080127c0`, differing only in the 4-byte
 `l_re = (p2 + k_re) - p1` and `k_re = (p1 + k_re) - p2`, where
 `p1 = l_re * c`, `p2 = l_im * s`, `p3 = l_re * s`, `p4 = l_im * c`, and
 `tpim = p3 + p4` (`l_im = k_im - tpim`, `k_im = k_im + tpim`).
-`models.fft_model(..., order="f072")` reproduces `H-fft.elf` on all 290 full
+`models.fft_model(..., order="f072")` reproduces `H-fft.elf` on all 291 full
 rows (`same_nan_any` for NaN payloads), and with `REV_NIBBLE_DEFECTIVE`
-reproduces shipped `H.elf` on all 290 full rows (differing from `H-fft.elf` on
-113 full rows and 24 of 35 committed subset rows; `controls_fft.py` runs
-shipped `H.elf` under Unicorn directly against the 35-row subset).
+reproduces shipped `H.elf` on all 291 full rows (differing from `H-fft.elf` on
+113 full rows and 24 of 36 committed subset rows; `controls_fft.py` runs
+shipped `H.elf` under Unicorn directly against the 36-row subset).
 
 **Exact DFT and derived bound.** `refmath.fft_err` (`DyErr` exact dyadic
 equivalent of `refmath.Err`) evaluates the radix-2 butterfly tree in exact
 rational arithmetic using the exact values of the binary32 `sin_table_512`
 entries (`Err.exact`), taking per-butterfly `max(written_e, reassociated_e)` on
 real outputs so the bound holds simultaneously for written order, F072 unfused
-reassociated order, and F303 `vfma.f32` fused order (`H4.elf`). Across all 836
+reassociated order, and F303 `vfma.f32` fused order (`H4.elf`). Across all 838
 full-set rows (`146,432` bounded values on F072 and `555,008` on F303),
 observed error never exceeds `0.1792` of `tol` (`max_tol` `5.62818e+29` on F072
 and `6.30229e+29` on F303 from `2^118` `large` inputs; `0.118828` and
-`0.174476` on the committed 35-row subsets). Non-finite (`nonfinite`) rows take
-`nan_any` for NaN outputs and `exact` for Inf outputs, where `H4.elf`,
-`fft_f072`, and written unfused order all agree.
+`0.174476` on the committed 36-row subsets). Finite-overflow (`[2^120, 0]*N` in
+`large`) and non-finite (`nonfinite`) rows raise `Unbounded("may overflow")` /
+`Unbounded("not finite")` (`refmath.py:182,430` / `:170`) and take `nan_any`
+for NaN outputs and `exact` for Inf and finite-unbounded outputs, where
+`H4.elf`, `H-fft.elf`, and `models.fft_model(..., order="written")` all agree.
+Coverage gap of the bound: finite inputs above the `2^118` bounded regime
+whose non-trivial twiddle intermediates cross `F32_OVERFLOW` (`abs(v) + p >=
+F32_OVERFLOW`) without exact cancellation can differ between `H4.elf` fused
+`vfma.f32` and unfused evaluation, so neither `bound` nor cross-order `exact`
+covers that overflow transition outside exact-twiddle cases like `[2^120, 0]*N`.
 
 **Committed subset and reproducible full set.** To keep repository fixtures
-compact (`3,558,170` bytes total across both FFT files: `1,186,685` bytes in
-`fft-F072.vec` and `2,371,485` bytes in `fft-F303.vec`), each committed file
-carries a deterministic 35-row subset selected from the same seeded sequence
-(`gen_fft.py` `_subset_indices`: `impulse` `dir=0` indices
-`[0,1,2,15,10,11,12,13,173,N-37]`, `impulse_inv` `dir=1` `[10,173]`, `constant`
-`[0,1,2]`, `bin_tone` `[0,2,3,5]`, `random` `[0,1,3,4]`, all `3` `large`, all
-`3` `subnormal`, all `4` `nonfinite`, and `roundtrip_fwd`/`roundtrip_inv`
-`[0,1]`). On `F072`, the informational `image` column (shipped defective
-`H.elf`) is omitted from the committed subset while `out`, `rule`, `exact`, and
-`tol` remain. The full 836-row set (`290` rows / `11,439,640` bytes on `F072`,
-SHA-256 `706377d729e35faea11e890e4ea2e655a1a2ea7d4e55e20adf39ca6456a68eb1`;
-`546` rows / `36,912,763` bytes on `F303`, SHA-256
-`df36bdab2bf722225a7477d5afaad215eb6d1dfcbc7832d6f5eea513d0c4e460`) is
+compact (`3,659,834` bytes total across both FFT files: `1,220,618` bytes in
+`fft-F072.vec` and `2,439,216` bytes in `fft-F303.vec`), each committed file
+carries a deterministic 36-row subset selected from the same seeded sequence
+(`gen_fft.py` `_subset_indices`: `impulse` / `impulse_abcd` `dir=0` input
+indices `[0,1,2,15,10,11,12,13,173,N-37]`, `impulse_inv` `dir=1` class
+positions `[0,2]` (`inputs [10,173]`), `constant` `[0,1,2]`, `bin_tone`
+`[0,2,3,5]`, `random` `[0,1,3,4]`, all `4` `large`, all `3` `subnormal`, all `4`
+`nonfinite`, and `roundtrip_fwd[0]` / `roundtrip_inv[0]`). On `F072`, the
+informational `image` column (shipped defective `H.elf`) is omitted from the
+committed subset while `out`, `rule`, `exact`, and `tol` remain. The full
+838-row set (`291` rows / `11,479,072` bytes on `F072`, SHA-256
+`af9b1c9a33bdbf544abab05da0f766ef579588d2221897e0cb16e1926df77405`; `547` rows
+/ `36,980,361` bytes on `F303`, SHA-256
+`e8310e58f027b3b7ac00ea15192f09a8a890159c49a1ae21e278524bb9d3056e`) is
 reproduced with `tests/reference-c/run.sh fft-full`, and `run.sh check`
 regenerates and byte-compares both the committed subset and the full set
 against these `MANIFEST.json` digests.
 
-**Citation.** `math/fft-F072.vec` (`nanovna-fixture 1`, 35 committed rows,
-`rule exact` / `nan_any` for `F072`) and `math/fft-F303.vec` (35 committed rows,
+**Citation.** `math/fft-F072.vec` (`nanovna-fixture 1`, 36 committed rows,
+`rule exact` / `nan_any` for `F072`) and `math/fft-F303.vec` (36 committed rows,
 `rule bound` / `nan_any` / `exact` for `F303`). Both cover `impulse` /
 `impulse_abcd`, `impulse_inv`, `constant`, `bin_tone`, `random`, `large`,
 `subnormal`, `nonfinite`, and `roundtrip_fwd`/`roundtrip_inv`.

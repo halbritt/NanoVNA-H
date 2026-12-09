@@ -6,8 +6,8 @@
 #   run.sh check           two clean builds and generations; both must be
 #                          byte-identical to each other and match rust/fixtures
 #                          plus recorded full-set FFT digests; then controls
-#   run.sh fft-full [DIR]  build once and write the full 836-row FFT vectors
-#                          (290 F072 + 546 F303) to DIR, checking MANIFEST digests
+#   run.sh fft-full [DIR]  build once and write the full 838-row FFT vectors
+#                          (291 F072 + 547 F303) to DIR, checking MANIFEST digests
 #   run.sh controls        build once and run the negative controls only
 #   run.sh build           build once (for debugging)
 #
@@ -253,7 +253,7 @@ case "$mode" in
     generate "$build_root/fft-full" "$build_root/fft-full/fixtures" "$out"
     check_fft_full_digests "$out"
     sha256sum "$out/math/fft-F072.vec" "$out/math/fft-F303.vec"
-    echo "fft-full: wrote full 836-row FFT vectors to $out (MANIFEST digests verified)"
+    echo "fft-full: wrote full 838-row FFT vectors to $out (MANIFEST digests verified)"
     ;;
   check)
     check_tools; setup_venv
@@ -271,7 +271,7 @@ case "$mode" in
     check_fft_full_digests "$build_root/check-1/full-fft"
     py "$here/py/verify.py" --fixtures "$repo/rust/fixtures" --self-check
     py "$here/py/controls.py" --build "$build_root/check-1" --fixtures "$repo/rust/fixtures"
-    echo "check: two clean generations (subsets + full 836-row FFT) are byte-identical and match rust/fixtures + MANIFEST digests; controls passed"
+    echo "check: two clean generations (subsets + full 838-row FFT) are byte-identical and match rust/fixtures + MANIFEST digests; controls passed"
     ;;
   controls)
     check_tools; setup_venv

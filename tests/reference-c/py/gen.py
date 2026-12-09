@@ -1070,7 +1070,7 @@ def main():
     ap.add_argument("--repo", required=True)
     ap.add_argument("--generator-tree", required=True)
     ap.add_argument("--command", required=True)
-    ap.add_argument("--fft-full-out", help="optional directory to write the full 836-row math.fft fixtures")
+    ap.add_argument("--fft-full-out", help="optional directory to write the full 838-row math.fft fixtures")
     args = ap.parse_args()
 
     ctx = Ctx(args.build)
