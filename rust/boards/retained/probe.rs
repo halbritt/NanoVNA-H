@@ -153,6 +153,7 @@ fn vna_e1_boundary(
         42 => {
             black_box(b.inputs.pending());
         }
+        43 => b.system.wait_for_interrupt(),
         _ => b.clock.delay(Ticks(address)),
     }
 }

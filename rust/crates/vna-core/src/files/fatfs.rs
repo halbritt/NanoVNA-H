@@ -1,4 +1,4 @@
-use vna_fatfs::{DiskBackend, FatError, File, FileInfo, OpenMode, Volume, attr};
+use vna_fatfs::{DirectoryPattern, DiskBackend, FatError, File, FileInfo, OpenMode, Volume, attr};
 use vna_hal::workspace::StorageWorkspace;
 
 use super::{
@@ -7,7 +7,7 @@ use super::{
     script::{SCRIPT_BYTES, ScriptScratch},
 };
 
-const OBJECT_BYTES: usize = SCRATCH_BYTES - SCRIPT_BYTES;
+const OBJECT_BYTES: usize = SCRATCH_BYTES - SCRIPT_BYTES - size_of::<DirectoryPattern>();
 
 /// Run one file operation using the board's SD disk and the shared workspace.
 /// The operation mounts on demand. Its directory and file operations share
@@ -28,11 +28,13 @@ pub fn with_script_fatfs<T>(
     operation: impl FnOnce(&mut dyn FileSystem, &mut Scratch, &mut ScriptScratch) -> T,
 ) -> T {
     let (scratch, second_half) = storage.parts();
-    let (objects, script) = second_half.split_at_mut(OBJECT_BYTES);
+    let (objects, rest) = second_half.split_at_mut(OBJECT_BYTES);
+    let (script, pattern) = rest.split_at_mut(SCRIPT_BYTES);
     let objects = objects.try_into().unwrap();
     let script = script.try_into().unwrap();
     let mut fs = FatFs {
         objects: Some(objects),
+        pattern: pattern.try_into().unwrap(),
         volume: None,
         disk,
     };
@@ -41,6 +43,7 @@ pub fn with_script_fatfs<T>(
 
 struct FatFs<'w, 'd> {
     objects: Option<&'w mut [u8; OBJECT_BYTES]>,
+    pattern: &'w mut DirectoryPattern,
     volume: Option<Volume<'w>>,
     disk: &'d mut dyn DiskBackend,
 }
@@ -78,7 +81,13 @@ impl FileSystem for FatFs<'_, '_> {
     fn mount(&mut self) -> Result<(), FsError> {
         if self.volume.is_none() {
             let objects = self.objects.take().ok_or(FsError::Io)?;
-            self.volume = Some(Volume::mount_objects(objects, self.disk)?);
+            match Volume::try_mount_objects(objects, self.disk) {
+                Ok(volume) => self.volume = Some(volume),
+                Err((error, objects)) => {
+                    self.objects = Some(objects);
+                    return Err(error.into());
+                }
+            }
         }
         Ok(())
     }
@@ -115,25 +124,16 @@ impl FileSystem for FatFs<'_, '_> {
     ) -> Result<(), FsError> {
         let volume = self.volume.as_mut().ok_or(FsError::Io)?;
         let mut info = FileInfo::empty();
-        let mut dir = volume.opendir_matching(self.disk, b"", pattern)?;
         let mut entry = Entry::empty();
-        let result = loop {
-            match dir.next_entry(self.disk, &mut info, pattern.is_some()) {
-                Ok(true) => {}
-                result => break result,
-            }
+        Ok(volume.walk_root(self.disk, pattern, self.pattern, &mut info, &mut |info| {
             entry.name.fill(0);
             for (dst, src) in entry.name.iter_mut().zip(info.name_bytes()) {
                 *dst = *src;
             }
             entry.size = FileSize::from(info.size);
             entry.directory = info.attrib & attr::DIRECTORY != 0;
-            if !visit(&entry) {
-                break Ok(false);
-            }
-        };
-        let close = dir.close(self.disk);
-        result.and(close).map_err(FsError::from)
+            visit(&entry)
+        })?)
     }
 
     fn unlink(&mut self, name: &[u8]) -> Result<(), FsError> {

@@ -105,10 +105,10 @@ int main(void) {
   vna_rust_main();
 }
 
+bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
+
 /* The instrument calls this once its codec setup and I2S startup have finished. */
 void vna_i2c_working_timing(void) { i2c_set_timings(STM32_I2C_TIMINGR); }
-
-bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
 
 /* ChibiOS restarts its timeout when obtaining the next byte or USB buffer.
    Drain what is available immediately, then wait for one byte using only the
@@ -250,6 +250,7 @@ extern uint32_t get_backup_data32(uint16_t id);
 extern void set_backup_data32(uint16_t id, uint32_t word);
 uint32_t vna_rtc_backup(uint8_t index) { return get_backup_data32(index); }
 void vna_rtc_save(uint8_t index, uint32_t value) { set_backup_data32(index, value); }
+bool vna_rtc_on_crystal(void) { return (RCC->BDCR & RCC_BDCR_RTCSEL) == STM32_RTCSEL_LSE; }
 bool vna_rtc_output(void) { return rtc_clock_output_enabled() != 0; }
 void vna_rtc_set_output(bool on) {
   if (vna_rtc_output() != on) rtc_clock_output_toggle();
@@ -271,7 +272,13 @@ bool vna_flash_program(uint32_t address, const uint16_t *data, size_t count) {
   }
   bool ok = true;
   for (size_t i = 0; i < count && ok; ++i) {
+#if defined(STM32F072xB)
+    /* A torn commit can already read zero. RM0091 section 3.2.2 allows
+       programming zero again so the halfword survives the next power cut. */
+    if (data[i] != 0 && dst[i] == data[i]) continue;
+#else
     if (dst[i] == data[i]) continue;
+#endif
     while (FLASH->SR & FLASH_SR_BSY) {}
     FLASH->SR = errors | FLASH_SR_EOP;
     FLASH->CR |= FLASH_CR_PG;
@@ -334,6 +341,10 @@ void vna_thread_sleep(uint32_t ticks) {
   vna_require_unlocked();
   if (ticks == TIME_INFINITE) { chThdSleep(ticks - 1U); ticks = 1; }
   if (ticks) chThdSleep(ticks);
+}
+void vna_wait_for_interrupt(void) {
+  vna_require_unlocked();
+  __WFI();
 }
 /* Ordinary ChibiOS APIs may unconditionally re-enable interrupts on F072.
    Check before entering any such API from the Rust boundary. */

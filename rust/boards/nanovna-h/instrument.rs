@@ -1,0 +1,123 @@
+//! The instrument owns one application state on the retained ChibiOS main thread.
+use super::{BOOT_HEARTBEAT, Board, peripherals, vna_stack_guards};
+use core::sync::atomic::Ordering;
+use vna_core::app::AppState;
+#[path = "audio.rs"]
+mod audio;
+#[cfg(not(board_h4))]
+use vna_core::{plot::H as Geometry, storage::H_POINTS as POINTS};
+#[cfg(board_h4)]
+use vna_core::{plot::H4 as Geometry, storage::H4_POINTS as POINTS};
+
+struct TargetHal;
+impl vna_app::Hal<POINTS> for TargetHal {
+    type Board = Geometry;
+    type Pin = peripherals::Pin;
+    type Spi = crate::spi::Spi;
+    type I2c = peripherals::I2cPort;
+    type Flash = peripherals::FlashPort;
+    type Rtc = peripherals::RtcPort;
+    type Adc = peripherals::Analog;
+    type Dac = peripherals::DacPort;
+    const BACKLIGHT_CHANNEL: peripherals::DacChannel = peripherals::DacChannel::Two;
+    type System = peripherals::System;
+    type Inputs = peripherals::Inputs;
+    fn input_request(input: peripherals::Input) -> u8 {
+        match input {
+            peripherals::Input::Touch => vna_core::app::op::TOUCH,
+            _ => vna_core::app::op::LEVER,
+        }
+    }
+    fn buttons(_: &Self::Inputs) -> u8 {
+        unsafe extern "C" {
+            fn vna_gpio_get(id: u8) -> bool;
+        }
+        use vna_core::ui::input::button;
+        let mut bits = 0;
+        for (id, flag) in [(1, button::DOWN), (2, button::PUSH), (3, button::UP)] {
+            if unsafe { vna_gpio_get(id) } {
+                bits |= flag;
+            }
+        }
+        bits
+    }
+    fn touch_channel(axis: vna_core::ui::TouchAxis) -> peripherals::AdcChannel {
+        match axis {
+            vna_core::ui::TouchAxis::X => peripherals::AdcChannel::TouchX,
+            vna_core::ui::TouchAxis::Y => peripherals::AdcChannel::TouchY,
+        }
+    }
+    type Clock = crate::BoardClock;
+    type Audio = audio::BoardAudio;
+}
+
+type State = AppState<POINTS>;
+static mut MEASUREMENTS: vna_app::Measurements = vna_app::Measurements::new();
+static mut GRAPH: vna_app::Graph<Geometry, POINTS> = vna_app::Graph::zeroed();
+#[unsafe(no_mangle)]
+static mut T13_APP: State = State::zeroed();
+core::arch::global_asm!(
+    ".global config",
+    ".type config, %object",
+    ".set config, T13_APP + {offset}",
+    ".size config, {size}",
+    offset = const State::CONFIG_OFFSET,
+    size = const core::mem::size_of::<vna_core::storage::Config>(),
+);
+
+// The ChibiOS reset vector runs .init_array before it starts USB or the ADC.
+// Their C readers can then see the restored configuration even on the first IRQ.
+#[used]
+#[unsafe(link_section = ".init_array")]
+static LOAD_CONFIG: extern "C" fn() = load_config;
+
+extern "C" fn load_config() {
+    let flash = peripherals::FlashPort(());
+    // The constructor has exclusive access until the board starts interrupts.
+    vna_app::load_config::<Geometry, POINTS>(unsafe { &mut *(&raw mut T13_APP) }, &flash);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn vna_rust_main() -> ! {
+    let mut board = Board::take().unwrap();
+    audio::install(&mut board);
+    let app = unsafe { &mut *(&raw mut T13_APP) };
+    let mut console = None;
+    let mut port = vna_app::boot(
+        app,
+        vna_app::Hardware::<TargetHal, POINTS> {
+            // The main thread exclusively owns these caches.
+            measurements: unsafe { &mut *(&raw mut MEASUREMENTS) },
+            graph: unsafe { &mut *(&raw mut GRAPH) },
+            workspace: board.workspace,
+            lcd_reset: board.pins.lcd_reset,
+            touch: [
+                board.pins.touch_xp,
+                board.pins.touch_xn,
+                board.pins.touch_yp,
+                board.pins.touch_yn,
+            ],
+            spi: board.spi,
+            i2c: board.i2c,
+            flash: board.flash,
+            rtc: board.rtc,
+            adc: board.adc,
+            dac: board.dac,
+            system: board.system,
+            inputs: board.inputs,
+            clock: &board.clock,
+            audio: audio::BoardAudio,
+            cdc: &mut board.cdc,
+            uart: &mut board.uart,
+            console: &mut console,
+        },
+    );
+    port.draw(app);
+    let mut passes = 0_u32;
+    loop {
+        assert!(unsafe { vna_stack_guards() });
+        vna_app::step(app, &mut port);
+        passes = passes.wrapping_add(1);
+        BOOT_HEARTBEAT.store(passes, Ordering::Relaxed);
+    }
+}

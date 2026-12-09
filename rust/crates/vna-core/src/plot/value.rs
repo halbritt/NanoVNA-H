@@ -194,7 +194,7 @@ pub(super) fn value_format(kind: u8, delta: bool, buffer: &mut [u8; 8]) -> &[u8]
 }
 
 /// `trace_info_list[].symbol`.
-pub(super) fn symbol(kind: u8) -> &'static [u8] {
+pub fn symbol(kind: u8) -> &'static [u8] {
     const CODES: [u8; kind::COUNT as usize] = [
         1, 2, 3, 0, 0, 0, 0, 0, 0, 4, 4, 4, 2, 5, 5, 5, 4, 4, 6, 7, 6, 7, 0, 4, 4, 4, 4, 4, 4, 0,
     ];

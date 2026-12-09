@@ -1,0 +1,213 @@
+//! Shared NanoVNA instrument. The caller owns the state, peripherals and interrupt source.
+#![no_std]
+use vna_core::{
+    app::{self, AppState},
+    console::{
+        Console,
+        wire::{Serial, Wire},
+    },
+    plot,
+    storage::{self, Config, Layout, Storage},
+    sweep,
+};
+use vna_drivers::{
+    lcd::{H4Panel, HPanel, Lcd, PanelFamily},
+    sd::SdCard,
+    si5351::{BandMode, Si5351, Target},
+    tlv320aic3204::Tlv320Aic3204,
+};
+use vna_hal::{self as hal, Flash, Monotonic, Ticks, board};
+
+mod commands;
+mod display;
+mod fatfs;
+mod files;
+mod measurement;
+pub use display::Graph;
+pub use measurement::Measurements;
+mod sweep_port;
+#[cfg(test)]
+mod tests;
+mod user_interface;
+pub use sweep_port::Port;
+
+pub trait Profile<const N: usize>: plot::Board {
+    type Panel: PanelFamily;
+    const CAPS: &'static board::Capabilities;
+    const UI: vna_core::ui::Board;
+    const LAYOUT: Layout<N>;
+    const DEFAULT: Config;
+    const TARGET: Target;
+    fn panel() -> Self::Panel;
+}
+impl Profile<{ storage::H_POINTS }> for plot::H {
+    type Panel = HPanel;
+    const CAPS: &'static board::Capabilities = &board::H;
+    const UI: vna_core::ui::Board = vna_core::ui::H;
+    const LAYOUT: Layout<{ storage::H_POINTS }> = storage::H;
+    const DEFAULT: Config = app::H_DEFAULT_CONFIG;
+    const TARGET: Target = Target::H;
+    fn panel() -> HPanel {
+        HPanel::new()
+    }
+}
+impl Profile<{ storage::H4_POINTS }> for plot::H4 {
+    type Panel = H4Panel;
+    const CAPS: &'static board::Capabilities = &board::H4;
+    const UI: vna_core::ui::Board = vna_core::ui::H4;
+    const LAYOUT: Layout<{ storage::H4_POINTS }> = storage::H4;
+    const DEFAULT: Config = app::H4_DEFAULT_CONFIG;
+    const TARGET: Target = Target::H4;
+    fn panel() -> H4Panel {
+        H4Panel
+    }
+}
+
+/// The interrupt producer and its handoff belong to this instrument instance.
+pub trait Audio {
+    type Sums: sweep::Accumulator;
+    fn gate(&self) -> &sweep::Acquisition<Self::Sums>;
+    fn reference(&mut self, offset: i32);
+    fn capture(
+        &mut self,
+        now: u32,
+        delay: u32,
+        bandwidth: u16,
+        lane: Option<bool>,
+        samples: &mut [i16; 192],
+        system: &mut impl hal::SystemControl,
+    );
+}
+
+pub trait Hal<const N: usize> {
+    type Board: Profile<N>;
+    type Pin: hal::GpioPin;
+    type Spi: hal::SpiBus;
+    type I2c: hal::I2c;
+    type Flash: Flash;
+    type Rtc: hal::RtcControl;
+    type Adc: hal::AdcWatchdog;
+    type Dac: hal::Dac;
+    const BACKLIGHT_CHANNEL: <Self::Dac as hal::Dac>::Channel;
+    type System: hal::SystemControl;
+    type Inputs: hal::InputEdges;
+    fn input_request(input: <Self::Inputs as hal::InputEdges>::Input) -> u8;
+    fn buttons(inputs: &Self::Inputs) -> u8;
+    fn touch_channel(axis: vna_core::ui::TouchAxis) -> <Self::Adc as hal::Adc>::Channel;
+    type Clock: Monotonic;
+    type Audio: Audio;
+}
+
+pub struct Hardware<'a, H: Hal<N>, const N: usize> {
+    pub measurements: &'a mut Measurements,
+    pub graph: &'a mut Graph<H::Board, N>,
+    pub workspace: &'a mut hal::workspace::HWorkspace,
+    pub lcd_reset: H::Pin,
+    /// XP, XN, YP and YN in ui::TouchLine order.
+    pub touch: [H::Pin; 4],
+    pub spi: H::Spi,
+    pub i2c: H::I2c,
+    pub flash: H::Flash,
+    pub rtc: H::Rtc,
+    pub adc: H::Adc,
+    pub dac: H::Dac,
+    pub system: H::System,
+    pub inputs: H::Inputs,
+    pub clock: &'a H::Clock,
+    pub audio: H::Audio,
+    pub cdc: &'a mut dyn hal::Cdc,
+    pub uart: &'a mut dyn Serial,
+    /// The caller owns the console and its wire for the lifetime of the port.
+    pub console: &'a mut Option<(Console, Wire<'a>)>,
+}
+/// Called before USB/ADC startup on hardware, or before simulated reset completes.
+pub fn load_config<B: Profile<N>, const N: usize>(state: &mut AppState<N>, flash: &impl Flash) {
+    let mut config = B::DEFAULT;
+    let _ = Storage::new(B::LAYOUT).recall_config(flash, &mut config);
+    state.init(&config);
+}
+
+/// Initialize the instrument and queue its first full redraw. The caller draws
+/// before the first loop step, after this function has released its stack frame.
+#[inline(never)]
+pub fn boot<'a, H: Hal<N>, const N: usize>(
+    app: &mut AppState<N>,
+    mut hw: Hardware<'a, H, N>,
+) -> Port<'a, H, N> {
+    let mut storage = Storage::new(H::Board::LAYOUT);
+    if storage.recall_slot(&hw.flash, 0, &mut app.props).is_err() {
+        app.load_default_properties();
+    }
+    hw.audio.reference(app.config.if_frequency);
+    let mut panel = Lcd::with_panel(H::Board::panel(), hw.lcd_reset);
+    let _ = panel.init(&mut hw.spi, hw.clock);
+    if H::Board::CAPS.backlight_dac {
+        vna_drivers::lcd::set_brightness(&mut hw.dac, H::BACKLIGHT_CHANNEL, app.config.brightness);
+    }
+    if app.vna_mode(app::vna_mode::FLIP_DISPLAY) {
+        panel.set_flip(&mut hw.spi, true);
+    }
+    let mode = BandMode::from_raw(app.config.band_mode.into());
+    let mut synth = Si5351::new(
+        mode,
+        app.config.crystal_frequency,
+        app.config.harmonic_threshold,
+        app.config.if_frequency,
+    );
+    let _ = synth.init(&mut hw.i2c, hw.clock, mode);
+    let mut card = SdCard::c_compat();
+    let _ = card.initialize(&mut hw.spi, hw.clock);
+    let _ = Tlv320Aic3204::init(&mut hw.i2c);
+    hw.clock.delay(Ticks::from_ms(200));
+    hw.graph.init();
+    let console = hw.console.insert((
+        Console::default(),
+        Wire::new(hw.cdc, hw.uart, hw.clock, commands::connection(app)),
+    ));
+    let mut port = Port {
+        measurements: hw.measurements,
+        graph: hw.graph,
+        card,
+        ui: vna_core::ui::Ui::new(H::Board::UI),
+        ui_font: vna_core::gfx::FontKind::Normal,
+        ui_fg: vna_core::gfx::Pixel::BLACK,
+        ui_bg: vna_core::gfx::Pixel::BLACK,
+        touch: hw.touch,
+        input_bits: 0,
+        flip_redraw_pending: false,
+        workspace: hw.workspace,
+        console: Some(console),
+        storage,
+        panel,
+        synth,
+        flash: hw.flash,
+        rtc: hw.rtc,
+        adc: hw.adc,
+        system: hw.system,
+        inputs: hw.inputs,
+        i2c: hw.i2c,
+        spi: hw.spi,
+        audio: hw.audio,
+        clock: hw.clock,
+        last_battery: -1,
+        command_break: false,
+        sweep_color: app.config.palette[17],
+        grid_color: app.config.palette[2],
+    };
+    port.apply_properties(app);
+    app.request_to_redraw(app::redraw::PLOT | app::redraw::ALL);
+    port
+}
+
+impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
+    fn apply_properties(&mut self, app: &mut AppState<N>) {
+        app.update_frequencies(self);
+        self.measurements
+            .mode(app, self.graph, app.props.measurement);
+    }
+}
+
+/// Run one firmware pass. Hardware repeats it on the instrument thread.
+pub fn step<H: Hal<N>, const N: usize>(app: &mut AppState<N>, port: &mut Port<'_, H, N>) {
+    sweep::loop_step(app, port);
+}

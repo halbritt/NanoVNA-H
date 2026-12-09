@@ -1,0 +1,403 @@
+use super::std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+    vec,
+    vec::Vec,
+};
+use super::*;
+use core::marker::PhantomData;
+use vna_core::{cal::Sample, console::wire::Serial};
+use vna_hal::*;
+
+#[derive(Clone, Copy)]
+pub struct Sums;
+impl sweep::Accumulator for Sums {
+    fn reset(&mut self) {}
+    fn process(&mut self, _: &AudioBlock) {}
+    fn gamma(&self) -> Sample {
+        [0.5, -0.25]
+    }
+}
+
+pub struct Signals {
+    now: Cell<u32>,
+    gate: sweep::Acquisition<Sums>,
+    pub bus_down: Cell<bool>,
+    bus_error: Cell<Option<I2cError>>,
+    pub idles: Cell<u32>,
+    pub battery: Cell<i16>,
+    pub backlight: Cell<Option<u16>>,
+    pub year: Cell<u16>,
+    pub display_writes: Cell<usize>,
+    screen_pixels: usize,
+    pub full_screen_fills: Cell<usize>,
+    pub lcd_commands: RefCell<Vec<u8>>,
+    pub input: RefCell<VecDeque<u8>>,
+    pub output: RefCell<Vec<u8>>,
+    pub usb_enabled: Cell<bool>,
+}
+#[derive(Clone)]
+pub struct Model(pub Rc<Signals>);
+impl Model {
+    fn new(screen_pixels: usize) -> Self {
+        Self(Rc::new(Signals {
+            now: Cell::new(0),
+            gate: sweep::Acquisition::new(Sums),
+            bus_down: Cell::new(false),
+            bus_error: Cell::new(None),
+            idles: Cell::new(0),
+            battery: Cell::new(3700),
+            backlight: Cell::new(None),
+            year: Cell::new(2026),
+            display_writes: Cell::new(0),
+            screen_pixels,
+            full_screen_fills: Cell::new(0),
+            lcd_commands: RefCell::default(),
+            input: RefCell::default(),
+            output: RefCell::default(),
+            usb_enabled: Cell::new(true),
+        }))
+    }
+}
+impl Audio for Model {
+    type Sums = Sums;
+    fn gate(&self) -> &sweep::Acquisition<Sums> {
+        &self.0.gate
+    }
+    fn reference(&mut self, _: i32) {}
+    fn capture(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: u16,
+        _: Option<bool>,
+        samples: &mut [i16; 192],
+        _: &mut impl SystemControl,
+    ) {
+        samples.fill(17);
+    }
+}
+impl I2c for Model {
+    fn write(&mut self, _: Address7, _: &[u8]) {
+        if self.0.bus_down.get() {
+            self.0.bus_error.set(Some(I2cError::Nack));
+        }
+    }
+    fn write_read(&mut self, address: Address7, bytes: &[u8], read: &mut [u8]) {
+        I2c::write(self, address, bytes);
+        read.fill(0);
+    }
+    fn take_error(&mut self) -> Option<I2cError> {
+        self.0.bus_error.take()
+    }
+}
+pub struct Selected<'a> {
+    model: &'a Model,
+    mode: SpiMode,
+    data: bool,
+}
+impl SpiTransaction for Selected<'_> {
+    fn faulted(&self) -> bool {
+        false
+    }
+    fn set_display_data(&mut self, data: bool) {
+        self.data = data;
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        if self.mode == SpiMode::DisplayWrite && !self.data {
+            self.model
+                .0
+                .lcd_commands
+                .borrow_mut()
+                .extend_from_slice(bytes);
+        }
+    }
+    fn read(&mut self, dst: &mut [u8]) {
+        dst.fill(0xff);
+    }
+    fn fill(&mut self, _: u16, count: usize) {
+        let io = &self.model.0;
+        if count == io.screen_pixels {
+            io.full_screen_fills.set(io.full_screen_fills.get() + 1);
+        }
+        self.model
+            .0
+            .display_writes
+            .set(self.model.0.display_writes.get() + count);
+    }
+    fn transfer_in_place(&mut self, dst: &mut [u8]) {
+        self.read(dst);
+    }
+    fn start_write(&mut self, src: &[u8], render: &mut dyn FnMut()) {
+        self.model
+            .0
+            .display_writes
+            .set(self.model.0.display_writes.get() + src.len() / 2);
+        render();
+    }
+}
+impl SpiBus for Model {
+    type Selected<'a> = Selected<'a>;
+    fn select(&mut self, mode: SpiMode) -> Selected<'_> {
+        Selected {
+            model: self,
+            mode,
+            data: false,
+        }
+    }
+    fn idle_clocks(&mut self, _: usize, _: u32) {}
+    fn take_fault(&mut self) -> bool {
+        false
+    }
+}
+impl Monotonic for Model {
+    fn now(&self) -> Ticks {
+        let now = self.0.now.get();
+        self.0.now.set(now + 1);
+        Ticks(now)
+    }
+    fn delay(&self, duration: Ticks) {
+        self.0.now.set(self.0.now.get() + duration.0);
+    }
+}
+impl GpioPin for Model {
+    fn configure(&mut self, _: PinMode) {}
+    fn set_high(&mut self, _: bool) {}
+    fn is_high(&self) -> bool {
+        false
+    }
+}
+impl Adc for Model {
+    type Channel = u8;
+    fn sample(&mut self, _: u8) -> u16 {
+        0
+    }
+    fn vbat(&mut self) -> Option<i16> {
+        Some(self.0.battery.get())
+    }
+}
+impl Dac for Model {
+    type Channel = u8;
+    fn write(&mut self, channel: u8, code: u16) {
+        assert_eq!(channel, 2);
+        self.0.backlight.set(Some(code));
+    }
+}
+impl AdcWatchdog for Model {
+    fn set_touch_watchdog(&mut self, _: bool) {}
+}
+impl InputEdges for Model {
+    type Input = u8;
+    fn pending(&self) -> bool {
+        false
+    }
+    fn poll(&mut self) -> Option<EdgeEvent<u8>> {
+        None
+    }
+}
+impl Rtc for Model {
+    type Error = ();
+    fn read(&self) -> Result<Calendar, ()> {
+        Ok(Calendar {
+            year: self.0.year.get(),
+            month: 3,
+            day: 4,
+            hour: 5,
+            minute: 6,
+            second: 7,
+        })
+    }
+    fn set(&mut self, time: Calendar) -> Result<(), ()> {
+        self.0.year.set(time.year);
+        Ok(())
+    }
+}
+impl RtcControl for Model {
+    fn trim_ppm(&self) -> f32 {
+        0.
+    }
+    fn set_trim_ppm(&mut self, _: f32) -> Result<(), ()> {
+        Ok(())
+    }
+    fn output_512hz(&self) -> bool {
+        false
+    }
+    fn set_output_512hz(&mut self, _: bool) {}
+    fn backup_word(&self, _: u8) -> Result<u32, ()> {
+        Ok(0)
+    }
+    fn set_backup_word(&mut self, _: u8, _: u32) -> Result<(), ()> {
+        Ok(())
+    }
+}
+impl SystemControl for Model {
+    fn unique_id(&self) -> [u32; 3] {
+        [0; 3]
+    }
+    fn reset(&mut self) -> ! {
+        panic!("unexpected reset")
+    }
+    fn enter_dfu(&mut self) -> ! {
+        panic!("unexpected DFU")
+    }
+    fn idle(&mut self) {
+        self.0.idles.set(self.0.idles.get() + 1);
+        self.delay(Ticks::from_ms(1));
+    }
+    fn wait_for_interrupt(&mut self) {
+        self.delay(Ticks::from_us(250));
+        self.0
+            .gate
+            .block(&mut Sums, self.now().0, &[[0; 2]; AUDIO_FRAMES]);
+    }
+}
+impl Cdc for Model {
+    fn reset(&mut self, enabled: bool) {
+        self.0.usb_enabled.set(enabled);
+    }
+    fn connected(&self) -> bool {
+        self.0.usb_enabled.get()
+    }
+    fn generation(&self) -> u32 {
+        0
+    }
+    fn read(&mut self, dst: &mut [u8]) -> usize {
+        let mut queue = self.0.input.borrow_mut();
+        let count = dst.len().min(queue.len());
+        for byte in &mut dst[..count] {
+            *byte = queue.pop_front().unwrap();
+        }
+        count
+    }
+    fn write(&mut self, src: &[u8], _: Ticks) -> usize {
+        self.0.output.borrow_mut().extend_from_slice(src);
+        src.len()
+    }
+}
+impl Serial for Model {
+    fn reset(&mut self) {}
+    fn set_console_baud(&mut self, _: u32) -> bool {
+        true
+    }
+    fn read(&mut self, _: &mut [u8], _: Ticks) -> usize {
+        0
+    }
+    fn write(&mut self, src: &[u8], _: Ticks) -> usize {
+        src.len()
+    }
+}
+pub struct Memory {
+    start: u32,
+    bytes: Vec<u8>,
+}
+impl Flash for Memory {
+    type Error = ();
+    fn view(&self, address: u32, len: usize) -> Result<&[u8], ()> {
+        let start = address.checked_sub(self.start).ok_or(())? as usize;
+        self.bytes.get(start..start + len).ok_or(())
+    }
+    fn erase_page(&mut self, address: u32) -> Result<(), ()> {
+        let i = (address - self.start) as usize;
+        self.bytes
+            .get_mut(i..i + storage::PAGE_SIZE as usize)
+            .ok_or(())?
+            .fill(0xff);
+        Ok(())
+    }
+    fn program(&mut self, address: u32, words: &[u16]) -> Result<(), ()> {
+        let i = (address - self.start) as usize;
+        let dest = self.bytes.get_mut(i..i + 2 * words.len()).ok_or(())?;
+        for (pair, src) in dest.chunks_exact_mut(2).zip(words) {
+            pair.copy_from_slice(&src.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+pub struct TestHal<B>(PhantomData<B>);
+impl<B: Profile<N>, const N: usize> Hal<N> for TestHal<B> {
+    type Board = B;
+    type Pin = Model;
+    type Spi = Model;
+    type I2c = Model;
+    type Flash = Memory;
+    type Dac = Model;
+    const BACKLIGHT_CHANNEL: u8 = 2;
+    type Adc = Model;
+    type Rtc = Model;
+    type Inputs = Model;
+    type System = Model;
+    type Clock = Model;
+    type Audio = Model;
+    fn input_request(i: u8) -> u8 {
+        i
+    }
+    fn buttons(_: &Model) -> u8 {
+        0
+    }
+    fn touch_channel(_: vna_core::ui::TouchAxis) -> u8 {
+        0
+    }
+}
+pub fn with_board<B: Profile<N>, const N: usize>(
+    prepare: impl FnOnce(&mut AppState<N>, &mut Memory),
+    run: impl FnOnce(&mut AppState<N>, &mut Port<'_, TestHal<B>, N>, &Signals),
+) {
+    let m = Model::new((B::LCD_WIDTH * B::LCD_HEIGHT) as usize);
+    let mut flash = Memory {
+        start: B::LAYOUT.storage_start(),
+        bytes: vec![
+            0xff;
+            (B::LAYOUT.config_address() + storage::PAGE_SIZE - B::LAYOUT.storage_start())
+                as usize
+        ],
+    };
+    let mut app = AppState::zeroed();
+    load_config::<B, N>(&mut app, &flash);
+    prepare(&mut app, &mut flash);
+    let mut graph = Graph::zeroed();
+    let mut measurements = Measurements::new();
+    let mut workspace = hal::workspace::HWorkspace::new();
+    let mut usb = m.clone();
+    let mut uart = m.clone();
+    let mut console = None;
+    let mut port = boot(
+        &mut app,
+        Hardware::<TestHal<B>, N> {
+            measurements: &mut measurements,
+            graph: &mut graph,
+            workspace: &mut workspace,
+            lcd_reset: m.clone(),
+            touch: core::array::from_fn(|_| m.clone()),
+            spi: m.clone(),
+            i2c: m.clone(),
+            flash,
+            rtc: m.clone(),
+            adc: m.clone(),
+            dac: m.clone(),
+            system: m.clone(),
+            inputs: m.clone(),
+            clock: &m,
+            audio: m.clone(),
+            cdc: &mut usb,
+            uart: &mut uart,
+            console: &mut console,
+        },
+    );
+    port.draw(&mut app);
+    run(&mut app, &mut port, &m.0);
+}
+pub fn shell<B: Profile<N>, const N: usize>(
+    app: &mut AppState<N>,
+    port: &mut Port<'_, TestHal<B>, N>,
+    io: &Signals,
+    line: &[u8],
+) -> Vec<u8> {
+    port.service(app, false);
+    io.output.borrow_mut().clear();
+    io.input.borrow_mut().extend(line);
+    io.input.borrow_mut().push_back(b'\r');
+    port.service(app, false);
+    port.service(app, true);
+    core::mem::take(&mut *io.output.borrow_mut())
+}
