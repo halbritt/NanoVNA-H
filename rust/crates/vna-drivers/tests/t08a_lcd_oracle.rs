@@ -53,7 +53,6 @@ struct DisplayModel {
     modes: Vec<SpiMode>,
     in_flight: bool,
     fault_latched: bool,
-    tx_only_fault: bool,
     fault_after_start_write: Option<usize>,
     fault_after_cmd: Option<u8>,
 }
@@ -88,7 +87,6 @@ impl DisplayModel {
             modes: Vec::new(),
             in_flight: false,
             fault_latched: false,
-            tx_only_fault: false,
             fault_after_start_write: None,
             fault_after_cmd: None,
         }
@@ -246,8 +244,7 @@ struct MockTx<'a> {
 
 impl SpiTransaction for MockTx<'_> {
     fn faulted(&self) -> bool {
-        let m = self.model.borrow();
-        m.fault_latched || m.tx_only_fault
+        self.model.borrow().fault_latched
     }
 
     fn set_display_data(&mut self, data: bool) {
@@ -837,42 +834,6 @@ int main(int argc, char **argv) {
   // 5. Read-back (ILI9341/ST7789 receive 3 bytes/px into out before packing to u16)
   uint16_t readback[72 * 2];
   lcd_read_memory(10, 0, 12, 6, readback);
-
-  // Screen adaptor oracle mode (Screen::fill, small_text, bitmap, stream_cells, set_rotation)
-  if (argc > 2 && strcmp(argv[2], "screen") == 0) {
-    memset(g_gram, 0, sizeof(uint16_t) * LCD_WIDTH * LCD_HEIGHT);
-    background_color = 0x1111;
-    lcd_fill(1, 2, 12, 5);
-    foreground_color = 0x2222;
-    background_color = 0x3333;
-#if _USE_FONT_ != _USE_SMALL_FONT_
-    lcd_set_font(FONT_SMALL);
-    lcd_printf(10, 20, "hi");
-    lcd_set_font(FONT_NORMAL);
-#else
-    lcd_printf(10, 20, "hi");
-#endif
-    static const uint8_t bmp5x7[7] = {0xF8, 0x88, 0xF8, 0x88, 0x88, 0xA8, 0x50};
-    foreground_color = 0x4444;
-    background_color = 0x5555;
-    lcd_blitBitmap(30, 40, 5, 7, bmp5x7);
-    lcd_set_rotation(DISPLAY_ROTATION_90);
-    for (int i = 0; i < 12; i++) {
-      ((pixel_t *)lcd_get_cell_buffer())[i] = (uint16_t)(0x2100 + i * 19);
-    }
-    lcd_bulk_continue(0, 0, 6, 2);
-    for (int i = 0; i < 12; i++) {
-      ((pixel_t *)lcd_get_cell_buffer())[i] = (uint16_t)(0x4300 + i * 23);
-    }
-    lcd_bulk_continue(6, 2, 4, 3);
-    lcd_bulk_finish();
-    emit_u32((uint32_t)g_trace_len);
-    fwrite(g_trace, sizeof(trace_entry_t), g_trace_len, stdout);
-    emit_u32(LCD_WIDTH * LCD_HEIGHT);
-    fwrite(g_gram, sizeof(uint16_t), LCD_WIDTH * LCD_HEIGHT, stdout);
-    emit_u32(0);
-    return 0;
-  }
 
   // 6. Rotations & flip (covering Deg90, Deg270, Deg180/flip)
   lcd_set_rotation(DISPLAY_ROTATION_90);
@@ -1595,11 +1556,20 @@ fn gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote(
         DisplayTarget::fill(&mut screen, 2, 3, 4, 2, Pixel(0x1357));
         DisplayTarget::bulk(&mut screen, 10, 5, 3, 2, &oversized_bulk);
         DisplayTarget::fill_hline(&mut screen, 20, 9, 5, Pixel(0x2468));
+        assert_eq!(model.borrow().gram[9 * 320 + 24], 0x2468);
+        assert_eq!(model.borrow().gram[9 * 320 + 25], 0, "fill_hline must stop at x + count");
+        for (rot, expected_madctl) in BGR_ROTATIONS.iter().enumerate() {
+            DisplayTarget::set_rotation(&mut screen, rot as u8);
+            assert_eq!(
+                model.borrow().madctl,
+                *expected_madctl,
+                "DisplayTarget::set_rotation({rot}) MADCTL mismatch through LcdDisplay"
+            );
+        }
     }
     assert_eq!(model.borrow().gram[3 * 320 + 2], 0x1357);
     assert_eq!(model.borrow().gram[4 * 320 + 5], 0x1357);
     assert_eq!(model.borrow().gram[5 * 320 + 10], 0xBBAA);
-    assert_eq!(model.borrow().gram[9 * 320 + 24], 0x2468);
     assert_eq!(
         remote.events,
         vec![

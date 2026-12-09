@@ -2,7 +2,7 @@
 
 use super::color::Pixel;
 use super::font::{FONT_5X7, FontSpec};
-use super::text::{Decimal, FormatterFn, PrintfArg, TextSink};
+use super::text::{Arg, Decimal};
 
 /// Default cell dimensions (`CELLWIDTH = 32`, `CELLHEIGHT = 32` in `nanovna.h`).
 pub const CELL_WIDTH: usize = 32;
@@ -37,6 +37,7 @@ pub struct CellSurface<'a> {
     pub fg: Pixel,
     pub shadow: Pixel,
     pub font: &'static FontSpec,
+    pub decimal: Decimal,
 }
 
 impl<'a> CellSurface<'a> {
@@ -52,7 +53,13 @@ impl<'a> CellSurface<'a> {
             fg: Pixel::WHITE,
             shadow: Pixel::BLACK,
             font: &FONT_5X7,
+            decimal: Decimal::Dot,
         })
+    }
+
+    #[inline]
+    pub fn set_decimal(&mut self, decimal: Decimal) {
+        self.decimal = decimal;
     }
 
     #[inline]
@@ -329,10 +336,8 @@ impl<'a> CellSurface<'a> {
     fn draw_printf_inner(
         &mut self,
         pos: CellPos,
-        decimal: Decimal,
-        formatter: FormatterFn,
         pattern: &[u8],
-        args: &[PrintfArg<'_>],
+        args: &[Arg<'_>],
         shadow: bool,
     ) -> usize {
         struct CellTextStream<'a, 'b> {
@@ -341,50 +346,46 @@ impl<'a> CellSurface<'a> {
             y: i16,
             shadow: bool,
         }
-        impl TextSink for CellTextStream<'_, '_> {
+        impl crate::fmt::Sink for CellTextStream<'_, '_> {
             #[inline(never)]
-            fn push_byte(&mut self, ch: u8) {
-                if self.x < CELL_WIDTH as i32 {
-                    self.x += self.cell.draw_char_inner(CellPos::new(self.x as i16, self.y), ch, self.shadow);
+            fn write(&mut self, bytes: &[u8]) -> Result<(), crate::fmt::Error> {
+                for &ch in bytes {
+                    if self.x < CELL_WIDTH as i32 {
+                        self.x += self.cell.draw_char_inner(CellPos::new(self.x as i16, self.y), ch, self.shadow);
+                    }
                 }
+                Ok(())
             }
         }
         let fh = i32::from(self.font.height);
         if ((pos.y() + fh) as u32) >= (CELL_HEIGHT as i32 + fh) as u32 || pos.x() >= CELL_WIDTH as i32 {
             return 0;
         }
+        let dec = self.decimal;
         let mut s = CellTextStream {
             cell: self,
             x: pos.x(),
             y: pos.y() as i16,
             shadow,
         };
-        formatter(&mut s, pattern, args, decimal)
+        crate::fmt::format(&mut s, pattern, args, dec).unwrap_or(0)
     }
 
-    /// Non-closure, non-generic formatted text into a cell without shadow (`plot.c:359`).
+    /// Formatted text into a cell without shadow via `vna_core::fmt::format` (`plot.c:359`).
+    ///
+    /// Any prefix bytes emitted before a `fmt::Error` stay drawn in the cell;
+    /// returns `n` on `Ok(n)` or `0` on `fmt::Error`.
     #[inline]
-    pub fn draw_printf(
-        &mut self,
-        pos: CellPos,
-        decimal: Decimal,
-        formatter: FormatterFn,
-        pattern: &[u8],
-        args: &[PrintfArg<'_>],
-    ) -> usize {
-        self.draw_printf_inner(pos, decimal, formatter, pattern, args, false)
+    pub fn draw_printf(&mut self, pos: CellPos, pattern: &[u8], args: &[Arg<'_>]) -> usize {
+        self.draw_printf_inner(pos, pattern, args, false)
     }
 
-    /// Non-closure, non-generic formatted text into a cell with 1px shadow border.
+    /// Formatted text into a cell with 1px shadow border via `vna_core::fmt::format`.
+    ///
+    /// Any prefix bytes emitted before a `fmt::Error` stay drawn in the cell;
+    /// returns `n` on `Ok(n)` or `0` on `fmt::Error`.
     #[inline]
-    pub fn draw_printf_shadow(
-        &mut self,
-        pos: CellPos,
-        decimal: Decimal,
-        formatter: FormatterFn,
-        pattern: &[u8],
-        args: &[PrintfArg<'_>],
-    ) -> usize {
-        self.draw_printf_inner(pos, decimal, formatter, pattern, args, true)
+    pub fn draw_printf_shadow(&mut self, pos: CellPos, pattern: &[u8], args: &[Arg<'_>]) -> usize {
+        self.draw_printf_inner(pos, pattern, args, true)
     }
 }

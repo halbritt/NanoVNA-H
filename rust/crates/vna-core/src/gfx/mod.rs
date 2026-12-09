@@ -25,6 +25,5 @@ pub use primitives::{
     expand_char_scaled,
 };
 pub use text::{
-    BoundedText, Decimal, DisplayTarget, DrawCtx, FormatterFn, Gfx, PrintfArg, Rect, Screen,
-    TextSink, TextStream,
+    Arg, BoundedText, Decimal, DisplayTarget, DrawCtx, Gfx, Rect, Screen, TextSink, TextStream,
 };

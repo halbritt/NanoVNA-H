@@ -7,9 +7,9 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::gfx::{
-    BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CellPos, CellSurface, ColorId,
-    ColorState, DEFAULT_PALETTE, Decimal, DisplayTarget, DrawCtx, FONT_5X7, FONT_6X10, FONT_7X11B,
-    FontKind, FontSet, Gfx, MarkerSet, Pixel, PrintfArg, REFERENCE_BITMAP, REFERENCE_HEIGHT,
+    Arg, BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CellPos, CellSurface,
+    ColorId, ColorState, DEFAULT_PALETTE, Decimal, DisplayTarget, DrawCtx, FONT_5X7, FONT_6X10,
+    FONT_7X11B, FontKind, FontSet, Gfx, MarkerSet, Pixel, REFERENCE_BITMAP, REFERENCE_HEIGHT,
     REFERENCE_WIDTH, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink, VectorSegment,
     button_icon,
 };
@@ -70,8 +70,8 @@ impl FramebufferTarget {
     }
 
     fn set_window(&mut self, x: u16, y: u16, w: u16, h: u16) {
-        let x1 = x + w - 1;
-        let y1 = y + h - 1;
+        let x1 = x.wrapping_add(w).wrapping_sub(1);
+        let y1 = y.wrapping_add(h).wrapping_sub(1);
         self.col_start = x;
         self.col_end = x1;
         self.row_start = y;
@@ -88,7 +88,10 @@ impl FramebufferTarget {
         self.trace.push(TraceByte { dc: 1, byte: b0 });
         self.trace.push(TraceByte { dc: 1, byte: b1 });
         let (px, py) = if self.madctl == self.madctl_flip {
-            (self.width - 1 - self.cx, self.height - 1 - self.cy)
+            (
+                self.width.wrapping_sub(1).wrapping_sub(self.cx),
+                self.height.wrapping_sub(1).wrapping_sub(self.cy),
+            )
         } else {
             (self.cx, self.cy)
         };
@@ -444,6 +447,9 @@ static void run_primitives(int flip) {
   lcd_printf(8, 190, "Small 0123456789~");
   lcd_set_font(FONT_NORMAL);
 #endif
+  // R32 L2: C int->uint16_t coordinate wrapping modulo 65,536 on x advance and '\n' y advance.
+  lcd_printf(65536 - FONT_GET_WIDTH('A'), 10, "AZ");
+  lcd_printf(12, 65530, "\nY");
   lcd_printfV(1, 1, "T:%08d", 12345);
 
   // Lines (all octants, swapped x1<x0, single point) and vector_draw
@@ -608,47 +614,6 @@ fn run_c_gfx_oracle(target: &str) -> COracleOutput {
     }
 }
 
-fn oracle_mini_fmt(sink: &mut dyn TextSink, pattern: &[u8], args: &[PrintfArg<'_>], _dec: Decimal) -> usize {
-    let mut i = 0usize;
-    let mut arg_idx = 0usize;
-    let mut count = 0usize;
-    while i < pattern.len() {
-        if pattern[i] == b'%' && i + 1 < pattern.len() {
-            if pattern[i + 1] == b's' {
-                if let Some(PrintfArg::Str(s)) = args.get(arg_idx) {
-                    sink.push_bytes(s);
-                    count += s.len();
-                }
-                arg_idx += 1;
-                i += 2;
-                continue;
-            } else if pattern[i + 1] == b'd' {
-                if let Some(PrintfArg::Signed(v)) = args.get(arg_idx) {
-                    let s = format!("{v}");
-                    sink.push_bytes(s.as_bytes());
-                    count += s.len();
-                }
-                arg_idx += 1;
-                i += 2;
-                continue;
-            } else if pattern[i..].starts_with(b"%08d") {
-                if let Some(PrintfArg::Signed(v)) = args.get(arg_idx) {
-                    let s = format!("{v:08}");
-                    sink.push_bytes(s.as_bytes());
-                    count += s.len();
-                }
-                arg_idx += 1;
-                i += 4;
-                continue;
-            }
-        }
-        sink.push_byte(pattern[i]);
-        count += 1;
-        i += 1;
-    }
-    count
-}
-
 fn run_rust_primitives(
     caps: &board::Capabilities,
     fonts: &'static FontSet,
@@ -656,7 +621,7 @@ fn run_rust_primitives(
     marker_set: MarkerSet,
 ) -> (Vec<TraceByte>, Vec<u16>, Vec<u8>) {
     let mut target = FramebufferTarget::new(caps.lcd_size.0, caps.lcd_size.1, false);
-    let mut gfx = Gfx::new(ColorState::default(), fonts).with_formatter(oracle_mini_fmt, Decimal::Dot);
+    let mut gfx = Gfx::new(ColorState::default(), fonts);
     let mut ws = H4Workspace::new();
     let scratch = ws.display();
 
@@ -710,7 +675,7 @@ fn run_rust_primitives(
                 8,
                 160,
                 b"Hello %s %d\n\x02\x06\x01\x02Trace1 \x16\x1c\x1e",
-                &[PrintfArg::Str(b"VNA"), PrintfArg::Signed(-42)],
+                &[Arg::Str(b"VNA"), Arg::Signed(-42)],
             );
 
             if fonts.normal != fonts.small {
@@ -719,7 +684,11 @@ fn run_rust_primitives(
                 gfx.set_font(FontKind::Normal);
             }
 
-            gfx.draw_printf_vertical(&mut ctx, 1, 1, b"T:%08d", &[PrintfArg::Signed(12345)]);
+            // R32 L2: wrap x advance and newline y advance modulo 65,536 matching C uint16_t truncation.
+            let wrap_x = 0u16.wrapping_sub(u16::from(fonts.normal.glyph(b'A').unwrap().width));
+            gfx.draw_printf(&mut ctx, wrap_x, 10, b"AZ", &[]);
+            gfx.draw_printf(&mut ctx, 12, 65530, b"\nY", &[]);
+            gfx.draw_printf_vertical(&mut ctx, 1, 1, b"T:%08d", &[Arg::Signed(12345)]);
 
             gfx.colors.set_foreground_id(ColorId::Trace1);
             gfx.draw_line(&mut ctx, 10, 10, 80, 10);
@@ -837,6 +806,19 @@ fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
         "0x08 must consume 'X' and 0x09 must leave only 'Z' rendered at (0, 0)"
     );
 
+    // Verify Gfx::draw_printf behavior on fmt::Error: prefix bytes are emitted and return value is 0.
+    let mut err_target = FramebufferTarget::new(320, 240, false);
+    let mut ok_target = FramebufferTarget::new(320, 240, false);
+    {
+        let mut ctx = DrawCtx { target: &mut err_target, scratch: &mut scratch };
+        assert_eq!(gfx.draw_printf(&mut ctx, 0, 0, b"ab%d", &[]), 0);
+    }
+    {
+        let mut ctx = DrawCtx { target: &mut ok_target, scratch: &mut scratch };
+        assert_eq!(gfx.draw_text_bytes(&mut ctx, 0, 0, b"ab"), ());
+    }
+    assert_eq!(err_target.trace, ok_target.trace);
+
     let mut sink = BoundedText::<4>::new();
     sink.push_bytes(b"ABCDEF");
     assert_eq!(sink.as_bytes(), b"ABCD");
@@ -860,21 +842,39 @@ fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
     c2.draw_char(CellPos::new(2 + adv2 as i16, 4), b'!');
     assert_eq!(c1.as_bytes(), c2.as_bytes());
 
-    // Verify CellSurface::draw_printf and draw_printf_shadow format args cleanly without closures.
+    // Verify CellSurface::draw_printf and draw_printf_shadow with visible shadow color,
+    // Decimal::Dot vs Decimal::Comma, non-zero return count, and fmt::Error behavior.
+    c1.set_colors(Pixel(0x1234), Pixel(0x5678));
+    c2.set_colors(Pixel(0x1234), Pixel(0x5678));
     c1.clear(Pixel::BLACK);
     c2.clear(Pixel::BLACK);
     c1.draw_text_shadow(CellPos::new(1, 2), b"V:-7");
-    let n = c2.draw_printf_shadow(CellPos::new(1, 2), Decimal::Dot, oracle_mini_fmt, b"%s:%d", &[PrintfArg::Str(b"V"), PrintfArg::Signed(-7)]);
+    let n = c2.draw_printf_shadow(CellPos::new(1, 2), b"%s:%d", &[Arg::Str(b"V"), Arg::Signed(-7)]);
     assert_eq!(n, 4);
     assert_eq!(c1.as_bytes(), c2.as_bytes());
+    assert!(
+        c2.as_bytes().chunks_exact(2).any(|px| px == Pixel(0x5678).to_wire_bytes()),
+        "draw_printf_shadow must render visible 0x5678 shadow pixels"
+    );
+    let shadow_bytes = c2.as_bytes().to_vec();
 
     c1.clear(Pixel::BLACK);
     c2.clear(Pixel::BLACK);
     c1.draw_text(CellPos::new(1, 2), b"V:-7");
-    let n2 = c2.draw_printf(CellPos::new(1, 2), Decimal::Dot, oracle_mini_fmt, b"%s:%d", &[PrintfArg::Str(b"V"), PrintfArg::Signed(-7)]);
+    let n2 = c2.draw_printf(CellPos::new(1, 2), b"%s:%d", &[Arg::Str(b"V"), Arg::Signed(-7)]);
     assert_eq!(n2, 4);
     assert_eq!(c1.as_bytes(), c2.as_bytes());
-    assert_eq!(c2.draw_printf_shadow(CellPos::new(32, 0), Decimal::Dot, oracle_mini_fmt, b"A", &[]), 0);
+    assert_ne!(c2.as_bytes(), shadow_bytes.as_slice(), "plain draw_printf must differ from shadow");
+
+    c1.clear(Pixel::BLACK);
+    c2.clear(Pixel::BLACK);
+    c2.set_decimal(Decimal::Comma);
+    c1.draw_text_shadow(CellPos::new(1, 2), b"1,5");
+    let n_dec = c2.draw_printf_shadow(CellPos::new(1, 2), b"%.1f", &[Arg::Float(1.5)]);
+    assert_eq!(n_dec, 3);
+    assert_eq!(c1.as_bytes(), c2.as_bytes());
+    assert_eq!(c2.draw_printf(CellPos::new(1, 2), b"a%d", &[]), 0, "fmt::Error must return 0");
+    assert_eq!(c2.draw_printf_shadow(CellPos::new(32, 0), b"A", &[]), 0);
 }
 
 #[test]
@@ -912,8 +912,10 @@ fn generated_tables_match_c_and_color_macros_match() {
     assert_eq!(Pixel::from_hex(0xf8fc00).to_hex(), 0xf8fc00);
     assert_eq!(Pixel::from_hex(0x0000f8).to_hex(), 0x0000f8);
     assert_eq!(Pixel::from_hex(0xf8fcf8).to_hex(), 0xf8fcf8);
-    let cs = ColorState::default();
-    assert_eq!(cs.palette_color(31), Pixel(DEFAULT_PALETTE[31]));
+    let mut palette = DEFAULT_PALETTE;
+    palette[31] = 0x4208;
+    let cs = ColorState::new(&palette);
+    assert_eq!(cs.palette_color(31), Pixel(0x4208));
     assert_eq!(cs.palette_color(32), Pixel::BLACK);
 }
 

@@ -6,42 +6,12 @@ use super::font::{FontKind, FontSet, num_font_glyph};
 use super::generated::{NUM_FONT_HEIGHT, NUM_FONT_WIDTH};
 use super::primitives::{VectorSegment, expand_bitmap_scaled_bytes};
 
-/// Decimal point separator matching `vna_core::fmt::Decimal`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum Decimal {
-    #[default]
-    Dot,
-    Comma,
-}
-
-/// Non-generic printf argument matching `vna_core::fmt::Arg<'a>` layout (12 B, 4 B align on Cortex-M0).
-#[derive(Clone, Copy)]
-pub enum PrintfArg<'a> {
-    Signed(i32),
-    Unsigned(u32),
-    Float(f32),
-    Char(u8),
-    Str(&'a [u8]),
-    NullStr,
-}
-
-/// Out-of-line formatter function pointer matching `vna_core::fmt::format` without closures.
-pub type FormatterFn = fn(&mut dyn TextSink, &[u8], &[PrintfArg<'_>], Decimal) -> usize;
-
-fn raw_passthrough_formatter(
-    sink: &mut dyn TextSink,
-    pattern: &[u8],
-    _args: &[PrintfArg<'_>],
-    _decimal: Decimal,
-) -> usize {
-    sink.push_bytes(pattern);
-    pattern.len()
-}
+pub use crate::fmt::{Arg, Decimal};
 
 /// Minimal synchronous byte sink for `vna_core::fmt` (T07) integration.
 ///
 /// Callers can implement or write into `BoundedText`, or pass `pattern: &[u8]`
-/// and `&[PrintfArg<'_>]` directly to `Gfx::draw_printf`.
+/// and `&[Arg<'_>]` directly to `Gfx::draw_printf` (via `vna_core::fmt::format`).
 pub trait TextSink {
     fn push_byte(&mut self, byte: u8);
 
@@ -105,6 +75,14 @@ impl<const N: usize> TextSink for BoundedText<N> {
             self.len += 1;
         }
         self.total += 1;
+    }
+}
+
+impl<const N: usize> crate::fmt::Sink for BoundedText<N> {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) -> Result<(), crate::fmt::Error> {
+        self.push_bytes(bytes);
+        Ok(())
     }
 }
 
@@ -173,6 +151,10 @@ pub struct DrawCtx<'a, D: DisplayTarget> {
 }
 
 /// Streaming cursor sinking formatted/text bytes straight to `DisplayTarget`.
+///
+/// Matches C `lcdPrintStream` (`lcd.c:769, 824`): both `x` (per glyph advance) and
+/// `y` (on `\n`) wrap modulo 65,536 via `wrapping_add` (`uint16_t` truncation in C),
+/// whereas [`Gfx::draw_string_size`] saturates `x`.
 pub struct TextStream<'a, 'b, 'c, D: DisplayTarget> {
     gfx: &'a mut Gfx<'b>,
     ctx: &'a mut DrawCtx<'c, D>,
@@ -199,11 +181,21 @@ impl<D: DisplayTarget> TextSink for TextStream<'_, '_, '_, D> {
         } else if ch == b'\n' {
             self.x = self.start_x;
             let str_height = u16::from(self.gfx.fonts.get(self.gfx.active_font).str_height);
+            // Wrap modulo 65,536 matching C `int` -> `uint16_t` truncation at `lcd_blitBitmap`.
             self.y = self.y.wrapping_add(str_height);
         } else {
             let adv = self.gfx.draw_char(self.ctx, ch, self.x, self.y);
+            // Wrap modulo 65,536 matching C `int` -> `uint16_t` truncation at `lcd_blitBitmap`.
             self.x = self.x.wrapping_add(adv);
         }
+    }
+}
+
+impl<D: DisplayTarget> crate::fmt::Sink for TextStream<'_, '_, '_, D> {
+    #[inline(never)]
+    fn write(&mut self, bytes: &[u8]) -> Result<(), crate::fmt::Error> {
+        self.push_bytes(bytes);
+        Ok(())
     }
 }
 
@@ -213,7 +205,6 @@ pub struct Gfx<'a> {
     pub fonts: &'static FontSet,
     pub active_font: FontKind,
     pub decimal: Decimal,
-    pub formatter: FormatterFn,
 }
 
 impl<'b> Gfx<'b> {
@@ -223,14 +214,12 @@ impl<'b> Gfx<'b> {
             fonts,
             active_font: FontKind::Normal,
             decimal: Decimal::Dot,
-            formatter: raw_passthrough_formatter,
         }
     }
 
-    pub const fn with_formatter(mut self, formatter: FormatterFn, decimal: Decimal) -> Self {
-        self.formatter = formatter;
+    #[inline]
+    pub fn set_decimal(&mut self, decimal: Decimal) {
         self.decimal = decimal;
-        self
     }
 
     #[inline]
@@ -423,8 +412,11 @@ impl<'b> Gfx<'b> {
         s.push_bytes(bytes);
     }
 
-    /// Non-closure, statically typed streaming printf call forwarding `(pattern, args)`
-    /// via `self.formatter` (`vna_core::fmt::format` contract).
+    /// Non-closure streaming printf call formatting `(pattern, args)` directly via
+    /// `vna_core::fmt::format` using `self.decimal`.
+    ///
+    /// Any prefix bytes emitted before a `fmt::Error` stay drawn on the display;
+    /// returns `n` on `Ok(n)` or `0` on `fmt::Error`.
     #[inline(never)]
     pub fn draw_printf<D: DisplayTarget>(
         &mut self,
@@ -432,12 +424,11 @@ impl<'b> Gfx<'b> {
         x: u16,
         y: u16,
         pattern: &[u8],
-        args: &[PrintfArg<'_>],
+        args: &[Arg<'_>],
     ) -> usize {
-        let fmt = self.formatter;
         let dec = self.decimal;
         let mut s = self.text_stream(ctx, x, y);
-        fmt(&mut s, pattern, args, dec)
+        crate::fmt::format(&mut s, pattern, args, dec).unwrap_or(0)
     }
 
     /// Vertical non-closure printf call matching `lcd_printfV` (`lcd.c:871-888`).
@@ -448,7 +439,7 @@ impl<'b> Gfx<'b> {
         x: u16,
         y: u16,
         pattern: &[u8],
-        args: &[PrintfArg<'_>],
+        args: &[Arg<'_>],
     ) -> usize {
         self.colors.set_color_ids(ColorId::Fg, ColorId::Bg);
         ctx.target.set_rotation(3);
