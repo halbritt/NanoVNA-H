@@ -14,6 +14,10 @@ probe_features_declared = ["storage", "cal", "h4", "emulate"]
 # separate C counterpart and counts against Rust. needInterpolate is in T06's set.
 c_symbols = ["cal_collect", "cal_done", "cal_eterm_defaults", "cal_interpolate", "eterm_calc_er",
              "eterm_set.constprop"]
+# correct_reflection and correct_transmission (apply_CH0/CH1_error_term) are inlined
+# into main.c's sweep loop, which stays in the unported C: their exports are reported
+# apart and stay out of the module total and the ratio (R15b).
+outside_c_set = ["probe_s11", "probe_s21"]
 
 [author]
 figure = "cal +74 against C (ledger size-debt); agent-3611's probe: 6,326 B linked text with cal"

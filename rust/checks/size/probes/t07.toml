@@ -1,7 +1,7 @@
 title = "Number formatter (chprintf.c)"
 task = "T07"
-branch = "wt/rp-t03"
-commit = "94c596d"
+branch = "master"
+commit = "654b83f"  # the landed formatter (R15b: was 94c596d on wt/rp-t03)
 crates = ["vna-core"]
 # One export per public operation of vna_core::fmt: format, through a stream
 # whose writes call an external hook, and format_buf, into a caller's buffer.

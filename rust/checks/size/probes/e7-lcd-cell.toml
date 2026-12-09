@@ -18,6 +18,9 @@ source = "e7-lcd-cell.rs"
 # e7-lcd-text), cell_buffer (.bss) and foreground_color (.bss, lcd.o).
 c_symbols = ["cell_blit_bitmap", "cell_blit_bitmap_shadow", "cell_printf", "cell_vmt", "cellPut",
              "plot.o:put_normal", "plot.o:put_small", "plot.o:put_char"]
+# Their C is in draw_cell, which stays in the unported C: the line and clear exports
+# are reported apart and stay out of the module total and the ratio (R15b).
+outside_c_set = ["e7_cell_draw_line", "e7_cell_clear"]
 
 [author]
 figure = "1,066 B at 6e6205e (the lead's figure; cell.rs is the same at 3e42c24). The author: c_text - c_base 1,040 B at dae4b59 (836 B without c_line), 976 B at cf197d7, against 520 B of C. Ledger size-debt revision 3: cell +520 (1,040 - 520)"
