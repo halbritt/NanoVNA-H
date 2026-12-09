@@ -305,19 +305,23 @@ rust/checks/size/stack/bound.py target/thumbv6m-none-eabi/release/nanovna-h \
 # full-DWARF build of the same commit.
 rust/checks/size/stack/bound.py their.elf --dwarf my-full-build --assume rust/checks/size/stack/h.toml
 
-# The deepest chain through one function, and a what-if without one (exit 3).
-rust/checks/size/stack/bound.py IMAGE --assume ... --through vna_core::console::handlers::capture
+# The deepest chain through one function; what-ifs (exit 3) without the calls
+# into one function, or with one function's frame cut to a size.
+rust/checks/size/stack/bound.py IMAGE --assume ... --through vna_core::console::handlers::sd_list
 rust/checks/size/stack/bound.py IMAGE --assume ... --without vna_core::console::handlers::capture
+rust/checks/size/stack/bound.py IMAGE --assume ... --frame 'LABEL=296'
 
-# The tool's own checks on synthetic images (no ELF needed).
+# The tool's own checks on synthetic images (no ELF needed), and the R46
+# controls, here or against another version of the tool.
 rust/checks/size/stack/bound.py selftest
+rust/checks/size/stack/bound.py controls [OTHER/bound.py]
 ```
 
 Exit status: 0 when every stack is within its size, 1 when one is over, 2 when
 the analysis cannot finish (an unresolved call or jump, a stale assumption,
 recursion, a failure of the tool), 3 for a what-if. It prints one line per
 stack, for example
-`psp Reset_Handler: bound 2444 B of 1792 B (deepest 2444, interruptible 2352 + 68): OVER by 652 B`.
+`psp Reset_Handler: bound 1940 B of 1792 B (deepest 1872, interruptible 1872 + 68): OVER by 148 B`.
 The process stack bound is the larger of the deepest chain and the deepest
 chain on which an interrupt can be taken plus the interrupt allowance (68 B:
 the exception frame with its alignment word, and the frame that ChibiOS's
@@ -325,101 +329,119 @@ interrupt epilogue pushes). Inside a chSysLock section no frame can be stacked,
 so that chain carries no allowance. The main stack bound adds the deepest
 handler of each preempting priority level and the nested frame.
 
+How it reads the code (details in the docstring):
+- Frames come from each function's control flow graph: the depth at an
+  instruction is the deepest over every path from the entry, so a block that
+  a branch skips past an early `add sp` is counted at its own depth.
+- `mov sp, rN` is accepted only where rN holds a value derived from the stack
+  pointer on every path (LLVM's frame pointer epilogue) or at a `[switch]`
+  site (ChibiOS's `_port_switch`); any other stops the tool.
+- Register values (literals, values derived from sp) are carried along the
+  graph and kept where paths join only when they agree. A register defined
+  on several paths takes the candidates of every definition.
+- A call through a vtable slot takes the methods at that slot of every vtable
+  of each `dyn` trait of the function (DWARF variables and parameters,
+  inlined ones included), with the Output binding for Fn traits. A vtable
+  pointer loaded from a supertrait pointer (trait upcasting) adds the vtable
+  that pointer holds. Those vtables have no DWARF variable: the tool takes a
+  supertrait pointer's vtable only when its size, alignment and methods match
+  the entries before the pointer and each method is named for that
+  supertrait, and it takes the supertraits laid at the start of a vtable from
+  their method names. A call is unresolved (exit 2) when a trait of the
+  function has no vtable in the image, when a vtable holds methods of the
+  trait outside a vtable of it that the tool verified, or when the pointer it
+  loads holds a vtable the tool cannot verify. A trait that no type
+  implements is listed in `[dead_trait]`, and the tool checks that claim.
+  No call is attributed by source lines.
+
 `stack/h.toml` holds what the image cannot show: the roots, the targets of 29
 register calls that the tool cannot resolve itself (ChibiOS and USB driver
 callbacks, the audio callback, the console's command table) and the trait of
-one more, the sizes of six jump tables in libgcc and the USB driver, interrupt
-masking, NVIC priorities, and context rules such as "a nested service returns
-at once" or "a menu button that is drawn is labelled, not run". Every entry
-cites its evidence; addresses and lines cite 4cf0ba8. The offsets in C
-functions held in every image checked; a C change that moves them stops the
-tool.
+one more, the sizes of six jump tables in libgcc and the USB driver, the
+thread switch, two recursions (`send_cmd`'s CMD55 and FatFs's
+`pattern_match`, 5 deep), two `dyn` traits that nothing implements in the
+image, interrupt masking, NVIC priorities, and context rules such as "a
+nested service returns at once" or "a menu button that is drawn is
+labelled, not run". Every entry cites its evidence; addresses and lines cite
+4cf0ba8. The offsets in C functions held in every image checked; a C change
+that moves them stops the tool.
 Entries name functions, not addresses: `FUNCTION+0xOFFSET` for the pinned C
 and ChibiOS, and `FUNCTION` with its number of register calls for Rust
 functions that change from build to build. When the code changes, a stale
 offset, a changed call count or a missing function stops the tool with exit
-2 rather than give a wrong bound. Two entries carry their own check. A site
+2 rather than give a wrong bound. Some entries carry their own check. A site
 entry that excludes targets (`except`) must list the callers of its function,
 and the tool stops when another function calls it: an exclusion made for one
 caller must not pass silently to a new one. A context rule that leaves out
 single calls (`exclude_calls`) stops the tool when a call it names is gone.
+A `[dead_trait]` entry stops the tool when no function refers to the trait,
+when the image has a vtable of it or a vtable holds its methods, or (for a
+trait other than an Fn trait) when a function of the image implements it.
 
 Inputs: objdump and readelf of the GNU Arm toolchain (`ARM_GCC_BIN`, as for
-`size.py`), the host's `addr2line` (binutils 2.4x reads Rust's DWARF 5; 2.46
-was used), `c++filt` as for `size.py`, and `size.py` itself for ELF, DWARF and
-name decoding. It reads no C source.
+`size.py`), `c++filt` as for `size.py`, and `size.py` itself for ELF, DWARF
+and name decoding. It reads no C source.
 
-Validation. The file as pinned at 04e06cd was established on the 4b01874
-image. There it gives 2,444 B for the process stack
-(1,792 B available) and 388 B for the main stack (640 B): every one of the 151
-register calls resolved, and all 19 jump tables read, with every entry inside
-its own function. Five tables have a range guard just before them. For four
-of them the tool read the number of entries the guard allows (30, 22, 4 and
-4). For the fifth it read 12 entries where the guard allows 11: the twelfth is
-the zero byte that pads the table. agent-3611's emulated run of that image
-(`checks/instrument_stack.py` in Unicorn, INTEGRATION.md:62 at 0fd4646: deepest
-thread-stack write 1,464 B, plus 36 B and 32 B of exception frames; 288 B for
-the audio callback on the interrupt stack) is below both, as a bound must be.
-The run's description (reset, 1,122 audio callbacks, 84 LCD transfers, a CDC
-`version` reply, a push input) includes no capture, the bound's deepest chain.
+Validation. R46 (agent-3613, records cf4428e7, 27714a82, 228ab7ca) found
+three defects in the tool at a0cf718: it missed the calls through supertrait
+vtables and attributed them by source lines, it reset a frame only at tail
+jumps, and it accepted any `mov sp, rN`. Every figure that version and the
+ones before it gave is void: the table of seven images that stood here
+(04e06cd to a0cf718) undercounts, 3da093a by 400 B (2,372 B, not 1,972 B,
+per agent-3613). The tool was rewritten for the three findings; the
+`controls` verb runs one control for each against any version of the tool,
+and each fails on a0cf718 and passes now.
 
-That file also matches six more images with no change, with 151 register
-calls resolved and 19 tables read each time. Process stack bounds:
-
-| Image | Bound |
-|---|---:|
-| 79e2207 (agent-3610's ELF, capture repair base) | 2,436 B |
-| 3da093a (agent-3610's ELF, capture repair) | 1,972 B |
-| edbd37a (draft) | 1,972 B |
-| 4b01874 with P1 (scratch build) | 2,236 B |
-| 4b01874 with P1 and P2 (scratch build) | 1,948 B |
-| edbd37a with P1 and P2 (scratch build) | 1,556 B |
-
-The main stack bound is 388 B in all six. For each ELF without full DWARF, a
-full-DWARF build of the same commit served as `--dwarf`. For 79e2207 and
-3da093a the two links had the same 697 functions with the same sizes and the
-same section sizes; 77 functions were at other addresses.
-
-At 4cf0ba8 (P1 and P2 on the integration branch, which also has the M1 menus)
-the console's handler call left `Port::service` for `console::run`, which
-`service` and `Console::poll` both call, so the file was established again on
-that image. The image has 22 jump tables, two of them LLVM's inline tables of
-addresses; all 22 were read, every entry inside its own function. The
-calibration table read 4 entries, the number its guard allows. All 151
-register calls resolved. The process stack bound is 1,868 B and the main
-stack bound 388 B. The current tool gives the 04e06cd report on the 4b01874
-image unchanged (the same stacks, resolved calls, jump tables and call graph)
-once that file lists the callers of `console::run`.
+At 4cf0ba8 (scratch build with full DWARF) every one of the 151 register
+calls resolved and all 22 jump tables were read. The process stack bound is
+1,940 B (deepest chain 1,872 B, no lock on it, plus 68 B) and the main stack
+bound 388 B. The deepest chains through sd_list, sd_read, sd_delete and
+pattern_match are 1,940 B, 1,548 B, 1,516 B and 1,540 B, the four figures of
+agent-3613's verdict 228ab7ca. The 15 vtables of its DWARF give 28 views: the
+seven supertrait pointers of `Backend` were verified, six supertraits laid at
+the start of a vtable were found, and no vtable holds methods of a trait
+outside a verified view. Two traits of called functions have no vtable:
+`ScreenRead` (Device's `capture` returns only `Err`) and the `gfx::text`
+cell callback (inlined and called directly); both are `[dead_trait]`
+entries.
 
 The self-test covers:
-- frames, including a shrink-wrapped return;
-- literal register calls, vtable method and drop slots (from a function's
-  traits or from a trait entry) and arguments passed by the callers;
+- frames over the control flow graph, including a shrink-wrapped return and
+  a cold block after an early `add sp`; the frame pointer epilogue, a
+  `mov sp` from another value, the thread switch and its stale key;
+- literal register calls and values joined over two paths, vtable method and
+  drop slots (from a function's traits or a trait entry), supertrait
+  pointers followed, unverified or missing, the vtable views (pointer, at the
+  start, of another size or longer than their segment), vtable gaps, Fn
+  vtables by Output, dead traits and their three stale checks, and
+  arguments passed by the callers;
 - each kind of site key and its stale case, call counts, tables with
   exceptions;
-- inline jump tables (including one cut short by a constant), inline tables
-  of addresses (with padding before them), tables of addresses and their
-  stale keys, and branches past a function's start or to no function;
+- inline jump tables (including one cut short by a constant, and the
+  padding byte after one), inline tables of addresses (with padding before
+  them), tables of addresses and their stale keys, and branches past a
+  function's start or to no function;
 - the interrupt mask, the context rules (including excluded calls and their
-  stale case), the callers of a site with exceptions, what-ifs, `--through`,
-  the main stack sum and recursion.
-
-Disabling any of 15 of these features at 04e06cd, or any of the 8 added since,
-one at a time, made the self-test fail.
+  stale case), the callers of a site with exceptions, what-ifs, `--through`
+  (also below a recursion), the main stack sum and recursion.
 
 Limits:
 - The bound is as good as `h.toml`: a wrong target set, table size, interrupt
-  priority or context rule makes it wrong. Each entry is checked against the
-  image (it must name a real call, jump or function), not against the source.
+  priority, context rule or dead trait makes it wrong. Each entry is checked
+  against the image (it must name a real call, jump, switch or function, and
+  a dead trait must have no vtable), not against the source.
 - Only the main thread's process stack is checked. The idle thread's working
   area (176 B, `ch_idle_thread_wa`) holds the idle loop and the interrupt
   frames taken there; it is not compared.
 - Recursion is refused unless `[recursion]` bounds it.
-- A frame is what the function's own pushes and subtractions take. An `add` or
-  `sub` of sp by a register that holds neither a literal nor an immediate
-  stops the tool; `mov sp` and `msr` restore or switch the stack and are taken
-  as never deepening a frame.
+- A vtable call takes every vtable of every `dyn` trait of the function, not
+  only the receiver's: the bound can be larger than the program's deepest
+  chain, never smaller for a resolved call. A vtable that has no DWARF
+  variable is found only as a supertrait of one that has.
+- An `add` or `sub` of sp by a register that holds no known constant stops
+  the tool; `msr` never changes a frame.
 - An inline jump table ends at the first instruction at or after its start
-  or at the first later constant that a pc-relative load reads. Padding after
-  the table or a constant that no load reads is read as an entry: its target
-  lies in the function, adds a call (a larger bound) or stops the tool.
+  or at the first later constant that a pc-relative load reads; padding after
+  it (up to 3 bytes) whose entries jump into the table is dropped. Other
+  padding is read as an entry: its target adds a call (a larger bound) or
+  stops the tool.
