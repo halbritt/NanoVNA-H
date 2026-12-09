@@ -1656,11 +1656,13 @@ fn inputs_without_a_defined_c_result() {
         let new = || TestHost::<POINTS, H4>::new(config, &tables, Fault::None);
 
         // `touch_position` with equal calibration corners divides by zero
-        // (ui.c:609, 611). H: libgcc gives the largest value of the sign of
-        // the dividend, which the clamp makes pixel 0, and zero for a zero
-        // dividend, which is the calibration offset. H4: `sdiv` gives zero.
+        // (ui.c:609, 611). Both images give zero for every dividend, which
+        // is the pixel of the calibration offset: `__divsi3` of libgcc on
+        // the H and the `sdiv` instruction on the H4.
+        let pixel = input::CALIBRATION_OFFSET as i16;
+        assert_eq!(pixel, 16);
         for flip in [false, true] {
-            for (raw, h_pixel) in [(1500, 0), (500, 0), (1000, 16)] {
+            for raw in [1500, 500, 1000] {
                 let mut host = new();
                 host.app.config.touch_calibration = [1000; 4];
                 if flip {
@@ -1671,7 +1673,6 @@ fn inputs_without_a_defined_c_result() {
                 host.touch_x = raw;
                 host.touch_y = raw;
                 assert_eq!(input::touch_check(&mut host), input::touch::PRESSED);
-                let pixel = if H4 { 16 } else { h_pixel };
                 let expected = if flip {
                     (
                         board.lcd_width as i16 - 1 - pixel,

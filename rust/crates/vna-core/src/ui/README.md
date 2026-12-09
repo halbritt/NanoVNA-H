@@ -48,20 +48,20 @@ The split inside these functions is not measured. With about half of each on eit
 
 ## Size of the ported part (M0 and M1)
 
-`tests/t08c_size/measure` builds a probe for each board with the release profile of the workspace. The probe exports what other C modules call in the ported part of `ui.o` (`ui_process`, `apply_VNA_mode`, `touch_position`, `remote_touch_set`, `ui_message_box`), and every `Host` method is an external call. Run on 2026-12-08 on master `b0a1fb7`, flash bytes:
+`tests/t08c_size/measure` builds a probe for each board with the release profile of the workspace. The probe exports what other C modules call in the ported part of `ui.o` (`ui_process`, `apply_VNA_mode`, `touch_position`, `remote_touch_set`, `ui_message_box`), and every `Host` method is an external call. Run on 2026-12-08 on master `4837afc`, flash bytes:
 
 | Area | C, H | Rust, H | C, H4 | Rust, H4 |
 |---|---:|---:|---:|---:|
-| Buttons and touch | 900 | 840 | 940 | 774 |
+| Buttons and touch | 900 | 824 | 940 | 774 |
 | Process, modes, menu and keypad engine | 1,988 | 2,398 | 1,876 | 2,342 |
 | Drawing | 972 | 1,480 | 904 | 1,510 |
 | Menu callbacks | 3,597 | 4,316 | 3,403 | 4,362 |
 | Keypad callbacks | 1,338 | 1,488 | 1,346 | 1,388 |
 | Tables, texts and initial data | 5,867 | 3,939 | 5,972 | 3,939 |
 | Probe only: `Host` methods and shared code | 0 | 78 | 0 | 114 |
-| Total | 14,662 | 14,539 | 14,441 | 14,429 |
+| Total | 14,662 | 14,523 | 14,441 | 14,429 |
 
-The Rust code is 123 B (H) and 12 B (H4) below the part of `ui.o` that it replaces. The limit of the message box delay (review R34) is 12 B of this on both boards, and the `sdiv` result of a zero calibration span takes 12 B off H4.
+The Rust code is 139 B (H) and 12 B (H4) below the part of `ui.o` that it replaces. The limit of the message box delay (review R34) is 12 B of the Rust figure on both boards.
 
 The areas and not the functions are compared: with link-time optimization a Rust function holds every function that it alone calls. `callbacks::call` (3,924 B on H) is all 49 menu callbacks, `keypad::callback` (1,488 B) is the 17 input callbacks and `ui_keyboard_cb`, and the exported `ui_process` (800 B) holds the lever and touch handlers of the menu and the keypad. `measure --symbols` lists the sections of the probe; `split.py` lists the C symbols and gives each its area.
 
@@ -191,7 +191,7 @@ The panel lines take the pin modes of `vna-hal` in the order of C. C sets the le
 Decisions that a reviewer should check:
 
 - `ui_process` clears all operation requests at its end, as C does (ui.c:4076). A lever or touch edge that arrives during the pass is dropped, as in C.
-- `touch_position` divides by the calibration span without a test in C (ui.c:609, 611), so equal calibration corners divide by zero. The Rust code gives what each image does and does not panic. H calls libgcc (`__aeabi_idiv`): the largest value of the sign of the dividend, which the clamp makes pixel 0, and zero for a zero dividend, which gives pixel 16. H4 has the `sdiv` instruction (`H4.elf`, 0x0800d9da and 0x0800d9f8), whose result is zero: pixel 16. A flipped display mirrors the pixel.
+- `touch_position` divides by the calibration span without a test in C (ui.c:609, 611), so equal calibration corners divide by zero. Both images give zero then, for every dividend, and the Rust code gives zero and does not panic: pixel 16 on each axis, mirrored on a flipped display. H calls `__divsi3` of libgcc, whose path for a zero divisor loads zero and returns through `__aeabi_idiv0` (`H.elf`, 0x080004da to 0x080004e2). H4 has the `sdiv` instruction (`H4.elf`, 0x0800d9da and 0x0800d9f8) with the divide trap off. Review R34b ran both images in an emulator for this; the first fix of R34 had the H saturate, which only the ARM-state code of libgcc does.
 - `1 << selection` with no selection (ui.c:3092, 3109) is zero on the target (Thumb shift by 255). The Rust code gives zero.
 - A timed message box waits `delay` milliseconds. The firmware multiplies the delay by 100,000 in 32 bits (`MS2ST`, ui.c:571; `H.elf`, 0x0800fd6a), so from 42,950 ms on the product wraps and C waits another, shorter time. The port waits the given time up to 42,949,672 ms, the most that the tick counter holds, and that long for a larger delay. Only the console command `msg` gives a delay of its own (main.c:3135); the delays of the UI are 2,000 ms.
 - A menu label is a formatter pattern with at most one argument, which C takes from a union (`b->p1`). The port reads the conversion of the label and gives the formatter the argument of that type (`draw::label_argument`): `%d` signed, `%s` text, `%F` and `%f` float (the union bits), any other unsigned.
