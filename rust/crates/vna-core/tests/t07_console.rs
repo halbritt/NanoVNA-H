@@ -1682,3 +1682,114 @@ fn stored_wait_command_survives_input_wait_while_immediate_query_is_refused() {
         assert_eq!(&*host.output.borrow(), b"version\r\nerr: busy\r\nch> ");
     }
 }
+
+#[test]
+fn dispatch_repolls_after_direct_unknown_and_empty_lines_until_empty_rx() {
+    struct CountingCdc<'a> {
+        inner: CdcPort<'a>,
+        empty_reads: Cell<u32>,
+    }
+
+    impl Cdc for CountingCdc<'_> {
+        fn reset(&mut self, enabled: bool) {
+            self.inner.reset(enabled);
+        }
+        fn connected(&self) -> bool {
+            self.inner.connected()
+        }
+        fn generation(&self) -> u32 {
+            self.inner.generation()
+        }
+        fn read(&mut self, dst: &mut [u8]) -> usize {
+            let n = self.inner.read(dst);
+            if n == 0 {
+                self.empty_reads.set(self.empty_reads.get() + 1);
+            }
+            n
+        }
+        fn write(&mut self, src: &[u8], timeout: Ticks) -> usize {
+            self.inner.write(src, timeout)
+        }
+    }
+
+    // 1. Pipelined WAIT -> Direct -> Direct -> unknown -> empty -> WAIT -> Direct:
+    // matches C main.c:298-305,3708-3714 draining every complete line before returning.
+    let output = RefCell::new(Vec::new());
+    let mut usb = CountingCdc {
+        inner: CdcPort {
+            input: VecDeque::from(
+                b"sweep 2000000 20000000 21\rsave 1\rversion\rbogus\r\rsweep 50000 900000000 101\rsave 0\r"
+                    .to_vec(),
+            ),
+            output: &output,
+            cap: usize::MAX,
+            scan_input: None,
+        },
+        empty_reads: Cell::new(0),
+    };
+    let mut uart = SerialPort::default();
+    let clock = TestClock::default();
+    let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    let mut fixture = Fixture::new(0, false);
+    let console = console::Console::default();
+
+    assert!(console.poll_nested(&mut fixture, &wire, &H).is_ok());
+    assert!(console.has_pending());
+    assert!(console.dispatch(&mut fixture, &wire, &H).is_ok());
+    assert!(!console.has_pending());
+    assert_eq!(fixture.last_frequency_change, Some((1, 900_000_000)));
+    assert_eq!(
+        *output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> sweep 2000000 20000000 21\r\nch> save 1\r\nch> version\r\n1.2.50\r\nch> bogus\r\nbogus?\r\nch> \r\nch> sweep 50000 900000000 101\r\nch> save 0\r\nch> "
+    );
+    assert_eq!(usb.empty_reads.get(), 1);
+
+    // 2. Trailing WAIT -> Direct must still perform a final empty read after the
+    // Direct command's prompt, matching C's main() returning to VNAShell_readLine().
+    let output2 = RefCell::new(Vec::new());
+    let mut usb2 = CountingCdc {
+        inner: CdcPort {
+            input: VecDeque::from(b"sweep\rsave 1\r".to_vec()),
+            output: &output2,
+            cap: usize::MAX,
+            scan_input: None,
+        },
+        empty_reads: Cell::new(0),
+    };
+    let mut uart2 = SerialPort::default();
+    let clock2 = TestClock::default();
+    let wire2 = Wire::new(&mut usb2, &mut uart2, &clock2, Connection::Usb);
+    let mut fixture2 = Fixture::new(0, false);
+    let console2 = console::Console::default();
+
+    assert!(console2.poll_nested(&mut fixture2, &wire2, &H).is_ok());
+    assert!(console2.dispatch(&mut fixture2, &wire2, &H).is_ok());
+    assert!(!console2.has_pending());
+    assert_eq!(usb2.empty_reads.get(), 1);
+
+    // 3. A partial trailing line after a Direct command echoes and exits cleanly.
+    let output3 = RefCell::new(Vec::new());
+    let mut usb3 = CountingCdc {
+        inner: CdcPort {
+            input: VecDeque::from(b"version\rvbat\rpar".to_vec()),
+            output: &output3,
+            cap: usize::MAX,
+            scan_input: None,
+        },
+        empty_reads: Cell::new(0),
+    };
+    let mut uart3 = SerialPort::default();
+    let clock3 = TestClock::default();
+    let wire3 = Wire::new(&mut usb3, &mut uart3, &clock3, Connection::Usb);
+    let mut fixture3 = Fixture::new(0, false);
+    let console3 = console::Console::default();
+
+    assert!(console3.poll_nested(&mut fixture3, &wire3, &H).is_ok());
+    assert!(console3.dispatch(&mut fixture3, &wire3, &H).is_ok());
+    assert!(!console3.has_pending());
+    assert_eq!(usb3.empty_reads.get(), 1);
+    assert_eq!(
+        *output3.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> version\r\n1.2.50\r\nch> vbat\r\n4000 mV\r\nch> par"
+    );
+}
