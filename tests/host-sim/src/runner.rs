@@ -69,18 +69,75 @@ struct SimAudioState {
     dump: RefCell<DumpState>,
 }
 
-struct SimAudio(Rc<SimAudioState>);
+struct SimAudio {
+    state: Rc<SimAudioState>,
+    #[cfg(vna_app_boot_hooks)]
+    audio_src: Rc<RefCell<SimAudioSource<SimAudioSink>>>,
+    #[cfg(vna_app_boot_hooks)]
+    clock: Rc<SimClock>,
+}
+
+impl SimAudio {
+    fn capture_into_dump(
+        &mut self,
+        now: u32,
+        delay: u32,
+        bandwidth: u16,
+        lane: Option<bool>,
+        count: usize,
+        system: &mut impl SystemControl,
+    ) {
+        {
+            let mut d = self.state.dump.borrow_mut();
+            d.buf.clear();
+            d.remaining = count;
+            if let Some(ch) = lane {
+                d.lane = usize::from(ch);
+            }
+        }
+        self.state.gate.start_blocks(
+            now,
+            delay,
+            bandwidth.wrapping_add(2),
+            (count / AUDIO_FRAMES) as u16,
+        );
+        while self.state.dump.borrow().remaining != 0 {
+            system.wait_for_interrupt();
+        }
+    }
+}
 
 impl vna_app::Audio for SimAudio {
     type Sums = SimSums;
+    #[cfg(vna_app_boot_hooks)]
+    fn start(&mut self) {
+        self.audio_src.borrow_mut().set_enabled(true, self.clock.now_us());
+    }
     fn gate(&self) -> &Acquisition<SimSums> {
-        &self.0.gate
+        &self.state.gate
     }
     fn reference(&mut self, offset: i32) {
         let mut table = SinCosTable::ZERO;
         table.generate(offset);
         REFERENCE_TABLE.with(|t| *t.borrow_mut() = table);
     }
+    #[cfg(vna_app_audio_le_bytes)]
+    fn capture(
+        &mut self,
+        now: u32,
+        delay: u32,
+        bandwidth: u16,
+        lane: Option<bool>,
+        samples: &mut [[u8; 2]; 192],
+        system: &mut impl SystemControl,
+    ) {
+        self.capture_into_dump(now, delay, bandwidth, lane, samples.len(), system);
+        let d = self.state.dump.borrow();
+        for (dst, &sample) in samples.iter_mut().zip(&d.buf[..192]) {
+            *dst = sample.to_le_bytes();
+        }
+    }
+    #[cfg(not(vna_app_audio_le_bytes))]
     fn capture(
         &mut self,
         now: u32,
@@ -90,24 +147,8 @@ impl vna_app::Audio for SimAudio {
         samples: &mut [i16; 192],
         system: &mut impl SystemControl,
     ) {
-        {
-            let mut d = self.0.dump.borrow_mut();
-            d.buf.clear();
-            d.remaining = samples.len();
-            if let Some(ch) = lane {
-                d.lane = usize::from(ch);
-            }
-        }
-        self.0.gate.start_blocks(
-            now,
-            delay,
-            bandwidth.wrapping_add(2),
-            (samples.len() / AUDIO_FRAMES) as u16,
-        );
-        while self.0.dump.borrow().remaining != 0 {
-            system.wait_for_interrupt();
-        }
-        samples.copy_from_slice(&self.0.dump.borrow().buf[..192]);
+        self.capture_into_dump(now, delay, bandwidth, lane, samples.len(), system);
+        samples.copy_from_slice(&self.state.dump.borrow().buf[..192]);
     }
 }
 
@@ -262,6 +303,11 @@ impl<'a> vna_app::Hal<H_POINTS> for HostHal<'a> {
     }
     type Clock = SimClock;
     type Audio = SimAudio;
+    #[cfg(vna_app_boot_hooks)]
+    fn start_console(clock: &Self::Clock) {
+        // Matches retained board_glue.c::vna_start_console (100 ms USB bus reconnect).
+        clock.delay(Ticks::from_ms(100));
+    }
 }
 
 struct RunnerShutdown;
@@ -602,10 +648,14 @@ fn run_worker(
         // Hardware .init_array runs load_config before USB/I2S startup.
         vna_app::load_config::<plot::H, H_POINTS>(&mut app, &flash);
 
-        // Retained board startup (rust/backend/board_glue.c:82-89): 100 ms USB
-        // disconnect/reconnect wait before initI2S and vna_rust_main.
-        clock.delay(Ticks::from_ms(100));
-        audio_src.borrow_mut().set_enabled(true, clock.now_us());
+        // Older pins (pre-start_console/Audio::start) ran the 100 ms USB wait and
+        // enabled I2S DMA in board_glue.c before entering vna_rust_main. Newer pins
+        // (e.g. 5cd5427) drive both via Hal::start_console and Audio::start inside boot().
+        #[cfg(not(vna_app_boot_hooks))]
+        {
+            clock.delay(Ticks::from_ms(100));
+            audio_src.borrow_mut().set_enabled(true, clock.now_us());
+        }
 
         let raw_spi = SimDisplaySpi::new(Rc::clone(&lcd), Rc::clone(&clock));
         let spi = match spi_timing {
@@ -622,6 +672,13 @@ fn run_worker(
         let mut console_slot = None;
         let lcd_reset = SimPin::LcdReset(SimLcdResetPin::new(Rc::clone(&lcd)));
         let touch = [SimPin::Line(true), SimPin::Line(true), SimPin::Line(true), SimPin::Line(true)];
+        let audio = SimAudio {
+            state: Rc::clone(&audio_state),
+            #[cfg(vna_app_boot_hooks)]
+            audio_src: Rc::clone(&audio_src),
+            #[cfg(vna_app_boot_hooks)]
+            clock: Rc::clone(&clock),
+        };
 
         let mut port = vna_app::boot(
             &mut app,
@@ -640,7 +697,7 @@ fn run_worker(
                 system,
                 inputs: SimInputs::default(),
                 clock: &*clock,
-                audio: SimAudio(Rc::clone(&audio_state)),
+                audio,
                 cdc: &mut cdc,
                 uart: &mut uart,
                 console: &mut console_slot,

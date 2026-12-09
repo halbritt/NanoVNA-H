@@ -12,6 +12,13 @@
 #                                             compare C and Rust records
 #   tests/host-sim/run mutants                run compare.py reporting-site mutant check
 #
+# Environment variables:
+#   HOST_SIM_HAL_PIN                 git commit/ref for rust/ workspace (default: 80f18a9)
+#   HOST_SIM_T12A_PIN                git commit/ref for tests/reference-app & sim-models
+#   NANOVNA_C_BASELINE_REPOSITORY    git repo containing C baseline commit cb6427c9
+#                                    (exported automatically from the enclosing repo for
+#                                     staged archive builds; override only if needed)
+#
 # Always invoke under the host rule:
 #   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
 #     env CARGO_BUILD_JOBS=3 tests/host-sim/run check
@@ -163,10 +170,12 @@ PY
         say "detected crates/vna-app: building nanovna-host-sim with --features instrument"
     fi
     CARGO_TARGET_DIR="$target_dir" \
+    NANOVNA_C_BASELINE_REPOSITORY="${NANOVNA_C_BASELINE_REPOSITORY:-$repo}" \
     SIM_MODELS_CANONICAL_DIR="$sim_models" \
     SIM_MODELS_DIR="$models_dir" \
         cargo test --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim "${feat_args[@]}"
     CARGO_TARGET_DIR="$target_dir" \
+    NANOVNA_C_BASELINE_REPOSITORY="${NANOVNA_C_BASELINE_REPOSITORY:-$repo}" \
     SIM_MODELS_CANONICAL_DIR="$sim_models" \
     SIM_MODELS_DIR="$models_dir" \
         cargo build --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim --bin nanovna-host-sim "${feat_args[@]}"
