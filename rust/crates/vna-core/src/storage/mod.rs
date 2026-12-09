@@ -186,12 +186,16 @@ impl<const POINTS: usize> Storage<POINTS> {
         slot: u16,
         properties: &mut Properties<POINTS>,
     ) -> Result<(), Error<F::Error>> {
-        let record = raw::seal(properties, PROPERTIES_MAGIC);
+        // The slot is checked before the record gets its magic and its
+        // checksum: a refused save changes nothing.
         let result = if Layout::<POINTS>::SPLIT {
-            a24::save_slot(flash, slot, record)
+            if slot >= self.layout.slots() {
+                return Err(Error::InvalidSlot);
+            }
+            a24::save_slot(flash, slot, raw::seal(properties, PROPERTIES_MAGIC))
         } else {
             let address = self.layout.slot_address(slot).ok_or(Error::InvalidSlot)?;
-            save(flash, address, record)
+            save(flash, address, raw::seal(properties, PROPERTIES_MAGIC))
         };
         if result.is_ok() {
             self.last_slot = slot;
