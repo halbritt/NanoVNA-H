@@ -132,6 +132,12 @@ def main():
             pushed += 4 * registers(operands)
         elif mnemonic == "vpush":
             pushed += 8 * registers(operands)
+        elif re.match(r"^(str|str\.w|strd|vstr)\b", mnemonic) and re.search(r"\[sp, #-(\d+)\]!$", operands):
+            pushed += int(re.search(r"\[sp, #-(\d+)\]!$", operands).group(1))
+        elif re.match(r"^(ldr|ldr\.w|ldrd|vldr)\b", mnemonic) and re.search(r"\[sp\], #(\d+)$", operands):
+            pass
+        elif re.search(r"\[sp[^\]]*\]!|\[sp\],", operands):
+            sys.exit(f"{name}: stack writeback not read: {mnemonic} {operands}")
         elif mnemonic in ("sub", "sub.w", "subw") and re.match(r"^sp, (sp, )?#\d+$", operands):
             adjusted += int(operands.rsplit("#", 1)[1])
         elif mnemonic in ("add", "add.w", "addw") and re.match(r"^sp, (sp, )?#\d+$", operands):

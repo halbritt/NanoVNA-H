@@ -26,8 +26,8 @@ use vna_core::cal;
 use vna_core::fmt::Decimal;
 use vna_core::storage::{Config, H_POINTS, H4_POINTS, Trace};
 use vna_core::ui::{
-    self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui, callbacks, draw, input, keypad,
-    menu, screens,
+    self, Arg, Board, BrowserFile, FILE_NAME_BYTES, FileLoaded, FileSaved, Host, PinMode,
+    TouchAxis, TouchLine, Ui, browser, callbacks, draw, input, keypad, menu, screens,
 };
 
 /// Limits of one script on both sides. An input that the script never gives
@@ -102,6 +102,10 @@ enum Fault {
     /// The host already swaps the lever under a flipped display, which undoes
     /// the swap of the UI: the UI then acts as one that does not swap.
     LeverNotSwapped,
+    /// `browser_page` wraps `count as u16` instead of capping at `u16::MAX`,
+    /// testing that `browser::draw_page` keeps `page_drawn` through the erase
+    /// loop rather than erasing painted slots from the wrapped count.
+    BrowserCountWraps,
 }
 
 struct TestHost<const POINTS: usize, const H4: bool> {
@@ -141,7 +145,32 @@ struct TestHost<const POINTS: usize, const H4: bool> {
     waited: Vec<u32>,
     ticks_only: bool,
     fault: Fault,
+    /// The scripted SD card, as the oracle has it: whether it mounts, how
+    /// many files of each format it has, and what the file half reports.
+    card: bool,
+    card_files: u32,
+    card_load: u8,
+    card_close: bool,
+    card_open: bool,
+    card_save: bool,
+    card_restore: bool,
+    /// `touchstone_capture_t`, nanovna.h:1487: what the export finds.
+    capture: u8,
+    /// The directory reads of every walk, as `f_readdir` of the oracle
+    /// counts them.
+    dir_reads: u32,
+    /// Tracks `AppState::measurement_io_active` so transitions from active to
+    /// inactive record `"end_io"` in the exact order of `end_measurement_io`.
+    io_active: bool,
 }
+
+/// `file_opt[].ext`, ui.c:2141-2152.
+const EXTENSIONS: [&[u8]; 7] = [b"s1p", b"s2p", b"bmp", b"tif", b"cal", b"bin", b"cmd"];
+/// `rtc_get_FAT` of the oracle: the name of a file on the board without
+/// long names.
+const RTC_FAT: u32 = 0x5d88_a2c0;
+/// `FF_LFN_BUF`, ffconf: the name buffer of `ui_save_file`.
+const SAVE_NAME: usize = 32;
 
 fn hex(text: &[u8]) -> String {
     if text.is_empty() {
@@ -280,19 +309,47 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             waited: Vec::new(),
             ticks_only: false,
             fault,
+            card: false,
+            card_files: 0,
+            card_load: 0,
+            card_close: false,
+            card_open: false,
+            card_save: false,
+            card_restore: false,
+            capture: 0,
+            dir_reads: 0,
+            io_active: false,
         }
     }
 
-    /// Add a line to the record. The record has a size limit: a loop of the
-    /// UI or of this host that does not end fails the test instead of
-    /// filling the memory of the machine.
-    fn record(&mut self, line: String) {
+    /// Record `"end_io"` whenever `AppState::end_measurement_io` clears the
+    /// reservation, matching `host_end_io` in `oracle.c` so the ordering with
+    /// `release_sd`, display calls and message boxes is compared line for line.
+    fn sync_io(&mut self) {
+        let active = self.app.measurement_io_active();
+        if self.io_active && !active {
+            self.io_active = false;
+            self.push_record("end_io".to_owned());
+        } else {
+            self.io_active = active;
+        }
+    }
+
+    fn push_record(&mut self, line: String) {
         assert!(
             self.log.len() < RECORD_LINES,
             "the record passed {RECORD_LINES} lines; the last: {:?}",
             &self.log[self.log.len() - 12..]
         );
         self.log.push(line);
+    }
+
+    /// Add a line to the record. The record has a size limit: a loop of the
+    /// UI or of this host that does not end fails the test instead of
+    /// filling the memory of the machine.
+    fn record(&mut self, line: String) {
+        self.sync_io();
+        self.push_record(line);
     }
 
     fn apply_schedule(&mut self) {
@@ -397,6 +454,12 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             self.stored,
             self.rtc_output as u8,
         );
+        let (files, page, flags) = ui.browser_state();
+        line += &format!(
+            " | fc={files} pg={page} ff={flags} io={} dr={}",
+            app.measurement_io_active() as u8,
+            self.dir_reads
+        );
         for (t, trace) in props.traces.iter().enumerate() {
             line += &format!(
                 " | T{t} {},{},{},{},{:08x},{:08x}",
@@ -471,6 +534,15 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             "rtc_cal" => self.rtc_cal = float,
             "s21" => props.transmission_offset = float,
             "measure_r" => config.measurement_resistance = float,
+            "card" => self.card = value != 0,
+            "card_files" => self.card_files = value as u32,
+            "card_load" => self.card_load = value as u8,
+            "card_close" => self.card_close = value != 0,
+            "card_open" => self.card_open = value != 0,
+            "card_save" => self.card_save = value != 0,
+            "card_restore" => self.card_restore = value != 0,
+            "capture" => self.capture = value as u8,
+            "direct" => self.app.set_direct_command_active(value != 0),
             other => panic!("no field {other}"),
         }
     }
@@ -613,12 +685,15 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
     type Plot = Plot;
 
     fn app(&mut self) -> &mut AppState<POINTS> {
+        self.sync_io();
         &mut self.app
     }
     fn app_plot(&mut self) -> (&mut AppState<POINTS>, &mut Plot) {
+        self.sync_io();
         (&mut self.app, &mut self.plot)
     }
     fn ui(&mut self) -> &mut Ui {
+        self.sync_io();
         &mut self.ui
     }
 
@@ -982,15 +1057,162 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         self.rtc_cal = ppm;
     }
 
-    fn pending_screen(&mut self, screen: u8, argument: u8) {
-        self.record(format!("pending screen {screen} {argument}"));
+    fn ui_release_sd(&mut self) {
+        self.record(format!(
+            "release_sd {}",
+            self.app.measurement_io_active() as u8
+        ));
+        self.app.clear_sweep_mode(sweep_mode::UI_BUSY);
     }
-    fn pending_lever(&mut self, mode: u8, status: u8) {
-        self.record(format!("pending lever {mode} {status}"));
+    fn draw_all(&mut self) {
+        self.record("draw_all".to_owned());
     }
-    fn pending_touch(&mut self, mode: u8, x: i16, y: i16) {
-        self.record(format!("pending touch {mode} {x} {y}"));
+    // The three methods below are the file half, as the stand-ins of the
+    // oracle have it: FatFs with the scripted card, and the savers and
+    // loaders. A read of the directory gives one name or its end.
+    fn browser_page(
+        &mut self,
+        kind: u8,
+        first: u16,
+        count_known: bool,
+        file: fn(&mut Self, u16, &[u8]),
+    ) -> Option<u16> {
+        if !self.card {
+            return None;
+        }
+        let extension = EXTENSIONS[kind as usize];
+        self.record(format!("opendir {}", String::from_utf8_lossy(extension)));
+        let end = first as u32 + browser::files_per_page(&Self::BOARD) as u32;
+        let mut count = 0;
+        loop {
+            self.dir_reads += 1;
+            assert!(self.dir_reads <= DIR_READS, "runaway directory walk");
+            if count >= self.card_files {
+                break;
+            }
+            // COMPAT `compat-browser-count-cap`: cap visible ordinals at
+            // `u16::MAX` (65,535), behaving as C does with 65,535 files.
+            if count >= first as u32 && count < end && count < u16::MAX as u32 {
+                file(
+                    self,
+                    (count - first as u32) as u16,
+                    &card_file(count, extension),
+                );
+            }
+            count += 1;
+            if count_known && count == end {
+                break;
+            }
+        }
+        if self.fault == Fault::BrowserCountWraps {
+            Some(count as u16)
+        } else {
+            Some(count.min(u16::MAX as u32) as u16)
+        }
     }
+    fn browser_file(
+        &mut self,
+        kind: u8,
+        index: u16,
+        delete: bool,
+        name: &mut [u8; FILE_NAME_BYTES],
+    ) -> BrowserFile {
+        if !self.card {
+            return BrowserFile::MountFailed;
+        }
+        let extension = EXTENSIONS[kind as usize];
+        self.record(format!("opendir {}", String::from_utf8_lossy(extension)));
+        // One read for each file up to the wanted one, or for each file and
+        // the end of the directory.
+        self.dir_reads += (index as u32).min(self.card_files) + 1;
+        if index as u32 >= self.card_files {
+            return BrowserFile::None;
+        }
+        let file = card_file(index as u32, extension);
+        if delete {
+            self.record(format!("unlink {}", hex(&file)));
+            self.card_files -= 1;
+            return BrowserFile::None;
+        }
+        if kind == browser::format::BIN {
+            return BrowserFile::None;
+        }
+        self.record("colors 1 0".to_owned());
+        self.record(format!("open {} r", hex(&file)));
+        if self.card_open {
+            return BrowserFile::None;
+        }
+        self.record(format!("load {kind} {}", hex(&file)));
+        let cal = kind == browser::format::CAL;
+        let error: Option<&'static [u8]> = match self.card_load {
+            1 if !cal => Some(b"Read err: remeasured"),
+            1 if self.card_restore => Some(b"Read err: slot restored"),
+            1 => Some(b"Read err: uncalibrated"),
+            2 => Some(b"Bad CRC! Loaded"),
+            3 => Some(b"Format err"),
+            4 => Some(b"Read err"),
+            _ if self.card_close => Some(b"File loaded"),
+            _ => None,
+        };
+        name[..file.len()].copy_from_slice(&file);
+        BrowserFile::Loaded(FileLoaded {
+            error,
+            close_failed: self.card_close,
+            name: file.len() as u8,
+        })
+    }
+    fn save_file(&mut self, kind: u8, named: bool, name: &mut [u8; FILE_NAME_BYTES]) -> FileSaved {
+        let extension = EXTENSIONS[kind as usize];
+        let mut text = if named {
+            let typed = *self.ui.keypad_buffer();
+            let length = typed.iter().position(|&byte| byte == 0).unwrap();
+            render(b"%s.%s", &[Arg::Str(&typed[..length]), Arg::Str(extension)])
+        } else if H4 {
+            let (date, time) = self.rtc_bcd();
+            render(
+                b"VNA_%06x_%06x.%s",
+                &[
+                    Arg::Unsigned(date),
+                    Arg::Unsigned(time),
+                    Arg::Str(extension),
+                ],
+            )
+        } else {
+            render(b"%08x.%s", &[Arg::Unsigned(RTC_FAT), Arg::Str(extension)])
+        };
+        text.truncate(SAVE_NAME - 1);
+        let touchstone = kind <= browser::format::S2P;
+        if touchstone && self.capture == 2 {
+            return FileSaved::MissingChannel;
+        }
+        let mut saved = false;
+        if self.card {
+            self.record(format!("open {} w", hex(&text)));
+            if !self.card_open {
+                self.record(format!("save {kind}"));
+                saved = !self.card_save && !self.card_close;
+            }
+        }
+        if touchstone && self.capture == 1 {
+            self.app.request_to_redraw(redraw::PLOT);
+        }
+        if !saved {
+            return FileSaved::WriteFailed;
+        }
+        name[..text.len()].copy_from_slice(&text);
+        FileSaved::Name(text.len() as u8)
+    }
+}
+
+/// The limit of directory reads in a script, as `HOST_DIR_READS` of the oracle.
+const DIR_READS: u32 = 1_000_000;
+
+/// File `index` of a format on the scripted card, as `f_readdir` of the
+/// oracle names it.
+fn card_file(index: u32, extension: &[u8]) -> Vec<u8> {
+    let mut name = format!("F{index:04}.").into_bytes();
+    name.extend_from_slice(extension);
+    name
 }
 
 /// One board: its oracle executable and what it printed about plot.c.
@@ -1213,12 +1435,6 @@ const PRESETS: [&str; 5] = [
      poke props_mode 0x08\npoke vna_mode 0x2\npoke measure 1\npoke cal_status 0x00e\n",
 ];
 
-/// Menu items whose action is a screen or flow of a later milestone.
-fn later_milestone(menu: &str, callback_data: (&str, u8)) -> bool {
-    let _ = menu;
-    matches!(callback_data, ("menu_sdcard_browse_cb", _))
-}
-
 /// A menu item that opens a screen which lasts until an input: the inputs
 /// that end the screen, scheduled before the click that opens it. The push
 /// that opens the screen is released and pushed again for a new click.
@@ -1284,9 +1500,6 @@ fn every_menu_item_matches_c() {
             for (name, buttons) in &menus {
                 let mut script = String::new();
                 for (position, (callback, data)) in buttons.iter().enumerate() {
-                    if later_milestone(name, (callback, *data)) {
-                        continue;
-                    }
                     // Each item starts from the state of the preset: an item
                     // before it may have reset what this one needs.
                     script += &format!(
@@ -1325,7 +1538,7 @@ fn every_menu_item_matches_c() {
                 "marker_search",
                 "marker_search_dir",
                 "measure_mode",
-                "pending",
+                "release_sd",
                 "redraw_after_flip",
                 "reset_console",
                 "rtc_toggle",
@@ -1439,10 +1652,7 @@ fn every_measure_and_band_mode_matches_c() {
                     continue;
                 }
                 let mut script = String::new();
-                for (position, (callback, data)) in buttons.iter().enumerate() {
-                    if later_milestone(name, (callback, *data)) {
-                        continue;
-                    }
+                for (position, _) in buttons.iter().enumerate() {
                     script += &format!(
                         "{setup}mode_normal\nset {name}\nmode_menu\npoke selection {position}\n"
                     );
@@ -1902,7 +2112,7 @@ fn normal_touch_matches_c() {
             );
         }
         bench.check(&format!("{target} touch areas"), &script, &mut reached);
-        assert_reached(target, &reached, &["pending", "digit", "area", "claim"]);
+        assert_reached(target, &reached, &["release_sd", "digit", "area", "claim"]);
     }
 }
 
@@ -2169,8 +2379,17 @@ fn brightness_click_ends_the_steps(
     // Without a way out C never ends. The port repeats until the first sample
     // with dt >= 500 ms (pass 3, ~620 ms), leaves the step loop back to the
     // outer loop, and closes on the click at 1100 ms with the stepped value.
+    // R47 LOW-2 (b): `button_down_ticks` is unchanged at the exit, so the
+    // outer loop's immediate `btn_check` after `IDLE_WAIT` takes zero `sleep 2`
+    // debounce waits (two consecutive `sleep 1` lines after the last `sleep 10`).
     let rust = port(&format!("{inputs}at 1100 buttons 2\nat 1200 buttons 0\n"));
     assert_eq!(shown(&rust), 3, "{target}: passes until dt >= 500 ms");
+    let last_sleep10 = rust.iter().rposition(|line| line == "sleep 10").unwrap();
+    assert_eq!(
+        &rust[last_sleep10 + 1..=last_sleep10 + 2],
+        ["sleep 1", "sleep 1"],
+        "{target}: no debounce waits in outer btn_check right after exit"
+    );
     closed(&rust, 45);
 
     // Push and up stay down for more than 500 ms (long push with push stored).
@@ -2181,6 +2400,20 @@ fn brightness_click_ends_the_steps(
         shown(&rust),
         5,
         "{target}: passes while held and at release"
+    );
+    closed(&rust, 55);
+
+    // R47 LOW-2 (a): push released while up stays down after 500 ms (no end
+    // in C). Must exit the step loop at the first read after 1500 ms when the
+    // push opens, not wait until up is released at 2500 ms.
+    let rust = port(
+        "at 300 buttons 6\nat 1500 buttons 4\nat 2500 buttons 0\n\
+         at 2900 buttons 2\nat 3000 buttons 0\n",
+    );
+    assert_eq!(
+        shown(&rust),
+        5,
+        "{target}: exits step loop on push release while direction stays down"
     );
     closed(&rust, 55);
 
@@ -2223,24 +2456,30 @@ fn field<'a>(state: &'a str, key: &str) -> &'a str {
 
 /// The one place where the port leaves ui.c on purpose (lead, 2026-12-08;
 /// COMPAT `compat-lever-rule-long-tick`): every step loop over the lever ends
-/// at the first click event with the push stored when `dt >= 500 ms`
+/// at the first click event with the push stored whose `dt`, counted from the
+/// lever sample that began the loop (`btn_check`, ui.c:272), is 500 ms or more
 /// (`input::btn_wait_step`).
 ///
 /// `btn_wait_release` gives the click event when the push differs from the
 /// stored lever state, and `DOWN_LONG` when the push is down at `dt >= 500 ms`,
 /// storing nothing in either case (ui.c:297-300). With the push in the stored
-/// state, C can return zero only while `dt < 500 ms` (push down again with a
-/// changed direction); once `dt >= 500 ms`, no caller acts on `CLICK` or
-/// `DOWN_LONG` and the loop never ends: the menu (ui.c:3091-3102), the keypad
-/// (ui.c:3778-3787), the marker lever (ui.c:3816-3823), and the waits of the
-/// frequency lever (ui.c:3865-3879) and of the delay lever (ui.c:3897).
+/// state, C can return zero only while `dt < 500 ms` (push down, kept or
+/// pressed again, with a changed direction); once `dt >= 500 ms`, no caller
+/// acts on `CLICK` or `DOWN_LONG` and the loop never ends: the menu
+/// (ui.c:3091-3102), the keypad (ui.c:3778-3787), the marker lever
+/// (ui.c:3816-3823), the waits of the frequency lever (ui.c:3865-3879) and of
+/// the delay lever (ui.c:3897), and the file browser
+/// (vna_modules/vna_browser.c:348-357).
 ///
-/// For each loop: plain step, way-out before 500 ms, and push-while-held are
-/// compared with C to the end; port-only scripts check the release without a
-/// way-out and a long push (700 ms) with the push stored, pinning step fields,
-/// `lb` (stored lever contacts), and exact `sleep 10` counts. Menu boundary
-/// cases at 455 ms (C ends) and 465 ms (C never ends) are checked on both
-/// boards.
+/// For each loop: plain step, way-out before 500 ms (push kept down or pressed
+/// again, including mid-pass 10 ms reads), and push-while-held are compared
+/// with C to the end; port-only scripts check the release without a way-out, a
+/// long push (700 ms) with the push stored, releasing the push while the
+/// direction stays down after 500 ms, and an immediate next `btn_check`
+/// confirming `button_down_ticks` is unchanged at the exit, pinning step
+/// fields, `lb` (stored lever contacts), and exact `sleep 10` / `sleep 2`
+/// counts. Menu boundary cases at 455 ms (C ends) and 465 ms (C never ends)
+/// are checked on both boards.
 #[test]
 fn step_loops_end_at_the_release_of_the_push() {
     use vna_core::app::{LM_EDELAY, LM_FREQ_0, LM_MARKER};
@@ -2250,6 +2489,7 @@ fn step_loops_end_at_the_release_of_the_push() {
     let released = "buttons 2\nprocess 1\nbuttons 0\nprocess 1\n";
     let held = "buttons 2\nprocess 1\n";
     let sleep10 = |record: &[String]| record.iter().filter(|line| *line == "sleep 10").count();
+    let sleep2 = |record: &[String]| record.iter().filter(|line| *line == "sleep 2").count();
     // The plot with a lever mode. The click on a selection past the last
     // item closes the menu (ui.c:3084).
     let plot = |mode: u8| {
@@ -2320,9 +2560,40 @@ fn step_loops_end_at_the_release_of_the_push() {
     ];
     for (target, _, _) in BOARDS {
         let bench = Bench::new(target);
+        let menus = menu_buttons(&bench);
+        // Open the browser with five files without entering any step loop
+        // (zero `sleep 10` waits).
+        let open_browser = format!(
+            "poke card 1\npoke card_files 5\n{}{released}",
+            menu_item(&menus, "menu_sdcard_browse_cb", 0)
+        );
+        let all_loops: Vec<(&str, String, bool, u8, usize, usize, &[&str])> = loops
+            .iter()
+            .cloned()
+            .chain([
+                (
+                    "browser, push and direction in one sample",
+                    open_browser.clone(),
+                    false,
+                    1,
+                    5,
+                    43,
+                    &["mode", "sel", "pg", "ff"][..],
+                ),
+                (
+                    "browser",
+                    format!("{open_browser}poke selection 3\n"),
+                    true,
+                    4,
+                    5,
+                    43,
+                    &["mode", "sel", "pg", "ff"][..],
+                ),
+            ])
+            .collect();
         let mut reached = BTreeSet::new();
         let mut menu_plain = None;
-        for (name, set_up, click, direction, short_waits, long_waits, fields) in &loops {
+        for (name, set_up, click, direction, short_waits, long_waits, fields) in &all_loops {
             let label = format!("{target} {name}");
             let pushed = direction | 2;
             let other = (direction ^ 5) | 2;
@@ -2409,6 +2680,47 @@ fn step_loops_end_at_the_release_of_the_push() {
             }
             assert_eq!(field(state, "lb"), pushed.to_string(), "{label} long: lb");
             assert_eq!(sleep10(&long), *long_waits, "{label} long: waits");
+
+            // R47 LOW-2 (a): push released while the direction stays down
+            // after 500 ms (no end in C). Must exit at the first read after
+            // 700 ms when the push opens, not wait until 1200 ms.
+            let dir_kept = bench.rust_record(
+                &format!(
+                    "{with_push}buttons {pushed}\nat 700 buttons {direction}\n\
+                     at 1200 buttons 0\nprocess 1\nstate\n"
+                ),
+                Fault::None,
+            );
+            let state = dir_kept.last().unwrap();
+            for key in *fields {
+                assert_eq!(
+                    field(state, key),
+                    field(expected, key),
+                    "{label} dir kept: {key}"
+                );
+            }
+            assert_eq!(
+                field(state, "lb"),
+                pushed.to_string(),
+                "{label} dir kept: lb"
+            );
+            assert_eq!(sleep10(&dir_kept), *long_waits, "{label} dir kept: waits");
+
+            // R47 LOW-2 (b): `button_down_ticks` is unchanged at the port-only
+            // exit, so an immediate next `process 1` enters `btn_check` with
+            // `dt >= 500 ms > DEBOUNCE_TICKS` and emits zero `sleep 2` waits
+            // while updating `lb` to 0.
+            let after_exit = bench.rust_record(
+                &format!("{inputs}process 1\nprocess 1\nstate\n"),
+                Fault::None,
+            );
+            assert_eq!(
+                sleep2(&after_exit),
+                sleep2(&alone),
+                "{label} after exit: no debounce waits"
+            );
+            let state = after_exit.last().unwrap();
+            assert_eq!(field(state, "lb"), "0", "{label} after exit: lb");
 
             // Part 4: a push that comes while the direction is held leaves no
             // push in the stored state: C to the end.
@@ -2660,7 +2972,8 @@ fn keypad_matches_c() {
             );
             if layout == keypad::layout::TEXT {
                 // A name by touch, corrected, then abandoned from the empty
-                // entry. The save itself is a later milestone.
+                // entry. Named saves with a card are covered in
+                // `save_file_matches_c`.
                 script += &format!("keypad {mode}\nstate\n");
                 for &character in b"AB_9\x1a\x1aZQWERTYUIOPASDFGHJKLZXCV\x1a" {
                     let (x, y) = key_centre(board, layout, key_id(layout, character).unwrap());
@@ -2668,7 +2981,7 @@ fn keypad_matches_c() {
                 }
                 script += "mode_normal\n";
                 // The enter key on an empty entry abandons it; after a name
-                // it gives the name to the save, which is a later milestone.
+                // it gives the name to `save_file`.
                 script += &format!("keypad {mode}\n");
                 let (x, y) = key_centre(board, layout, key_id(layout, key::TEXT_ENTER).unwrap());
                 tap(&mut script, x, y);
@@ -2741,7 +3054,14 @@ fn keypad_matches_c() {
             target,
             &reached,
             &[
-                "atof", "atoui", "char", "digit", "pending", "rtc_set", "rtc_trim", "tcxo",
+                "atof",
+                "atoui",
+                "char",
+                "digit",
+                "release_sd",
+                "rtc_set",
+                "rtc_trim",
+                "tcxo",
                 "textsize",
             ],
         );
@@ -3041,6 +3361,247 @@ fn inputs_without_a_defined_c_result() {
             .filter(|line| line.starts_with("text "))
             .count();
         assert_eq!(labels, 1, "h4 {H4}: {:?}", host.log);
+
+        // `browser_draw_page` with 5 or more files fewer than the current page
+        // starts at (`count - first <= -5`, vna_browser.c:253-259): C reads
+        // before `browser_btn[]` (undefined). The port clamps `place` at
+        // `-key::FILE` (-4) so it fills `browser_btn[0..=3]` and then every
+        // file slot `0..per_page` in order without out-of-bounds access.
+        // (`count - first` in `-4..=-1` is defined in C and compared line for
+        // line in `browser_matches_c`.)
+        let per_page = browser::files_per_page(&board);
+        for shrunk in [per_page - 5, 3] {
+            let mut host = new();
+            host.command("poke card 1");
+            host.command(&format!("poke card_files {}", per_page + 2));
+            browser::mode_browser(&mut host, browser::format::S1P);
+            // Turn to page 2 (`first == per_page`).
+            for line in [
+                "poke selection 1",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+            ] {
+                host.command(line);
+            }
+            // Shrink the card below `first`, enter delete mode and click slot 0
+            // on page 2 so `draw_page(2)` recounts with `count < first`.
+            host.command(&format!("poke card_files {shrunk}"));
+            for line in [
+                "poke selection 3",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+            ] {
+                host.command(line);
+            }
+            host.log.clear();
+            for line in [
+                "poke selection 4",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+                "state",
+            ] {
+                host.command(line);
+            }
+            assert_eq!(host.ui.mode(), ui::mode::BROWSER, "h4 {H4} shrunk {shrunk}");
+            let state = host.log.last().unwrap();
+            assert_eq!(
+                field(state, "fc"),
+                shrunk.to_string(),
+                "h4 {H4} shrunk {shrunk}: {state}"
+            );
+            assert_eq!(field(state, "pg"), "2", "h4 {H4} shrunk {shrunk}: {state}");
+            // Exact ordered erase fills before the footer: `browser_btn[0..=3]`
+            // followed by all `per_page` file slots (no extra negative-index
+            // fills, killing an unclamped `count - first`).
+            let footer = format!("fill 0 {} {} 20", board.lcd_height - 20, board.lcd_width);
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            let fills: Vec<&str> = host.log[..footer_at]
+                .iter()
+                .filter(|line| line.starts_with("fill "))
+                .map(String::as_str)
+                .collect();
+            let expected_fills: Vec<String> = (-4..per_page)
+                .map(|place| {
+                    let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                    format!("fill {x} {y} {w} {h}")
+                })
+                .collect();
+            assert_eq!(fills, expected_fills, "h4 {H4} shrunk {shrunk}");
+            // Only the four bottom buttons and the `- 2 | 1 -` page indicator
+            // are drawn as text; no file name is drawn on the empty page.
+            let texts: Vec<&String> = host
+                .log
+                .iter()
+                .filter(|line| line.starts_with("text "))
+                .collect();
+            assert_eq!(texts.len(), 5, "h4 {H4} shrunk {shrunk}: {texts:?}");
+            let page_hex = hex(b"- {u:2} | {u:1} -");
+            assert!(
+                texts.last().unwrap().ends_with(&page_hex),
+                "h4 {H4} shrunk {shrunk}: {:?}",
+                texts.last()
+            );
+        }
+
+        // COMPAT `compat-browser-count-cap`: directories with 65,535, 65,536
+        // or 65,537 files. The adapter caps the count at 65,535 (`u16::MAX`),
+        // and `draw_page` keeps `page_drawn` through the erase loop so no
+        // painted slot is erased. At 65,536 C wraps `uint16_t file_count` to 0
+        // and prints `- 1 | 0 -`; Rust behaves as with 65,535 files throughout.
+        let last_page = (65_535 + per_page - 1) / per_page;
+        let last_files = 65_535 - (last_page - 1) * per_page;
+        assert_eq!(last_files, 15, "h4 {H4}");
+        let footer = format!("fill 0 {} {} 20", board.lcd_height - 20, board.lcd_width);
+        for total in [65_535u32, 65_536, 65_537] {
+            let mut host = new();
+            host.command("poke card 1");
+            host.command(&format!("poke card_files {total}"));
+            host.log.clear();
+            browser::mode_browser(&mut host, browser::format::S1P);
+            host.command("state");
+            let state = host.log.last().unwrap();
+            assert_eq!(field(state, "fc"), "65535", "h4 {H4} total {total}");
+            assert_eq!(field(state, "pg"), "1", "h4 {H4} total {total}");
+            // All `per_page` file buttons drawn, zero file slots erased.
+            let page1_hex = hex(format!("- {{u:1}} | {{u:{last_page}}} -").as_bytes());
+            assert!(
+                host.log.iter().any(|line| line.ends_with(&page1_hex)),
+                "h4 {H4} total {total}: missing page 1 header"
+            );
+            let last_file0 = hex(format!("F{:04}.s1p", per_page - 1).as_bytes());
+            assert!(
+                host.log.iter().any(|line| line.ends_with(&last_file0)),
+                "h4 {H4} total {total}: missing last file on page 1"
+            );
+            let first_slot = browser::button_position(&board, 4);
+            let slot0_fill = format!(
+                "fill {} {} {} {}",
+                first_slot[0], first_slot[1], first_slot[2], first_slot[3]
+            );
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            assert!(
+                !host.log[..footer_at].contains(&slot0_fill),
+                "h4 {H4} total {total}: painted slot 0 was erased"
+            );
+
+            // Wrap left to the last page (`first = 65,520`): 15 files painted
+            // (`F65520.s1p..F65534.s1p`) and slots `15..per_page` erased.
+            host.log.clear();
+            for line in [
+                "poke selection 0",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+                "state",
+            ] {
+                host.command(line);
+            }
+            let state = host.log.last().unwrap();
+            assert_eq!(field(state, "fc"), "65535", "h4 {H4} total {total} last");
+            assert_eq!(
+                field(state, "pg"),
+                last_page.to_string(),
+                "h4 {H4} total {total} last"
+            );
+            let last_page_hex =
+                hex(format!("- {{u:{last_page}}} | {{u:{last_page}}} -").as_bytes());
+            assert!(
+                host.log.iter().any(|line| line.ends_with(&last_page_hex)),
+                "h4 {H4} total {total}: missing last page header"
+            );
+            assert!(
+                host.log
+                    .iter()
+                    .any(|line| line.ends_with(&hex(b"F65534.s1p"))),
+                "h4 {H4} total {total}: missing F65534.s1p"
+            );
+            assert!(
+                !host
+                    .log
+                    .iter()
+                    .any(|line| line.ends_with(&hex(b"F65535.s1p"))),
+                "h4 {H4} total {total}: ordinal 65535 must not be shown"
+            );
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            for place in last_files..per_page {
+                let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                let fill = format!("fill {x} {y} {w} {h}");
+                assert!(
+                    host.log[..footer_at].contains(&fill),
+                    "h4 {H4} total {total}: missing erase {fill} for slot {place}"
+                );
+            }
+        }
+        // R51b LOW-1 (b): card grows past 65,535 while the browser is open
+        // (`file_count` already known at 65,535, card now 65,540): ordinals
+        // >= 65,535 are still never shown (C paints F65535..F65539 on its
+        // last page; Rust erases slots `15..per_page`).
+        {
+            let mut host = new();
+            host.command("poke card 1");
+            host.command("poke card_files 65535");
+            browser::mode_browser(&mut host, browser::format::S1P);
+            host.command("poke card_files 65540");
+            host.log.clear();
+            for line in [
+                "poke selection 0",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+                "state",
+            ] {
+                host.command(line);
+            }
+            assert!(
+                host.log
+                    .iter()
+                    .any(|line| line.ends_with(&hex(b"F65534.s1p"))),
+                "h4 {H4} grew past 65535: missing F65534.s1p"
+            );
+            for ord in 65_535u32..65_540 {
+                let name = hex(format!("F{ord:04}.s1p").as_bytes());
+                assert!(
+                    !host.log.iter().any(|line| line.ends_with(&name)),
+                    "h4 {H4} grew past 65535: ordinal {ord} must not be shown"
+                );
+            }
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            for place in last_files..per_page {
+                let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                let fill = format!("fill {x} {y} {w} {h}");
+                assert!(
+                    host.log[..footer_at].contains(&fill),
+                    "h4 {H4} grew past 65535: missing erase {fill} for slot {place}"
+                );
+            }
+        }
+        // Even if an adapter returns a wrapped `u16` count after painting page
+        // 1 (65,536 -> 0, 65,537 -> 1), `draw_page` keeps `page_drawn` through
+        // the erase loop and erases zero painted slots.
+        for total in [65_536u32, 65_537] {
+            let mut host = TestHost::<POINTS, H4>::new(config, &tables, Fault::BrowserCountWraps);
+            host.command("poke card 1");
+            host.command(&format!("poke card_files {total}"));
+            host.log.clear();
+            browser::mode_browser(&mut host, browser::format::S1P);
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            for place in 0..per_page {
+                let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                let fill = format!("fill {x} {y} {w} {h}");
+                assert!(
+                    !host.log[..footer_at].contains(&fill),
+                    "h4 {H4} wrapped {total}: painted slot {place} was erased"
+                );
+            }
+        }
     }
     run::<H_POINTS, false>(&H_DEFAULT_CONFIG);
     run::<H4_POINTS, true>(&H4_DEFAULT_CONFIG);
@@ -3079,4 +3640,723 @@ fn script_constants_match_the_port() {
         cal::APPLY | cal::INTERPOLATED | cal::ENHANCED_RESPONSE,
         0x700
     );
+}
+
+/// The script that puts the focus on the first menu item with this callback
+/// and data.
+fn menu_item(menus: &[(String, Vec<(String, u8)>)], callback: &str, data: u8) -> String {
+    for (name, buttons) in menus {
+        for (position, (item, item_data)) in buttons.iter().enumerate() {
+            if item == callback && *item_data == data {
+                return format!("mode_normal\nset {name}\nmode_menu\npoke selection {position}\n");
+            }
+        }
+    }
+    panic!("no item {callback} {data}");
+}
+
+/// The file formats with a browse item: `menu_sdcard_browse`, ui.c.
+fn browse_formats(menus: &[(String, Vec<(String, u8)>)]) -> Vec<u8> {
+    let mut formats: Vec<u8> = menus
+        .iter()
+        .flat_map(|(_, buttons)| buttons.iter())
+        .filter(|(callback, _)| callback == "menu_sdcard_browse_cb")
+        .map(|(_, data)| *data)
+        .collect();
+    formats.sort_unstable();
+    formats.dedup();
+    formats
+}
+
+/// The file browser against vna_modules/vna_browser.c: pages, the lever, the
+/// touch, the loads with every result of the file half, the picture viewer,
+/// the delete mode, a card that goes away and the import that waits for a
+/// console command.
+#[test]
+fn browser_matches_c() {
+    let _one = one_at_a_time();
+    for (target, board, _) in BOARDS {
+        let bench = Bench::new(target);
+        let menus = menu_buttons(&bench);
+        let formats = browse_formats(&menus);
+        assert_eq!(formats, [0, 1, 2, 4, 6], "{target}");
+        let per_page = (board.lcd_width as i32 / 160) * 10;
+        let (width, height) = (board.lcd_width as i32, board.lcd_height as i32);
+        let row = (height - 20) / 10;
+        let open = |format: u8, files: i32| {
+            let mut script = format!("poke card 1\npoke card_files {files}\n");
+            script += &menu_item(&menus, "menu_sdcard_browse_cb", format);
+            lever(&mut script, 2);
+            script + "state\n"
+        };
+        let mut reached = BTreeSet::new();
+
+        // The pages and the lever, for every format with a browse item and
+        // for a card without a file, with one, with a full page, with a
+        // second page and with a full last page.
+        for &format in &formats {
+            for files in [0, 1, per_page, per_page + 3, 2 * per_page, 2 * per_page + 1] {
+                let mut script = open(format, files);
+                // Up over the four buttons and the files, past the last one.
+                for _ in 0..per_page + 6 {
+                    lever(&mut script, 4);
+                }
+                script += "state\n";
+                for _ in 0..7 {
+                    lever(&mut script, 1);
+                }
+                script += "state\n";
+                // The focus is on the last button. To the right arrow: three
+                // pages on, with the wrap to the first page.
+                script += "poke selection 1\n";
+                for _ in 0..3 {
+                    lever(&mut script, 2);
+                    script += "state\n";
+                }
+                // The left arrow: back, with the wrap to the last page.
+                script += "poke selection 0\n";
+                for _ in 0..2 {
+                    lever(&mut script, 2);
+                    script += "state\n";
+                }
+                // A direction held: the focus repeats.
+                script += "buttons 4\nat 900 buttons 0\nprocess 1\nstate\n";
+                // The exit button.
+                script += "poke selection 2\n";
+                lever(&mut script, 2);
+                script += "state\nprocess 1\n";
+                bench.check(
+                    &format!("{target} browser pages {format} {files}"),
+                    &script,
+                    &mut reached,
+                );
+            }
+        }
+
+        // The touch: a grid over the screen and the edges of the buttons, on
+        // the first page of two. A file loads and the browser closes, so
+        // each tap has its own browser.
+        let mut xs: Vec<i32> = (0..width).step_by(37).collect();
+        xs.extend([
+            35,
+            36,
+            159,
+            160,
+            width / 2 - 1,
+            width / 2,
+            width - 37,
+            width - 36,
+            width - 1,
+        ]);
+        let mut ys: Vec<i32> = (0..height).step_by(row as usize * 3 + 1).collect();
+        ys.extend([row - 1, row, height - 21, height - 20, height - 1]);
+        for &y in &ys {
+            let mut script = String::new();
+            for &x in &xs {
+                script += &open(0, per_page + 3);
+                tap(&mut script, x, y);
+                script += "state\nprocess 2\nstate\n";
+            }
+            bench.check(
+                &format!("{target} browser touch row {y}"),
+                &script,
+                &mut reached,
+            );
+        }
+        // The second page has three files: a tap beside them does nothing.
+        let mut script = open(0, per_page + 3);
+        script += "poke selection 1\n";
+        lever(&mut script, 2);
+        for (x, y) in [
+            (10, 5),
+            (10, 2 * row + 5),
+            (10, 3 * row + 5),
+            (width - 10, 5),
+            (width - 10, height - 5),
+        ] {
+            tap(&mut script, x, y);
+            script += "state\n";
+        }
+        bench.check(
+            &format!("{target} browser touch page 2"),
+            &script,
+            &mut reached,
+        );
+
+        // What a load reports, for a Touchstone file, a calibration file and
+        // a command file: the clean load, the four texts of the loaders, a
+        // file that does not close and one that does not open.
+        for format in [0u8, 4, 6] {
+            let mut script = String::new();
+            for (load, close, restore, opens) in [
+                (0, 0, 0, 0),
+                (1, 0, 0, 0),
+                (1, 0, 1, 0),
+                (2, 0, 0, 0),
+                (3, 0, 0, 0),
+                (4, 0, 0, 0),
+                (0, 1, 0, 0),
+                (1, 1, 0, 0),
+                (3, 1, 1, 0),
+                (0, 0, 0, 1),
+            ] {
+                script += &format!(
+                    "poke card_load {load}\npoke card_close {close}\npoke card_restore {restore}\n\
+                     poke card_open {opens}\n"
+                );
+                script += &open(format, per_page + 3);
+                // The third file, by the lever.
+                script += "poke selection 6\n";
+                lever(&mut script, 2);
+                script += "state\nprocess 1\nstate\n";
+            }
+            bench.check(
+                &format!("{target} browser load {format}"),
+                &script,
+                &mut reached,
+            );
+        }
+
+        // The pictures: after the load the lever and the touch go to the
+        // next and the previous file, around both ends, and a click or a
+        // touch of the middle closes. With a loader error the box stays
+        // 100 ms.
+        for tiff in [0, 1] {
+            for load in [0, 3] {
+                let mut script = format!("poke vna_mode {}\npoke card_load {load}\n", tiff << 9);
+                script += &open(2, 3);
+                script += "poke selection 4\n";
+                // Down from the first file to the last, down, up, up to the
+                // first again, then the click.
+                for (at, mask) in [(600, 1), (1400, 1), (2200, 4), (3000, 4), (3800, 2)] {
+                    script += &format!("at {at} buttons {mask}\nat {} buttons 0\n", at + 110);
+                }
+                lever(&mut script, 2);
+                script += "state\nprocess 1\nstate\n";
+                // By touch: the left third, the right third twice, the middle.
+                script += &open(2, 3);
+                script += "poke selection 5\n";
+                for (at, x) in [
+                    (600, 5),
+                    (1500, width - 5),
+                    (2400, width * 2 / 3),
+                    (3300, width / 3),
+                ] {
+                    script += &format!("at {at} remote 1 {x} 50\nat {} remote 2 -1 -1\n", at + 150);
+                }
+                lever(&mut script, 2);
+                script += "state\nprocess 2\nprocess 1\nstate\n";
+                // The edges of the thirds.
+                for (x, exits) in [(width / 3 - 1, false), (width * 2 / 3 - 1, true)] {
+                    script += &open(2, 3);
+                    script += "poke selection 5\nat 200 buttons 0\n";
+                    script += &format!("at 600 remote 1 {x} 50\nat 750 remote 2 -1 -1\n");
+                    if !exits {
+                        script += "at 1500 buttons 2\nat 1610 buttons 0\n";
+                    }
+                    lever(&mut script, 2);
+                    script += "state\nprocess 2\nprocess 1\nstate\n";
+                }
+                bench.check(
+                    &format!("{target} browser pictures {tiff} {load}"),
+                    &script,
+                    &mut reached,
+                );
+            }
+        }
+
+        // The delete mode: on and off, a file of the first page, the one
+        // file of the last page (the page then has no file), a file that is
+        // not there, and a card that went away.
+        let mut script = open(0, per_page + 1);
+        script += "poke selection 3\n";
+        lever(&mut script, 2);
+        script += "state\n";
+        lever(&mut script, 2);
+        script += "state\n";
+        lever(&mut script, 2);
+        script += "state\npoke selection 5\n";
+        lever(&mut script, 2);
+        script += "state\n";
+        // To the second page, which has one file now... none: the delete
+        // took it. Add one and delete it there.
+        script += "poke card_files {more}\npoke selection 1\n";
+        let mut script = script.replace("{more}", &(per_page + 1).to_string());
+        lever(&mut script, 2);
+        script += "state\npoke selection 3\n";
+        lever(&mut script, 2);
+        script += "poke selection 4\n";
+        lever(&mut script, 2);
+        script += "state\n";
+        // The page has no file. A click on a place without a file closes
+        // the browser, as in C.
+        script += "poke selection 4\n";
+        lever(&mut script, 2);
+        script += "state\n";
+        // A card without the file that the page shows.
+        script += &open(0, 5);
+        script += "poke selection 3\n";
+        lever(&mut script, 2);
+        script += "poke card_files 2\npoke selection 8\n";
+        lever(&mut script, 2);
+        script += "state\n";
+        // No card at the delete, and no card at a load.
+        script += &open(0, 5);
+        script += "poke selection 3\n";
+        lever(&mut script, 2);
+        script += "poke card 0\npoke selection 5\n";
+        lever(&mut script, 2);
+        script += "state\nprocess 1\nstate\n";
+        script += &open(0, 5);
+        script += "poke card 0\npoke selection 5\n";
+        lever(&mut script, 2);
+        script += "state\n";
+        // No card at a page turn.
+        script += &open(0, per_page + 5);
+        script += "poke card 0\npoke selection 1\n";
+        lever(&mut script, 2);
+        script += "state\nprocess 1\nstate\n";
+        bench.check(
+            &format!("{target} browser delete and no card"),
+            &script,
+            &mut reached,
+        );
+
+        // An import while a console command runs: the browser stays and
+        // says so once the command is over. A picture is not an import.
+        for format in [0u8, 1, 4] {
+            let mut script = open(format, 5);
+            script += "poke direct 1\npoke selection 5\n";
+            lever(&mut script, 2);
+            script +=
+                "state\nprocess 1\nstate\npoke direct 0\nprocess 1\nstate\nprocess 1\nstate\n";
+            lever(&mut script, 2);
+            script += "state\n";
+            // The notice is for the browser: outside of it nothing shows,
+            // and a new browser forgets it.
+            script += &open(format, 5);
+            script += "poke direct 1\npoke selection 5\n";
+            lever(&mut script, 2);
+            script += "poke selection 2\n";
+            lever(&mut script, 2);
+            script += "state\npoke direct 0\nprocess 1\nstate\n";
+            script += &open(format, 5);
+            script += "process 1\nstate\n";
+            bench.check(
+                &format!("{target} browser import retry {format}"),
+                &script,
+                &mut reached,
+            );
+        }
+        for format in [2u8, 6] {
+            let mut script = open(format, 5);
+            script += "poke direct 1\npoke selection 5\n";
+            if format == 2 {
+                script += "at 200 buttons 0\nat 800 buttons 2\nat 910 buttons 0\n";
+            }
+            lever(&mut script, 2);
+            script += "state\nprocess 1\nstate\npoke direct 0\nprocess 1\nstate\n";
+            bench.check(
+                &format!("{target} browser direct {format}"),
+                &script,
+                &mut reached,
+            );
+        }
+
+        // Mount-failure vs open-failure release boundary (vna_browser.c:151-160):
+        // on a failed mount during an import C releases SD with `io=1` before
+        // clearing the measurement reservation; on a failed open (or non-import)
+        // C releases SD with `io=0`.
+        let mut mount_fail = open(0, 5);
+        mount_fail += "poke card 0\npoke selection 5\n";
+        lever(&mut mount_fail, 2);
+        mount_fail += "state\n";
+        bench.check(
+            &format!("{target} browser mount fail release order"),
+            &mount_fail,
+            &mut reached,
+        );
+        let mount_rec = bench.rust_record(&mount_fail, Fault::None);
+        assert!(
+            mount_rec.iter().any(|line| line == "release_sd 1"),
+            "{target}: failed mount must release SD with io=1"
+        );
+        let mut open_fail = open(0, 5);
+        open_fail += "poke card_open 1\npoke selection 5\n";
+        lever(&mut open_fail, 2);
+        open_fail += "state\n";
+        bench.check(
+            &format!("{target} browser open fail release order"),
+            &open_fail,
+            &mut reached,
+        );
+        let open_rec = bench.rust_record(&open_fail, Fault::None);
+        assert!(
+            !open_rec.iter().any(|line| line == "release_sd 1"),
+            "{target}: failed open must release SD with io=0"
+        );
+
+        // 65,535 files: full C vs Rust match on page 1, last page (first =
+        // 65,520, 15 files F65520..F65534), and opening F65534.s1p.
+        let mut max_files = open(0, 65_535);
+        max_files += "poke selection 0\n";
+        lever(&mut max_files, 2);
+        max_files += "state\npoke selection 18\n";
+        lever(&mut max_files, 2);
+        max_files += "state\n";
+        bench.check(
+            &format!("{target} browser 65535 files"),
+            &max_files,
+            &mut reached,
+        );
+
+        // Stale last page at 65,521 files (R51 high finding): wrap left to the
+        // final page at `first = 65,520`, delete its sole file `F65520.s1p`,
+        // re-enable DEL, and click empty slot 16 (ordinal 65,536). Rust checks
+        // full width before narrowing to `u16`, so `F0000.s1p` is never
+        // unlinked (C's `(uint16_t)sel` passes the guard and walks all 65,520
+        // entries without unlinking).
+        let mut stale = open(0, 65_521);
+        stale += "poke selection 0\n";
+        lever(&mut stale, 2);
+        stale += "poke selection 3\n";
+        lever(&mut stale, 2);
+        stale += "poke selection 4\n";
+        lever(&mut stale, 2);
+        stale += "state\npoke selection 3\n";
+        lever(&mut stale, 2);
+        stale += "poke selection 20\n";
+        lever(&mut stale, 2);
+        stale += "state\n";
+        let c_stale = bench.c_record(&stale);
+        let r_stale = bench.rust_record(&stale, Fault::None);
+        fn unlinks(rec: &[String]) -> Vec<&str> {
+            rec.iter()
+                .filter(|line| line.starts_with("unlink "))
+                .map(String::as_str)
+                .collect()
+        }
+        let expected_unlink = format!("unlink {}", hex(b"F65520.s1p"));
+        assert_eq!(
+            unlinks(&c_stale),
+            vec![expected_unlink.as_str()],
+            "{target} C"
+        );
+        assert_eq!(
+            unlinks(&r_stale),
+            vec![expected_unlink.as_str()],
+            "{target} Rust"
+        );
+        let (c_end, r_end) = (c_stale.last().unwrap(), r_stale.last().unwrap());
+        for key in ["mode", "fc", "pg", "ff", "sel"] {
+            assert_eq!(field(r_end, key), field(c_end, key), "{target} stale {key}");
+        }
+        assert_eq!(field(r_end, "fc"), "65520", "{target}");
+        let r_opendirs = r_stale.iter().filter(|l| l.starts_with("opendir ")).count();
+        let c_opendirs = c_stale.iter().filter(|l| l.starts_with("opendir ")).count();
+        assert_eq!((r_opendirs, c_opendirs), (5, 6), "{target} stale opendirs");
+
+        // R51b LOW-1 (a): busy-console behavior on stale last-page slot 16
+        // (ordinal 65,536, `direct = 1`). C's `(uint16_t)sel` passes the guard
+        // and sets `BROWSER_IMPORT_RETRY`, keeping the browser (and DEL) open
+        // and printing `Busy. Retry` once `direct = 0`. Rust treats the slot
+        // as empty: DEL mode leaves DEL and redraws (`ff=0, sel=-1`), normal
+        // mode closes (`mode=0`), neither shows `Busy. Retry`.
+        let busy_hex = hex(b"Busy. Retry");
+        let count_busy = |rec: &[String]| rec.iter().filter(|l| l.ends_with(&busy_hex)).count();
+        for del_mode in [true, false] {
+            let mut busy_stale = open(0, 65_521);
+            busy_stale += "poke selection 0\n";
+            lever(&mut busy_stale, 2);
+            busy_stale += "poke selection 3\n";
+            lever(&mut busy_stale, 2);
+            busy_stale += "poke selection 4\n";
+            lever(&mut busy_stale, 2);
+            if del_mode {
+                busy_stale += "poke selection 3\n";
+                lever(&mut busy_stale, 2);
+            }
+            busy_stale += "poke direct 1\npoke selection 20\n";
+            lever(&mut busy_stale, 2);
+            busy_stale += "poke direct 0\nprocess 1\nstate\n";
+            let c_rec = bench.c_record(&busy_stale);
+            let r_rec = bench.rust_record(&busy_stale, Fault::None);
+            let (c_end, r_end) = (c_rec.last().unwrap(), r_rec.last().unwrap());
+            assert_eq!(
+                count_busy(&c_rec),
+                1,
+                "{target} busy stale C del={del_mode}"
+            );
+            assert_eq!(
+                count_busy(&r_rec),
+                0,
+                "{target} busy stale Rust del={del_mode}"
+            );
+            if del_mode {
+                assert_eq!(field(c_end, "ff"), "1", "{target} C DEL kept");
+                assert_eq!(field(r_end, "ff"), "0", "{target} Rust DEL cleared");
+                assert_eq!(field(c_end, "sel"), "20", "{target} C sel kept");
+                assert_eq!(field(r_end, "sel"), "-1", "{target} Rust sel reset");
+            } else {
+                assert_eq!(field(c_end, "mode"), "3", "{target} C stays in browser");
+                assert_eq!(field(r_end, "mode"), "0", "{target} Rust closes browser");
+            }
+        }
+
+        // MEDIUM-2: second page partly full (`files = per_page + 8`, buttons
+        // `4..=11`): turn to page 2 by touching `RIGHT` (leaving `selection =
+        // -1`), lever down from `-1` (wraps to last file button `11`), lever up
+        // from `11` (wraps to `0`), and touch on the first empty slot after the
+        // last file (button `12`, ignored). Kills `files` in place of
+        // `files % per_page` in `last_button`.
+        let mut partial = open(0, per_page + 8);
+        let [rx, ry, rw, rh, _] = browser::button_position(&board, 1);
+        tap(&mut partial, rx + rw / 2, ry + rh / 2);
+        partial += "state\n";
+        lever(&mut partial, 1);
+        partial += "state\n";
+        lever(&mut partial, 4);
+        partial += "state\n";
+        let [ex, ey, ew, eh, _] = browser::button_position(&board, 4 + 8);
+        tap(&mut partial, ex + ew / 2, ey + eh / 2);
+        partial += "state\n";
+        bench.check(
+            &format!("{target} browser partial page 2"),
+            &partial,
+            &mut reached,
+        );
+
+        // `count < first` for 1 to 4 files short (`count - first` in `-4..=-1`,
+        // vna_browser.c:253-259 with `browser_get_button_pos` :50): C indexes
+        // `browser_btn[0..=3]` (defined) and fills those bottom button
+        // rectangles before the file slots and footer; the port matches C line
+        // for line on both boards.
+        for short in 1..=4 {
+            let shrunk = per_page - short;
+            let mut script = open(0, per_page + 2);
+            script += "poke selection 1\n";
+            lever(&mut script, 2);
+            script += &format!("poke card_files {shrunk}\npoke selection 3\n");
+            lever(&mut script, 2);
+            script += "poke selection 4\n";
+            lever(&mut script, 2);
+            script += "state\n";
+            bench.check(
+                &format!("{target} browser count below first -{short}"),
+                &script,
+                &mut reached,
+            );
+        }
+
+        // Negative controls: the picture viewer without its 100 ms service wait
+        // (`vna_browser.c:188`), and `ui_browser_touch` without a 1 ms release
+        // wait (`vna_browser.c:334`), are each found at that exact line.
+        let mut viewer_script = format!("poke vna_mode 0\npoke card_load 0\n{}", open(2, 3));
+        viewer_script += "poke selection 4\nat 200 buttons 0\nat 600 buttons 2\nat 710 buttons 0\n";
+        lever(&mut viewer_script, 2);
+        viewer_script += "state\n";
+        let c = bench.c_record(&viewer_script);
+        let mut rust = bench.rust_record(&viewer_script, Fault::None);
+        assert_eq!(first_difference(&c, &rust), None, "{target} viewer");
+        let wait = rust.iter().position(|line| line == "sleep 100").unwrap();
+        rust.remove(wait);
+        assert_eq!(first_difference(&c, &rust), Some(wait), "{target} viewer");
+
+        let mut touch_script = open(0, per_page + 3);
+        touch_script += &format!(
+            "remote 1 10 {}\nat 4 remote 2 -1 -1\nprocess 2\nstate\nprocess 2\nstate\n",
+            height - 5
+        );
+        let c = bench.c_record(&touch_script);
+        let mut rust = bench.rust_record(&touch_script, Fault::None);
+        assert_eq!(first_difference(&c, &rust), None, "{target} touch");
+        let wait = rust.iter().position(|line| line == "sleep 1").unwrap();
+        rust.remove(wait);
+        assert_eq!(first_difference(&c, &rust), Some(wait), "{target} touch");
+
+        // Every stand-in of the file half was reached, and the notice.
+        assert_reached(
+            target,
+            &reached,
+            &[
+                "opendir",
+                "open",
+                "load",
+                "unlink",
+                "release_sd",
+                "end_io",
+                "claim",
+                "clear",
+            ],
+        );
+    }
+}
+
+/// The save flow against `ui_save_file`, ui.c:2170, from the menu items
+/// (both automatic names and named saves via the text keypad) and from the
+/// normal-mode screenshot touch: the name, what the file half reports, the
+/// sweep that the save paused, the screenshot redraw, and the save that waits
+/// for a console command.
+#[test]
+fn save_file_matches_c() {
+    use keypad::key;
+    let _one = one_at_a_time();
+    for (target, board, _) in BOARDS {
+        let bench = Bench::new(target);
+        let menus = menu_buttons(&bench);
+        let mut formats: Vec<u8> = menus
+            .iter()
+            .flat_map(|(_, buttons)| buttons.iter())
+            .filter(|(callback, _)| callback == "menu_sdcard_cb")
+            .map(|(_, data)| *data)
+            .collect();
+        formats.sort_unstable();
+        formats.dedup();
+        assert_eq!(formats, [0, 1, 2, 4, 5], "{target}");
+        let mut reached = BTreeSet::new();
+        let text_layout = keypad::layout::TEXT;
+        let enter_key = key_centre(
+            board,
+            text_layout,
+            key_id(text_layout, key::TEXT_ENTER).unwrap(),
+        );
+        let name_keys: Vec<(i32, i32)> = b"A1"
+            .iter()
+            .map(|&ch| key_centre(board, text_layout, key_id(text_layout, ch).unwrap()))
+            .collect();
+        for &format in &formats {
+            let mut script = String::new();
+            // Automatic names, with the TIFF mode for the screenshot; the
+            // sweep runs or is paused.
+            for (mode, sweep) in [(0x001, 0x05), (0x001, 0x04), (0x201, 0x05)] {
+                for (card, opens, save, close, capture) in [
+                    (0, 0, 0, 0, 0),
+                    (1, 0, 0, 0, 0),
+                    (1, 1, 0, 0, 0),
+                    (1, 0, 1, 0, 0),
+                    (1, 0, 0, 1, 0),
+                    (1, 0, 0, 0, 1),
+                    (1, 0, 0, 0, 2),
+                    (0, 0, 0, 0, 1),
+                ] {
+                    script += &format!(
+                        "poke vna_mode {mode}\npoke sweep_mode {sweep}\npoke card {card}\n\
+                         poke card_open {opens}\npoke card_save {save}\npoke card_close {close}\n\
+                         poke capture {capture}\npoke redraw 0\n"
+                    );
+                    script += &menu_item(&menus, "menu_sdcard_cb", format);
+                    lever(&mut script, 2);
+                    script += "state\nprocess 1\nstate\n";
+                }
+            }
+            // Named saves via the text keypad (`VNA_MODE_AUTO_NAME` off): clean
+            // write, write failure, missing channel, time-domain restore, and
+            // busy console (`direct = 1`), plus empty-name cancel.
+            for mode in [0x000u16, 0x200] {
+                if mode == 0x200 && format != 2 {
+                    continue;
+                }
+                for (card, save, capture, direct) in [
+                    (1, 0, 0, 0),
+                    (1, 1, 0, 0),
+                    (1, 0, 1, 0),
+                    (1, 0, 2, 0),
+                    (1, 0, 0, 1),
+                ] {
+                    script += &format!(
+                        "poke vna_mode {mode}\npoke sweep_mode 0x05\npoke card {card}\n\
+                         poke card_open 0\npoke card_save {save}\npoke card_close 0\n\
+                         poke capture {capture}\npoke direct {direct}\npoke redraw 0\n"
+                    );
+                    script += &menu_item(&menus, "menu_sdcard_cb", format);
+                    lever(&mut script, 2);
+                    for &(kx, ky) in &name_keys {
+                        tap(&mut script, kx, ky);
+                    }
+                    tap(&mut script, enter_key.0, enter_key.1);
+                    script += "state\nprocess 1\nstate\npoke direct 0\nprocess 1\nstate\n";
+                }
+                // Confirm on an empty name cancels without writing a file.
+                script += &format!(
+                    "poke vna_mode {mode}\npoke sweep_mode 0x05\npoke card 1\n\
+                     poke card_open 0\npoke card_save 0\npoke card_close 0\n\
+                     poke capture 0\npoke direct 0\npoke redraw 0\n"
+                );
+                script += &menu_item(&menus, "menu_sdcard_cb", format);
+                lever(&mut script, 2);
+                tap(&mut script, enter_key.0, enter_key.1);
+                script += "state\n";
+            }
+            // A console command has the measurement: the files of the
+            // measurement wait and say so later; the others are written.
+            script += "poke vna_mode 1\npoke sweep_mode 0x05\npoke card 1\npoke card_open 0\n\
+                       poke card_save 0\npoke card_close 0\npoke capture 0\npoke direct 1\n";
+            script += &menu_item(&menus, "menu_sdcard_cb", format);
+            lever(&mut script, 2);
+            script +=
+                "state\nprocess 1\nstate\npoke direct 0\nprocess 1\nstate\nprocess 1\nstate\n";
+            bench.check(&format!("{target} save {format}"), &script, &mut reached);
+        }
+        // Normal-mode screenshot touch on the frequency line with a card
+        // present: BMP and TIFF, both auto-named and named via the text keypad.
+        let sx = (board.frequencies_x2 as i32 + board.frequencies_x3 as i32) / 2;
+        let sy = board.grid_height as i32 + 3;
+        let mut shot = String::new();
+        for mode in [0x011u16, 0x211, 0x010, 0x210] {
+            shot += &format!(
+                "mode_normal\npoke vna_mode {mode}\npoke sweep_mode 0x05\npoke card 1\n\
+                 poke card_open 0\npoke card_save 0\npoke card_close 0\npoke capture 0\n\
+                 poke direct 0\npoke redraw 0\n"
+            );
+            tap(&mut shot, sx, sy);
+            shot += "process 2\nstate\n";
+            if mode & 1 == 0 {
+                for &(kx, ky) in &name_keys {
+                    tap(&mut shot, kx, ky);
+                }
+                tap(&mut shot, enter_key.0, enter_key.1);
+                shot += "state\n";
+            }
+        }
+        bench.check(
+            &format!("{target} touch screenshot card"),
+            &shot,
+            &mut reached,
+        );
+        // LOW-3 (a): save refused because the console holds measurement I/O,
+        // then the browser opens (`mode_browser` must preserve `SAVE_RETRY`),
+        // then the console finishes: the retry notice displays once, as in C.
+        let mut save_then_browse = String::from(
+            "poke vna_mode 1\npoke sweep_mode 0x05\npoke card 1\npoke card_files 3\n\
+             poke card_open 0\npoke card_save 0\npoke card_close 0\npoke capture 0\n\
+             poke direct 1\n",
+        );
+        save_then_browse += &menu_item(&menus, "menu_sdcard_cb", 0);
+        lever(&mut save_then_browse, 2);
+        save_then_browse += "state\n";
+        save_then_browse += &menu_item(&menus, "menu_sdcard_browse_cb", 0);
+        lever(&mut save_then_browse, 2);
+        save_then_browse += "state\npoke direct 0\nprocess 1\nstate\nprocess 1\nstate\n";
+        bench.check(
+            &format!("{target} save retry across mode_browser"),
+            &save_then_browse,
+            &mut reached,
+        );
+        let retry_rec = bench.rust_record(&save_then_browse, Fault::None);
+        let retry_hex = hex(b"Busy. Retry");
+        assert_eq!(
+            retry_rec
+                .iter()
+                .filter(|line| line.ends_with(&retry_hex))
+                .count(),
+            1,
+            "{target}: save retry notice must show once after mode_browser"
+        );
+
+        assert_reached(
+            target,
+            &reached,
+            &["open", "save", "release_sd", "end_io", "claim", "draw_all"],
+        );
+    }
 }

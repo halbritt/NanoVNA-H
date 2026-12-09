@@ -2,11 +2,10 @@
 """Flash and static RAM of ui.o in the C baseline images, one row per symbol.
 
 Each row is marked UI (task T08c), T09b (file formats, file flows and directory
-reading) or shared (one C function holds code of both). A UI row that the port
-does not replace before milestone M3 is marked "UI later"; a UI row whose
-content has another owner in the port is marked "UI elsewhere". The sizes are
-the input sections of ui.o in the linker maps, each counted up to the next map
-entry, so the rows add up to the object's share of the linked image.
+reading) or shared (one C function holds code of both). A UI row whose content
+has another owner in the port is marked "UI elsewhere". The sizes are the input
+sections of ui.o in the linker maps, each counted up to the next map entry, so
+the rows add up to the object's share of the linked image.
 
 Usage: split.py [H.map H4.map] prints the table of symbols and the totals.
        split.py --probe H.sizes H4.sizes prints the replaced part by area next
@@ -27,12 +26,6 @@ load_snp bmp_header_v4 save_bmp load_bmp tif_header save_tiff load_tiff save_cal
 cal_crc_warning load_cal save_bin load_cmd file_opt sd_close_file sd_findnext
 units""".split())
 SHARED = {"ui_save_file", "browser_key_press", "browser_draw_page"}
-# What milestone M3 (file browser, save notice) replaces.
-LATER = set("""browser_btn browser_draw_button browser_draw_buttons
-browser_get_button_pos browser_get_max browser_mode current_page file_count page_count
-ui_browser_lever ui_browser_touch ui_mode_browser save_retry_notice""".split())
-# The text of the save notice in `ui_process` comes with M3; its code is ported.
-LATER_KEYS = {("ui_process", "strings")}
 # The two interrupt handlers and their flag word: in the port the request
 # flags are behind `Host::requests` and belong to the sweep service (T06).
 # `ui_init` starts the ADC, the lever interrupts and the 10 ms timer, which is
@@ -45,10 +38,11 @@ KIND = {"text": "code", "rodata": "rodata", "data": "data", "bss": "bss"}
 # The areas of the comparison with the Rust probe. With link-time optimization
 # a Rust function holds the functions that it calls once, so only groups of
 # functions can be set against each other.
-INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, PLOT, TABLES, GLUE = (
+INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, PLOT, BROWSER, TABLES, GLUE = (
     "Buttons and touch", "Process, modes, menu and keypad engine", "Drawing",
     "Menu callbacks", "Keypad callbacks", "Lever and touch over the plot, screens",
-    "Tables, texts and initial data", "Probe only: `Host` methods and shared code")
+    "Browser and save", "Tables, texts and initial data",
+    "Probe only: `Host` methods and shared code")
 C_AREAS = {
     INPUT: """btn_check btn_wait_release get_buttons touch_check touch_position
         touch_prepare_sense touch_start_watchdog touch_stop_watchdog touch_wait_release
@@ -64,6 +58,13 @@ C_AREAS = {
     PLOT: """ui_normal_lever ui_normal_touch step_round ui_touch_cal_exec ui_touch_draw_test
         getTouchPoint ui_enter_dfu lcd_setBrightness menu_config_cb menu_dfu_cb
         menu_brightness_acb""",
+    # Browser and save: vna_browser.c, ui_save_file, the SD menu callbacks and
+    # input_filename. The three `shared` functions also hold file-half code
+    # (names, FatFs calls) that lives in T09b on the Rust side.
+    BROWSER: """browser_draw_button browser_draw_buttons browser_get_button_pos
+        browser_get_max browser_draw_page browser_key_press ui_browser_lever
+        ui_browser_touch ui_mode_browser ui_save_file menu_sdcard_browse_cb
+        menu_sdcard_cb input_filename""",
 }
 
 
@@ -111,8 +112,8 @@ def rust_area(section):
         return DRAWING  # it holds `draw::menu`
     areas = {"input": INPUT, "menu": ENGINE, "mode_normal": ENGINE, "process": ENGINE,
              "draw": DRAWING, "callbacks": MENU_CB, "Host": GLUE, "normal": PLOT,
-             "screens": PLOT, "touch_calibration": PLOT, "touch_test": PLOT,
-             "message": DRAWING, "remote_touch": INPUT}
+             "screens": PLOT, "browser": BROWSER, "touch_calibration": PLOT,
+             "touch_test": PLOT, "message": DRAWING, "remote_touch": INPUT}
     if module not in areas:
         sys.exit(f"no area for the probe section {section}")
     return areas[module]
@@ -122,12 +123,16 @@ def probe(paths):
     """The areas of the replaced C part next to the probe of each board."""
     maps = [BUILD + "/f072/H.map", BUILD + "/f303/H4.map"]
     c = collections.defaultdict(lambda: [0, 0])
+    c_shared = [0, 0]
     rust = collections.defaultdict(lambda: [0, 0])
     base, ram = [0, 0], [0, 0]
     for board in range(2):
         for key, size in sections(maps[board]).items():
-            if label(key) == "UI" and key[1] != "bss":
+            owner_label = label(key)
+            if owner_label in ("UI", "shared") and key[1] != "bss":
                 c[c_area(*key)][board] += size
+                if owner_label == "shared":
+                    c_shared[board] += size
         for line in open(paths[board]):
             fields = line.split()
             if len(fields) < 2 or not fields[1].isdigit():
@@ -143,14 +148,17 @@ def probe(paths):
                 rust[area][board] += int(fields[1])
     print("| Area | C, H | Rust, H | C, H4 | Rust, H4 |")
     print("|---|---:|---:|---:|---:|")
-    for area in (INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, PLOT, TABLES, GLUE):
+    for area in (INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, PLOT, BROWSER, TABLES, GLUE):
         print(f"| {area} | {c[area][0]} | {rust[area][0]} | {c[area][1]} | {rust[area][1]} |")
     totals = [sum(v[i] for v in c.values()) for i in range(2)], [sum(v[i] for v in rust.values()) for i in range(2)]
     print(f"| Total | {totals[0][0]} | {totals[1][0]} | {totals[0][1]} | {totals[1][1]} |")
     print()
     for board, name in enumerate(("H", "H4")):
-        print(f"{name}: Rust {totals[1][board]} B, C {totals[0][board]} B, "
-              f"difference {totals[1][board] - totals[0][board]:+d} B; "
+        ui_only = totals[0][board] - c_shared[board]
+        print(f"{name}: Rust {totals[1][board]} B, C UI+shared {totals[0][board]} B "
+              f"(difference {totals[1][board] - totals[0][board]:+d} B; "
+              f"C UI only {ui_only} B, shared {c_shared[board]} B, "
+              f"difference vs UI only {totals[1][board] - ui_only:+d} B); "
               f"static RAM of the probe object {ram[board]} B; "
               f"setters of the base modules, not counted: {base[board]} B")
 
@@ -197,9 +205,7 @@ def owner(symbol):
 def label(key):
     if owner(key[0]) != "UI":
         return owner(key[0])
-    if key[0] in ELSEWHERE:
-        return "UI elsewhere"
-    return "UI later" if key[0] in LATER or key in LATER_KEYS else "UI"
+    return "UI elsewhere" if key[0] in ELSEWHERE else "UI"
 
 
 def main():
@@ -209,7 +215,6 @@ def main():
     h, h4 = sections(maps[0]), sections(maps[1])
     keys = list(h) + [key for key in h4 if key not in h]
     flash = collections.defaultdict(lambda: [0, 0])
-    later = [0, 0]
     elsewhere = [0, 0]
     ram = [0, 0]
     print("| Symbol | Kind | H | H4 | Owner |")
@@ -222,8 +227,6 @@ def main():
                 ram[board] += sizes[board]
             else:
                 flash[owner(symbol)][board] += sizes[board]
-                if label(key) == "UI later":
-                    later[board] += sizes[board]
                 if label(key) == "UI elsewhere":
                     elsewhere[board] += sizes[board]
                 if kind == "data":
@@ -232,9 +235,8 @@ def main():
     print()
     print("| Owner | H flash | H4 flash |")
     print("|---|---:|---:|")
-    replaced = [flash["UI"][board] - later[board] - elsewhere[board] for board in range(2)]
-    print(f"| UI, replaced through M2 | {replaced[0]} | {replaced[1]} |")
-    print(f"| UI, milestone M3 | {later[0]} | {later[1]} |")
+    replaced = [flash["UI"][board] - elsewhere[board] for board in range(2)]
+    print(f"| UI, replaced through M3 | {replaced[0]} | {replaced[1]} |")
     print(f"| UI, another owner in the port | {elsewhere[0]} | {elsewhere[1]} |")
     for name in ("UI", "shared", "T09b"):
         print(f"| {name} | {flash[name][0]} | {flash[name][1]} |")

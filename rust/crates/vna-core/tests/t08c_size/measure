@@ -50,4 +50,4 @@ probe H4 thumbv7em-none-eabihf h4
 python3 split.py --probe "$CARGO_TARGET_DIR/H.sizes" "$CARGO_TARGET_DIR/H4.sizes"
 echo
 # The C side: the input sections of ui.o in the linker maps of the baseline.
-python3 split.py | tail -n 11
+python3 split.py | tail -n 10

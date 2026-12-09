@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use t08c_common::{MENUS, build_oracle, unhex};
-use vna_core::ui::{draw, input, keypad, normal, screens};
+use vna_core::ui::{browser, draw, input, keypad, normal, screens};
 
 use vna_core::ui::menu::{self as engine, Item};
 use vna_core::ui::menu_data::{ITEMS, cb, menu};
@@ -239,7 +239,7 @@ fn check(target: &str, board: Board) {
     // The keypad tables: modes, layouts, button grids and the font of the board.
     let mut modes = 0;
     let mut icons = 0;
-    let (mut plot_areas, mut touch_marks) = (0, 0);
+    let (mut plot_areas, mut touch_marks, mut browser_btns) = (0, 0, 0);
     for record in &oracle.other {
         let number = |i: usize| record[i].parse::<i64>().unwrap();
         match record[0].as_str() {
@@ -341,6 +341,24 @@ fn check(target: &str, board: Board) {
                 );
                 touch_marks += 1;
             }
+            "browser" => assert_eq!(
+                browser::files_per_page(&board) as i64,
+                number(1),
+                "{target}: files_per_page"
+            ),
+            "browserbtn" => {
+                let idx = number(1) as i32;
+                let got: Vec<i64> = browser::button_position(&board, idx)
+                    .iter()
+                    .map(|&v| v as i64)
+                    .collect();
+                assert_eq!(
+                    got,
+                    (2..=6).map(number).collect::<Vec<_>>(),
+                    "{target}: browser button {idx}"
+                );
+                browser_btns += 1;
+            }
             "font" => assert_eq!(
                 (
                     board.font_width as i64,
@@ -356,9 +374,9 @@ fn check(target: &str, board: Board) {
     assert_eq!(modes, keypad::MODES.len(), "{target}: keypad modes");
     assert_eq!(icons, 1, "{target}: the icon record");
     assert_eq!(
-        (plot_areas, touch_marks),
-        (1, 1),
-        "{target}: the plot area and touch mark records"
+        (plot_areas, touch_marks, browser_btns),
+        (1, 1, 4 + browser::files_per_page(&board) as usize),
+        "{target}: the plot area, touch mark and browser button records"
     );
 
     // Negative control: two items of the top menu in the wrong order are found.

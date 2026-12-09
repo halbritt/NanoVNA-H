@@ -10,7 +10,10 @@
 
 use vna_core::app::{AppState, PlotHooks};
 use vna_core::storage::Trace;
-use vna_core::ui::{self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui};
+use vna_core::ui::{
+    self, Arg, Board, BrowserFile, FILE_NAME_BYTES, FileLoaded, FileSaved, Host, PinMode,
+    TouchAxis, TouchLine, Ui,
+};
 
 #[cfg(feature = "h4")]
 const POINTS: usize = vna_core::storage::H4_POINTS;
@@ -129,9 +132,29 @@ unsafe extern "C" {
     fn rtc_set_bcd(date: u32, time: u32);
     fn rtc_trim() -> f32;
     fn rtc_set_trim(ppm: f32);
-    fn pending_screen(image: &mut Image, screen: u8, argument: u8);
-    fn pending_lever(image: &mut Image, mode: u8, status: u8);
-    fn pending_touch(image: &mut Image, mode: u8, x: i16, y: i16);
+    fn port_ui_release_sd(image: &mut Image);
+    fn plot_draw_all(image: &mut Image);
+    fn files_browser_page(
+        image: &mut Image,
+        kind: u8,
+        first: u16,
+        count_known: bool,
+        file: fn(&mut Image, u16, &[u8]),
+    ) -> i32;
+    fn files_browser_file(
+        image: &mut Image,
+        kind: u8,
+        index: u16,
+        delete: bool,
+        name: &mut [u8; FILE_NAME_BYTES],
+        loaded: &mut FileLoaded,
+    ) -> u8;
+    fn files_save(
+        image: &mut Image,
+        kind: u8,
+        named: bool,
+        name: &mut [u8; FILE_NAME_BYTES],
+    ) -> i32;
 }
 
 impl PlotHooks for Plot {
@@ -414,14 +437,46 @@ impl Host<POINTS> for Image {
     fn set_rtc_trim(&mut self, ppm: f32) {
         unsafe { rtc_set_trim(ppm) }
     }
-    fn pending_screen(&mut self, screen: u8, argument: u8) {
-        unsafe { pending_screen(self, screen, argument) }
+    fn ui_release_sd(&mut self) {
+        unsafe { port_ui_release_sd(self) }
     }
-    fn pending_lever(&mut self, mode: u8, status: u8) {
-        unsafe { pending_lever(self, mode, status) }
+    fn draw_all(&mut self) {
+        unsafe { plot_draw_all(self) }
     }
-    fn pending_touch(&mut self, mode: u8, x: i16, y: i16) {
-        unsafe { pending_touch(self, mode, x, y) }
+    fn browser_page(
+        &mut self,
+        kind: u8,
+        first: u16,
+        count_known: bool,
+        file: fn(&mut Self, u16, &[u8]),
+    ) -> Option<u16> {
+        let count = unsafe { files_browser_page(self, kind, first, count_known, file) };
+        (count >= 0).then_some(count as u16)
+    }
+    fn browser_file(
+        &mut self,
+        kind: u8,
+        index: u16,
+        delete: bool,
+        name: &mut [u8; FILE_NAME_BYTES],
+    ) -> BrowserFile {
+        let mut loaded = FileLoaded {
+            error: None,
+            close_failed: false,
+            name: 0,
+        };
+        match unsafe { files_browser_file(self, kind, index, delete, name, &mut loaded) } {
+            0 => BrowserFile::MountFailed,
+            2 => BrowserFile::Loaded(loaded),
+            _ => BrowserFile::None,
+        }
+    }
+    fn save_file(&mut self, kind: u8, named: bool, name: &mut [u8; FILE_NAME_BYTES]) -> FileSaved {
+        match unsafe { files_save(self, kind, named, name) } {
+            -2 => FileSaved::MissingChannel,
+            -1 => FileSaved::WriteFailed,
+            length => FileSaved::Name(length as u8),
+        }
     }
 }
 
