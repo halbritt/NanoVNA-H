@@ -382,7 +382,7 @@ impl<H: Hal<N>, const N: usize> SynthControl for Device<'_, '_, H, N> {
         self.port.synth.xtal_freq()
     }
     fn threshold(&self) -> u32 {
-        self.port.synth.harmonic_threshold()
+        self.state.config.harmonic_threshold
     }
     fn set_frequency(&mut self, hz: u32) {
         let _ = sweep::Instrument::set_frequency(self.port, hz, self.state.props.power);
@@ -397,8 +397,8 @@ impl<H: Hal<N>, const N: usize> SynthControl for Device<'_, '_, H, N> {
         self.state.config.crystal_frequency = self.port.synth.xtal_freq();
     }
     fn set_threshold(&mut self, hz: u32) {
-        self.port.synth.set_harmonic_threshold(hz);
-        self.state.config.harmonic_threshold = self.port.synth.harmonic_threshold();
+        self.state.config.harmonic_threshold = hz;
+        self.port.sync_threshold(hz);
     }
 }
 
