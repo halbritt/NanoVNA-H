@@ -12,6 +12,8 @@ import tempfile
 CHECKS_DIR = Path(__file__).resolve().parent
 RUST_DIR = CHECKS_DIR.parent
 REPO_DIR = RUST_DIR.parent
+DISPATCH_REL = "rust/crates/vna-core/src/console/dispatch.rs"
+HANDOFF_REL = "docs/rust-port/HARDWARE-HANDOFF.md"
 
 EVIDENCE_COLS = (
     "H host test",
@@ -31,11 +33,19 @@ VALID_STATES = frozenset({
     "PENDING",
     "IMPLEMENTED, NOT VERIFIED",
 })
-REF_RE = re.compile(r"^([0-9a-f]{7,40}) (rust/[^\s:`]+)::([A-Za-z_][A-Za-z0-9_]*)$")
+CMD_CLASSES = frozenset({"usage", "query", "set", "error", "admission", "effect"})
+REF_PAT = r"([0-9a-f]{7,40}) (rust/[^\s:`]+)::([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*)"
+REF_RE = re.compile(rf"^{REF_PAT}$")
+PARTIAL_RE = re.compile(r"^PARTIAL\s+(.+?)\s+\[([a-z0-9_,-]+)\]$")
+CONTRACT_RE = re.compile(rf"^CONTRACT\s+{REF_PAT}(?:\s+\[([a-z0-9_,-]+)\])?$")
+TAG_RE = re.compile(r"\bmatrix:\s*([A-Z]+-[A-Za-z0-9_-]+)\s+(H|H4|H,H4|H4,H)\s+\[([a-z0-9_,-]+)\]")
+ROW_CLASSES_RE = re.compile(r"\bClasses:\s*([a-z0-9_,\s-]+)\.", re.IGNORECASE)
 SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 INV_ID_RE = re.compile(r"^(?:CMD|UI|MEAS|ACQ|SD|P|BRD)-[A-Za-z0-9_-]+$")
+RET_ID_RE = re.compile(r"\bRET-[A-Z0-9-]+\b")
 ATTR_TEST_RE = re.compile(r"^#\[\s*(?:core::prelude::v\d+::)?test\s*\]$")
-FN_DECL_RE = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+DISPATCH_CMD_RE = re.compile(r'^\s*"([a-z0-9_]+)",\s*[A-Za-z0-9_]+,', re.MULTILINE)
 
 
 class MatrixError(Exception):
@@ -61,10 +71,26 @@ def run_git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(("git", "-C", str(repo), *args), capture_output=True, text=True)
 
 
-def strip_rust_comments(text: str) -> str:
-    """Blank Rust comments while preserving line breaks and string literals."""
+@dataclass
+class TagSpec:
+    row_id: str
+    boards: tuple[str, ...]
+    classes: tuple[str, ...]
+    lineno: int
+
+
+@dataclass
+class FnInfo:
+    has_test: bool
+    disallowed_attrs: list[str]
+    tags: list[TagSpec]
+
+
+def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]]]:
+    """Blank comments and string/char literals while preserving lines and collecting // matrix: tags."""
     out: list[str] = []
-    i, n = 0, len(text)
+    tags_by_line: dict[int, list[TagSpec]] = {}
+    i, n, lineno = 0, len(text), 1
     block_depth = 0
     while i < n:
         ch = text[i]
@@ -79,79 +105,220 @@ def strip_rust_comments(text: str) -> str:
                 out.append("  ")
                 i += 2
             else:
-                out.append("\n" if ch == "\n" else " ")
+                if ch == "\n":
+                    out.append("\n")
+                    lineno += 1
+                else:
+                    out.append(" ")
                 i += 1
             continue
         if nxt == "//":
+            start = i
             while i < n and text[i] != "\n":
+                out.append(" ")
                 i += 1
+            comment = text[start:i]
+            for m in TAG_RE.finditer(comment):
+                boards = tuple(b.strip() for b in m.group(2).split(","))
+                classes = tuple(c.strip() for c in m.group(3).split(",") if c.strip())
+                tags_by_line.setdefault(lineno, []).append(TagSpec(m.group(1), boards, classes, lineno))
             continue
         if nxt == "/*":
             block_depth = 1
             out.append("  ")
             i += 2
             continue
-        if nxt in ('r"', 'r#'):
-            j = i + 1
+        raw_prefix = 0
+        if text[i : i + 2] in ("br", "rb") and i + 2 < n and text[i + 2] in ('"', "#"):
+            raw_prefix = 2
+        elif ch == "r" and i + 1 < n and text[i + 1] in ('"', "#"):
+            raw_prefix = 1
+        if raw_prefix:
+            j = i + raw_prefix
             while j < n and text[j] == "#":
                 j += 1
             if j < n and text[j] == '"':
-                hashes = "#" * (j - i - 1)
+                hashes = "#" * (j - (i + raw_prefix))
                 end_marker = '"' + hashes
                 end = text.find(end_marker, j + 1)
                 end = n if end < 0 else end + len(end_marker)
-                out.append(text[i:end])
+                for k in range(i, end):
+                    if text[k] == "\n":
+                        out.append("\n")
+                        lineno += 1
+                    else:
+                        out.append(" ")
                 i = end
                 continue
-        if ch == '"':
-            out.append(ch)
-            i += 1
+        if nxt == 'b"' or ch == '"':
+            if nxt == 'b"':
+                out.append("  ")
+                i += 2
+            else:
+                out.append(" ")
+                i += 1
             while i < n:
                 c = text[i]
-                out.append(c)
+                if c == "\n":
+                    out.append("\n")
+                    lineno += 1
+                else:
+                    out.append(" ")
                 i += 1
                 if c == "\\" and i < n:
-                    out.append(text[i])
+                    if text[i] == "\n":
+                        out.append("\n")
+                        lineno += 1
+                    else:
+                        out.append(" ")
                     i += 1
                 elif c == '"':
                     break
             continue
+        if ch == "'":
+            if i + 1 < n and text[i + 1] == "\\":
+                end = text.find("'", i + 2)
+                if end > 0 and "\n" not in text[i:end]:
+                    out.append(" " * (end + 1 - i))
+                    i = end + 1
+                    continue
+            elif i + 2 < n and text[i + 2] == "'" and text[i + 1] != "\n":
+                out.append("   ")
+                i += 3
+                continue
+        if ch == "\n":
+            lineno += 1
         out.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(out), tags_by_line
 
 
-def index_rust_functions(source: str) -> dict[str, list[bool]]:
-    """Map each Rust `fn` name to whether `#[test]` is directly attached above it."""
-    cleaned = strip_rust_comments(source)
-    funcs: dict[str, list[bool]] = {}
+def index_rust_functions(source: str) -> dict[str, FnInfo]:
+    """Index Rust module-scoped `fn` definitions, attributes, and embedded `// matrix:` tags."""
+    cleaned, tags_by_line = scan_rust_tokens(source)
+    funcs: dict[str, FnInfo] = {}
+    i, n, lineno = 0, len(cleaned), 1
+    brace_depth = 0
+    mod_stack: list[tuple[str, int]] = []
     pending_attrs: list[str] = []
-    current_attr: list[str] = []
-    bracket_depth = 0
-    for raw in cleaned.splitlines():
-        line = raw.strip()
-        if not line:
+    pending_mod: str | None = None
+
+    while i < n:
+        ch = cleaned[i]
+        if ch == "\n":
+            lineno += 1
+            i += 1
             continue
-        if bracket_depth > 0:
-            current_attr.append(line)
-            bracket_depth += line.count("[") - line.count("]")
-            if bracket_depth <= 0:
-                pending_attrs.append(" ".join(current_attr))
-                current_attr, bracket_depth = [], 0
+        if ch.isspace():
+            i += 1
             continue
-        if line.startswith("#["):
-            bracket_depth = line.count("[") - line.count("]")
-            if bracket_depth <= 0:
-                pending_attrs.append(line)
-                bracket_depth = 0
-            else:
-                current_attr = [line]
+        mod_depth = mod_stack[-1][1] if mod_stack else 0
+        if ch == "{":
+            brace_depth += 1
+            if pending_mod is not None and brace_depth == mod_depth + 1:
+                mod_stack.append((pending_mod, brace_depth))
+                pending_mod = None
+                pending_attrs.clear()
+            i += 1
             continue
-        m = FN_DECL_RE.match(line)
+        if ch == "}":
+            if mod_stack and brace_depth == mod_stack[-1][1]:
+                mod_stack.pop()
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+        if ch == ";":
+            pending_mod = None
+            if brace_depth == mod_depth:
+                pending_attrs.clear()
+            i += 1
+            continue
+        if cleaned[i : i + 2] == "#[" and brace_depth == mod_depth:
+            j, bdepth = i + 2, 1
+            while j < n and bdepth > 0:
+                if cleaned[j] == "[":
+                    bdepth += 1
+                elif cleaned[j] == "]":
+                    bdepth -= 1
+                elif cleaned[j] == "\n":
+                    lineno += 1
+                j += 1
+            attr = " ".join(cleaned[i:j].split())
+            pending_attrs.append(attr)
+            i = j
+            continue
+        m = IDENT_RE.match(cleaned, i)
         if m:
-            has_test = any(ATTR_TEST_RE.fullmatch(attr) for attr in pending_attrs)
-            funcs.setdefault(m.group(1), []).append(has_test)
-        pending_attrs.clear()
+            word = m.group(0)
+            i = m.end()
+            if brace_depth != mod_depth:
+                continue
+            if word in ("pub", "crate", "super", "in", "async", "unsafe", "const", "extern"):
+                if word == "pub" and i < n and cleaned[i] == "(":
+                    pdepth = 1
+                    i += 1
+                    while i < n and pdepth > 0:
+                        if cleaned[i] == "(":
+                            pdepth += 1
+                        elif cleaned[i] == ")":
+                            pdepth -= 1
+                        elif cleaned[i] == "\n":
+                            lineno += 1
+                        i += 1
+                continue
+            if word == "mod":
+                while i < n and cleaned[i].isspace():
+                    if cleaned[i] == "\n":
+                        lineno += 1
+                    i += 1
+                nm = IDENT_RE.match(cleaned, i)
+                if nm:
+                    pending_mod = nm.group(0)
+                    i = nm.end()
+                continue
+            if word == "fn":
+                while i < n and cleaned[i].isspace():
+                    if cleaned[i] == "\n":
+                        lineno += 1
+                    i += 1
+                nm = IDENT_RE.match(cleaned, i)
+                if nm:
+                    fn_name = nm.group(0)
+                    qual = "::".join([*(p for p, _ in mod_stack), fn_name])
+                    has_test = any(ATTR_TEST_RE.fullmatch(a) for a in pending_attrs)
+                    disallowed = [a for a in pending_attrs if not ATTR_TEST_RE.fullmatch(a)]
+                    pending_attrs.clear()
+                    i = nm.end()
+                    start_line, end_line = lineno, lineno
+                    b_start = cleaned.find("{", i)
+                    semi = cleaned.find(";", i)
+                    if b_start != -1 and (semi == -1 or b_start < semi):
+                        for k in range(i, b_start):
+                            if cleaned[k] == "\n":
+                                start_line += 1
+                        end_line = start_line
+                        bdepth, k = 1, b_start + 1
+                        while k < n and bdepth > 0:
+                            if cleaned[k] == "{":
+                                bdepth += 1
+                            elif cleaned[k] == "}":
+                                bdepth -= 1
+                            elif cleaned[k] == "\n":
+                                end_line += 1
+                            k += 1
+                        i = k
+                        lineno = end_line
+                    else:
+                        i = (semi + 1) if semi != -1 else i
+                    fn_tags: list[TagSpec] = []
+                    for ln in range(start_line, end_line + 1):
+                        fn_tags.extend(tags_by_line.get(ln, ()))
+                    funcs[qual] = FnInfo(has_test=has_test, disallowed_attrs=disallowed, tags=fn_tags)
+                continue
+            pending_attrs.clear()
+            pending_mod = None
+            continue
+        i += 1
     return funcs
 
 
@@ -163,36 +330,186 @@ def split_row(line: str, path: Path, lineno: int) -> tuple[str, ...]:
     return tuple(cell.strip() for cell in stripped[1:-1].split("|"))
 
 
-def load_inventory_ids(inv_path: Path) -> dict[str, int]:
-    """Parse Feature IDs from INVENTORY.md ID tables."""
+def parse_applies(text: str) -> str:
+    """Normalize INVENTORY Target / H/H4 availability into neither, h_only, h4_only, or both."""
+    low = text.strip().lower()
+    if low.startswith("neither"):
+        return "neither"
+    if low.startswith("h4 only") or "h4 only" in low:
+        return "h4_only"
+    if low.startswith("h only") or "h only" in low:
+        return "h_only"
+    return "both"
+
+
+def load_inventory(inv_path: Path) -> dict[str, tuple[int, str]]:
+    """Parse Feature IDs and normalized Applies scopes from INVENTORY.md ID tables."""
     if not inv_path.is_file():
         raise MatrixError("missing-inventory", inv_path, 1, "INVENTORY.md not found")
-    ids: dict[str, int] = {}
+    rows: dict[str, tuple[int, str]] = {}
     lines = inv_path.read_text(encoding="utf-8").splitlines()
-    in_id_table, saw_sep = False, False
+    applies_col: int | None = None
+    saw_sep = False
     for lineno, line in enumerate(lines, 1):
         stripped = line.strip()
         if not stripped.startswith("|"):
-            in_id_table, saw_sep = False, False
+            applies_col, saw_sep = None, False
             continue
         cells = split_row(stripped, inv_path, lineno)
-        if not in_id_table:
+        if applies_col is None:
             if cells and cells[0] == "ID":
-                in_id_table, saw_sep = True, False
+                if "Target" in cells:
+                    applies_col = cells.index("Target")
+                elif "H / H4" in cells:
+                    applies_col = cells.index("H / H4")
+                else:
+                    raise MatrixError("unreadable-row", inv_path, lineno, "INVENTORY ID table missing Target / H / H4 column")
+                saw_sep = False
             continue
         if not saw_sep:
             if all(SEP_CELL_RE.fullmatch(c) for c in cells):
                 saw_sep = True
                 continue
             raise MatrixError("unreadable-row", inv_path, lineno, "expected separator row in ID table")
-        if not cells[0] or not INV_ID_RE.fullmatch(cells[0]):
+        if len(cells) <= applies_col or not cells[0] or not INV_ID_RE.fullmatch(cells[0]):
             raise MatrixError("unreadable-row", inv_path, lineno, f"invalid ID {cells[0]!r}")
-        if cells[0] in ids:
+        if cells[0] in rows:
             raise MatrixError("duplicate-id", inv_path, lineno, f"duplicate ID {cells[0]}")
-        ids[cells[0]] = lineno
-    if not ids:
+        rows[cells[0]] = (lineno, parse_applies(cells[applies_col]))
+    if not rows:
         raise MatrixError("missing-inventory", inv_path, 1, "no feature IDs found in INVENTORY.md")
-    return ids
+    return rows
+
+
+def read_repo_file(
+    repo_dir: Path,
+    rel_path: str,
+    has_git: bool,
+    matrix_path: Path,
+    lineno: int,
+    head_text_cache: dict[str, str],
+) -> str:
+    """Read file from git HEAD when git is present, never from a dirty working tree."""
+    if rel_path in head_text_cache:
+        return head_text_cache[rel_path]
+    if has_git:
+        show = run_git(repo_dir, "show", f"HEAD:{rel_path}")
+        if show.returncode != 0:
+            raise MatrixError("missing-path-at-head", matrix_path, lineno, f"{rel_path} does not exist at HEAD")
+        head_text_cache[rel_path] = show.stdout
+        return show.stdout
+    full_path = repo_dir / PurePosixPath(rel_path)
+    if not full_path.is_file():
+        raise MatrixError("missing-path", matrix_path, lineno, f"{rel_path} not found on disk")
+    head_text_cache[rel_path] = full_path.read_text(encoding="utf-8")
+    return head_text_cache[rel_path]
+
+
+def load_dispatch_commands(repo_dir: Path, has_git: bool, head_text_cache: dict[str, str]) -> set[str] | None:
+    """Extract command names from dispatch.rs `commands!` block at HEAD (or disk without git)."""
+    if has_git:
+        chk = run_git(repo_dir, "cat-file", "-e", f"HEAD:{DISPATCH_REL}")
+        if chk.returncode != 0:
+            return None
+    elif not (repo_dir / DISPATCH_REL).is_file():
+        return None
+    src = read_repo_file(repo_dir, DISPATCH_REL, has_git, repo_dir / DISPATCH_REL, 1, head_text_cache)
+    m = re.search(r"commands!\s*\{(?P<body>.*?)\n\}", src, re.DOTALL)
+    if not m:
+        raise MatrixError("missing-dispatch-table", repo_dir / DISPATCH_REL, 1, "commands! block not found in dispatch.rs")
+    return set(DISPATCH_CMD_RE.findall(m.group("body")))
+
+
+def load_handoff_ret_ids(handoff_path: Path) -> dict[str, int]:
+    """Return every RET-* component ID referenced in HARDWARE-HANDOFF.md with its first line."""
+    if not handoff_path.is_file():
+        return {}
+    found: dict[str, int] = {}
+    for lineno, line in enumerate(handoff_path.read_text(encoding="utf-8").splitlines(), 1):
+        for rid in RET_ID_RE.findall(line):
+            found.setdefault(rid, lineno)
+    return found
+
+
+@dataclass
+class CellItem:
+    kind: str  # "plain", "partial", "contract"
+    refs: tuple[tuple[str, str, str], ...]
+    classes: tuple[str, ...] = ()
+
+
+def parse_evidence_cell(cell: str, matrix_path: Path, lineno: int) -> tuple[str, list[CellItem]]:
+    """Parse state cell or validated list of plain/PARTIAL/CONTRACT evidence items."""
+    if cell in VALID_STATES:
+        return ("state", [])
+    segments = [part.strip() for part in cell.split("<br>")]
+    if not segments or any(not seg for seg in segments):
+        raise MatrixError("invalid-cell", matrix_path, lineno, f"invalid cell text {cell!r}")
+    items: list[CellItem] = []
+    partial_refs: list[tuple[str, str, str]] | None = None
+    for seg in segments:
+        if seg in VALID_STATES:
+            raise MatrixError("invalid-cell", matrix_path, lineno, f"state token {seg!r} cannot be combined with refs")
+        if partial_refs is not None:
+            m_close = re.fullmatch(rf"{REF_PAT}\s+\[([a-z0-9_,-]+)\]", seg)
+            if m_close:
+                partial_refs.append(m_close.groups()[:3])
+                classes = tuple(c.strip() for c in m_close.group(4).split(",") if c.strip())
+                if not classes:
+                    raise MatrixError("invalid-cell", matrix_path, lineno, f"empty PARTIAL class list in {cell!r}")
+                items.append(CellItem("partial", tuple(partial_refs), classes))
+                partial_refs = None
+                continue
+            m_bare = REF_RE.fullmatch(seg)
+            if m_bare:
+                partial_refs.append(m_bare.groups())
+                continue
+            raise MatrixError("invalid-cell", matrix_path, lineno, f"unclosed PARTIAL cell in {cell!r}")
+        cm = CONTRACT_RE.fullmatch(seg)
+        if cm:
+            cls_str = cm.group(4)
+            classes = tuple(c.strip() for c in cls_str.split(",") if c.strip()) if cls_str else ()
+            items.append(CellItem("contract", (cm.groups()[:3],), classes))
+            continue
+        if seg.startswith("PARTIAL "):
+            pm = PARTIAL_RE.fullmatch(seg)
+            if pm:
+                m_ref = REF_RE.fullmatch(pm.group(1).strip())
+                if not m_ref:
+                    raise MatrixError("invalid-cell", matrix_path, lineno, f"invalid PARTIAL ref {seg!r}")
+                classes = tuple(c.strip() for c in pm.group(2).split(",") if c.strip())
+                if not classes:
+                    raise MatrixError("invalid-cell", matrix_path, lineno, f"empty PARTIAL class list in {cell!r}")
+                items.append(CellItem("partial", (m_ref.groups(),), classes))
+                continue
+            m_start = REF_RE.fullmatch(seg[len("PARTIAL "):].strip())
+            if m_start:
+                partial_refs = [m_start.groups()]
+                continue
+            raise MatrixError("invalid-cell", matrix_path, lineno, f"invalid PARTIAL cell text {cell!r}")
+        rm = REF_RE.fullmatch(seg)
+        if rm:
+            items.append(CellItem("plain", (rm.groups(),)))
+            continue
+        raise MatrixError("invalid-cell", matrix_path, lineno, f"invalid cell text {cell!r}")
+    if partial_refs is not None:
+        raise MatrixError("invalid-cell", matrix_path, lineno, f"PARTIAL missing bracketed classes in {cell!r}")
+    return ("refs", items)
+
+
+def parse_row_classes(note: str, row_id: str, matrix_path: Path, lineno: int) -> tuple[str, ...] | None:
+    """Parse `Classes: usage, query, ...` from a row's note column."""
+    m = ROW_CLASSES_RE.search(note)
+    if not m:
+        return None
+    classes = tuple(c.strip().lower() for c in m.group(1).split(",") if c.strip())
+    if not classes:
+        raise MatrixError("invalid-row-classes", matrix_path, lineno, f"{row_id} declares empty Classes list")
+    if row_id.startswith("CMD-"):
+        bad = [c for c in classes if c not in CMD_CLASSES]
+        if bad:
+            raise MatrixError("invalid-row-classes", matrix_path, lineno, f"{row_id} declares unknown CMD class(es): {bad}")
+    return classes
 
 
 @dataclass
@@ -202,74 +519,142 @@ class CheckStats:
     cells_checked: int = 0
     refs_checked: int = 0
     git_skipped_message: str | None = None
+    legacy_impl_note: str | None = None
 
 
 def check_evidence_cell(
+    row_id: str,
+    board: str,
     cell: str,
+    row_classes: tuple[str, ...] | None,
     matrix_path: Path,
     lineno: int,
     repo_dir: Path,
     has_git: bool,
-    hash_cache: dict[str, bool],
-    head_files_cache: dict[str, bool],
-    rust_fn_cache: dict[str, dict[str, list[bool]]],
+    require_links: bool,
+    blob_cache: dict[tuple[str, str], str],
+    head_text_cache: dict[str, str],
+    rust_fn_cache: dict[str, dict[str, FnInfo]],
 ) -> int:
     """Validate one evidence cell; return number of HASH PATH::TEST references verified."""
-    if cell in VALID_STATES:
+    kind, items = parse_evidence_cell(cell, matrix_path, lineno)
+    if kind == "state":
         return 0
-    parts = [part.strip() for part in cell.split("<br>")]
-    if not parts or any(not part for part in parts):
-        raise MatrixError("invalid-cell", matrix_path, lineno, f"invalid cell text {cell!r}")
-    for ref in parts:
-        m = REF_RE.fullmatch(ref)
-        if not m:
-            raise MatrixError("invalid-cell", matrix_path, lineno, f"invalid cell text {cell!r}")
-        commit_hash, rel_path, test_fn = m.groups()
-        posix = PurePosixPath(rel_path)
-        if ".." in posix.parts or "." in posix.parts or posix.parts[0] != "rust":
-            raise MatrixError("invalid-path", matrix_path, lineno, f"path must stay under rust/: {rel_path}")
-        if has_git:
-            if commit_hash not in hash_cache:
+    ref_count = 0
+    for item in items:
+        ref_count += len(item.refs)
+        covered_classes: set[str] = set()
+        saw_tags_on_all_refs = True
+        for commit_hash, rel_path, test_fn in item.refs:
+            posix = PurePosixPath(rel_path)
+            if ".." in posix.parts or "." in posix.parts or posix.parts[0] != "rust":
+                raise MatrixError("invalid-path", matrix_path, lineno, f"path must stay under rust/: {rel_path}")
+            if has_git:
                 anc = run_git(repo_dir, "merge-base", "--is-ancestor", commit_hash, "HEAD")
-                hash_cache[commit_hash] = anc.returncode == 0
-            if not hash_cache[commit_hash]:
-                raise MatrixError("hash-not-ancestor", matrix_path, lineno, f"hash {commit_hash} is not an ancestor of HEAD")
-            if rel_path not in head_files_cache:
-                ls = run_git(repo_dir, "ls-tree", "--name-only", "HEAD", "--", rel_path)
-                head_files_cache[rel_path] = ls.returncode == 0 and rel_path in ls.stdout.splitlines()
-            if not head_files_cache[rel_path]:
-                raise MatrixError("missing-path-at-head", matrix_path, lineno, f"{rel_path} does not exist at HEAD")
-        full_path = repo_dir / posix
-        if not full_path.is_file():
-            raise MatrixError("missing-path", matrix_path, lineno, f"{rel_path} not found on disk")
-        if rel_path not in rust_fn_cache:
-            rust_fn_cache[rel_path] = index_rust_functions(full_path.read_text(encoding="utf-8"))
-        attrs = rust_fn_cache[rel_path].get(test_fn)
-        if attrs is None:
-            raise MatrixError("missing-test", matrix_path, lineno, f"fn {test_fn} not found in {rel_path}")
-        if not any(attrs):
-            raise MatrixError("missing-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has no #[test] attribute")
-    return len(parts)
+                if anc.returncode != 0:
+                    raise MatrixError("hash-not-ancestor", matrix_path, lineno, f"hash {commit_hash} is not an ancestor of HEAD")
+                key_h = (commit_hash, rel_path)
+                key_head = ("HEAD", rel_path)
+                if key_h not in blob_cache:
+                    rev = run_git(repo_dir, "rev-parse", f"{commit_hash}:{rel_path}")
+                    blob_cache[key_h] = rev.stdout.strip() if rev.returncode == 0 else ""
+                if key_head not in blob_cache:
+                    rev_hd = run_git(repo_dir, "rev-parse", f"HEAD:{rel_path}")
+                    blob_cache[key_head] = rev_hd.stdout.strip() if rev_hd.returncode == 0 else ""
+                if not blob_cache[key_head]:
+                    raise MatrixError("missing-path-at-head", matrix_path, lineno, f"{rel_path} does not exist at HEAD")
+                if blob_cache[key_h] != blob_cache[key_head]:
+                    latest = run_git(repo_dir, "log", "-1", "--format=%h", "--", rel_path).stdout.strip()
+                    raise MatrixError(
+                        "blob-hash-mismatch",
+                        matrix_path,
+                        lineno,
+                        f"{commit_hash}:{rel_path} != HEAD:{rel_path} (use {latest or 'HEAD'})",
+                    )
+            if rel_path not in rust_fn_cache:
+                src = read_repo_file(repo_dir, rel_path, has_git, matrix_path, lineno, head_text_cache)
+                rust_fn_cache[rel_path] = index_rust_functions(src)
+            info = rust_fn_cache[rel_path].get(test_fn)
+            if info is None:
+                raise MatrixError("missing-test", matrix_path, lineno, f"fn {test_fn} not found in {rel_path}")
+            if not info.has_test:
+                raise MatrixError("missing-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has no #[test] attribute")
+            if info.disallowed_attrs:
+                raise MatrixError("disabled-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has disallowed attr(s): {info.disallowed_attrs}")
+
+            # R-LINK: enforced whenever the fn has tags or strict require_links is enabled.
+            has_any_tags = bool(info.tags)
+            if not has_any_tags:
+                saw_tags_on_all_refs = False
+                if require_links:
+                    raise MatrixError("r-link-missing-tags", matrix_path, lineno, f"fn {test_fn} in {rel_path} has no // matrix: tags")
+            else:
+                row_tags = [t for t in info.tags if t.row_id == row_id]
+                if not row_tags:
+                    raise MatrixError("r-link-missing-row", matrix_path, lineno, f"fn {test_fn} in {rel_path} has no // matrix: tag for {row_id}")
+                board_tags = [t for t in row_tags if board in t.boards]
+                if not board_tags:
+                    raise MatrixError("r-link-missing-board", matrix_path, lineno, f"fn {test_fn} in {rel_path} has {row_id} tag(s) but none for {board}")
+                for bt in board_tags:
+                    covered_classes.update(bt.classes)
+
+        # R-SCOPE validation.
+        if row_classes is not None and item.kind == "partial":
+            unknown_cls = [c for c in item.classes if c not in row_classes]
+            if unknown_cls:
+                raise MatrixError("r-scope-unknown-class", matrix_path, lineno, f"{row_id} PARTIAL class(es) {unknown_cls} not in row Classes {list(row_classes)}")
+            if saw_tags_on_all_refs and set(row_classes).issubset(item.classes):
+                raise MatrixError("r-scope-should-be-plain", matrix_path, lineno, f"{row_id} PARTIAL covers all classes {list(row_classes)}; use plain ref")
+        if row_id.startswith("CMD-") and item.kind == "partial":
+            bad = [c for c in item.classes if c not in CMD_CLASSES]
+            if bad:
+                raise MatrixError("r-scope-unknown-class", matrix_path, lineno, f"{row_id} PARTIAL unknown CMD class(es): {bad}")
+            if row_classes is None and "effect" in item.classes:
+                pass  # checked against row_classes when declared
+        if item.kind == "plain" and row_id.startswith("CMD-") and row_classes is not None and "effect" in row_classes and "effect" not in covered_classes and saw_tags_on_all_refs:
+            raise MatrixError("r-scope-incomplete-plain", matrix_path, lineno, f"{row_id} plain cell misses required 'effect' tag in fn")
+        if item.kind == "partial" and saw_tags_on_all_refs:
+            missing = [c for c in item.classes if c not in covered_classes]
+            if missing:
+                raise MatrixError("r-scope-untested-class", matrix_path, lineno, f"{row_id} ({board}) PARTIAL claims {missing}, not tagged in cited fn")
+        elif item.kind == "plain" and saw_tags_on_all_refs and row_classes is not None:
+            missing = [c for c in row_classes if c not in covered_classes]
+            if missing:
+                raise MatrixError("r-scope-incomplete-plain", matrix_path, lineno, f"{row_id} ({board}) plain cell missing tagged classes {missing}")
+    return ref_count
 
 
-def verify_matrix(repo_dir: Path, matrix_rel: str = "docs/rust-port/MATRIX.md", inv_rel: str = "docs/rust-port/INVENTORY.md") -> CheckStats:
-    """Validate MATRIX.md structure, cell syntax/references, and INVENTORY.md parity."""
+def verify_matrix(
+    repo_dir: Path,
+    matrix_rel: str = "docs/rust-port/MATRIX.md",
+    inv_rel: str = "docs/rust-port/INVENTORY.md",
+    require_links: bool = False,
+    strict_impl_cols: bool | None = None,
+) -> CheckStats:
+    """Validate MATRIX.md structure, R-HASH, MEDIUM-1, MEDIUM-2, R-IMPL, R-LINK, and R-SCOPE."""
     matrix_path = repo_dir / matrix_rel
     inv_path = repo_dir / inv_rel
     if not matrix_path.is_file():
         raise MatrixError("missing-matrix", matrix_path, 1, "MATRIX.md not found")
-    inventory_ids = load_inventory_ids(inv_path)
+    inventory = load_inventory(inv_path)
+    handoff_rets = load_handoff_ret_ids(repo_dir / HANDOFF_REL)
     git_probe = run_git(repo_dir, "rev-parse", "--is-inside-work-tree")
     head_probe = run_git(repo_dir, "rev-parse", "--verify", "HEAD") if git_probe.returncode == 0 else None
     has_git = git_probe.returncode == 0 and git_probe.stdout.strip() == "true" and head_probe is not None and head_probe.returncode == 0
     stats = CheckStats()
     if not has_git:
-        stats.git_skipped_message = f"matrix: warning: {repo_dir} has no git repository/HEAD; skipped HASH ancestor and HEAD path checks"
-    hash_cache: dict[str, bool] = {}
-    head_files_cache: dict[str, bool] = {}
-    rust_fn_cache: dict[str, dict[str, list[bool]]] = {}
+        stats.git_skipped_message = f"matrix: warning: {repo_dir} has no git repository/HEAD; skipped HASH ancestor and HEAD blob checks"
+    blob_cache: dict[tuple[str, str], str] = {}
+    head_text_cache: dict[str, str] = {}
+    rust_fn_cache: dict[str, dict[str, FnInfo]] = {}
+    dispatch_cmds = load_dispatch_commands(repo_dir, has_git, head_text_cache)
+
     seen_ids: dict[str, int] = {}
     feature_ids: dict[str, int] = {}
+    ret_ids: dict[str, int] = {}
+    cmd_host_cells: list[tuple[str, int, str, str]] = []
+    cmd_non_host_cells: list[tuple[str, int, str, str]] = []
+
     lines = matrix_path.read_text(encoding="utf-8").splitlines()
     state: tuple[str, tuple[int, ...], int] | None = None
     expect_sep = False
@@ -303,90 +688,284 @@ def verify_matrix(repo_dir: Path, matrix_rel: str = "docs/rust-port/MATRIX.md", 
         if row_id in seen_ids:
             raise MatrixError("duplicate-id", matrix_path, lineno, f"duplicate row ID {row_id} (first at line {seen_ids[row_id]})")
         seen_ids[row_id] = lineno
+
+        row_classes: tuple[str, ...] | None = None
         if kind == "feature":
             feature_ids[row_id] = lineno
             stats.feature_rows += 1
+            reason = cells[9].strip()
+            row_classes = parse_row_classes(reason, row_id, matrix_path, lineno)
+            inv_entry = inventory.get(row_id)
+            if inv_entry is not None:
+                _, applies = inv_entry
+                h_cells, h4_cells = cells[1:5], cells[5:9]
+                if applies == "neither":
+                    if any(c != "NOT APPLICABLE" for c in h_cells + h4_cells):
+                        raise MatrixError("applies-mismatch", matrix_path, lineno, f"{row_id} is Neither in INVENTORY.md; all cells must be NOT APPLICABLE")
+                elif applies == "h4_only":
+                    if any(c != "NOT APPLICABLE" for c in h_cells) or any(c == "NOT APPLICABLE" for c in h4_cells):
+                        raise MatrixError("applies-mismatch", matrix_path, lineno, f"{row_id} is H4 only in INVENTORY.md")
+                elif applies == "h_only":
+                    if any(c != "NOT APPLICABLE" for c in h4_cells) or any(c == "NOT APPLICABLE" for c in h_cells):
+                        raise MatrixError("applies-mismatch", matrix_path, lineno, f"{row_id} is H only in INVENTORY.md")
+                else:
+                    if any(c == "NOT APPLICABLE" for c in h_cells + h4_cells):
+                        raise MatrixError("applies-mismatch", matrix_path, lineno, f"{row_id} is Both in INVENTORY.md; no cell may be NOT APPLICABLE")
+            if any(cells[idx] == "NOT APPLICABLE" for idx in ev_indices) and not reason:
+                raise MatrixError("missing-na-reason", matrix_path, lineno, f"{row_id} has NOT APPLICABLE cell(s) with empty Applicability reason")
+            if row_id.startswith("CMD-") and dispatch_cmds is not None and inv_entry is not None and inv_entry[1] != "neither":
+                cmd_name = row_id[4:]
+                in_dispatch = cmd_name in dispatch_cmds
+                for idx in ev_indices:
+                    col_board = "H" if idx < 5 else "H4"
+                    cval = cells[idx]
+                    if not in_dispatch:
+                        if cval != "UNIMPLEMENTED":
+                            raise MatrixError("unimplemented-cmd-state", matrix_path, lineno, f"{row_id} is not in dispatch.rs; cell must be UNIMPLEMENTED, got {cval!r}")
+                    else:
+                        if idx in (1, 5):
+                            if cval in ("UNIMPLEMENTED", "NOT APPLICABLE"):
+                                raise MatrixError("unimplemented-implemented-feature", matrix_path, lineno, f"{row_id} is in dispatch.rs; {col_board} host test cannot be {cval!r}")
+                            cmd_host_cells.append((row_id, lineno, col_board, cval))
+                        else:
+                            cmd_non_host_cells.append((row_id, lineno, col_board, cval))
         else:
+            if row_id.startswith("RET-"):
+                ret_ids[row_id] = lineno
             stats.component_rows += 1
+
         for idx in ev_indices:
+            board = "H" if idx in (1, 2, 3, 4) or (kind == "component" and idx < 6) else "H4"
             stats.cells_checked += 1
-            stats.refs_checked += check_evidence_cell(cells[idx], matrix_path, lineno, repo_dir, has_git, hash_cache, head_files_cache, rust_fn_cache)
+            stats.refs_checked += check_evidence_cell(
+                row_id,
+                board,
+                cells[idx],
+                row_classes,
+                matrix_path,
+                lineno,
+                repo_dir,
+                has_git,
+                require_links,
+                blob_cache,
+                head_text_cache,
+                rust_fn_cache,
+            )
+
     if expect_sep:
         raise MatrixError("unreadable-row", matrix_path, len(lines), "table ended before separator row")
     if stats.feature_rows == 0:
         raise MatrixError("unreadable-row", matrix_path, 1, "no feature rows found in MATRIX.md")
-    unknown = sorted(set(feature_ids) - set(inventory_ids))
+    unknown = sorted(set(feature_ids) - set(inventory))
     if unknown:
         first = unknown[0]
         raise MatrixError("unknown-feature-id", matrix_path, feature_ids[first], f"feature ID(s) not in INVENTORY.md: {', '.join(unknown)}")
-    missing_inv = sorted(set(inventory_ids) - set(feature_ids))
+    missing_inv = sorted(set(inventory) - set(feature_ids))
     if missing_inv:
         first = missing_inv[0]
-        raise MatrixError("missing-feature-id", inv_path, inventory_ids[first], f"INVENTORY.md ID(s) missing from MATRIX.md: {', '.join(missing_inv)}")
+        raise MatrixError("missing-feature-id", inv_path, inventory[first][0], f"INVENTORY.md ID(s) missing from MATRIX.md: {', '.join(missing_inv)}")
+    missing_ret = sorted(set(handoff_rets) - set(ret_ids))
+    if missing_ret:
+        first = missing_ret[0]
+        raise MatrixError("missing-ret-id", repo_dir / HANDOFF_REL, handoff_rets[first], f"HARDWARE-HANDOFF.md RET ID(s) missing from MATRIX.md: {', '.join(missing_ret)}")
+
+    # Enforce R-IMPL non-host cells once migrated (always True in strict mode / self-test).
+    effective_strict = strict_impl_cols if strict_impl_cols is not None else any(cval != "UNIMPLEMENTED" for _, _, _, cval in cmd_non_host_cells)
+    if cmd_non_host_cells:
+        if effective_strict:
+            for row_id, lno, col_board, cval in cmd_non_host_cells:
+                if cval == "UNIMPLEMENTED":
+                    raise MatrixError("unimplemented-implemented-feature", matrix_path, lno, f"{row_id} is in dispatch.rs; {col_board} non-host cell cannot be UNIMPLEMENTED")
+        else:
+            stats.legacy_impl_note = f"matrix: note: Console build/sim/hw columns still contain {len(cmd_non_host_cells)} legacy UNIMPLEMENTED cells (pre-MX3-c)"
+
+    # Reject stale IMPLEMENTED, NOT VERIFIED if a tagged C-oracle test exists in any indexed file for (row_id, board).
+    tagged_pairs = {
+        (t.row_id, b)
+        for funcs in rust_fn_cache.values()
+        for info in funcs.values()
+        for t in info.tags
+        for b in t.boards
+    }
+    for row_id, lno, col_board, cval in cmd_host_cells:
+        if cval == "IMPLEMENTED, NOT VERIFIED" and (row_id, col_board) in tagged_pairs:
+            raise MatrixError("stale-implemented-not-verified", matrix_path, lno, f"{row_id} ({col_board}) reads IMPLEMENTED, NOT VERIFIED beside tagged test")
     return stats
 
 
 def run_self_test(verbose: bool = False) -> list[str]:
-    """Run negative and positive controls in an isolated temporary git repository."""
+    """Run negative and positive controls covering every R57 finding and rule."""
     reports: list[str] = []
     with tempfile.TemporaryDirectory(prefix="matrix-selftest-") as tmp:
         root = Path(tmp)
         (root / "docs/rust-port").mkdir(parents=True)
+        (root / "rust/crates/vna-core/src/console").mkdir(parents=True)
         (root / "rust/tests").mkdir(parents=True)
-        inv = "# Inv\n\n| ID | Desc |\n|---|---|\n| CMD-ok | ok |\n"
-        rust_src = "#[test]\nfn real_test() {}\n// #[test]\nfn commented_test() {}\nfn plain_helper() {}\n"
-        (root / "docs/rust-port/INVENTORY.md").write_text(inv, encoding="utf-8")
-        (root / "rust/tests/sample.rs").write_text(rust_src, encoding="utf-8")
+
+        inv_base = (
+            "# Inv\n\n"
+            "| ID | Command and arguments | Flags | Reply / effect | Target | Dispatch |\n"
+            "|---|---|---|---|---|---|\n"
+            "| CMD-scan | `scan` | W | reply | Both | `m:1` |\n"
+            "| CMD-dump | `dump` | W | reply | Both | `m:2` |\n"
+            "| CMD-power | `power` | L | reply | Both | `m:3` |\n"
+            "| CMD-absent | `absent` | L | reply | Both | `m:4` |\n"
+            "| CMD-dac | `dac` | L | disabled | Neither (disabled) | `m:5` |\n"
+        )
+        disp_src = (
+            'commands! {\n'
+            '    "scan", Scan, 0, handlers::scan;\n'
+            '    "dump", Dump, 0, handlers::dump;\n'
+            '    "power", Power, 0, handlers::power;\n'
+            '}\n'
+        )
+        handoff_src = "# Handoff\n\n| RET-ADC | desc |\n"
+        rust_v1 = (
+            "#[test]\nfn body_target() { assert_eq!(1, 1); }\n"
+        )
+        rust_v2 = (
+            "#[test]\nfn body_target() {}\n"
+            "#[test]\nfn real_scan() {\n    // matrix: CMD-scan H [usage]\n}\n"
+            "#[test]\nfn real_dump() {\n    // matrix: CMD-dump H,H4 [query,effect]\n}\n"
+            "#[test]\nfn dump_h_only() {\n    // matrix: CMD-dump H [query,effect]\n}\n"
+            "#[test]\nfn contract_power() {\n    // matrix: CMD-power H [usage]\n}\n"
+            "#[test] fn inline_test() {} // matrix: CMD-scan H [usage]\n"
+            "#[test]\n#[ignore]\nfn ignored_test() {}\n"
+            "#[test]\n#[cfg(any())]\nfn cfg_gated_test() {}\n"
+            "// #[test]\nfn commented_test() {}\n"
+            "fn plain_helper() {}\n"
+            "mod inner {\n    #[test]\n    fn shadow() {}\n}\n"
+            "fn shadow() {}\n"
+            "fn holder() {\n    let _ = r#\"\n#[test]\nfn fake_in_raw() {}\n\"#;\n}\n"
+        )
+        (root / "docs/rust-port/INVENTORY.md").write_text(inv_base, encoding="utf-8")
+        (root / "docs/rust-port/HARDWARE-HANDOFF.md").write_text(handoff_src, encoding="utf-8")
+        (root / DISPATCH_REL).write_text(disp_src, encoding="utf-8")
+        (root / "rust/tests/sample.rs").write_text(rust_v1, encoding="utf-8")
+
         hdr = "| Feature ID | " + " | ".join(EVIDENCE_COLS) + " | Applicability reason |\n"
         sep = "|" + "|".join(["---"] * 10) + "|\n"
-        def write_mat(cell: str, fid: str = "CMD-ok", custom_hdr: str = hdr, extra_col: str = "") -> None:
-            row = f"| {fid} | {cell} | UNIMPLEMENTED | PENDING | NOT APPLICABLE | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | reason |{extra_col}\n"
-            (root / "docs/rust-port/MATRIX.md").write_text("# M\n\n" + custom_hdr + sep + row, encoding="utf-8")
+        chdr = "| Component ID | " + " | ".join(("C input and integration scope",) + EVIDENCE_COLS) + " |\n"
+
+        def write_files(
+            scan_h: str | None = None,
+            scan_h4: str = "IMPLEMENTED, NOT VERIFIED",
+            dump_h: str | None = None,
+            dump_h4: str | None = None,
+            power_h: str = "IMPLEMENTED, NOT VERIFIED",
+            absent_h: str = "UNIMPLEMENTED",
+            dac_cells: tuple[str, ...] = ("NOT APPLICABLE",) * 8,
+            dac_reason: str = "Disabled.",
+            scan_reason: str = "Classes: usage, set, effect.",
+            dump_reason: str = "Classes: query, effect.",
+            power_reason: str = "Classes: usage, query, set, effect.",
+            include_ret: bool = True,
+            custom_hdr: str = hdr,
+            extra_scan_col: str = "",
+            scan_non_host: str = "IMPLEMENTED, NOT VERIFIED",
+            override_scan_fid: str = "CMD-scan",
+        ) -> None:
+            inv_now = inv_base
+            (root / "docs/rust-port/INVENTORY.md").write_text(inv_now, encoding="utf-8")
+            s_h = scan_h if scan_h is not None else f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::real_scan [usage]"
+            d_h = dump_h if dump_h is not None else f"{head_hash[:7]} rust/tests/sample.rs::real_dump"
+            d_h4 = dump_h4 if dump_h4 is not None else f"{head_hash[:7]} rust/tests/sample.rs::real_dump"
+            rows = [
+                f"| {override_scan_fid} | {s_h} | {scan_non_host} | {scan_non_host} | {scan_non_host} | {scan_h4} | {scan_non_host} | {scan_non_host} | {scan_non_host} | {scan_reason} |{extra_scan_col}",
+                f"| CMD-dump | {d_h} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {d_h4} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {dump_reason} |",
+                f"| CMD-power | {power_h} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {power_reason} |",
+                f"| CMD-absent | {absent_h} | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |",
+                f"| CMD-dac | " + " | ".join(dac_cells) + f" | {dac_reason} |",
+            ]
+            ret_sec = "\n\n" + chdr + sep + ("| RET-ADC | scope | " + " | ".join(["UNIMPLEMENTED"] * 8) + " |\n" if include_ret else "")
+            (root / "docs/rust-port/MATRIX.md").write_text("# M\n\n" + custom_hdr + sep + "\n".join(rows) + ret_sec, encoding="utf-8")
 
         for args in (("init", "-b", "main"), ("config", "user.name", "test"), ("config", "user.email", "test@invalid")):
             assert run_git(root, *args).returncode == 0
-        write_mat("UNIMPLEMENTED")
-        assert run_git(root, "add", ".").returncode == 0 and run_git(root, "commit", "-m", "base").returncode == 0
-        base_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
+        head_hash = "0000000"
+        write_files(scan_h="IMPLEMENTED, NOT VERIFIED", dump_h="IMPLEMENTED, NOT VERIFIED", dump_h4="IMPLEMENTED, NOT VERIFIED")
+        assert run_git(root, "add", ".").returncode == 0 and run_git(root, "commit", "-m", "root").returncode == 0
+        root_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
+
+        (root / "rust/tests/sample.rs").write_text(rust_v2, encoding="utf-8")
+        assert run_git(root, "add", "rust/tests/sample.rs").returncode == 0
+        assert run_git(root, "commit", "-m", "head").returncode == 0
+        head_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
+
         assert run_git(root, "checkout", "-b", "side").returncode == 0
-        (root / "rust/tests/side.txt").write_text("side\n", encoding="utf-8")
+        (root / "rust/tests/side.rs").write_text("#[test]\nfn side_test() {}\n", encoding="utf-8")
         assert run_git(root, "add", ".").returncode == 0 and run_git(root, "commit", "-m", "side").returncode == 0
         side_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
         assert run_git(root, "checkout", "main").returncode == 0
 
-        write_mat(f"{base_hash[:7]} rust/tests/sample.rs::real_test<br>{base_hash} rust/tests/sample.rs::real_test")
-        st = verify_matrix(root)
-        assert st.refs_checked == 2 and st.git_skipped_message is None
-        reports.append("PASS valid-reference (checked 2 refs + states)")
+        # Positive controls: PARTIAL + inline single-line test + CONTRACT + plain complete ref + RET-ADC.
+        write_files(
+            scan_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::inline_test [usage]",
+            power_h=f"CONTRACT {head_hash} rust/tests/sample.rs::contract_power",
+        )
+        st = verify_matrix(root, require_links=True, strict_impl_cols=True)
+        assert st.refs_checked == 4 and st.git_skipped_message is None
+        reports.append("PASS valid-reference (PARTIAL + inline_test + CONTRACT + plain + RET-ADC)")
+
+        def mutate_inv(old: str, new: str) -> None:
+            write_files()
+            (root / "docs/rust-port/INVENTORY.md").write_text(inv_base.replace(old, new), encoding="utf-8")
 
         controls: list[tuple[str, str, callable]] = [
-            ("wrong-test-name", "missing-test", lambda: write_mat(f"{base_hash[:7]} rust/tests/sample.rs::no_such_test")),
-            ("hash-not-on-master", "hash-not-ancestor", lambda: write_mat(f"{side_hash[:7]} rust/tests/sample.rs::real_test")),
-            ("unknown-feature-id", "unknown-feature-id", lambda: write_mat("UNIMPLEMENTED", fid="CMD-unknown")),
-            ("cell-free-text", "invalid-cell", lambda: write_mat("looks good to me")),
-            ("fn-without-test-attr", "missing-test-attr", lambda: write_mat(f"{base_hash[:7]} rust/tests/sample.rs::plain_helper")),
-            ("commented-test-attr", "missing-test-attr", lambda: write_mat(f"{base_hash[:7]} rust/tests/sample.rs::commented_test")),
-            ("missing-column", "missing-column", lambda: write_mat("UNIMPLEMENTED", custom_hdr="| Feature ID | H host test |\n")),
-            ("unreadable-row", "unreadable-row", lambda: write_mat("UNIMPLEMENTED", extra_col=" extra |")),
-            ("missing-path", "missing-path-at-head", lambda: write_mat(f"{base_hash[:7]} rust/tests/missing.rs::real_test")),
+            ("wrong-test-name", "missing-test", lambda: write_files(scan_h=f"{head_hash[:7]} rust/tests/sample.rs::no_such_test")),
+            ("hash-not-on-master", "hash-not-ancestor", lambda: write_files(scan_h=f"{side_hash[:7]} rust/tests/sample.rs::real_scan")),
+            ("unknown-feature-id", "unknown-feature-id", lambda: write_files(override_scan_fid="CMD-unknown", scan_h="UNIMPLEMENTED")),
+            ("cell-free-text", "invalid-cell", lambda: write_files(scan_h="looks good to me")),
+            ("fn-without-test-attr", "missing-test-attr", lambda: write_files(scan_h=f"{head_hash[:7]} rust/tests/sample.rs::plain_helper")),
+            ("commented-test-attr", "missing-test-attr", lambda: write_files(scan_h=f"{head_hash[:7]} rust/tests/sample.rs::commented_test")),
+            ("missing-column", "missing-column", lambda: write_files(custom_hdr="| Feature ID | H host test |\n")),
+            ("unreadable-row", "unreadable-row", lambda: write_files(extra_scan_col=" extra |")),
+            ("missing-path", "missing-path-at-head", lambda: write_files(scan_h=f"{head_hash[:7]} rust/tests/missing.rs::real_scan")),
+            # 18 R57 faulty samples + R-LINK / R-SCOPE controls:
+            ("hash-of-root-commit", "blob-hash-mismatch", lambda: write_files(scan_h=f"{root_hash[:7]} rust/tests/sample.rs::real_scan")),
+            ("emptied-test-body", "blob-hash-mismatch", lambda: write_files(scan_h=f"{root_hash[:7]} rust/tests/sample.rs::body_target")),
+            ("wrong-row-r-link", "r-link-missing-row", lambda: write_files(power_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::real_scan [usage]")),
+            ("wrong-board-r-link", "r-link-missing-board", lambda: write_files(scan_h4=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::real_scan [usage]")),
+            ("swapped-h-and-h4", "r-link-missing-board", lambda: write_files(dump_h4=f"{head_hash[:7]} rust/tests/sample.rs::dump_h_only")),
+            ("deleted-ret-id", "missing-ret-id", lambda: write_files(include_ret=False)),
+            ("stale-unimplemented-host", "unimplemented-implemented-feature", lambda: write_files(dump_h4="UNIMPLEMENTED")),
+            ("stale-unimplemented-nonhost", "unimplemented-implemented-feature", lambda: write_files(scan_non_host="UNIMPLEMENTED")),
+            ("stale-implemented-not-verified", "stale-implemented-not-verified", lambda: write_files(dump_h="IMPLEMENTED, NOT VERIFIED")),
+            ("impl-on-neither-row", "applies-mismatch", lambda: write_files(dac_cells=("IMPLEMENTED, NOT VERIFIED",) + ("NOT APPLICABLE",) * 7)),
+            ("na-empty-reason", "missing-na-reason", lambda: write_files(dac_reason="")),
+            ("inventory-neither-disagreement", "applies-mismatch", lambda: mutate_inv("| CMD-scan | `scan` | W | reply | Both |", "| CMD-scan | `scan` | W | reply | Neither (disabled) |")),
+            ("inventory-both-disagreement", "applies-mismatch", lambda: mutate_inv("| CMD-dac | `dac` | L | disabled | Neither (disabled) |", "| CMD-dac | `dac` | L | disabled | Both |")),
+            ("na-on-both-row", "applies-mismatch", lambda: write_files(dump_h4="NOT APPLICABLE")),
+            ("ignored-test-attr", "disabled-test-attr", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::ignored_test [usage]")),
+            ("cfg-gated-test-attr", "disabled-test-attr", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::cfg_gated_test [usage]")),
+            ("shadow-fn-in-mod", "missing-test-attr", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::shadow [usage]")),
+            ("fn-in-raw-string", "missing-test", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::fake_in_raw [usage]")),
+            ("partial-untested-class", "r-scope-untested-class", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::real_scan [usage,set]")),
+            ("partial-covers-all", "r-scope-should-be-plain", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::real_scan [usage,set,effect]")),
+            ("plain-misses-effect", "r-scope-incomplete-plain", lambda: write_files(scan_h=f"{head_hash[:7]} rust/tests/sample.rs::real_scan")),
+            ("uncommitted-working-tree-test", "missing-test", lambda: (write_files(scan_h=f"{head_hash[:7]} rust/tests/sample.rs::dirty_only"), (root / "rust/tests/sample.rs").write_text(rust_v2 + "\n#[test]\nfn dirty_only() {}\n", encoding="utf-8"))),
         ]
         for label, expected_code, mutate in controls:
             mutate()
             try:
-                verify_matrix(root)
+                verify_matrix(root, require_links=True, strict_impl_cols=True)
             except MatrixError as err:
                 if err.code != expected_code:
                     sys.exit(f"matrix: self-test {label} failed with [{err.code}], expected [{expected_code}]: {err}")
                 reports.append(f"PASS {label} -> [{err.code}] {err.detail}")
             else:
                 sys.exit(f"matrix: self-test {label} unexpectedly succeeded (expected [{expected_code}])")
+            (root / "rust/tests/sample.rs").write_text(rust_v2, encoding="utf-8")
 
         # Verify no-.git copy emits explicit warning instead of passing silently.
-        write_mat(f"{base_hash[:7]} rust/tests/sample.rs::real_test")
+        write_files(
+            scan_h=f"PARTIAL {head_hash[:7]} rust/tests/sample.rs::real_scan [usage]",
+            power_h=f"CONTRACT {head_hash[:7]} rust/tests/sample.rs::contract_power",
+        )
         for p in sorted((root / ".git").rglob("*"), reverse=True):
             p.unlink() if p.is_file() or p.is_symlink() else p.rmdir()
         (root / ".git").rmdir()
-        st_nogit = verify_matrix(root)
+        st_nogit = verify_matrix(root, require_links=True, strict_impl_cols=True)
         assert st_nogit.git_skipped_message is not None and "skipped HASH ancestor" in st_nogit.git_skipped_message
         reports.append("PASS no-git-warning -> skipped HASH ancestor check cleanly")
     if verbose:
@@ -412,6 +991,8 @@ def main(argv: list[str]) -> int:
         return 1
     if stats.git_skipped_message:
         print(stats.git_skipped_message, file=sys.stderr)
+    if stats.legacy_impl_note:
+        print(stats.legacy_impl_note, file=sys.stderr)
     print(f"matrix: ok ({stats.feature_rows} features, {stats.component_rows} components, {stats.cells_checked} cells, {stats.refs_checked} references)")
     return 0
 
