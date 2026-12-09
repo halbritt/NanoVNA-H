@@ -478,8 +478,9 @@ fn written(points: u32, slots: u32) -> Vec<Op> {
         // Slot 3: one changed bit.
         ("save", 3, 0, 0),
         ("slotflip", 3, 100, 1),
-        // Slot 4: no calibration points.
-        ("calgrid", 50_000, 900_000_000, 0),
+        // Slot 4: calibration point count in 2..SWEEP_POINTS_MIN (recalled by
+        // both C and Rust, still rejected by restore_after_cal_read_error).
+        ("calgrid", 50_000, 900_000_000, 20),
         ("measure", 2, 0, 0),
         ("save", 4, 0, 0),
         ("calgrid", 50_000, 900_000_000, 101),
@@ -699,7 +700,7 @@ fn generated(points: u32, slots: u32, properties_size: u32, seed: u64, length: u
                 "calgrid",
                 rng.pick(&[50_000, 1_000_000, 600]),
                 rng.pick(&[900_000_000, 30_000_000, 2_000_000_000]),
-                rng.pick(&[0, 20, 21, 51, 101, points, points + 1]),
+                rng.pick(&[2, 20, 21, 51, 101, points]),
             ),
             14 => ("calfill", rng.next(), 0, 0),
             15 => ("calstatus", rng.below(0x1_0000), 0, 0),
@@ -1059,4 +1060,114 @@ fn h_settings_match_c() {
 #[test]
 fn h4_settings_match_c() {
     check_board::<H4_POINTS>("F303", H4, &H4_DEFAULT_CONFIG, 0x5e77_1065_0f30_3001);
+}
+
+/// Decision compat-cal-points-recall: flash slots with calibration_points
+/// outside 2..=POINTS are rejected identically to a bad checksum across
+/// load_properties, load_settings, and restore_after_cal_read_error, while
+/// 2 and POINTS match C recall.
+fn check_cal_points_recall<const POINTS: usize>(
+    target: &str,
+    layout: Layout<POINTS>,
+    config: &Config,
+) {
+    let oracle = Oracle::build(target);
+    let max_points = POINTS as u32;
+    let accepted_ops: Vec<Op> = vec![
+        ("settings", 0, 0, 0),
+        ("freq", 0, 1_000_000, 0),
+        ("freq", 1, 500_000_000, 0),
+        ("points", 51, 0, 0),
+        ("calgrid", 50_000, 900_000_000, 2),
+        ("calfill", 3, 0, 0),
+        ("calstatus", 0x1ff, 0, 0),
+        ("save", 0, 0, 0),
+        ("calgrid", 50_000, 900_000_000, max_points),
+        ("calfill", 4, 0, 0),
+        ("save", 1, 0, 0),
+        ("load", 0, 0, 0),
+        ("load", 1, 0, 0),
+    ];
+    let (_, expected) = oracle.run(&accepted_ops);
+    compare::<POINTS>(layout, config, Fault::None, false, &accepted_ops, &expected)
+        .unwrap_or_else(|e| panic!("{target}: accepted cal_points 2 and {max_points}: {e}"));
+
+    let run_bad = |setup_slot2: &[Op]| -> Vec<String> {
+        let mut bench = Bench::<POINTS>::new(layout, config, Fault::None, false);
+        let prefix: &[Op] = &[
+            ("settings", 0, 0, 0),
+            ("cfg", 2, 0x40, 0),
+            ("cfgsave", 0, 0, 0),
+            ("freq", 0, 1_000_000, 0),
+            ("freq", 1, 100_000_000, 0),
+            ("points", 51, 0, 0),
+            ("calgrid", 50_000, 900_000_000, 21),
+            ("calfill", 1, 0, 0),
+            ("save", 0, 0, 0),
+            ("freq", 0, 2_000_000, 0),
+            ("freq", 1, 200_000_000, 0),
+            ("points", 31, 0, 0),
+            ("calfill", 2, 0, 0),
+            ("save", 1, 0, 0),
+        ];
+        for &op in prefix {
+            bench.apply(op);
+        }
+        for &op in setup_slot2 {
+            bench.apply(op);
+        }
+        let probe: &[Op] = &[
+            ("load", 1, 0, 0),
+            ("load", 2, 0, 0),
+            ("load", 1, 0, 0),
+            ("scan", 10_000_000, 20_000_000, 25),
+            ("load", 2, 0, 0),
+            ("bk", 0, word0(41, 7, 2, 2, 77), 0),
+            ("bk", 1, 3_000_000, 0),
+            ("bk", 2, 40_000_000, 0),
+            ("settings", 0, 0, 0),
+        ];
+        let mut digests = Vec::new();
+        for &op in probe {
+            let r = bench.apply(op);
+            digests.push(bench.digest(r));
+        }
+        // Also test restore_after_cal_read_error when the active slot becomes invalid in flash.
+        bench.apply(("load", 1, 0, 0));
+        for &op in setup_slot2 {
+            let mapped = match op {
+                ("save", 2, b, c) => ("save", 1, b, c),
+                ("slotflip", 2, b, c) => ("slotflip", 1, b, c),
+                other => other,
+            };
+            bench.apply(mapped);
+        }
+        let r = bench.apply(("calerr", 0x09, 0, 0));
+        assert_eq!(r, 0, "{target}: calerr must fall back to defaults");
+        digests.push(bench.digest(r));
+        digests
+    };
+
+    let bad_checksum = run_bad(&[
+        ("calgrid", 50_000, 900_000_000, 21),
+        ("save", 2, 0, 0),
+        ("slotflip", 2, 100, 1),
+    ]);
+    for bad in [0u32, 1, max_points + 1] {
+        let actual = run_bad(&[("calgrid", 50_000, 900_000_000, bad), ("save", 2, 0, 0)]);
+        assert_eq!(
+            actual, bad_checksum,
+            "{target}: cal_points={bad} must match bad-checksum rejection"
+        );
+    }
+}
+
+#[test]
+fn h_bad_cal_points_reject_like_bad_checksum() {
+    check_cal_points_recall::<H_POINTS>("F072", H, &H_DEFAULT_CONFIG);
+}
+
+#[test]
+fn h4_bad_cal_points_reject_like_bad_checksum() {
+    check_cal_points_recall::<H4_POINTS>("F303", H4, &H4_DEFAULT_CONFIG);
 }

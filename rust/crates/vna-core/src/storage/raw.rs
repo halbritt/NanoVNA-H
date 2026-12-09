@@ -2,7 +2,10 @@
 
 use core::{mem, ptr, slice};
 
-use super::{Config, H_POINTS, ImageError, MIN_SWEEP_POINTS, Properties, checksum_step};
+use super::{
+    Config, H_POINTS, H4_POINTS, ImageError, MIN_CAL_POINTS, MIN_SWEEP_POINTS, Properties,
+    checksum_step,
+};
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("NanoVNA C records require a little-endian target");
@@ -102,13 +105,22 @@ pub(super) fn decode_bytes(
     }
     if max_sweep_points != 0 {
         const SWEEP_POINTS: usize = mem::offset_of!(Properties<H_POINTS>, sweep_points);
-        let bytes = image
-            .get(SWEEP_POINTS..SWEEP_POINTS + 2)
-            .and_then(<[u8]>::first_chunk)
+        const CAL_POINTS: usize = mem::offset_of!(Properties<H_POINTS>, calibration_points);
+        const {
+            assert!(SWEEP_POINTS == mem::offset_of!(Properties<H4_POINTS>, sweep_points));
+            assert!(CAL_POINTS == mem::offset_of!(Properties<H4_POINTS>, calibration_points));
+            assert!(SWEEP_POINTS + 2 <= CAL_POINTS);
+        }
+        let header = image
+            .first_chunk::<{ CAL_POINTS + 2 }>()
             .ok_or(ImageError::Size)?;
-        let points = u16::from_le_bytes(*bytes);
+        let points = u16::from_le_bytes([header[SWEEP_POINTS], header[SWEEP_POINTS + 1]]);
         if points < MIN_SWEEP_POINTS || points > max_sweep_points {
             return Err(ImageError::SweepPoints);
+        }
+        let cal_points = u16::from_le_bytes([header[CAL_POINTS], header[CAL_POINTS + 1]]);
+        if cal_points < MIN_CAL_POINTS || cal_points > max_sweep_points {
+            return Err(ImageError::CalibrationPoints);
         }
     }
     for (dest, source) in record.iter_mut().zip(image) {
@@ -144,5 +156,19 @@ mod tests {
             Err(ImageError::Size)
         );
         assert_eq!(record, [0xff; 9]);
+
+        let mut short = [0u8; 32];
+        short[..4].copy_from_slice(&PROPERTIES_MAGIC.to_le_bytes());
+        short[26..28].copy_from_slice(&21u16.to_le_bytes());
+        let words: [u32; 7] = core::array::from_fn(|i| {
+            u32::from_le_bytes(short[i * 4..(i + 1) * 4].try_into().unwrap())
+        });
+        short[28..32].copy_from_slice(&checksum_step(0, &words).to_le_bytes());
+        let mut short_out = [0xff; 32];
+        assert_eq!(
+            decode_bytes(&short, &mut short_out, PROPERTIES_MAGIC, 101),
+            Err(ImageError::Size)
+        );
+        assert_eq!(short_out, [0xff; 32]);
     }
 }
