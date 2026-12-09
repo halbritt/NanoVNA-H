@@ -1,7 +1,7 @@
 //! Lever and touch panel input: ui.c:250-320 and 345-520, with `touch_position`
 //! (ui.c:600) and `remote_touch_set` (ui.c:401).
 
-use super::{Host, IDLE_WAIT, LineMode, TICKS_PER_MS, TouchAxis, TouchLine, claim_remote_modal};
+use super::{Host, IDLE_WAIT, PinMode, TICKS_PER_MS, TouchAxis, TouchLine, claim_remote_modal};
 use crate::app::{op, vna_mode};
 
 /// Lever events, ui.c:31-37.
@@ -130,12 +130,12 @@ fn touch_status<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> bool {
 
 /// `touch_prepare_sense`, ui.c:386: Y floats with a pull-down, X is driven high.
 pub fn touch_prepare_sense<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
-    host.touch_mode(TouchLine::YN, LineMode::Input);
-    host.touch_mode(TouchLine::YP, LineMode::InputPulldown);
+    host.touch_mode(TouchLine::YN, PinMode::Input);
+    host.touch_mode(TouchLine::YP, PinMode::InputPullDown);
     host.touch_drive(TouchLine::XN, true);
     host.touch_drive(TouchLine::XP, true);
-    host.touch_mode(TouchLine::XN, LineMode::OutputPushPull);
-    host.touch_mode(TouchLine::XP, LineMode::OutputPushPull);
+    host.touch_mode(TouchLine::XN, PinMode::OutputHigh);
+    host.touch_mode(TouchLine::XP, PinMode::OutputHigh);
 }
 
 /// `touch_start_watchdog`, ui.c:417.
@@ -169,15 +169,15 @@ pub fn touch_check<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u8 {
     if down {
         // `touch_measure_y`, ui.c:350: X drives, Y is read.
         host.touch_drive(TouchLine::XN, false);
-        host.touch_mode(TouchLine::YP, LineMode::InputAnalog);
+        host.touch_mode(TouchLine::YP, PinMode::Analog);
         let y = host.touch_sample(TouchAxis::Y);
         // `touch_measure_x`, ui.c:363: Y drives, X is read.
         host.touch_drive(TouchLine::YN, true);
         host.touch_drive(TouchLine::YP, false);
-        host.touch_mode(TouchLine::YN, LineMode::OutputPushPull);
-        host.touch_mode(TouchLine::YP, LineMode::OutputPushPull);
-        host.touch_mode(TouchLine::XN, LineMode::Input);
-        host.touch_mode(TouchLine::XP, LineMode::InputAnalog);
+        host.touch_mode(TouchLine::YN, PinMode::OutputHigh);
+        host.touch_mode(TouchLine::YP, PinMode::OutputLow);
+        host.touch_mode(TouchLine::XN, PinMode::Input);
+        host.touch_mode(TouchLine::XP, PinMode::Analog);
         let x = host.touch_sample(TouchAxis::X);
         touch_prepare_sense(host);
         let still = touch_status(host);

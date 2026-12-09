@@ -19,6 +19,9 @@ pub mod menu_data;
 
 use crate::app::{AppState, PlotHooks, op, redraw, sweep_mode};
 
+/// The pin modes of `vna-hal`, which the touch sampling gives to its lines.
+pub use vna_hal::PinMode;
+
 /// `systime_t` ticks in a millisecond (`CH_CFG_ST_FREQUENCY` is 100 kHz, chconf.h:51).
 pub const TICKS_PER_MS: u32 = 100;
 
@@ -88,15 +91,6 @@ pub enum TouchLine {
     XN,
     YP,
     YN,
-}
-
-/// The pad modes that the touch sampling uses (ChibiOS `PAL_MODE_*`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LineMode {
-    Input,
-    InputPulldown,
-    InputAnalog,
-    OutputPushPull,
 }
 
 /// The two ADC inputs of the panel (`ADC_TOUCH_X`, `ADC_TOUCH_Y`, hardware.h:31-35).
@@ -177,9 +171,11 @@ pub trait Host<const POINTS: usize> {
 
     /// `READ_BUTTONS`, ui.c:49, as bits of [`input::button`].
     fn buttons(&mut self) -> u8;
-    /// `palSetPadMode` of one panel line.
-    fn touch_mode(&mut self, line: TouchLine, mode: LineMode);
-    /// `palSetPad` or `palClearPad` of one panel line.
+    /// `palSetPadMode` of one panel line: `GpioPin::configure`. C sets the
+    /// level of a line before it makes the line an output, so an output mode
+    /// names the level that the line already has.
+    fn touch_mode(&mut self, line: TouchLine, mode: PinMode);
+    /// `palSetPad` or `palClearPad` of one panel line: `GpioPin::set_high`.
     fn touch_drive(&mut self, line: TouchLine, high: bool);
     /// `adc_single_read`, hardware.h:42.
     fn touch_sample(&mut self, axis: TouchAxis) -> u16;

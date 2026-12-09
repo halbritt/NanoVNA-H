@@ -10,7 +10,7 @@
 
 use vna_core::app::{AppState, PlotHooks};
 use vna_core::storage::Trace;
-use vna_core::ui::{self, Arg, Board, Host, LineMode, TouchAxis, TouchLine, Ui};
+use vna_core::ui::{self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui};
 
 #[cfg(feature = "h4")]
 const POINTS: usize = vna_core::storage::H4_POINTS;
@@ -155,7 +155,7 @@ impl Host<POINTS> for Image {
     fn buttons(&mut self) -> u8 {
         unsafe { port_buttons() }
     }
-    fn touch_mode(&mut self, line: TouchLine, mode: LineMode) {
+    fn touch_mode(&mut self, line: TouchLine, mode: PinMode) {
         unsafe { port_touch_mode(line as u8, mode as u8) }
     }
     fn touch_drive(&mut self, line: TouchLine, high: bool) {

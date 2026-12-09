@@ -25,7 +25,7 @@ use vna_core::app::{
 use vna_core::cal;
 use vna_core::storage::{Config, H_POINTS, H4_POINTS, Trace};
 use vna_core::ui::{
-    self, Arg, Board, Host, LineMode, TouchAxis, TouchLine, Ui, callbacks, draw, input, keypad,
+    self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui, callbacks, draw, input, keypad,
     menu,
 };
 
@@ -110,6 +110,8 @@ struct TestHost<const POINTS: usize, const H4: bool> {
     touch_x: u16,
     touch_y: u16,
     yp_pulldown: bool,
+    /// The level last given to each panel line, by `TouchLine`.
+    levels: [Option<bool>; 4],
     save_fails: bool,
     slot_mask: u32,
     last_slot: u16,
@@ -230,6 +232,7 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             touch_x: 0,
             touch_y: 0,
             yp_pulldown: false,
+            levels: [None; 4],
             save_fails: false,
             slot_mask: 0,
             // `lastsaveid` of C starts at zero (data_storage.c).
@@ -579,19 +582,27 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         }
         buttons
     }
-    fn touch_mode(&mut self, line: TouchLine, mode: LineMode) {
+    fn touch_mode(&mut self, line: TouchLine, mode: PinMode) {
         if line == TouchLine::YP {
-            self.yp_pulldown = mode == LineMode::InputPulldown;
+            self.yp_pulldown = mode == PinMode::InputPullDown;
+        }
+        // The level that an output mode names is the level that the UI gave
+        // the line just before, as C does with `palSetPad` and `palClearPad`.
+        if let PinMode::OutputLow | PinMode::OutputHigh = mode {
+            let level = self.levels[line as usize];
+            assert_eq!(level, Some(mode == PinMode::OutputHigh), "{line:?} {mode:?}");
         }
         let mode = match mode {
-            LineMode::Input => "in",
-            LineMode::InputPulldown => "pd",
-            LineMode::InputAnalog => "an",
-            LineMode::OutputPushPull => "out",
+            PinMode::Input => "in",
+            PinMode::InputPullDown => "pd",
+            PinMode::Analog => "an",
+            PinMode::OutputLow | PinMode::OutputHigh => "out",
+            PinMode::InputPullUp => panic!("the panel has no pull-up line"),
         };
         self.record(format!("pin {} mode {mode}", line_name(line)));
     }
     fn touch_drive(&mut self, line: TouchLine, high: bool) {
+        self.levels[line as usize] = Some(high);
         self.record(format!("pin {} {}", line_name(line), high as u8));
     }
     fn touch_sample(&mut self, axis: TouchAxis) -> u16 {
