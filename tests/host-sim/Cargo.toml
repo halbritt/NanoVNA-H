@@ -1,0 +1,10 @@
+[package]
+name = "nanovna-host-sim"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+vna-hal = { path = "../../rust/crates/vna-hal" }
+vna-sim = { path = "../../rust/crates/vna-sim" }
