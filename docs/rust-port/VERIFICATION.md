@@ -81,7 +81,7 @@ Build output goes under `~/.cache/build/nanovna-rust-port/reference-c/`, and
 `run.sh` refuses a build directory under `/tmp`.
 
 Results for this revision: `run.sh check` exits 0 in 1–2 minutes on the
-shared build host. It writes 22 fixture files (1,090,240 bytes, 4,840 rows),
+shared build host. It writes 22 fixture files (1,090,341 bytes, 4,840 rows),
 and 84 of 84 controls behave as designed.
 
 ## 2. Oracles and what each build proves
@@ -564,11 +564,19 @@ notice T02-device-evidence (Cairn d123a580) directed what to commit.
     bits, for all 808 values.
   - Nine decimals do not determine the floats the unit held. `re` and `im`
     are inputs made from the printed values, not the unit's own floats.
-  - The capture script (`bench.py`, read as text, not run) sent `data 0`
-    twice 0.65 s apart, then `data 1` twice, while the unit swept; all 101
-    points differ between the two reads of each array. So the reads come
-    from different sweeps, and S11 and S21 are not simultaneous. What was
-    connected to the ports is not recorded.
+  - The capture procedure is known only from a version of the capture
+    script (`bench.py`, read as text, not run) that was saved 17 minutes
+    after the capture; the text that ran is not preserved. In that version,
+    `state()` sends `data 0` twice with a 0.65 s pause, then `data 1` twice.
+    The 0.65 s is that version's value, not an observed interval.
+  - What supports reading the capture from that version: the keys of the
+    recorded reply file are in the order of its `state()`; the file times
+    leave 3.6 s between the screen image and the first SD file, time enough
+    for the four reads and two pauses; a later copy of the script has the
+    same `state()`.
+  - All 101 points differ between the two reads of each array, so the unit
+    was sweeping: the reads come from different sweeps, and S11 and S21 are
+    not simultaneous. What was connected to the ports is not recorded.
   - The replies, their sha256 and the procedure are in
     `tests/reference-c/evidence/F072/console-data.json`; `MANIFEST.json`
     repeats the provenance.

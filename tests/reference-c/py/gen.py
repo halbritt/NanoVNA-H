@@ -1010,8 +1010,9 @@ def gen_console_data(ctx, prov):
                    notes=["the F072 bench unit's console replies (firmware 1.2.50) to frequencies, data 0 and data 1, "
                           "two reads of each data array; tests/reference-c/evidence/F072/console-data.json has the "
                           "replies and how they were recorded, and MANIFEST.json evidence repeats its provenance",
-                          "channel: 0 S11 (data 0), 1 S21 (data 1); read: 0 first, 1 second (0.65 s later); "
-                          "index: sweep point; frequency: the frequencies reply line of that index",
+                          "channel: 0 S11 (data 0), 1 S21 (data 1); read: 0 first, 1 second (a version of the "
+                          "capture script saved after the capture pauses 0.65 s between them; the interval was not "
+                          "observed); index: sweep point; frequency: the frequencies reply line of that index",
                           "re_text im_text: the printed values (\"%f %f\", 9 decimals); re im: the binary32 nearest "
                           "to each printed decimal (round to nearest even, computed exactly; glibc strtof agrees "
                           "on every value)",
