@@ -2,6 +2,7 @@
 
 use super::{Error, FileSize, FileSystem, OpenFile, Scratch, create, write_full};
 use crate::cal::Sample;
+use crate::fmt::{Arg, Decimal, format_buf, parse};
 
 const HEADER: &[u8] = b"!File created by NanoVNA\r\n# Hz S RI R 50\r\n";
 const S1P_ROW: &[u8] = b"%u % f % f\r\n";
@@ -32,30 +33,12 @@ pub trait Export {
     fn restore_time_display(&mut self);
 }
 
-/// Typed arguments compatible with the T07 formatter. The adapter is always
-/// called with dot decimals and returns the number of bytes filled.
-#[derive(Clone, Copy)]
-pub enum Arg {
-    Unsigned(u32),
-    Float(f32),
-}
-
-pub trait FormatRow {
-    fn format_dot(
-        &mut self,
-        format: &[u8],
-        args: &[Arg],
-        output: &mut [u8],
-    ) -> Result<usize, Error>;
-}
-
 pub fn save(
     fs: &mut dyn FileSystem,
     name: &[u8],
     ports: Ports,
     scratch: &mut Scratch,
     export: &mut dyn Export,
-    formatter: &mut dyn FormatRow,
 ) -> Result<(), Error> {
     let capture = export.prepare(ports);
     if capture == Capture::MissingChannel {
@@ -78,7 +61,7 @@ pub fn save(
             ];
             let row = scratch.first_chunk_mut::<LINE>().ok_or(Error::Scratch)?;
             let args = args.get(..count).ok_or(Error::Format)?;
-            let len = formatter.format_dot(format, args, row)?;
+            let len = format_buf(row, format, args, Decimal::Dot).map_err(|_| Error::Format)?;
             if len == 0 || len >= LINE {
                 return Err(Error::Format);
             }
@@ -98,14 +81,6 @@ pub trait Import {
     fn sample(&mut self, index: u16, channels: [Sample; 2]);
     /// Freezes the loaded frequency-domain capture and resets electrical delays.
     fn finish(&mut self, start: u32, stop: u32, count: u16);
-}
-
-/// The shared formatter module converts a validated S-parameter token.
-pub type ParseFloat = fn(&[u8]) -> f32;
-
-struct ImportPass<'a> {
-    receiver: &'a mut dyn Import,
-    parse_float: ParseFloat,
 }
 
 #[derive(Default)]
@@ -228,7 +203,7 @@ fn row(
     ports: Ports,
     state: &mut Pass,
     grid: &mut [[u8; 4]],
-    import: &mut Option<ImportPass<'_>>,
+    import: &mut Option<&mut dyn Import>,
 ) -> Result<(), Error> {
     let line = trim_space(line);
     if let Some(line) = line.strip_prefix(b"#") {
@@ -253,11 +228,7 @@ fn row(
         }
         *slot = token;
     }
-    if let Some(ImportPass {
-        receiver,
-        parse_float,
-    }) = import
-    {
+    if let Some(receiver) = import {
         if u32::from_le_bytes(*slot) != hz {
             return Err(Error::Format);
         }
@@ -265,9 +236,9 @@ fn row(
             receiver.begin();
         }
         let [a, b, c, d] = tokens;
-        let mut values = [[parse_float(a), parse_float(b)], [0.0, 0.0]];
+        let mut values = [[parse::float(a), parse::float(b)], [0.0, 0.0]];
         if ports == Ports::Two {
-            values[1] = [parse_float(c), parse_float(d)];
+            values[1] = [parse::float(c), parse::float(d)];
         }
         receiver.sample(state.count, values);
     } else {
@@ -288,7 +259,7 @@ fn stream(
     line: &mut [u8],
     grid: &mut [[u8; 4]],
     state: &mut Pass,
-    mut import: Option<ImportPass<'_>>,
+    mut import: Option<&mut dyn Import>,
 ) -> Result<(), Error> {
     let mut used = 0;
     let mut comment = false;
@@ -366,7 +337,6 @@ pub fn load(
     max_points: u16,
     scratch: &mut Scratch,
     import: &mut dyn Import,
-    parse_float: ParseFloat,
 ) -> Result<(), Error> {
     let (buf, tail) = scratch.split_at_mut(CHUNK);
     let (line, tail) = tail.split_at_mut(LINE);
@@ -387,18 +357,7 @@ pub fn load(
     }
     fs.seek(0).map_err(|_| Error::Read)?;
     let mut loaded = Pass::default();
-    let result = stream(
-        fs,
-        ports,
-        buf,
-        line,
-        grid,
-        &mut loaded,
-        Some(ImportPass {
-            receiver: import,
-            parse_float,
-        }),
-    );
+    let result = stream(fs, ports, buf, line, grid, &mut loaded, Some(import));
     if result.is_err() || loaded.bytes != size || loaded.count != validated.count {
         return if loaded.count != 0 {
             Err(Error::PartialImport)

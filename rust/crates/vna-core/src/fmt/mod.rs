@@ -3,6 +3,8 @@
 //! Ported from `chprintf.c` (ChibiOS, Copyright (C) 2006–2016 Giovanni Di Sirio,
 //! Apache-2.0, with contributions by Fabio Utzig and Brent Roman).
 
+pub mod parse;
+
 /// A synchronous byte destination. A write accepts the entire slice or fails.
 pub trait Sink {
     fn write(&mut self, bytes: &[u8]) -> Result<(), Error>;

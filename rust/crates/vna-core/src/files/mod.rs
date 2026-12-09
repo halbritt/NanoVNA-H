@@ -7,6 +7,9 @@ pub mod script;
 pub mod shell;
 pub mod touchstone;
 
+mod fatfs;
+pub use fatfs::with_fatfs;
+
 use vna_hal::board;
 
 pub const SCRATCH_BYTES: usize = board::H.workspace_bytes / 2;

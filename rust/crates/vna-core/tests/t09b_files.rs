@@ -1,7 +1,7 @@
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{fs, io::Write};
 
 use vna_core::files::{
     self, ClosedFile, Entry, Error, FileSize, FileSystem, FsError, Kind, Open, OpenFile, Scratch,
@@ -9,6 +9,112 @@ use vna_core::files::{
     image::{self, Panel, Screen},
     script, shell, touchstone,
 };
+use vna_drivers::sd::DiskResult;
+use vna_fatfs::DiskBackend;
+use vna_hal::workspace::HWorkspace;
+
+struct Fat12Disk {
+    bytes: Vec<u8>,
+    fail_sync: bool,
+}
+
+impl Fat12Disk {
+    fn new() -> Self {
+        // The same 1.44 MiB FAT12 geometry as the board stack fixture.
+        let mut bytes = vec![0; 2880 * 512];
+        bytes[..11].copy_from_slice(b"\xeb\x3c\x90MSDOS5.0");
+        bytes[11..24].copy_from_slice(&[0, 2, 1, 1, 0, 2, 224, 0, 64, 11, 0xf0, 9, 0]);
+        bytes[510..512].copy_from_slice(&[0x55, 0xaa]);
+        for sector in [1, 10] {
+            bytes[sector * 512..sector * 512 + 3].copy_from_slice(&[0xf0, 0xff, 0xff]);
+        }
+        Self {
+            bytes,
+            fail_sync: false,
+        }
+    }
+}
+
+impl DiskBackend for Fat12Disk {
+    fn initialize(&mut self) -> u8 {
+        0
+    }
+
+    fn status(&self) -> u8 {
+        0
+    }
+
+    fn read(&mut self, sector: u32, destination: &mut [u8]) -> DiskResult {
+        let start = sector as usize * 512;
+        destination.copy_from_slice(&self.bytes[start..start + destination.len()]);
+        DiskResult::Ok
+    }
+
+    fn write(&mut self, sector: u32, source: &[u8]) -> DiskResult {
+        let start = sector as usize * 512;
+        self.bytes[start..start + source.len()].copy_from_slice(source);
+        DiskResult::Ok
+    }
+
+    fn sync(&mut self) -> DiskResult {
+        if self.fail_sync {
+            DiskResult::Error
+        } else {
+            DiskResult::Ok
+        }
+    }
+}
+
+#[test]
+fn fatfs_adapter_preserves_scoped_close_and_workspace_reuse() {
+    let mut disk = Fat12Disk::new();
+    let mut workspace = HWorkspace::new();
+    files::with_fatfs(&mut workspace.storage(), &mut disk, |fs, scratch| {
+        let aborted = fs
+            .mount()
+            .and_then(|()| fs.with_file(b"ABORT.BIN", Open::Replace, &mut |_, _| Err(Error::Write)))
+            .unwrap();
+        assert_eq!(aborted.io, Err(Error::Write));
+        assert_eq!(aborted.close, Ok(()));
+
+        files::create(fs, b"FILE.BIN", &mut |file| {
+            files::dump_firmware(file, b"abc")
+        })
+        .unwrap();
+        let mut listed = Vec::new();
+        shell::list(fs, b"F*.BIN", &mut |entry| {
+            listed.push(entry.name().to_vec());
+            assert_eq!(entry.size, 3);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(listed, [b"FILE.BIN"]);
+        let mut stream = Vec::new();
+        shell::read(fs, b"FILE.BIN", scratch, &mut |bytes| {
+            stream.extend_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stream, b"\x03\0\0\0abc");
+        browser::delete(fs, Kind::Bin, 1).unwrap();
+        assert_eq!(shell::delete(fs, b"FILE.BIN"), Err(FsError::NoFile));
+    });
+
+    disk.fail_sync = true;
+    files::with_fatfs(&mut workspace.storage(), &mut disk, |fs, _| {
+        fs.mount().unwrap();
+        let result = fs
+            .with_file(b"FILE.BIN", Open::Replace, &mut |file, _| {
+                files::dump_firmware(file, b"abc")
+            })
+            .unwrap();
+        assert_eq!(result.io, Ok(()));
+        assert_eq!(result.close, Err(FsError::Io));
+        assert_eq!(fs.mount(), Err(FsError::Io));
+    });
+    disk.fail_sync = false;
+    files::with_fatfs(&mut workspace.storage(), &mut disk, |fs, _| fs.mount()).unwrap();
+}
 
 fn event(log: &mut Vec<u8>, tag: u8, len: u32) {
     log.push(tag);
@@ -178,7 +284,15 @@ struct Oracle(PathBuf);
 impl Oracle {
     fn new(chip: &str) -> Self {
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let repo = crate_dir.join("../../..");
+        let baseline = Command::new(crate_dir.join("../../checks/c-baseline"))
+            .output()
+            .expect("run pinned C baseline helper");
+        assert!(
+            baseline.status.success(),
+            "{}",
+            String::from_utf8_lossy(&baseline.stderr)
+        );
+        let repo = PathBuf::from(std::str::from_utf8(&baseline.stdout).unwrap().trim());
         let exe = std::env::current_exe().unwrap();
         static RUN: AtomicUsize = AtomicUsize::new(0);
         let dir = exe.parent().unwrap().join(format!(
@@ -581,47 +695,6 @@ impl touchstone::Import for Capture {
     }
 }
 
-struct FixtureFormatter;
-
-fn fixture_float(token: &[u8]) -> f32 {
-    let decimal = std::str::from_utf8(token).unwrap();
-    if decimal == "++1" {
-        return 1.0;
-    }
-    decimal.replace(',', ".").parse().unwrap()
-}
-
-// The selected values have exact nine-digit decimal representations. The C
-// trace checks the arguments, signs, formatting request and emitted line bytes.
-impl touchstone::FormatRow for FixtureFormatter {
-    fn format_dot(
-        &mut self,
-        format: &[u8],
-        args: &[touchstone::Arg],
-        mut out: &mut [u8],
-    ) -> Result<usize, Error> {
-        use touchstone::Arg::{Float, Unsigned};
-        let capacity = out.len();
-        let [Unsigned(hz), values @ ..] = args else {
-            panic!("missing frequency");
-        };
-        write!(out, "{hz}").unwrap();
-        for value in values {
-            let Float(value) = *value else {
-                panic!("nonfloat sample");
-            };
-            let sign = if value < 0.0 { '-' } else { ' ' };
-            write!(out, " {sign}{:.9}", value.abs()).unwrap();
-        }
-        match (format, args.len()) {
-            (b"%u % f % f\r\n", 3) => out.write_all(b"\r\n").unwrap(),
-            (b"%u % f % f % f % f 0 0 0 0\r\n", 5) => out.write_all(b" 0 0 0 0\r\n").unwrap(),
-            _ => panic!("unexpected write format"),
-        }
-        Ok(capacity - out.len())
-    }
-}
-
 fn compare_touchstone(
     oracle: &Oracle,
     format: &str,
@@ -652,7 +725,6 @@ fn compare_touchstone(
             points,
             &mut [0; files::SCRATCH_BYTES],
             &mut capture,
-            fixture_float,
         )
     });
     assert_eq!(message(result), c_trace.one(b'A'), "{format}");
@@ -665,8 +737,7 @@ fn compare_touchstone(
     let (c_metadata, c_samples) = c_state.split_at(32);
     let (rust_metadata, rust_samples) = rust_state.split_at(32);
     assert_eq!(rust_metadata, c_metadata);
-    // The fixture parser rounds a whole decimal once. The firmware parser
-    // rounds each operation. Exact test values still agree bit for bit.
+    // The C host compiler's fast-math reassociation can change rounding.
     for (a, b) in rust_samples
         .as_chunks::<4>()
         .0
@@ -698,7 +769,6 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 ports,
                 &mut [0; files::SCRATCH_BYTES],
                 &mut Capture::new(points),
-                &mut FixtureFormatter,
             )
             .unwrap();
             assert!(
@@ -1050,7 +1120,6 @@ fn browser_directory_order_delete_and_partial_recovery_match_c() {
                         points,
                         &mut scratch,
                         &mut capture,
-                        fixture_float,
                     )
                     .map(|()| false)
                 },
