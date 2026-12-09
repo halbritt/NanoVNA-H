@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import hashlib
+import io
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import sys
 import tempfile
 import tomllib
 from collections import defaultdict
+from contextlib import redirect_stderr
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -235,6 +237,9 @@ class Input:
     name: str
 
 
+FILL = "*fill*"  # origin and name of the padding a GNU ld map lists as *fill*
+
+
 def parse_map(path: Path) -> list[Input]:
     text = path.read_text(errors="replace")
     if "Linker script and memory map" in text:
@@ -277,7 +282,11 @@ def parse_gnu_map(text: str) -> list[Input]:
             r"\s*(?:(\.\S+|\*fill\*|COMMON)\s+)?0x([0-9a-f]+)\s+0x([0-9a-f]+)(?:\s+(\S+))?\s*", line)
         if match:
             name, owner, size = match[1] or pending, match[4], int(match[3], 16)
-            if owner and name and name != "*fill*" and size:
+            if name == "*fill*" and size:
+                # The linker's own padding: a range of its own, so that it neither joins
+                # the input before it nor reads as uncovered merged strings.
+                inputs.append(Input(int(match[2], 16), size, FILL, FILL))
+            elif owner and name and size:
                 inputs.append(Input(int(match[2], 16), size, owner, name))
             pending = ""
     return inputs
@@ -329,7 +338,7 @@ def map_matches(elf: Elf, path: Path) -> bool:
     # And every sized symbol lies inside one listed input (inputs of another link order
     # straddle the ELF's symbols unless the swapped inputs have equal sizes).
     ranges = sorted((i.addr, i.addr + i.size) for i in parse_map(path)
-                    if i.size and any(s.addr <= i.addr < s.end for s in loads))
+                    if i.size and i.origin != FILL and any(s.addr <= i.addr < s.end for s in loads))
     starts, reach, best = [r[0] for r in ranges], [], 0
     for _, end in ranges:
         best = max(best, end)
@@ -653,6 +662,7 @@ class Image:
                 note_hex_member(member_of(item.origin), item.names)
         self.owner_categories: dict[str, str] = {}
         self.folded = 0  # probe-glue line bytes charged to modules by --fold-wrappers
+        self.export_split: dict[int, dict] = {}  # item -> its line shares and folded wrapper bytes
         self.edges: dict[int, set[int]] = defaultdict(set)  # item index -> referenced item indexes
         self.calls: dict[int, set[int]] = defaultdict(set)
         for src, tgt, kind in raw:
@@ -794,9 +804,11 @@ class Image:
         its output section is an error."""
         ranges, fill, overlap, extended = [], 0, 0, 0
         for sec in self.loads:
-            # Of inputs listed at one address the larger covers the smaller.
+            # Of inputs listed at one address the larger covers the smaller. Padding listed
+            # at the address of an input comes first: that input emitted no bytes there (a
+            # merged string section whose strings all went to another input).
             inside = sorted((i for i in self.inputs if sec.addr <= i.addr < sec.end and i.size),
-                            key=lambda i: (i.addr, -i.size))
+                            key=lambda i: (i.addr, i.origin != FILL, -i.size))
             starts = sorted({i.addr for i in inside})
             for inp in inside:
                 if inp.addr + inp.size > sec.end:
@@ -814,7 +826,12 @@ class Image:
                     else:
                         fill += len(gap)
                 overlap += inp.size - max(0, end - start)
-                if end > start:
+                if inp.origin == FILL:
+                    # Listed padding is fill; bytes no input lists after it do not join
+                    # the input before the padding.
+                    fill += max(0, end - start)
+                    previous = None
+                elif end > start:
                     previous = [start, end, inp]
                     ranges.append(previous)
                 cursor = max(cursor, end)
@@ -992,8 +1009,9 @@ def split_exports_by_lines(image: Image, export_items: list[int], elf_path: Path
     workspace module whose source the innermost inlined frame names (DWARF lines)."""
     if not opts.lines or not image.elf.has_section(".debug_line"):
         if opts.lines:
-            print(f"size.py: {len(export_items)} exported functions stay in the exports row: no line tables "
-                  "(build with CARGO_PROFILE_RELEASE_DEBUG=line-tables-only)", file=sys.stderr)
+            size = sum(image.items[k].size for k in export_items)
+            print(f"size.py: {len(export_items)} exported functions ({size} B) stay in the exports row: "
+                  "no line tables (build with CARGO_PROFILE_RELEASE_DEBUG=line-tables-only)", file=sys.stderr)
         return {}
     tool = opts.addr2line or str(DEFAULT_ARM_BIN / "arm-none-eabi-addr2line")
     # Files of mangled Rust functions name their module: a bin crate's sources
@@ -1041,6 +1059,7 @@ def split_exports_by_lines(image: Image, export_items: list[int], elf_path: Path
         if set(shares) == {"exports"}:
             continue  # no line information for this function
         modules = {m: n for m, n in shares.items() if m not in ("exports", "probe glue")}
+        folded = 0
         if modules:
             main = max(modules, key=modules.get)
             # Bytes without line information belong to the function they sit in.
@@ -1049,11 +1068,18 @@ def split_exports_by_lines(image: Image, export_items: list[int], elf_path: Path
             # charged too: they stand in for the out-of-line function C has.
             shares[main] += shares.pop("exports", 0)
             if opts.fold_wrappers:
-                image.folded += shares.get("probe glue", 0)
-                shares[main] += shares.pop("probe glue", 0)
+                folded = shares.pop("probe glue", 0)
+                image.folded += folded
+                shares[main] += folded
             item.owner = main  # constant data this function references follows it
             image.owner_categories.setdefault(main, "rust")
+        image.export_split[k] = {"shares": dict(shares), "folded": folded}
         split[k] = dict(shares)
+    unsplit = [k for k in export_items if k not in split]
+    if unsplit:
+        # An image can have line tables (a prebuilt core, say) and still none for these.
+        print(f"size.py: {len(unsplit)} exported functions ({sum(image.items[k].size for k in unsplit)} B) stay "
+              "in the exports row: no line information for them", file=sys.stderr)
     return split
 
 
@@ -1142,6 +1168,10 @@ def rust_report(image: Image, line_split: dict, demangled: dict) -> dict:
         "helpers": dict(sorted(helpers.items(), key=lambda kv: -kv[1]["size"])),
         "checks": checks,
         "folded_wrapper_lines": image.folded,
+        # Exported functions split by line tables: bytes per owner, and the wrapper's
+        # own lines among them that --fold-wrappers charged to the module.
+        "exports_split": {display_name(image.items[k], demangled): {**v, "size": image.items[k].size}
+                          for k, v in image.export_split.items()},
     }
 
 
@@ -1762,6 +1792,21 @@ def measure_probe(key: str, spec: dict, args, config: dict, c_image, root: Path,
     module = {o: sum(c.values()) for o, c in rows.items() if in_module(o)}
     module_code = sum(c.get("text", 0) for o, c in rows.items() if in_module(o))
     glue = sum(sum(c.values()) for o, c in rows.items() if cats.get(o) in ("glue", "exports"))
+    # Exports whose C counterpart is not in the C set (inlined into a C function that
+    # stays unported): the projection counts that work in the unported C, so their bytes
+    # leave the module total and the ratio.
+    outside: dict[str, int] = {}
+    wrapper_lines = report["folded_wrapper_lines"]
+    for name in spec.get("outside_c_set", []):
+        entry = report["exports_split"].get(name)
+        if entry is None:
+            raise ToolError(f"{key}: outside_c_set names {name}, which is not an export split by line tables")
+        for owner, n in entry["shares"].items():
+            if in_module(owner):
+                module[owner] -= n
+                module_code -= n
+                outside[name] = outside.get(name, 0) + n
+        wrapper_lines -= entry["folded"]
     c_side = None
     if c_image and spec.get("c_symbols"):
         elf, inputs = c_image
@@ -1784,7 +1829,7 @@ def measure_probe(key: str, spec: dict, args, config: dict, c_image, root: Path,
     return {"key": key, "title": spec.get("title", key), "commit": spec["commit"], "tree": str(tree),
             "library": str(lib), "module": module, "module_total": sum(module.values()),
             "module_code": module_code, "module_const": sum(module.values()) - module_code, "glue": glue,
-            "wrapper_lines": report["folded_wrapper_lines"], "gaps": gaps,
+            "wrapper_lines": wrapper_lines, "outside": outside, "gaps": gaps,
             "in_ratio": spec.get("in_ratio", True),
             "helpers": report["helpers"], "helpers_total": sum(h["size"] for h in report["helpers"].values()),
             "checks": {k: len(v) for k, v in report["checks"].items()}, "check_items": report["checks"],
@@ -1834,14 +1879,19 @@ def cmd_table(args) -> int:
           + (f", target spec {config['target_spec']}" if config.get("target_spec") else "")
           + (f", build-std {config['build_std']}" if config.get("build_std") else ""))
     print(f"{'probe':14s} {'Rust':>6s} {'C':>6s} {'delta':>6s} {'ratio':>6s} {'wrap':>5s} {'glue':>5s} "
-          f"{'helpers':>7s}  title")
+          f"{'helpers':>7s} {'outside':>7s}  title")
     for r in results:
         c = r["c"]["total"] if r["c"] else None
         print(f"{r['key']:14s} {r['module_total']:6d} " + (f"{c:6d} {r['module_total'] - c:+6d} "
               f"{r['module_total'] / c:6.3f}" if c else f"{'-':>6s} {'-':>6s} {'-':>6s}")
-              + f" {r['wrapper_lines']:5d} {r['glue']:5d} {r['helpers_total']:7d}  {r['title']}")
+              + f" {r['wrapper_lines']:5d} {r['glue']:5d} {r['helpers_total']:7d}"
+              f" {sum(r.get('outside', {}).values()):7d}  {r['title']}")
     print("Rust: module total, wrappers folded; wrap: probe lines folded into it (Rust - wrap = wrapper lines as glue);"
-          " glue: pure probe code; helpers: apart")
+          " glue: pure probe code; helpers: apart; outside: exports whose C is not in the C set (manifest"
+          " outside_c_set), not in Rust")
+    for r in results:
+        if r.get("outside"):
+            print(f"  {r['key']} outside the C set: " + ", ".join(f"{n} {b}" for n, b in r["outside"].items()))
     if args.detail:
         for r in results:
             print(f"\n{r['key']}: {r['title']} at {r['commit']}")
@@ -1871,19 +1921,67 @@ def cmd_table(args) -> int:
 RETAINED_C = {"Startup, vectors and board", "ChibiOS kernel, CPU port and OSAL", "HAL and MCU support except USB",
               "USB", "FatFs", "libgcc", "libg_nano", "hardware.o"}
 
+# The blocking board at 80f18a9 implements these operations of the C image.
+BOARD_C = ("spi_RxBuffer,spi_TxBuffer,spi_DropRx,spi_RxByte,spi_TxByte,dmaChannelWaitCompletionRxTx,"
+           "SD_Select_SPI,SD_Unselect_SPI,dummy_tx,i2s_lld_serve_rx_interrupt,handle_button_interrupt,"
+           "handle_touch_interrupt")
+
+
+def named_bytes(spec: str) -> tuple[str, int]:
+    label, separator, number = spec.rpartition("=")
+    if not separator or not label or not re.fullmatch(r"[+-]?\d+", number):
+        raise ToolError(f"expected LABEL=BYTES, got {spec!r}")
+    return label, int(number)
+
 
 def cmd_project(args) -> int:
     """DECISION section 7, E6: F + ported Rust + unported C code x measured code ratio
     + unported C constant data, against the gate."""
     results: dict[str, dict] = {}
-    labels = []
+    labels, builds = [], {}
     for path in args.table:
         data = json.loads(Path(path).read_text())
         labels.append(data["configuration"])
+        build = {k: data.get(k) for k in ("runtime", "opt_level", "crate_opt")}
+        build["config"] = {k: v for k, v in data.get("config", {}).items() if k != "description"}
         for r in data["results"]:
             results[r["key"]] = r
+            builds[r["key"]] = build
     if not results:
         raise ToolError("no table results")
+    boot = json.loads(Path(args.boot).read_text()) if args.boot else None
+    boot_ref = json.loads(Path(args.boot_ref).read_text()) if args.boot_ref else None
+    if boot_ref and not boot:
+        raise ToolError("--boot-ref needs the corresponding --boot image")
+    reference_extent = boot_ref["flash"]["extent"] if boot_ref else None
+    if args.f is None:
+        if boot is None:
+            evidence = json.loads((HERE / "e1-80f18a9.json").read_text())
+            profiles = [p for p in evidence["profiles"] if all(v == p["build"] for v in builds.values())]
+            if not profiles:
+                raise ToolError("no measured 80f18a9 boot for this combination of builds. Supply matching "
+                                "--boot and --boot-ref reports, or select a custom --f")
+            boot = profiles[0]["boot"]
+            reference_extent = profiles[0]["reference_extent"]
+        # E1 measured 28,828 bytes including its 658-byte probe. The stable build
+        # paired with the nightly measurement of the same board occupied 28,844.
+        if ((reference_extent or boot["flash"]["extent"]) not in (28828, 28844)
+                or not any(o.startswith("vna_fatfs::") for o in boot["rows"])):
+            raise ToolError("the default 80f18a9 projection needs its blocking-board --boot report "
+                            "(and matching stable --boot-ref for a lever). Use --f for another fixed cost")
+        for key in ("e7-lcd-cell", "t04", "t05b-cal"):
+            if key in results and "outside" not in results[key]:
+                raise ToolError(f"{key}: rerun table to separate exports whose C is outside the probe")
+        if results.get("t07", {}).get("commit", "").startswith("94c596d"):
+            raise ToolError("t07: rerun table with the landed formatter for the blocking-board projection")
+        args.f = 28170
+        args.f_source = args.f_source or "80f18a9 blocking board: 28,828 B less the 658 B E1 probe"
+        args.dedupe_boot = True
+        if "t09a-fatfs" in results:
+            args.f_drop.extend(["row:vna_fatfs::*", "helper:strchr"])
+        if "t06" in results:
+            args.f_drop.append("row:exports")  # the 116-byte config in this board
+        args.c_in_f.insert(0, BOARD_C)
     # Probes that replace no C, or whose manifest sets in_ratio = false (seam code to
     # retained C, such as a safe wrapper of FatFs), add their Rust in full and stay out
     # of the code ratio: the unported C needs no second copy of them.
@@ -1913,21 +2011,52 @@ def cmd_project(args) -> int:
             copies[ident].append((e["size"], r["key"], e["kind"], e["owner"]))
     dropped = defaultdict(lambda: [0, 0])  # probe -> [code, constant data] counted elsewhere
     by_owner = defaultdict(lambda: [0, set()])  # (probe, owner) -> [bytes, probes that keep them]
+    # Parts of F that a probe also counts (vna-fatfs, which the seam probe measures in
+    # full; the config table that t06 defines; newlib's strchr, which vna-fatfs replaces),
+    # measured on the boot image of the configuration.
+    f_drops, f_drop_total, dropped_rows = [], 0, set()
+    for spec in dict.fromkeys(args.f_drop):
+        kind, _, name = spec.partition(":")
+        if not boot:
+            raise ToolError("--f-drop needs --boot, the size.py rust JSON of F's image")
+        if kind == "row":
+            owners = [o for o in boot["rows"] if o == name or (name.endswith("::*") and o.startswith(name[:-1]))]
+            if dropped_rows.intersection(owners):
+                raise ToolError(f"--f-drop {spec} counts a boot row already subtracted")
+            n = sum(sum(boot["rows"][o].values()) for o in owners)
+        elif kind == "helper":
+            owners = []
+            n = boot["helpers"].get(name, {}).get("size", 0)
+        else:
+            raise ToolError(f"--f-drop {spec}: use row:OWNER, row:PREFIX::* or helper:NAME")
+        if not n:
+            raise ToolError(f"--f-drop {spec}: nothing of that name in the boot report")
+        f_drops.append(f"{spec} {n}")
+        dropped_rows.update(owners)
+        f_drop_total += n
+    # F's identities, less those of rows F drops (their probe copies stay counted).
+    boot_identities = {i: e for i, e in boot.get("identities", {}).items()
+                       if e["owner"] not in dropped_rows} if boot and args.dedupe_boot else {}
+    in_f = []
     for ident, found in sorted(copies.items()):
-        if len(found) < 2:
-            continue
         found.sort(key=lambda t: (-t[0], t[1]))
         for size, key, kind, owner in found[1:]:
             dropped[key][0 if kind == "text" else 1] += size
             by_owner[(key, owner)][0] += size
             by_owner[(key, owner)][1].add(found[0][1])
+        if ident in boot_identities:
+            size, key, kind, owner = found[0]
+            overlap = min(size, boot_identities[ident]["size"])
+            dropped[key][0 if kind == "text" else 1] += overlap
+            in_f.append(f"{owner} {overlap} B in {key}")
     duplicates = [f"{owner} {n} B in {key} (also in {', '.join(sorted(kept))})"
                   for (key, owner), (n, kept) in sorted(by_owner.items())]
     dropped_code = sum(d[0] for d in dropped.values())
     dropped_const = sum(d[1] for d in dropped.values())
 
     def code(r):
-        return r["module_code"] - dropped[r["key"]][0]
+        # --wrap drop: the wrapper's own lines (entry, exit, arguments) count as probe glue.
+        return r["module_code"] - dropped[r["key"]][0] - (r["wrapper_lines"] if args.wrap == "drop" else 0)
 
     def const(r):
         return r["module_const"] - dropped[r["key"]][1]
@@ -1937,24 +2066,67 @@ def cmd_project(args) -> int:
     rust_const = sum(const(r) for r in in_ratio)
     ported_c_code = sum(r["c"]["code"] for r in ported)
     ported_c_const = sum(r["c"]["const"] for r in ported)
-    ratio = rust_code / sum(r["c"]["code"] for r in in_ratio)
+    measured_c = sum(r["c"]["code"] for r in in_ratio)
+    if not measured_c:
+        raise ToolError("a code ratio needs at least one probe with measured counterpart C code")
+    ratio = rust_code / measured_c
     # Only C of the replaced groups leaves the replaced total: a probe may replace a retained
     # function too (t09a-fatfs's newlib strchr), which F holds.
     from_replaced = [e for r in ported for e in r["c"]["per_symbol"].values() if e["group"] not in RETAINED_C]
     unported_code = c_code - sum(e["code"] for e in from_replaced)
     unported_const = c_const - sum(e["const"] for e in from_replaced)
+    # C of the replaced groups whose job F's board layer does (lcd.o's SPI bus for
+    # spi_bus.o, say): it leaves the unported C, F holds its replacement.
+    c_in_f, c_in_f_code, c_in_f_const = {}, 0, 0
+    # SYMBOL:BYTES takes BYTES of the function's code only (a part of main(), say).
+    parts = {}
+    for spec in args.c_in_f:
+        for field in spec.split(","):
+            name, delimiter, count = field.rpartition(":")
+            if not (delimiter and count.isdecimal()):
+                name, count = field, ""  # object-qualified symbols also contain a colon
+            if name in parts and count != parts[name]:
+                raise ToolError(f"--c-in-f: conflicting sizes for {name}")
+            parts[name] = count
+    if parts:
+        found = c_symbols(elf, c_inputs, list(parts))["symbols"]
+        credited = set()
+        for name, e in found.items():
+            if e is None:
+                raise ToolError(f"--c-in-f: {name} is not in the C baseline image")
+            if e["group"] in RETAINED_C:
+                raise ToolError(f"--c-in-f: {name} is in {e['group']}, which F already holds")
+            bare = c_base(name.rpartition(":")[2])
+            qualified = f"{object_label(e['origin'])}:{bare}"
+            if qualified in credited:
+                raise ToolError(f"--c-in-f: {name} repeats the same C symbol")
+            credited.add(qualified)
+            for alias in (name, bare, qualified):
+                if alias in seen:
+                    raise ToolError(f"--c-in-f: {name} is in the C set of {seen[alias]}")
+            code_n = e["columns"].get("text", 0)
+            const_n = sum(n for k, n in e["columns"].items() if k != "text")
+            if parts[name]:
+                if not 0 < int(parts[name]) <= code_n:
+                    raise ToolError(f"--c-in-f {name}:{parts[name]}: the function has {code_n} B of code")
+                code_n, const_n = int(parts[name]), 0
+                name = f"{name} (part)"
+            c_in_f[name] = code_n + const_n
+            c_in_f_code += code_n
+            c_in_f_const += const_n
+    unported_code -= c_in_f_code
+    unported_const -= c_in_f_const
     f_delta = 0
-    if args.boot and args.boot_ref:
-        f_delta = (json.loads(Path(args.boot).read_text())["flash"]["extent"]
-                   - json.loads(Path(args.boot_ref).read_text())["flash"]["extent"])
-    f = args.f + f_delta
+    if reference_extent is not None:
+        f_delta = boot["flash"]["extent"] - reference_extent
+    f_adjust = sum(named_bytes(spec)[1] for spec in args.f_adjust)
+    f = args.f + f_delta - f_drop_total + f_adjust
     # F holds one copy of each helper it links. Helpers a probe needs that the boot image
     # lacks, and runtime functions of the C baseline (which the unported C still calls)
     # that it lacks, are added: by name, so the boot image and the tables must use the
     # same arithmetic runtime. Unnamed runtime pieces are not compared.
     helper_gap, helper_gap_items, c_gap, c_gap_items = 0, [], 0, []
-    if args.boot:
-        boot = json.loads(Path(args.boot).read_text())
+    if boot:
         have = set(boot["helpers"])
         need: dict[str, int] = {}
         for r in results.values():
@@ -1997,39 +2169,74 @@ def cmd_project(args) -> int:
     projected = (f + rust_code + rust_const + seam_rust + round(unported_code * ratio) + unported_const
                  + helper_gap + c_gap)
     rows = [
-        ("F, fixed cost (E1)", args.f, args.f_source),
-        ("  lever delta on the boot image", f_delta, "measured" if args.boot else "none"),
-        (f"ported Rust, code ({len(in_ratio)} probes)", rust_code, "measured"),
+        ("F, fixed cost (E1)", args.f, args.f_source or "supplied fixed cost"),
+        ("  lever delta on the boot image", f_delta, "measured" if boot else "none"),
+        ("  parts of F that a probe also counts (--f-drop)", -f_drop_total, "measured" if f_drops else "none"),
+        *[(f"  {spec.rpartition('=')[0][:56]}", int(spec.rpartition("=")[2]), "--f-adjust") for spec in args.f_adjust],
+        (f"ported Rust, code ({len(in_ratio)} probes" + (", wrapper lines as glue)" if args.wrap == "drop" else ")"),
+         rust_code, "measured"),
         ("ported Rust, constant data", rust_const, "measured"),
         (f"seam Rust outside the ratio ({', '.join(seam) or 'none'})", seam_rust, "measured"),
         (f"unported C code {unported_code} x code ratio {ratio:.3f}", round(unported_code * ratio), "extrapolated"),
         ("unported C constant data", unported_const, "measured (C, counted 1:1)"),
-        ("helpers the probes need that the boot image lacks", helper_gap, "measured" if args.boot else "none"),
-        ("C runtime functions the boot image lacks", c_gap, "measured" if args.boot else "none"),
+        ("helpers the probes need that the boot image lacks", helper_gap, "measured" if boot else "none"),
+        ("C runtime functions the boot image lacks", c_gap, "measured" if boot else "none"),
     ]
     print(f"E6 projection for {', '.join(sorted(set(labels)))} (C replaced: code {c_code}, constant data {c_const};"
           f" ported C: code {ported_c_code}, constant data {ported_c_const})")
     for label, n, kind in rows:
         print(f"  {label:58s} {n:8d}  {kind}")
     print(f"  {'projected':58s} {projected:8d}  gate {args.gate}, margin {args.gate - projected:+d}")
+    if f_drops:
+        print(f"  F also counted by a probe: {', '.join(f_drops)}")
+    if c_in_f:
+        print(f"  C whose job F does, out of the unported C ({c_in_f_code} code, {c_in_f_const} constant data): "
+              + ", ".join(f"{n} {b}" for n, b in c_in_f.items()))
     if helper_gap_items or c_gap_items:
         print(f"  helpers: {', '.join(helper_gap_items) or 'none'}; C runtime: {', '.join(c_gap_items) or 'none'}")
-    needed = (args.gate - f - rust_code - rust_const - seam_rust - unported_const - helper_gap - c_gap) / unported_code
-    print(f"  the unported C code meets the gate if it ports at a code ratio of {needed:.3f} or less")
-    if duplicates:
-        print(f"  functions and constants linked by several probes, counted once "
+
+    def needed_at(gate):
+        if unported_code:
+            return (gate - f - rust_code - rust_const - seam_rust - unported_const - helper_gap - c_gap) / unported_code
+        return None
+    needed = needed_at(args.gate)
+    if needed is not None:
+        print(f"  the unported C code meets the gate if it ports at a code ratio of {needed:.3f} or less")
+    # Every module at the size of the C it replaces (seam Rust as measured): what the
+    # port costs before any density loss.
+    parity = (f + seam_rust + helper_gap + c_gap + unported_code + unported_const
+              + sum(e["code"] + e["const"] for r in in_ratio for e in r["c"]["per_symbol"].values()
+                    if e["group"] not in RETAINED_C))
+    print(f"  every ported module at the size of its C: {parity} B, gate margin {args.gate - parity:+d}")
+    gains = {}
+    for spec in args.gain:
+        name, n = named_bytes(spec)
+        gains[name] = {"bytes": n, "gate": args.gate + n, "margin": args.gate + n - projected,
+                       "ratio_needed": needed_at(args.gate + n), "parity_margin": args.gate + n - parity}
+        g = gains[name]
+        ratio_text = f"code ratio needed {g['ratio_needed']:.3f}, " if g["ratio_needed"] is not None else ""
+        print(f"  with {name} ({n:+d} B of program space): gate {g['gate']}, margin {g['margin']:+d}, "
+              f"{ratio_text}parity margin {g['parity_margin']:+d}")
+    if duplicates or in_f:
+        print(f"  functions and constants linked by several probes, or by F, counted once "
               f"({dropped_code + dropped_const} B not counted):")
         for line in duplicates:
             print(f"    {line}")
+        for line in in_f:
+            print(f"    {line} (also in F)")
     if args.json:
         Path(args.json).write_text(json.dumps({
-            "configurations": labels, "f": args.f, "f_delta": f_delta, "rust_code": rust_code,
+            "configurations": labels, "f": args.f, "f_source": args.f_source, "f_effective": f,
+            "f_delta": f_delta, "f_drops": f_drops,
+            "f_drop_total": f_drop_total, "f_adjust": args.f_adjust, "wrap": args.wrap, "rust_code": rust_code,
             "rust_const": rust_const, "ported_c_code": ported_c_code, "ported_c_const": ported_c_const,
             "ratio": ratio, "unported_code": unported_code, "unported_const": unported_const,
-            "projected": projected, "gate": args.gate, "ratio_needed": needed, "seam": seam,
-            "seam_rust": seam_rust, "helper_gap": helper_gap, "helper_gap_items": helper_gap_items,
-            "c_runtime_gap": c_gap, "c_runtime_gap_items": c_gap_items,
-            "duplicates_dropped": dropped_code + dropped_const, "duplicates": duplicates}, indent=1) + "\n")
+            "c_in_f": c_in_f, "c_in_f_code": c_in_f_code, "c_in_f_const": c_in_f_const,
+            "projected": projected, "parity": parity, "gate": args.gate, "ratio_needed": needed,
+            "gains": gains, "seam": seam, "seam_rust": seam_rust, "helper_gap": helper_gap,
+            "helper_gap_items": helper_gap_items, "c_runtime_gap": c_gap, "c_runtime_gap_items": c_gap_items,
+            "duplicates_dropped": dropped_code + dropped_const, "duplicates": duplicates, "in_f": in_f},
+            indent=1) + "\n")
     return 0 if projected <= args.gate else 4
 
 
@@ -2093,7 +2300,11 @@ def cmd_selftest(args) -> int:
             artifact=str(lib), map=None, target=None, root=[], extra=[], runtime="builtins", depth=2,
             glue_crate=[], glue_path=[], fold_wrappers=False, no_lines=False, items=False, work=str(work),
             lld=args.lld, arm_bin=args.arm_bin, addr2line=None, cxxfilt=None)
-        report = measure_rust(ns)
+        diagnostics = io.StringIO()
+        with redirect_stderr(diagnostics):
+            report = measure_rust(ns)
+        messages = diagnostics.getvalue()
+        sys.stderr.write(messages)
         got_fmt, got_panic = bool(report["checks"]["core_fmt"]), bool(report["checks"]["panic_strings"])
         total = sum(sum(r.values()) for r in report["rows"].values())
         problems = []
@@ -2102,6 +2313,9 @@ def cmd_selftest(args) -> int:
         if variant == "clean":
             elf_path = Path(report["link"]["elf"])
             names = [y.name for y in Elf(elf_path.read_bytes(), str(elf_path)).symbols if y.name]
+            unresolved = report["rows"].get("exports", {}).get("text", 0)
+            if unresolved and f"({unresolved} B) stay in the exports row" not in messages:
+                problems.append(f"no line-attribution warning for {unresolved} unresolved export bytes")
             expected, std_functions = nm_owners(elf_path, Demangler(None).demangle(names), "selftest_core::alpha")
             for owner, code in sorted(expected.items()):
                 got = report["rows"].get(owner, {}).get("text", 0)
@@ -2357,11 +2571,25 @@ def main(argv=None) -> int:
     proj.add_argument("table", nargs="+", help="JSON written by size.py table (later files override probes)")
     proj.add_argument("--c-elf", required=True, help="C baseline ELF (built with --emit-relocs)")
     proj.add_argument("--c-map")
-    proj.add_argument("--f", type=int, default=24332, help="fixed cost F in bytes (default 24,332, E1)")
-    proj.add_argument("--f-source", default="agent-3611, executor design, before the board methods")
+    proj.add_argument("--f", type=int, help="custom fixed cost in bytes (default: measured 80f18a9 blocking "
+                      "board, 28,170 B, with its --boot report and board overlaps)")
+    proj.add_argument("--f-source", help="source of the fixed cost")
     proj.add_argument("--boot", help="size.py rust --json of the boot image built with the lever")
     proj.add_argument("--boot-ref", help="the same for the boot image of the reference configuration")
     proj.add_argument("--gate", type=int, default=97304)
+    proj.add_argument("--f-drop", action="append", default=[], metavar="row:OWNER|row:PREFIX::*|helper:NAME",
+                      help="a part of F's boot image (--boot) that a probe also counts")
+    proj.add_argument("--c-in-f", action="append", default=[], metavar="SYMBOL[:BYTES][,...]",
+                      help="C of a replaced group whose job F does: out of the unported C (BYTES: that much "
+                           "of the function's code only)")
+    proj.add_argument("--f-adjust", action="append", default=[], metavar="LABEL=BYTES",
+                      help="an adjustment of F that no image measures yet, printed with its label")
+    proj.add_argument("--dedupe-boot", action="store_true",
+                      help="a function or constant that F's boot image and a probe both link counts in F")
+    proj.add_argument("--wrap", choices=("keep", "drop"), default="keep",
+                      help="drop: the wrappers' own lines in probe exports count as probe glue, not module code")
+    proj.add_argument("--gain", action="append", default=[], metavar="NAME=BYTES",
+                      help="also report the margin with BYTES more program space (a storage layout)")
     proj.add_argument("--json")
     proj.set_defaults(func=cmd_project)
 

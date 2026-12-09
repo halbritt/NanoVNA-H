@@ -162,28 +162,27 @@ table() {
   done
 }
 
-# lever | table label | boot label (reference boot image: stable-z)
-# Each boot image is paired with tables of the same arithmetic runtime (the helper gap is by name).
-PROJECTIONS=(
-  "stable|stable-libgcc|stable-z"
-  "a|nightly-libgcc|nightly"
-  "a+b|nightly-nofp-libgcc|nightly-nofp"
-  "c|stable|stable-builtins"
-  "d|stable-s-libgcc|stable-s"
-  "a+b+c|nightly-nofp|nightly-nofp-builtins"
-  "a+b+d|nightly-nofp-s-libgcc|nightly-nofp-s"
-)
-
 project() {
-  local tag=${1:-all} entry lever rest label bootlabel tables
-  for entry in "${PROJECTIONS[@]}"; do
-    IFS='|' read -r lever label bootlabel <<< "$entry"
-    # shellcheck disable=SC2206
-    tables=($S/work/table-$label-$tag.json)
-    echo "== $lever (table $label, boot image $bootlabel)"
-    "${SIZE[@]}" project "${tables[@]}" --c-elf "$C" --boot "$S/work/boot-$bootlabel.json" \
-      --boot-ref "$S/work/boot-stable-z.json" --json "$S/work/project-$lever.json"
+  local tag=${1:-all} label lever variant rc status=0
+  local -a options
+  for label in stable-libgcc nightly-nofp; do
+    lever=stable
+    [[ $label == nightly-nofp ]] && lever=a+b+c
+    for variant in "" -low; do
+      options=()
+      if [[ $variant == -low ]]; then
+        options=(--wrap drop --c-in-f shell_write,shell_update_speed,shell_reset_console,main:152)
+      fi
+      echo "== $lever$variant (blocking board 80f18a9, table $label)"
+      "${SIZE[@]}" project "$S/work/table-$label-$tag.json" --c-elf "$C" "${options[@]}" \
+        --json "$S/work/project-$lever$variant.json" || {
+        rc=$?
+        [[ $rc == 4 ]] || return "$rc"
+        status=4
+      }
+    done
   done
+  return "$status"
 }
 
 cmd=${1:-}

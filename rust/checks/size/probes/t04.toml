@@ -10,6 +10,10 @@ c_symbols = ["fft", "rev_nibble", "sin_table_512", "vna_atan2f_deg", "vna_cbrtf"
              "vna_log10f_x_10", "vna_logf", "vna_sincosf", "vna_sqrtf",
              "calculate_gamma", "dsp_process", "generate_DSP_Table", "reset_dsp_accumerator",
              "bessel_I0_ext", "besseli0_k", "kaiser_window_ext"]
+# The window setup (the author's "window setup 176 without a C counterpart") is the
+# loop in main.c's transform_domain, which stays in the unported C: reported apart,
+# out of the module total and the ratio (R15b).
+outside_c_set = ["sz_window"]
 
 [author]
 figure = "run size at e24b4b9: vna_math + dsp 2,514 B against C 2,560 B (0.98), window 184 against 178, window setup 176 and panic 14 without a C counterpart; Rust 2,888 B in all against C 2,738 B"

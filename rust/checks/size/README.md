@@ -29,8 +29,9 @@ rust/checks/size/size.py selftest
 rust/checks/size/size.py table --c-elf H.elf [--config nightly-nofp] [--runtime libgcc] \
     [--opt-level s] [--crate-opt vna-core=2] [--probe t04] [--detail] [--json out.json]
 
-# DECISION section 7, E6: the whole-image projection from table results.
-rust/checks/size/size.py project out.json --c-elf H.elf [--boot lever.json --boot-ref stable.json]
+# E6 blocking-board projection. Build the table with --runtime libgcc on stable
+# or --config nightly-nofp with the default builtins runtime.
+rust/checks/size/size.py project out.json --c-elf H.elf
 ```
 
 `size.py rust` exits 3 when `core::fmt` or panic message strings are linked
@@ -163,7 +164,10 @@ with the helpers shown beside it, against the C set. Wrappers are folded (`fold_
 probe's own lines inside an exported wrapper count to the module the wrapper
 inlines, as a C function's prologue and argument moves count to it. The
 `wrap` column gives those bytes, so the module without them is `Rust - wrap`.
-A check failure names the items.
+A manifest can list exported operations under `outside_c_set` when their C
+implementation sits outside the selected C functions. The table reports their
+line-attributed inlined bytes and wrappers separately and removes both from
+the matched module size. A check failure names the items.
 
 `rust/toolchain/levers.toml` names the build configurations: `stable` (the
 pinned toolchain), `nightly` (lever a: `nightly-2026-12-07` from
@@ -175,24 +179,34 @@ built-in thumbv6m specification with `frame-pointer` `may-omit` instead of
 compiler-builtins (lever c); `--opt-level` and `--crate-opt` change the
 profile (lever d).
 
-`size.py project` adds F (default 24,332 B, agent-3611's executor-design boot
-image before the board methods), the lever's delta on the boot image when
-`--boot` and `--boot-ref` give `size.py rust --json` reports of the two boot
-builds, the ported Rust code and constant data, the unported C code times the
-measured Rust/C code ratio of the ported modules, and the unported C constant
-data at 1:1. The C being replaced is every BASELINE.md group except the
-retained ones (startup, ChibiOS, HAL, USB, FatFs, libgcc, newlib,
-hardware.o): 55,716 B of code and 17,973 B of constant data and initializers
-on H. A C symbol or named datum counted by two probes is an error; C that a
-probe replaces in a retained group (newlib's `strchr`) does not leave the
-replaced total. A function or constant that several probes link counts once,
-in the probe where it is largest: the same symbol name (crate disambiguators
-and hashes dropped), or unnamed constant data with the same bytes (the
-report's `identities`); the bytes left out are printed. With `--boot`,
-helpers the probes need and runtime functions that the C code calls (and
-their runtime callees) that the boot image lacks are added, compared by name
-and alias: pair a boot image with tables of the same arithmetic runtime.
-Exit 4 means the projection exceeds the gate (97,304 B).
+`size.py project` uses the F072 blocking board at `80f18a9`. Its E1 fixed
+cost F is 28,170 B, the 28,828 B retained image less its 658 B exerciser.
+[e1-80f18a9.json](e1-80f18a9.json) records the ELF and map hashes and the
+measured rows, symbols and helper sizes used by the calculation. The
+stable/libgcc table uses that image directly. Nightly no-frame-pointer with
+builtins uses the measured difference between two builds of the same board
+(26,632 − 28,844 B). Both expect the recorded release profiles. Supply a
+matching `--boot` and, for a lever, `--boot-ref` to use full
+`size.py rust --json` reports. An explicit `--f BYTES --f-source LABEL`
+selects another fixed cost, including the historical executor estimate.
+
+The tool deducts overlap between F and the selected probes (FatFs bindings,
+config and `strchr`), matches common symbols and helpers by identity, and
+removes C operations already provided by the board from the unported set.
+On H the replaceable groups contain 55,716 B of code and 17,963 B of
+constant data and initializers. A repeated C symbol or datum across probes
+is an error. The projected total adds the effective F, measured ported Rust,
+the Rust interface to retained FatFs, named helper and C-runtime gaps, and
+the remaining C size. Only unported code scales by the matched Rust/C code
+ratio. Unported constants count byte for byte.
+
+`--wrap drop` models removal of folded wrapper lines. `--c-in-f` names C
+operations already covered by the fixed layer and accepts a byte count for
+part of a function. `--f-adjust LABEL=BYTES` records a separate assumed
+change to F. `levers/levers.sh project` calculates the high and low cases
+for both measured configurations. Exit 4 means a projection exceeds the
+97,304 B planning gate. Each JSON report records the inputs and deductions.
+[Projection results and reproduction commands](RESULTS.md#3-e6-projection)
 
 `levers/levers.sh setup` prints the reference directories for the T01 boot
 image at ad90eec and the T04 oracle at e24b4b9. T01 links to the verified C
@@ -219,14 +233,20 @@ sha256sum $S/c-cb6427c-relocs/f072/H.bin   # 87858bc2...c52ca, 96,404 B, as with
 rust/checks/size/size.py c $S/c-cb6427c-relocs/f072/H.elf --map $S/c-cb6427c-relocs/f072/H.map
 ```
 
-Nineteen of the 21 groups equal BASELINE.md's "Flash by linked input" table,
-for H (plot.o 18,453, FatFs 5,918, libgcc 5,828, ..., total 96,404) and for
-H4 (`TARGET=F303`: FatFs 11,260, libgcc 2,368, ..., total 93,924). The other
-two differ because BASELINE.md's `map-flash.py` counts merged string inputs at
-their listed sizes, which overlap the next input: H ui.o 22,437 (BASELINE.md
-22,558) and main.o 18,120 (18,183), fill 220 (36); H4 ui.o 22,402 (22,525)
-and main.o 17,048 (17,111), fill 211 (25). `size.py c` prints the clipped
-bytes (H 184, H4 186). BASELINE.md's owner is told.
+At `cb6427c`, the F072 image occupies 96,404 B and the F303 image
+93,924 B. GNU ld lists seven merged string inputs whose listed sizes overlap
+the following input or an explicit `*fill*` range. Clipping at the next
+input and assigning fill to the linker gives these byte counts.
+
+| Image | ui.o | main.o | Linker fill | Merged string bytes listed twice |
+|---|---:|---:|---:|---:|
+| H (F072) | 22,437 | 18,110 | 230 | 194 |
+| H4 (F303) | 22,402 | 17,038 | 221 | 196 |
+
+Four `main.o` inputs border 3, 2, 2 and 3 B of fill on each board.
+The historical `map-flash.py` table absorbed the merged strings into the
+object totals. The published baseline records the attribution correction in
+commit `4f9b9e5`. [Baseline](../../../docs/rust-port/BASELINE.md)
 
 Use the T01 directory printed by `levers/levers.sh setup` as `T01` to build
 agent-3611's boot image at ad90eec offline.
@@ -269,8 +289,10 @@ the other order's map is refused.
 
 - Module rows describe one link. Inlining and reachability change with the
   callers: a module's bytes in a probe are not its bytes in the final image.
-- Without line tables, exported functions stay in the `exports` row (the
-  tool warns).
+- An exported function with no attributable source lines stays in `exports`.
+  Line attribution warns with the number of unresolved functions and bytes,
+  including when other functions in the ELF have valid lines. `--no-lines`
+  explicitly disables the attribution pass.
 - Rows are per symbol: code that LTO inlined into a mangled function from
   another module counts to the function's module.
 - The map check misses inputs swapped between two links when the swapped

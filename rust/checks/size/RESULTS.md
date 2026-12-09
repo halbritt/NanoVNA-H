@@ -1,13 +1,14 @@
 # T13a results: F072 module table, levers and the E6 projection
 
-All figures are F072 (NanoVNA-H, thumbv6m-none-eabi) flash bytes against the
-C baseline cb6427c, measured with `size.py` (method in README.md). Scratch
-root: `S=~/.cache/build/nanovna-rust-port/t13a`; the C baseline is
-`C=$S/c-cb6427c-relocs/f072/H.elf` (README.md, Validation). Stable is Rust
-1.99.1; the nightly is `nightly-2026-12-07` (rustc 1.102.0-nightly d25cb0721).
-"Measured" means linked and counted; "extrapolated" means computed from
-measured ratios. Every figure was taken with `size.py` as committed here,
-after the R15 review's required changes (README.md describes the method).
+Figures are flash bytes for the F072 NanoVNA-H against C at `cb6427c`,
+except where H4 is named. Sections 1 and 2 preserve the measurements at
+`6a024a3`, including the original probe revisions and the `ad90eec` boot
+lever experiment. Section 3 gives the corrected R15c projection for the
+blocking board at `80f18a9` and the later integrated image sizes. Stable is
+Rust 1.99.1. Nightly is `nightly-2026-12-07` (rustc 1.102.0-nightly
+d25cb0721). The historical scratch root is
+`S=~/.cache/build/nanovna-rust-port/t13a` and the C reference is
+`$S/c-cb6427c-relocs/f072/H.elf`. [Measurement method](README.md)
 
 ## 1. Module table (stable, compiler-builtins in the probe, wrappers folded)
 
@@ -286,44 +287,82 @@ release).
 
 ## 3. E6 projection
 
-| Lever (tables) | F + boot change | Ported Rust | Seam Rust | Code ratio | Unported C code × ratio | Unported C data | Helpers, C runtime | Projected | Margin | Ratio needed |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| stable (stable-libgcc) | 24,332 (0) | 21,690 | 2,970 | 1.263 | 52,873 | 13,523 | 48, 72 | **115,508** | −18,204 | 0.828 |
-| a (nightly-libgcc) | 24,184 (−148) | 21,520 | 2,964 | 1.251 | 52,359 | 13,523 | 48, 72 | **114,670** | −17,366 | 0.836 |
-| a+b (nightly-nofp-libgcc) | 24,112 (−220) | 20,966 | 2,848 | 1.211 | 50,685 | 13,523 | 48, 72 | **112,254** | −14,950 | 0.854 |
-| c (stable) | 23,516 (−816) | 21,706 | 2,972 | 1.265 | 52,933 | 13,523 | 330, 72 | **115,052** | −17,748 | 0.841 |
-| d (stable-s-libgcc) | 24,244 (−88) | 22,916 | 3,216 | 1.352 | 56,578 | 13,523 | 32, 72 | **120,581** | −23,277 | 0.796 |
-| a+b+c (nightly-nofp) | 22,008 (−2,324) | 20,972 | 2,852 | 1.212 | 50,715 | 13,523 | 144, 72 | **110,286** | −12,982 | 0.901 |
-| a+b+d (nightly-nofp-s-libgcc) | 24,104 (−228) | 22,306 | 3,040 | 1.307 | 54,710 | 13,523 | 32, 72 | **117,787** | −20,483 | 0.818 |
+The 11 probes were rebuilt with stable/libgcc and with nightly, frame
+pointer omission and compiler-builtins arithmetic (a+b+c). Ten probes have
+matched C code. The eleventh measures the Rust interface to retained FatFs
+and contributes its own bytes outside the ratio. Four inputs changed since
+sections 1 and 2. The columns headed “outside” are linked Rust bytes whose
+C counterpart is outside the matched set.
 
-Gate 97,304 B. Each row is `size.py project` over the eleven probes of one
-configuration, paired with the boot image of the same arithmetic runtime
-(`levers.sh` PROJECTIONS). Measured: the lever's change on T01's boot image
-(F itself is the lead's 24,332 B); the ported Rust of the ten probes in the
-ratio (stable: code 17,498 B, constant data 4,192 B) and the seam probe
-t09a-fatfs; the C being replaced (55,716 B of code and 17,973 B of constant
-data, of which the probes' C sets cover 13,860 B and 4,450 B); and the
-helpers and C runtime functions that the probes and the unported C need and
-the boot image lacks (stable: `__aeabi_llsl`, `__aeabi_memclr`,
-`__aeabi_memset`; GCC's switch helpers and `strlen`). Extrapolated: only the
-unported C code (41,856 B) times the ported code ratio; the unported constant
-data counts 1:1. A function or constant that several probes link counts once
-(20 B, two `core::panicking` copies).
+| Probe | Commit | Matched C | Stable Rust | Stable outside | a+b+c Rust | a+b+c outside |
+|---|---|---:|---:|---:|---:|---:|
+| E7 LCD cell | `3e42c24` | 640 | 692 | 286 | 624 | 264 |
+| T04 math/DSP | `e24b4b9` | 2,738 | 2,704 | 176 | 2,638 | 178 |
+| T05b calibration | `b6e9a4a` | 1,878 | 1,930 | 480 | 1,870 | 482 |
+| T07 formatter | `654b83f` | 1,880 | 2,320 | 0 | 2,245 | 0 |
 
-No lever or combination meets the gate. The best, a+b+c, is 12,982 B over:
-the unported C code would have to port at a code ratio of 0.901 or less,
-against 1.212 measured on the ported modules. On stable the margin is
-−18,204 B (0.828 needed against 1.263). Each 0.01 of code ratio moves the
-projection by about 419 B. Derived from the same inputs: if every module
-ported at exactly C's size, the image would be 101,111 B (F, the replaced C,
-the seam probe and the 120 B of helpers), still 3,807 B over: F is 1,837 B
-above the retained C groups (22,495 B) although it lacks up to 934 B of
-hardware.o, and the FatFs wrapper adds 2,970 B.
+The first three rows exclude cell line drawing and clearing, window setup,
+and applying calibration error terms, respectively. Their C code stays
+in the unported estimate. T07 uses the landed formatter. Its `chprintf.o`
+has 1,880 B of code and data. The earlier 1,883 B included 3 B of fill.
+On H the corrected C baseline has 55,716 B of replaceable code and 17,963 B
+of replaceable constants. [Map reconciliation for both boards](README.md#validation)
 
-Not in any row: the board methods still to come in F (hardware.o is 2,158 B in
-the C image and 1,224 B in F's boot image, so up to 934 B more).
+**Fixed cost.** The executor design used 24,332 B and the `ad90eec` boot
+used for the original lever trials measured 24,500 B. The blocking-board
+E1 link at `80f18a9` measured 28,828 B including its 658 B exerciser, which
+gives the recorded F of 28,170 B. The line-attributed probe row is 660 B
+(the alternative subtraction gives 28,168 B). The paired stable and a+b+c
+builds of the same board measured 28,844 and 26,632 B, a delta of −2,212 B.
+The 27,268 B link at `93f8062` called initialization paths only. Linker
+garbage collection omitted board operations needed during a sweep, console
+operation and file I/O. [E1 measurements and artifact hashes](e1-80f18a9.json)
 
-## Proposed shared-file changes (not applied)
+The complete table overlaps the board's FatFs bindings (470 B stable or
+442 B a+b+c), its 116 B configuration and 28 B `strchr`. Subtracting
+614 or 586 B once gives effective F of 27,556 or 25,372 B. SPI/DMA support
+accounts for 316 B of C code and 3 B of constants already provided by the
+board. Three interrupt entry points account for another 200 B of C code.
+The low case also removes folded wrapper lines and credits 296 B of C
+console and main-loop operations. Both cases match named code and helper
+identities across the board and the probes.
+
+| F072 scenario | Effective F | Ported code + constants | FatFs interface | Rust/C code ratio | Remaining C code + constants | Helper + C-runtime gap | Projected | Over 97,304 | At C parity |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Stable | 27,556 | 16,214 + 4,192 | 2,970 | 1.171 | 41,340 + 13,513 | 32 + 54 | 112,920 | 15,616 | 103,764 |
+| Stable, low | 27,556 | 14,708 + 4,192 | 2,626 | 1.062 | 41,044 + 13,513 | 32 + 54 | 106,261 | 8,957 | 103,124 |
+| a+b+c | 25,372 | 15,580 + 4,187 | 2,852 | 1.125 | 41,340 + 13,513 | 58 + 54 | 108,113 | 10,809 | 101,488 |
+| a+b+c, low | 25,372 | 14,282 + 4,187 | 2,560 | 1.031 | 41,044 + 13,513 | 58 + 54 | 102,344 | 5,040 | 100,900 |
+
+The projected column extrapolates the remaining C code with the unrounded
+ratio and carries its constants at 1:1. The parity column instead prices
+all replaceable code and constants at C size. Neither column measures a
+linked instrument. The 97,304 B E6 planning gate reserves 1,000 B of the
+98,304 B application area.
+
+**Review history.** R15b record
+`ba17b572-f0f6-4e69-a2a6-c3dfadf2956a` v1 and addendum
+`d332bed5-9000-42e3-bf26-4df0607dbce0` v1 trace the review to `162b1af`
+and the earlier executor results at `6a024a3`. The reviewer measured about
+350 B extra for compiler-builtins memory functions (412 B against 62 B
+from newlib). The four rows above take zero credit for a replacement.
+The original author's saved R15b scenario assumed a 414 B nightly saving
+and gives 107,699 / 101,930 B. The saved R15c scenario also adds the
+assumed 92 B cost of the E9 plot cache and gives 113,012 / 106,353 B on
+stable and 107,791 / 102,022 B on nightly. These assumptions can be replayed
+with `--f-adjust LABEL=BYTES`. Neither changes the recorded E1 links.
+
+**Integrated images.** At `5cd5427` the widened FIT2 H link measured
+121,200 B stable and 115,992 B nightly. At landed integration `203a46a`,
+H measured 125,060 B on stable in a widened region and the production
+link overflowed its 98,304 B area by 26,756 B. H4 linked in its production
+area at 124,044 B with 21,364 B spare. The campaign records those outcomes
+in `868d816:docs/rust-port/INDEX.md`. An F072 storage change needs its own
+link against its physical storage boundary.
+
+## Historical proposals from the lever experiment
+
+The following proposals accompanied the measurements at `6a024a3`.
 
 1. Keep `rust/rust-toolchain.toml` and the workspace release profile as they
    are: opt-level s (whole profile or per crate) and opt-level 2 for vna-core
@@ -353,7 +392,9 @@ the C image and 1,224 B in F's boot image, so up to 934 B more).
 
 ## Commands
 
-From a checkout of this commit, offline except for the rustup toolchain:
+Run the commands from the repository root. To reproduce the historical
+tables in sections 1 and 2, use `6a024a3`. For section 3, rebuild the tables
+and run `project` from this revision using the same relocated C ELF and map.
 
 ```sh
 S=~/.cache/build/nanovna-rust-port/t13a          # levers.sh default scratch root
@@ -366,7 +407,7 @@ $L boot stable-z stable-s stable-builtins nightly nightly-nofp \
     nightly-nofp-builtins nightly-nofp-s           # boot-image table: $S/work/boot-*.txt
 $L e2 base crate-o2 nightly-plain nightly-fn-speed nightly-a \
     nightly-a-fn-speed nightly-ab nightly-ab-fn-speed  # E2 table: $S/t04-{e2,check}-*.log
-$L table                                         # sections 1 and 2: $S/work/table-*-all.{txt,json}
+$L table                                         # writes $S/work/table-*-all.{txt,json} for this revision
 $L probeflash                                    # E2 table, probe flash: $S/work/t04-flash-*.txt
 $L project                                       # section 3: $S/work/project-*.json
 ```
@@ -384,27 +425,16 @@ python -B -c 'import sys; sys.path.insert(0, "checks"); import boot; boot.run(sy
 T04's own size figure: `ORACLE_DIR=$S/oracle-t04-base ./run size` in
 `$S/clone-t04/rust/crates/vna-core/tests/math_dsp_oracle`.
 
-## Not verified
+## Measurement limits
 
-- No module is linked into the F072 image: every module figure comes from a
-  probe, and E6's first trigger (8 KiB of C with a linked replacement) has
-  not happened. The projection is a preview by probes.
-- F (24,332 B) is the lead's figure for the executor design before the board
-  methods. My build of T01 at ad90eec is 24,500 B; the projection adds only
-  lever deltas measured on ad90eec.
-- The extrapolation assumes the unported C ports at the measured aggregate
-  code ratio of the probes, which cover a quarter of the replaced C code.
-  Two known overlaps make it slightly high: T04's window setup and T05b's
-  error-term application are counted as Rust while their C sits in main.c
-  functions outside the probe sets (a few hundred bytes). Copies of a
-  function inlined into several probes, and unnamed code, are not matched
-  across probes, so some ported Rust may count twice; only 20 B of named
-  copies were found.
+- Each module figure measures one probe. Whole-image LTO and reachable
+  paths can change its flash contribution. The E6 estimate applies a sample
+  ratio to roughly 41 KiB of unported C code. Unnamed or inlined copies
+  across probes can still affect that ratio.
 - The probes and C sets for t07, t09a, t09a-fatfs, e7-si5351 and the three
   E7 display probes were written for this task, by me and in-harness
   subagents, not by the candidates' authors. Each manifest records the
   author's figure and method, and the notes in section 1 reconcile them.
-- The board methods' growth of F (up to 934 B) is not in the projection.
 - Stack: T01's `checks/stack.py` needs its full-boundary build per lever and
   was not run. Stack per arithmetic call comes from agent-3611's
   `checks/arithmetic.py`, the audio path's from T04's E2 model.
