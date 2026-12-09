@@ -163,10 +163,12 @@ struct Port<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGI
     power_calls: u32,
     power_value: u8,
     trace: String,
-    /// What the run exercised: inputs that arrived in an idle wait, and polls
-    /// of the audio wait in which the last block arrived.
+    /// What the run exercised: inputs that arrived in an idle wait, polls
+    /// of the audio wait in which the last block arrived, and changes of the
+    /// S21 offset or a delay while an acquisition was in progress.
     idle_inputs: u32,
     completed_in_poll: u32,
+    settings_in_acquisition: u32,
     /// A console command with a break request arrived with the last block of
     /// an acquisition, and no driver call followed.
     final_block_break: bool,
@@ -217,6 +219,7 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             trace: String::new(),
             idle_inputs: 0,
             completed_in_poll: 0,
+            settings_in_acquisition: 0,
             final_block_break: false,
             bounded_waits: 0,
             after_bound: false,
@@ -354,6 +357,22 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
                 self.advance(argument);
             }
             8 => self.queued = true,
+            // `s21offset` and `edelay`, direct commands (main.c:3225-3226).
+            9 => {
+                let offset = f32::from_bits(argument);
+                self.settings_in_acquisition += u32::from(
+                    self.acquisition.pending() != 0 && app.props.transmission_offset != offset,
+                );
+                app.set_s21_offset(offset);
+            }
+            10 | 11 => {
+                let channel = code as usize - 10;
+                let delay = f32::from_bits(argument);
+                self.settings_in_acquisition += u32::from(
+                    self.acquisition.pending() != 0 && app.props.electrical_delay[channel] != delay,
+                );
+                app.set_electrical_delay(channel, delay);
+            }
             other => panic!("unknown input {other}"),
         }
     }
@@ -643,6 +662,18 @@ fn targeted() -> Vec<Op> {
     // With the last block of the first channel: the point is completed first.
     pass(&mut ops, &[("inject", last(1), 6, 0), ("once", 0, 0, 0)]);
     pass(&mut ops, &[("resume", 0, 0, 0), ("inject", last(6), 6, 0)]);
+    // 4. The direct commands `s21offset` and `edelay` during a sweep: they have
+    // no CMD_WAIT_MUTEX (main.c:3225-3226). A sweep keeps the offset that it
+    // began with (main.c:1297) and reads a delay when it stores a point
+    // (main.c:1346 and 1352). Each changes with the last block of the 21st
+    // acquisition, the first channel of point 10 of 21.
+    ops.push(("s21", 6.0_f32.to_bits(), 0, 0));
+    ops.push(("edelay", 0, 2.5e-10_f32.to_bits(), 0));
+    ops.push(("edelay", 1, (-1.0e-9_f32).to_bits(), 0));
+    for (code, value) in [(9, -20.0_f32), (10, 4.7e-8), (11, 3.0e-9)] {
+        ops.push(("inject", last(21), code, value.to_bits()));
+        ops.push(("sweep", 0, 31, 0));
+    }
     ops
 }
 
@@ -750,14 +781,19 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
         let choice = rng.below(21);
         let mut inputs: Vec<(u32, u32, u32)> = Vec::new();
         for _ in 0..rng.pick(&[0, 1, 1, 2, 2, 3]) {
-            let (code, argument) = match rng.below(16) {
+            let (code, argument) = match rng.below(20) {
                 0..=4 => (0, rng.pick(&[1, 2, 4])),
                 5..=6 => (2, rng.pick(&[0, 3, 39, 60])),
                 7 => (3, 0),
                 8 => (5, rng.pick(&[0, 2, 255])),
                 9..=10 => (6, 0),
                 11 => (8, 0),
-                _ => (7, rng.pick(&[1, 10, 24, 25, 60, 300, 2_000])),
+                12..=15 => (7, rng.pick(&[1, 10, 24, 25, 60, 300, 2_000])),
+                16..=17 => (9, rng.pick(&[0.0_f32, -20.0, -1.0, 6.0, 30.0]).to_bits()),
+                _ => (
+                    10 + rng.below(2),
+                    rng.pick(&[0.0_f32, 2.5e-10, -1.0e-9, 4.7e-8]).to_bits(),
+                ),
             };
             // A paused pass has one wait. A break command often comes with
             // the last block of an early acquisition.
@@ -897,10 +933,13 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             app.config.mode,
         );
         let window = app.props.mode;
+        // A seeded fault changes a setting for the measurement only.
+        let mut seeded = false;
         if matches!(
             name,
             "sweep" | "loop" | "reacq" | "touch" | "scan3" | "scan4" | "restoredom" | "remeasure"
         ) {
+            seeded = true;
             match port.fault {
                 Fault::Window => app.props.mode ^= props_mode::TD_WINDOW_MINIMUM,
                 Fault::DelayValue => {
@@ -908,7 +947,7 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
                 }
                 Fault::OffsetValue => app.props.transmission_offset *= 1.001,
                 Fault::SmoothMean => app.config.mode ^= 1 << vna_mode::SMOOTH,
-                _ => {}
+                _ => seeded = false,
             }
         }
         match name {
@@ -947,12 +986,16 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             }
             _ => measurement = false,
         }
-        (
-            app.props.electrical_delay,
-            app.props.transmission_offset,
-            app.config.mode,
-            app.props.mode,
-        ) = (settings.0, settings.1, settings.2, window);
+        // A console command that set the offset or a delay during the operation
+        // keeps its value, as in C.
+        if seeded {
+            (
+                app.props.electrical_delay,
+                app.props.transmission_offset,
+                app.config.mode,
+                app.props.mode,
+            ) = (settings.0, settings.1, settings.2, window);
+        }
         if measurement {
             port.injected.clear();
             // Each console command that arrived was read at a service point
@@ -1136,6 +1179,8 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
         compiler.arg("-DNANOVNA_F303");
     }
     let compiled = compiler.output().unwrap();
+    // Only the compiler reads it.
+    std::fs::remove_file(&corrected).unwrap();
     assert!(
         compiled.status.success(),
         "C oracle did not compile: {}",
@@ -1179,6 +1224,8 @@ struct Coverage {
     idle_inputs: u32,
     /// Polls of the audio wait in which the last block arrived.
     completed_in_poll: u32,
+    /// Changes of the S21 offset or a delay while an acquisition was in progress.
+    settings_in_acquisition: u32,
     /// Sweeps that stopped at a point whose last block came with a console
     /// command that asks for the break.
     final_block_breaks: usize,
@@ -1231,6 +1278,10 @@ enum Class {
 struct Shadow {
     c: Vec<u32>,
     class: Vec<Class>,
+    /// For a transformed value, the largest value of its array when it was
+    /// written: later sweeps overwrite the large ones and leave this value, whose
+    /// rounding still comes from that transform.
+    peak: Vec<f32>,
     rust_before: Vec<u32>,
 }
 
@@ -1239,6 +1290,7 @@ impl Shadow {
         Self {
             c: vec![0; len],
             class: vec![Class::Exact; len],
+            peak: vec![0.0; len],
             rust_before: vec![0; len],
         }
     }
@@ -1272,6 +1324,7 @@ impl Shadow {
         for (index, value) in rust.iter().enumerate() {
             if value.to_bits() != self.rust_before[index] {
                 self.class[index] = changed;
+                self.peak[index] = peak;
                 self.rust_before[index] = value.to_bits();
             }
         }
@@ -1297,7 +1350,7 @@ impl Shadow {
             }
             let transformed = class.contains(&Class::Transformed);
             let size = if transformed {
-                peak
+                self.peak[2 * index].max(self.peak[2 * index + 1])
             } else {
                 c[0].abs().max(c[1].abs()).max(1.0)
             };
@@ -1418,6 +1471,7 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
             let source = if op.1 < 3 { &s11 } else { &s21 };
             let row = op.1 as usize * 2 * POINTS;
             terms.class[row..row + 2 * POINTS].copy_from_slice(&source.class);
+            terms.peak[row..row + 2 * POINTS].copy_from_slice(&source.peak);
             let rust = app.props.calibration_data.as_flattened().as_flattened();
             for (before, value) in terms.rust_before.iter_mut().zip(rust) {
                 *before = value.to_bits();
@@ -1449,6 +1503,7 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
     }
     coverage.idle_inputs = bench.port.idle_inputs;
     coverage.completed_in_poll = bench.port.completed_in_poll;
+    coverage.settings_in_acquisition = bench.port.settings_in_acquisition;
     Ok(coverage)
 }
 
@@ -1498,11 +1553,16 @@ fn check_board<
         coverage.final_block_breaks
     );
     println!(
-        "{target}: {} completed sweeps with a delay or an offset set, {} smoothed, {} transforms (largest difference {:e} of the array's peak)",
-        coverage.delayed, coverage.smoothed, coverage.transforms, coverage.worst_transformed
+        "{target}: {} completed sweeps with a delay or an offset set, {} smoothed, {} transforms (largest difference {:e} of the array's peak); {} changes of the offset or a delay during an acquisition",
+        coverage.delayed,
+        coverage.smoothed,
+        coverage.transforms,
+        coverage.worst_transformed,
+        coverage.settings_in_acquisition
     );
     assert!(coverage.completed > 100 && coverage.interrupted > 100 && coverage.progress > 100);
     assert!(coverage.delayed > 40 && coverage.smoothed > 20 && coverage.transforms > 60);
+    assert!(coverage.settings_in_acquisition > 40);
     assert!(coverage.near > 100_000 && coverage.exact > 1_000_000);
     assert!(coverage.paused > 100 && coverage.paused_waiting > 30 && coverage.idle_inputs > 30);
     assert!(coverage.completed_in_poll > 10 && coverage.final_block_breaks > 8);

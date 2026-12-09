@@ -388,8 +388,9 @@ pub fn reacquire_sweep<const POINTS: usize, P: Instrument<POINTS>>(
 pub enum TouchstoneCapture {
     /// `measured` holds the required channels in the frequency domain.
     Ready,
-    /// As `Ready`; the caller restores the time-domain display after the
-    /// export, with [`restore_domain_mode`].
+    /// As `Ready`. After the export, whatever its file calls returned, the
+    /// caller restores the time-domain display with [`restore_domain_mode`] and
+    /// asks for the plot redraw itself; the file-scope rule is on that function.
     RestoreTime,
     /// A frozen capture lacks a required channel. Nothing was measured.
     MissingChannel,

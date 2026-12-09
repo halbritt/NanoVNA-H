@@ -98,6 +98,27 @@ fn transform<const FFT: usize>(work: &mut [Sample; FFT], response: Response, poi
 
 /// `restore_domain_mode`, main.c:386: after a measurement or an export in the
 /// frequency domain, transform again when the time domain is selected.
+///
+/// What the caller owes. The C callers are `ui_save_file` (ui.c:2170–2224) and
+/// `browser_run_file_io` (vna_browser.c:103–138); neither is ported yet.
+///
+/// - Before the call, end the file scope: close the file, unmount FatFs and
+///   release the shared workspace, which [`Frontend::transform_domain`] lends to
+///   the transform. In C the transform works in `spi_buffer` (main.c:478), at
+///   the end of which FatFs keeps its volume and file objects
+///   (nanovna.h:1357–1360); `sd_close_file` unregisters them after a failed
+///   close (nanovna.h:1363–1369). Keep the measurement reservation
+///   (`try_begin_measurement_io` and `SWEEP_UI_BUSY`) until the call returns; C
+///   releases it after (ui.c:2223–2224, vna_browser.c:159–160).
+/// - Call it also after a failed Touchstone create, write or close. The export
+///   acquired a frequency-domain frame, so the time display must come back
+///   whatever the file calls returned (ui.c:2219–2222;
+///   docs/rust-port/COMPAT.md, "Live time-domain export").
+/// - It requests no redraw. The caller asks for `redraw::PLOT` (ui.c:2221).
+/// - It is not idempotent: it transforms `measured` in place and clears the
+///   capture flags, so a second call would transform time-domain values. Call it
+///   once for each export that returned `TouchstoneCapture::RestoreTime`, and
+///   never on a frozen capture, which stays in the frequency domain.
 pub fn restore_domain_mode<const POINTS: usize, P: Frontend<POINTS>>(
     app: &mut AppState<POINTS>,
     port: &mut P,
@@ -111,6 +132,21 @@ pub fn restore_domain_mode<const POINTS: usize, P: Frontend<POINTS>>(
 /// `remeasure_import_grid`, main.c:1565: measure the active grid again after a
 /// file load that changed it or the calibration. A frozen capture stays frozen
 /// and in the frequency domain; a live one is shown as the settings say.
+///
+/// What the caller owes. The C caller is `browser_run_file_io`
+/// (vna_browser.c:103–138); it is not ported yet.
+///
+/// - The file-scope rule of [`restore_domain_mode`] applies: end the file scope
+///   first, and keep the measurement reservation until the call returns
+///   (vna_browser.c:125, 136 and 159). This function measures, draws the
+///   progress and, when `frozen` is false, transforms, on the shared workspace.
+/// - `frozen` is trusted as given. Take it before the file is loaded, as
+///   `!cal_file && sweep_capture_is_frozen()` (vna_browser.c:120–121), and pass
+///   `false` for a `.cal` load whatever its result, even when the capture that
+///   the load replaces was frozen. `true` marks the new measurement frozen and
+///   leaves it in the frequency domain; `false` restores the time display when
+///   the settings select it.
+/// - It requests the plot redraw itself.
 pub fn remeasure_import_grid<const POINTS: usize, P: Frontend<POINTS>>(
     app: &mut AppState<POINTS>,
     port: &mut P,
