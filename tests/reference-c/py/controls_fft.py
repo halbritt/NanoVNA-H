@@ -233,16 +233,36 @@ def _fft_rule_controls(c):
     bad_rule_f072[0] = c.replace(c0, r0[0], "rule", ["bound"] + v0["rule"][1:])
     check_rejects("fft F072 rule check: rule=bound rejected on F072", h0, c0, bad_rule_f072)
 
-    bad_nan_f303 = list(r3)
-    v3_b = fx.split_row(c3, r3[0])
-    bad_nan_f303[0] = c.replace(c3, r3[0], "rule", ["nan_any"] + v3_b["rule"][1:])
-    check_rejects("fft F303 rule check: rule=nan_any on finite output rejected", h3, c3, bad_nan_f303)
+    bad_nan_f072 = list(r0)
+    bad_nan_f072[0] = c.replace(c0, r0[0], "rule", ["nan_any"] + v0["rule"][1:])
+    check_rejects("fft F072 rule check: rule=nan_any on finite output rejected", h0, c0, bad_nan_f072)
 
+    for idx, row in enumerate(r0):
+        v = fx.split_row(c0, row)
+        if "nan_any" in v["rule"]:
+            k = v["rule"].index("nan_any")
+            bad_exact_nan = list(r0)
+            bad_rules = list(v["rule"])
+            bad_rules[k] = "exact"
+            bad_exact_nan[idx] = c.replace(c0, row, "rule", bad_rules)
+            check_rejects("fft F072 rule check: rule=exact on NaN output rejected", h0, c0, bad_exact_nan)
+            break
+
+    v3_b = fx.split_row(c3, r3[0])
     mix_f303 = list(r3)
     mix_f303[0] = c.replace(c3, r3[0], "rule", ["exact"] + v3_b["rule"][1:])
     mix_f303[0] = c.replace(c3, mix_f303[0], "exact", [fx.tok_f64(0.0)] + v3_b["exact"][1:])
     mix_f303[0] = c.replace(c3, mix_f303[0], "tol", [fx.tok_f64(0.0)] + v3_b["tol"][1:])
     check_rejects("fft F303 rule check: mixed exact and bound in one row rejected", h3, c3, mix_f303)
+
+    bad_zero_tol = list(r3)
+    bad_zero_tol[0] = c.replace(c3, r3[0], "tol", [fx.tok_f64(0.0)] + v3_b["tol"][1:])
+    check_rejects("fft F303 rule check: rule=bound with tol=0 rejected", h3, c3, bad_zero_tol)
+
+    bad_want_bound = list(r3)
+    q = Fraction(verify._f64_value(v3_b["exact"][0])) + Fraction(verify._f64_value(v3_b["tol"][0]))
+    bad_want_bound[0] = c.replace(c3, r3[0], "out", [fx.tok_f32(cc.f32_above(q))] + v3_b["out"][1:])
+    check_rejects("fft F303 rule check: expected value outside its own bound rejected", h3, c3, bad_want_bound)
 
     for idx, row in enumerate(r3):
         v = fx.split_row(c3, row)

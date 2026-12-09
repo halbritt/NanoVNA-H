@@ -698,9 +698,9 @@
  },
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=ce67b84f602e9a4d0281ddf97a09f9804214a82b -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=2104d01a7940cb9c94638effd39259d93877678b -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "ce67b84f602e9a4d0281ddf97a09f9804214a82b"
+  "tree": "2104d01a7940cb9c94638effd39259d93877678b"
  },
  "images": {
   "F072": {
