@@ -5,6 +5,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command as Process,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 use vna_core::console::{
     self,
@@ -118,7 +119,8 @@ struct Fixture<'io> {
     script_console: Option<(console::Console, Wire<'io>)>,
     remote_events: Vec<bool>,
     fail_capture: bool,
-    dump_samples: [[u8; 2]; 192],
+    dump_samples: Option<[[u8; 2]; 192]>,
+    dump_lane: Option<Option<bool>>,
 }
 impl Fixture<'_> {
     fn new(mode: u8, compressed: bool) -> Self {
@@ -145,12 +147,14 @@ impl Fixture<'_> {
                 dimensions: H.lcd_size,
                 all_literals: false,
                 compressed,
+                short_row: false,
             },
             message_active: None,
             script_console: None,
             remote_events: Vec::new(),
             fail_capture: false,
-            dump_samples: [[0; 2]; 192],
+            dump_samples: Some([[0; 2]; 192]),
+            dump_lane: None,
         }
     }
     fn change(&self) {
@@ -234,8 +238,9 @@ impl SweepControl for Fixture<'_> {
             points: scan.points,
         });
     }
-    fn dump(&mut self, _: Option<bool>) -> Option<&[[u8; 2]; 192]> {
-        Some(&self.dump_samples)
+    fn dump(&mut self, lane: Option<bool>) -> Option<&[[u8; 2]; 192]> {
+        self.dump_lane = Some(lane);
+        self.dump_samples.as_ref()
     }
 }
 impl StorageControl for Fixture<'_> {
@@ -406,6 +411,7 @@ struct Capture {
     dimensions: (u16, u16),
     all_literals: bool,
     compressed: bool,
+    short_row: bool,
 }
 
 impl ScreenRead for Capture {
@@ -434,6 +440,11 @@ impl ScreenRead for Capture {
         } else {
             row.fill(0);
         }
+        let row = if self.short_row {
+            &row[..row.len() - 2]
+        } else {
+            row
+        };
         Ok((row, scratch))
     }
 }
@@ -453,7 +464,28 @@ impl Drop for Scratch {
     }
 }
 
+const DUMP_SAMPLE_PATTERN: [i16; 12] = [
+    i16::MIN,
+    -32767,
+    -257,
+    -256,
+    -1,
+    0,
+    1,
+    128,
+    255,
+    256,
+    32766,
+    i16::MAX,
+];
+const DUMP_TRANSCRIPT_MODE: u8 = 4;
+
 fn transcripts(cases: &[(u8, &[u8])]) -> Vec<u8> {
+    transcripts_for("F072", cases)
+}
+
+fn transcripts_for(target: &str, cases: &[(u8, &[u8])]) -> Vec<u8> {
+    static RUN: AtomicUsize = AtomicUsize::new(0);
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
     let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
     let printed = Process::new(helper).output().unwrap();
@@ -464,19 +496,53 @@ fn transcripts(cases: &[(u8, &[u8])]) -> Vec<u8> {
     );
     let baseline = PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end());
     let temp = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let scratch = Scratch(temp.join(format!("t07-console-{}", std::process::id())));
+    let run = RUN.fetch_add(1, Ordering::Relaxed);
+    let scratch = Scratch(temp.join(format!("t07-console-{}-{run}", std::process::id())));
     fs::create_dir_all(&scratch.0).unwrap();
     let c_fixture =
         fs::read_to_string(baseline.join("tests/host/test_wi7_save_export_import.c")).unwrap();
     assert_eq!(c_fixture.matches("int main(void) {").count(), 1);
-    fs::write(
-        scratch.0.join("oracle_fixture.c"),
-        c_fixture.replace("int main(void) {", "int wi7_test_main(void) {"),
-    )
-    .unwrap();
+    let wait_hook = "void host_wfi_hook(void) {";
+    assert_eq!(c_fixture.matches(wait_hook).count(), 1);
+    let font_stub = "void lcd_set_font(int type) { (void)type; }";
+    assert_eq!(c_fixture.matches(font_stub).count(), 1);
+    let pattern = DUMP_SAMPLE_PATTERN
+        .map(|value| value.to_string())
+        .join(", ");
+    // The host has no audio IRQ. Feed interleaved samples into the pinned
+    // firmware's dump copier while its real command waits for samples.
+    let dump_wait = format!(
+        r#"{wait_hook}
+  if (dump_len > 0) {{
+    const audio_sample_t pattern[] = {{{pattern}}};
+    audio_sample_t frames[2 * ARRAY_COUNT(pattern)];
+    for (size_t i = 0; i < ARRAY_COUNT(pattern); ++i) {{
+      frames[2 * i] = pattern[i];
+      frames[2 * i + 1] = pattern[(i + 1) % ARRAY_COUNT(pattern)];
+    }}
+    while (dump_len > 0) duplicate_buffer_to_dump(frames, ARRAY_COUNT(frames));
+    wait_count = 0;
+    return;
+  }}"#
+    );
+    let mut c_fixture = c_fixture
+        .replace("int main(void) {", "int wi7_test_main(void) {")
+        .replace(wait_hook, &dump_wait);
     let exe = scratch.0.join("oracle");
-    let compiled = Process::new("cc")
-        .args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast"])
+    let mut command = Process::new("cc");
+    command.args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast"]);
+    if target == "F303" {
+        command.arg("-DNANOVNA_F303");
+        // Match the existing host font stubs and the H4-only DAC calls.
+        c_fixture = c_fixture.replace(font_stub, "");
+        c_fixture.push_str(
+            "\nconst uint8_t x7x11b_bits[256 * 11] = {0};\n\
+             void dac_init(void) {}\n\
+             void dac_setvalue_ch2(uint16_t value) { (void)value; }\n",
+        );
+    }
+    fs::write(scratch.0.join("oracle_fixture.c"), c_fixture).unwrap();
+    let compiled = command
         .arg("-I")
         .arg(baseline.join("tests/host"))
         .arg("-I")
@@ -484,7 +550,7 @@ fn transcripts(cases: &[(u8, &[u8])]) -> Vec<u8> {
         .arg("-I")
         .arg(baseline.join("tests/host/stubs"))
         .arg("-I")
-        .arg(baseline.join("NANOVNA_STM32_F072"))
+        .arg(baseline.join(format!("NANOVNA_STM32_{target}")))
         .arg("-I")
         .arg(&scratch.0)
         .arg(here.join("tests/t07_console_oracle.c"))
@@ -532,6 +598,20 @@ fn command_bytes_with_fixture(
     board: &vna_hal::board::Capabilities,
     line: &[u8],
 ) -> Vec<u8> {
+    let (result, bytes) = run_command_with_fixture(fixture, board, line);
+    assert!(
+        result.is_ok(),
+        "command {:?}",
+        String::from_utf8_lossy(line)
+    );
+    bytes
+}
+
+fn run_command_with_fixture(
+    fixture: &mut Fixture<'_>,
+    board: &vna_hal::board::Capabilities,
+    line: &[u8],
+) -> (Result<(), WireError>, Vec<u8>) {
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
         input: VecDeque::new(),
@@ -560,12 +640,46 @@ fn command_bytes_with_fixture(
     } else {
         console::execute(fixture, &mut wire, board, line)
     };
-    assert!(
-        result.is_ok(),
-        "command {:?}",
-        String::from_utf8_lossy(line)
-    );
-    output.into_inner()
+    (result, output.into_inner())
+}
+
+#[test]
+fn dump_replies_and_lanes_match_c() {
+    let cases: [(&[u8], Option<bool>); 3] = [
+        (b"dump", None),
+        (b"dump 1", Some(false)),
+        (b"dump 0", Some(true)),
+    ];
+    for (target, board) in [("F072", &H), ("F303", &H4)] {
+        let reference =
+            transcripts_for(target, &cases.map(|(line, _)| (DUMP_TRANSCRIPT_MODE, line)));
+        let mut remaining = reference.as_slice();
+        for (line, lane) in cases {
+            let (length, rest) = remaining.split_first_chunk::<4>().unwrap();
+            let (expected, rest) = rest.split_at(u32::from_le_bytes(*length) as usize);
+            remaining = rest;
+            let mut fixture = Fixture::new(0, false);
+            let shift = usize::from(lane.unwrap_or(false));
+            let samples = std::array::from_fn(|i| {
+                DUMP_SAMPLE_PATTERN[(i + shift) % DUMP_SAMPLE_PATTERN.len()].to_le_bytes()
+            });
+            fixture.dump_samples = Some(samples);
+            let actual = command_bytes_with_fixture(&mut fixture, board, line);
+            assert_eq!(fixture.dump_lane, Some(lane), "{target} {line:?}");
+            assert_eq!(actual, expected, "{target} {line:?}");
+        }
+        assert!(remaining.is_empty());
+
+        let mut fixture = Fixture::new(0, false);
+        fixture.dump_samples = None;
+        let (result, bytes) = run_command_with_fixture(&mut fixture, board, b"dump");
+        assert!(
+            matches!(result, Err(WireError::InvalidTransfer)),
+            "{target}"
+        );
+        assert_eq!(fixture.dump_lane, Some(None), "{target}");
+        assert!(bytes.is_empty(), "{target}");
+    }
 }
 
 #[test]
@@ -585,6 +699,16 @@ fn compressed_h4_literal_row_uses_the_full_c_capacity() {
         expected.extend((start..end).map(|i| (i % 32) as u8));
     }
     assert_eq!(&bytes[76..], expected);
+}
+
+#[test]
+fn compressed_capture_rejects_a_short_row() {
+    let mut fixture = Fixture::new(0, true);
+    fixture.capture.dimensions = (H4.lcd_size.0, 1);
+    fixture.capture.short_row = true;
+    let (result, bytes) = run_command_with_fixture(&mut fixture, &H4, b"capture compressed");
+    assert!(matches!(result, Err(WireError::Display)));
+    assert_eq!(bytes.len(), 74); // The header and palette precede the first row.
 }
 
 #[test]
