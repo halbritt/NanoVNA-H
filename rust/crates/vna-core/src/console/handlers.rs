@@ -400,10 +400,11 @@ pub(super) fn cal(
     Ok(())
 }
 
-/// Parse a whole retained `save`/`recall` slot token from the 63-byte
-/// interactive line buffer using the later C shell's unsigned radices (`8933d67`
-/// `shell_slot`): leading `+` is permitted, negative `-` signs are rejected,
-/// along with trailing junk, empty prefixes, out-of-radix digits, or overflow.
+/// Parse one whole `save`/`recall` slot token supplied by its caller (such as
+/// the 63-byte interactive line buffer or 127-byte SD `.cmd` script reader)
+/// using the later C shell's unsigned radices (`8933d67` `shell_slot`): leading
+/// `+` is permitted, negative `-` signs are rejected, along with trailing junk,
+/// empty prefixes, out-of-radix digits, or overflow.
 fn parse_slot(args: &[&[u8]], slots: u8) -> Option<u8> {
     let [token] = args else {
         return None;
