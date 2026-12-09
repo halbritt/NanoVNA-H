@@ -204,35 +204,73 @@ fn replay(text: &str, sets: &DataSets) -> Vec<Step> {
     steps
 }
 
+fn check_h4_coverage(text: &str) -> Result<(), String> {
+    let mut data_points: HashMap<&str, usize> = HashMap::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("data ") {
+            let mut words = rest.split(' ');
+            if let (Some(name), Some(pts)) = (words.next(), words.next())
+                && let Ok(n) = pts.parse::<usize>()
+            {
+                data_points.insert(name, n);
+            }
+        }
+    }
+    let mut counts = [0usize; 8];
+    let mut lines = text.lines();
+    while let Some(case) = lines.next() {
+        let Some(rest) = case.strip_prefix("case ") else {
+            continue;
+        };
+        let mut header = rest.split(' ');
+        let _name = header.next();
+        let dataset = header.next().unwrap_or("");
+        let is_h4_401 = header.any(|tok| tok == "h4=1")
+            && data_points.get(dataset).copied() == Some(401);
+        let mut active_mode: Option<u8> = None;
+        let mut prepared_mode: Option<u8> = None;
+        let mut seen = [false; 8];
+        for l in &mut lines {
+            if l == "end" {
+                break;
+            }
+            if let Some(m) = l.strip_prefix("op mode ").and_then(|s| s.parse::<u8>().ok()) {
+                active_mode = Some(m);
+                prepared_mode = None;
+            } else if l == "op prepare" {
+                prepared_mode = active_mode;
+            } else if let Some(m) = prepared_mode
+                && (1..=7).contains(&m)
+                && l.starts_with(&format!("  memory {m} "))
+            {
+                seen[usize::from(m)] = true;
+            }
+        }
+        if is_h4_401 {
+            for mode in 1..=7usize {
+                if seen[mode] {
+                    counts[mode] += 1;
+                }
+            }
+        }
+    }
+    // Modes 1..=6 require >= 3 H4 cases (normal, branch/clamp, degenerate);
+    // mode 7 (resonance) retains its 2 pre-existing H4 cases (cable_h4, many_resonances_h4).
+    for mode in 1..=7usize {
+        let min_h4 = if mode == 7 { 2 } else { 3 };
+        if counts[mode] < min_h4 {
+            return Err(format!("mode {mode}: only {} H4 cases", counts[mode]));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn matches_the_c_firmware() {
     let steps = replay(VECTORS, &data_sets(VECTORS));
     let events: usize = steps.iter().map(|s| s.expected.len()).sum();
     assert!(events > 800, "only {events} events in the vector file");
-    for mode in 1..=7u8 {
-        let tag = format!("op mode {mode}");
-        let mut h4_cases = 0usize;
-        let mut lines = VECTORS.lines();
-        while let Some(case) = lines.next() {
-            if !case.starts_with("case ") || !case.contains(" h4=1 ") {
-                continue;
-            }
-            let mut has_mode = false;
-            for l in &mut lines {
-                if l == "end" {
-                    break;
-                }
-                if l == tag {
-                    has_mode = true;
-                }
-            }
-            if has_mode {
-                h4_cases += 1;
-            }
-        }
-        let min_h4 = if mode == 7 { 2 } else { 3 };
-        assert!(h4_cases >= min_h4, "mode {mode}: only {h4_cases} H4 cases");
-    }
+    check_h4_coverage(VECTORS).unwrap_or_else(|e| panic!("{e}"));
     let wrong: Vec<_> = steps.iter().filter(|s| s.actual != s.expected).collect();
     for step in wrong.iter().skip(1) {
         eprintln!("also differs: {}", step.at);
@@ -240,6 +278,42 @@ fn matches_the_c_firmware() {
     if let Some(step) = wrong.first() {
         assert_eq!(step.actual, step.expected, "{}", step.at);
     }
+}
+
+#[test]
+fn h4_coverage_guard_rejects_dummy_and_short_cases() {
+    let valid_block = |name: &str, ds: &str| {
+        format!(
+            "case {name} {ds} h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+             op mode 1\nop prepare\n  accepted 1\n  memory 1 00000000\nend\n"
+        )
+    };
+    // Three dummy H4 cases lacking op prepare / memory 1 must fail.
+    let mut dummy = String::from("data d401 401\n");
+    for i in 0..4 {
+        dummy.push_str(&format!(
+            "case d{i} d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+             op mode 1\n  accepted 1\nend\n"
+        ));
+    }
+    assert!(check_h4_coverage(&dummy).is_err());
+
+    // Cases on a 101-point data set (not 401) must fail even with prepare + memory.
+    let mut short = String::from("data d101 101\n");
+    for i in 0..4 {
+        short.push_str(&valid_block(&format!("s{i}"), "d101"));
+    }
+    assert!(check_h4_coverage(&short).is_err());
+
+    // Cases with op mode + op prepare on 401 points but no `memory N ` event must fail.
+    let mut no_mem = String::from("data d401 401\n");
+    for i in 0..4 {
+        no_mem.push_str(&format!(
+            "case n{i} d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+             op mode 1\nop prepare\n  accepted 1\nend\n"
+        ));
+    }
+    assert!(check_h4_coverage(&no_mem).is_err());
 }
 
 /// Negative control: data one ulp away must not match, in every module.
