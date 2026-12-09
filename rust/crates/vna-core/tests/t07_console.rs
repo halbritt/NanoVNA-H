@@ -469,7 +469,10 @@ impl System for Fixture<'_> {
         }
         self.change();
     }
-    fn set_rtc_ppm(&mut self, _: f32) {
+    fn set_rtc_ppm(&mut self, ppm: f32) {
+        if let Some(effects) = &mut self.effects {
+            effects.rtc_ppm = ppm;
+        }
         self.change();
     }
     fn configure(&mut self, mode: u8, operation: u32) {
@@ -607,6 +610,7 @@ const DUMP_SAMPLE_PATTERN: [i16; 12] = [
 const DUMP_TRANSCRIPT_MODE: u8 = 4;
 
 const EXTENDED_MODE: u8 = 5;
+const EFFECTS_MODE: u8 = 6;
 const CONTINUE_MODE: u8 = 128;
 
 struct Oracle {
@@ -669,6 +673,7 @@ fn c_oracle(target: &str) -> Oracle {
 #define si5351_set_tcxo oracle_tcxo
 #define remote_touch_set oracle_touch
 #define rtc_set_time oracle_rtc_set_time
+#define rtc_set_cal oracle_rtc_set_cal
 #define ui_message_box oracle_message
 static FRESULT oracle_sd_open(FIL *, const TCHAR *, BYTE);
 static FRESULT oracle_sd_close_file(void);
@@ -696,6 +701,7 @@ static FRESULT oracle_sd_unlink(const TCHAR *);
 #undef sd_close_file
 #undef f_open
 #undef ui_message_box
+#undef rtc_set_cal
 #undef rtc_set_time
 #undef remote_touch_set
 #undef si5351_set_tcxo
@@ -1256,7 +1262,6 @@ fn extended_command_replies_match_c() {
 
 #[test]
 fn command_effects_match_c() {
-    const EFFECTS_MODE: u8 = 6;
     let cases: &[(&str, &[&str])] = &[
         // matrix: CMD-bandwidth H,H4 [set,effect]
         (
@@ -1371,6 +1376,11 @@ fn command_effects_match_c() {
                 "@sweep",
             ],
         ),
+        ("sweep start", &["sweep start 3000000", "@sweep"]),
+        ("sweep stop", &["sweep stop 27000000", "@sweep"]),
+        ("sweep center", &["sweep center 15000000", "@sweep"]),
+        ("sweep step", &["sweep step 500000", "@sweep"]),
+        ("sweep var", &["sweep var 125000", "@sweep"]),
         // matrix: CMD-tcxo H,H4 [set,effect]
         ("tcxo", &["tcxo 26000200", "@tcxo", "tcxo 0", "@tcxo"]),
         // matrix: CMD-threshold H,H4 [set,effect]
@@ -1381,12 +1391,33 @@ fn command_effects_match_c() {
                 "@threshold",
                 "threshold 259999999",
                 "@threshold",
+                "threshold 300000111",
+                "@threshold",
             ],
         ),
         // matrix: CMD-time H,H4 [usage,set,effect]
         (
             "time",
-            &["time b 0x261208 0x123456", "@time", "time sec 100", "@time"],
+            &[
+                "time b 0x261208 0x123456",
+                "@time",
+                "time sec 100",
+                "@time",
+                "time y 37",
+                "@time",
+                "time m 11",
+                "@time",
+                "time d 29",
+                "@time",
+                "time h 17",
+                "@time",
+                "time min 42",
+                "@time",
+                "time sec 53",
+                "@time",
+                "time ppm -12.5",
+                "@time",
+            ],
         ),
         // matrix: CMD-touch H,H4 [set,effect]
         (
@@ -1466,6 +1497,68 @@ fn command_effects_match_c() {
         failed_cases.is_empty(),
         "C/Rust effect cases failed: {failed_cases:?}"
     );
+}
+
+#[test]
+fn sweep_span_and_cw_follow_named_contract() {
+    // COMPAT.md (compat-sweep-keywords): pinned C's command table swaps
+    // these two modes. Verify the C defect and the named Rust contract
+    // independently on the same initial grid (1–21 MHz, 21 points).
+    let cases = [
+        (
+            b"sweep span 4000000".as_slice(),
+            [4_000_000, 4_000_000],
+            [9_000_000, 13_000_000],
+        ),
+        (
+            b"sweep cw 7000000".as_slice(),
+            [7_500_000, 14_500_000],
+            [7_000_000, 7_000_000],
+        ),
+    ];
+    let sweep_frame = |[start, stop]: [u32; 2]| {
+        [start, stop, 21, 0]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    for (target, board) in [("F072", &H), ("F303", &H4)] {
+        let oracle = c_oracle(target);
+        for (line, c_endpoints, rust_endpoints) in cases {
+            let output = oracle.run(&[(EFFECTS_MODE, line), (CONTINUE_MODE, b"@sweep")]);
+            assert!(
+                output.status.success(),
+                "{target}: C oracle failed for {line:?}: {}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            let mut unread = output.stdout.as_slice();
+            let c_reply = take_transcript(&mut unread);
+            let c_effect = take_transcript(&mut unread);
+            assert!(unread.is_empty());
+            let mut fixture = extended_fixture(board);
+            fixture.effects = Some(CommandEffects::new(board));
+            let (result, rust_reply) = run_command_with_fixture(&mut fixture, board, line);
+            assert!(report_transcript(
+                target,
+                line,
+                c_reply,
+                &rust_reply,
+                result
+            ));
+            let rust_effect = observe_effect(&fixture, b"@sweep").unwrap();
+            let command = String::from_utf8_lossy(line);
+            assert_eq!(
+                c_effect,
+                sweep_frame(c_endpoints),
+                "{target}: pinned C endpoints for {command}"
+            );
+            assert_eq!(
+                rust_effect,
+                sweep_frame(rust_endpoints),
+                "{target}: named Rust endpoints for {command}"
+            );
+        }
+    }
 }
 
 #[test]
