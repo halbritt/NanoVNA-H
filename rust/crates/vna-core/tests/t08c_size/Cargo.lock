@@ -20,9 +20,25 @@ name = "vna-core"
 version = "0.1.0"
 dependencies = [
  "critical-section",
+ "vna-fatfs",
  "vna-hal",
+]
+
+[[package]]
+name = "vna-fatfs"
+version = "0.1.0"
+dependencies = [
+ "vna-hal",
+ "vna-sd",
 ]
 
 [[package]]
 name = "vna-hal"
 version = "0.1.0"
+
+[[package]]
+name = "vna-sd"
+version = "0.1.0"
+dependencies = [
+ "vna-hal",
+]
