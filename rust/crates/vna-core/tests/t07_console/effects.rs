@@ -19,6 +19,7 @@ pub(super) struct CommandEffects {
     pub offset: i32,
     pub tcxo: u32,
     pub rtc: (u32, u32),
+    pub rtc_ppm: f32,
     pub message: Option<(u32, Option<Vec<u8>>, Option<Vec<u8>>)>,
     pub touch: Option<(bool, i16, i16)>,
     pub file_exists: bool,
@@ -53,6 +54,7 @@ impl CommandEffects {
             offset: 12_000,
             tcxo: 26_000_000,
             rtc: (0, 0),
+            rtc_ppm: 0.0,
             message: None,
             touch: None,
             file_exists: true,
@@ -75,12 +77,7 @@ impl CommandEffects {
     pub fn change_sweep(&mut self, change: SweepChange) {
         match change {
             SweepChange::Frequency { mode, hz } => {
-                // Console keywords are start/stop/center/span/cw/step/var.
-                let stimulus = match mode {
-                    3 => Stimulus::Span,
-                    4 => Stimulus::Cw,
-                    _ => Stimulus::from_index(u16::from(mode)).unwrap(),
-                };
+                let stimulus = Stimulus::from_index(u16::from(mode)).unwrap();
                 self.app.set_sweep_frequency(&mut NoPlot, stimulus, hz);
             }
             SweepChange::Points(points) => {
@@ -264,10 +261,11 @@ impl CommandEffects {
                 props.sweep_start,
                 props.sweep_stop,
                 props.sweep_points.into(),
+                props.frequency_step,
             ]),
             b"@tcxo" => encode(&[self.tcxo]),
             b"@threshold" => encode(&[app.config.harmonic_threshold]),
-            b"@time" => encode(&[self.rtc.0, self.rtc.1]),
+            b"@time" => encode(&[self.rtc.0, self.rtc.1, self.rtc_ppm.to_bits()]),
             b"@trace" => {
                 let trace = &props.traces[0];
                 encode(&[
