@@ -11,7 +11,8 @@ provenance rules are in `docs/rust-port/VERIFICATION.md`.
 
 ```sh
 tests/reference-c/run.sh regen     # clean build, regenerate rust/fixtures, self-check
-tests/reference-c/run.sh check     # two clean generations, compare, self-check, controls
+tests/reference-c/run.sh check     # two clean generations (subsets + full FFT), compare, self-check, controls
+tests/reference-c/run.sh fft-full  # generate full 836-row FFT set and verify MANIFEST digests
 tests/reference-c/run.sh controls  # negative controls against rust/fixtures
 ```
 
