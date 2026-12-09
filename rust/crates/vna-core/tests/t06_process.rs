@@ -65,8 +65,8 @@ impl Instrument<H_POINTS> for Port {
         self.accumulator = Fixed(self.feed.next().expect("more acquisitions than samples"));
     }
     fn scanning(&mut self, _: bool) {}
-    fn draw_progress(&mut self, _: u16, _: u16) {}
-    fn erase_progress(&mut self, _: u16) {}
+    fn draw_progress(&mut self, _: &mut AppState<H_POINTS>, _: u16, _: u16) {}
+    fn erase_progress(&mut self, _: &mut AppState<H_POINTS>, _: u16) {}
     fn poll_console(&mut self, _: &mut AppState<H_POINTS>) -> bool {
         false
     }

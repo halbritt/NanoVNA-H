@@ -287,6 +287,7 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         flip_redraw_pending: false,
         workspace: Some(hw.workspace),
         console: None,
+        servicing_console: false,
         storage,
         panel: Lcd::with_panel(H::Board::panel(), hw.lcd_reset),
         synth,
@@ -306,7 +307,7 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         grid_color: app.config.palette[2],
     };
     let _ = port.panel.init(&mut port.spi, port.clock);
-    port.draw_boot(&app.config.palette);
+    port.draw_boot(app);
     if H::Board::CAPS.backlight_dac {
         let brightness = app.config.brightness;
         vna_core::ui::screens::set_brightness(

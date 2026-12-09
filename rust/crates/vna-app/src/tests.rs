@@ -655,6 +655,58 @@ fn resume_rebuilds_the_configured_grid() {
     );
 }
 #[test]
+fn refresh_mirrors_the_plot_front_panel_console_message_and_sweep_progress() {
+    use vna_core::ui::Host;
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |app, port, io| {
+                shell(app, port, io, b"refresh on");
+                assert_ne!(app.sweep_mode() & sweep_mode::REMOTE, 0);
+                let color = port.ui_bg.0;
+                Host::lcd_fill(&mut Device::new(app, port), 2, 3, 4, 5);
+                let mut expected = std::vec::Vec::from(&b"fill\r\n"[..]);
+                for v in [2_u16, 3, 4, 5, color] {
+                    expected.extend(v.to_le_bytes());
+                }
+                expected.extend(b"ch> \r\n");
+                assert_eq!(*io.output.borrow(), expected);
+                io.output.borrow_mut().clear();
+                port.draw(app);
+                let has = |b: &[u8], part: &[u8]| b.windows(part.len()).any(|v| v == part);
+                assert!(has(&io.output.borrow(), b"bulk\r\n"));
+                let msg = shell(app, port, io, b"msg 5 TEST box");
+                assert!(has(&msg, b"fill\r\n") && has(&msg, b"bulk\r\n"));
+                assert!(msg.ends_with(b"ch> "));
+                app.set_sweep_points(port, 3);
+                app.set_bandwidth(511);
+                io.output.borrow_mut().clear();
+                assert!(sweep::sweep(app, port, false, 0));
+                let mut progress = std::vec::Vec::from(&b"fill\r\n"[..]);
+                progress.extend((B::OFFSET_X as u16 + 5).to_le_bytes());
+                progress.extend(0u16.to_le_bytes());
+                assert!(has(&io.output.borrow(), &progress));
+                shell(app, port, io, b"refresh off");
+                Host::lcd_fill(&mut Device::new(app, port), 2, 3, 4, 5);
+                assert!(io.output.borrow().is_empty());
+                shell(app, port, io, b"refresh on");
+                io.usb_enabled.set(false);
+                Host::lcd_fill(&mut Device::new(app, port), 2, 3, 4, 5);
+                assert_eq!(app.sweep_mode() & sweep_mode::REMOTE, 0);
+                assert!(io.output.borrow().is_empty());
+                io.usb_enabled.set(true);
+                port.service(app, false);
+                io.output.borrow_mut().clear();
+                Host::lcd_fill(&mut Device::new(app, port), 2, 3, 4, 5);
+                assert!(io.output.borrow().is_empty());
+            },
+        );
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
 fn capture_returns_every_lcd_pixel_and_the_following_prompt() {
     fn check<B: Profile<P>, const P: usize>() {
         with_board::<B, P>(

@@ -446,11 +446,11 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         }
     }
 
-    fn draw_progress(&mut self, from: u16, width: u16) {
+    fn draw_progress(&mut self, _: &mut AppState<POINTS>, from: u16, width: u16) {
         write!(self.trace, " r{},0,{width},1", ORIGIN + from).unwrap();
     }
 
-    fn erase_progress(&mut self, width: u16) {
+    fn erase_progress(&mut self, _: &mut AppState<POINTS>, width: u16) {
         write!(self.trace, " b{GRID_COLOR} r{ORIGIN},0,{width},1").unwrap();
     }
 

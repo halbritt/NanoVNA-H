@@ -73,10 +73,10 @@ pub trait Instrument<const POINTS: usize> {
     /// display background (main.c:1300), whether a line is drawn or not.
     fn scanning(&mut self, active: bool);
     /// `lcd_fill(OFFSETX + CELLOFFSETX + from, OFFSETY, width, 1)`, main.c:1366.
-    fn draw_progress(&mut self, from: u16, width: u16);
+    fn draw_progress(&mut self, _: &mut AppState<POINTS>, from: u16, width: u16);
     /// Select `LCD_GRID_COLOR` as the background, then
     /// `lcd_fill(OFFSETX + CELLOFFSETX, OFFSETY, width, 1)`, main.c:1371.
-    fn erase_progress(&mut self, width: u16);
+    fn erase_progress(&mut self, _: &mut AppState<POINTS>, width: u16);
     /// The console service point: read the input without blocking, echo, and
     /// dispatch a complete line as `VNAShell_executeLine` does (main.c:3471).
     /// A command that C runs in the console thread (one without
@@ -355,14 +355,14 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
             let bar =
                 u32::from(app.sweep_point()) * u32::from(P::PLOT_WIDTH) / u32::from(points - 1);
             if bar > bar_start {
-                port.draw_progress(bar_start as u16, (bar - bar_start) as u16);
+                port.draw_progress(app, bar_start as u16, (bar - bar_start) as u16);
                 bar_start = bar;
             }
         }
         app.set_sweep_point(app.sweep_point().wrapping_add(1));
     }
     if bar_start != 0 {
-        port.erase_progress(bar_start as u16);
+        port.erase_progress(app, bar_start as u16);
     }
     port.scanning(false);
     if app.sweep_point() != app.props.sweep_points {

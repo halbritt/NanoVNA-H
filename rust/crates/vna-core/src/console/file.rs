@@ -5,11 +5,7 @@ use super::{
     wire::{Error, Wire},
 };
 
-pub(super) fn list(
-    files: &mut dyn SdFiles,
-    wire: &mut Wire<'_>,
-    pattern: &[u8],
-) -> Result<(), Error> {
+pub(super) fn list(files: &mut dyn SdFiles, wire: &Wire<'_>, pattern: &[u8]) -> Result<(), Error> {
     let mut output = Ok(());
     let result = files.list(pattern, &mut |name, size| {
         if matches!(name.first(), None | Some(0)) {
@@ -26,7 +22,7 @@ pub(super) fn list(
     }
 }
 
-pub(super) fn read(files: &mut dyn SdFiles, wire: &mut Wire<'_>, name: &[u8]) -> Result<(), Error> {
+pub(super) fn read(files: &mut dyn SdFiles, wire: &Wire<'_>, name: &[u8]) -> Result<(), Error> {
     let mut output = Ok(());
     let result = files.read(name, &mut |bytes| {
         output = wire.write(bytes);
@@ -41,11 +37,7 @@ pub(super) fn read(files: &mut dyn SdFiles, wire: &mut Wire<'_>, name: &[u8]) ->
     }
 }
 
-pub(super) fn delete(
-    files: &mut dyn SdFiles,
-    wire: &mut Wire<'_>,
-    name: &[u8],
-) -> Result<(), Error> {
+pub(super) fn delete(files: &mut dyn SdFiles, wire: &Wire<'_>, name: &[u8]) -> Result<(), Error> {
     let result = match files.remove(name) {
         Ok(()) => &b"OK"[..],
         Err(SdError::NoCard) => return wire.write(b"err: no card\r\n"),
@@ -56,7 +48,7 @@ pub(super) fn delete(
 
 pub(super) fn capture(
     display: &mut dyn DisplayRead,
-    wire: &mut Wire<'_>,
+    wire: &Wire<'_>,
     compressed: bool,
 ) -> Result<(), Error> {
     let view = display.capture().map_err(|_| Error::Display)?;
@@ -77,7 +69,7 @@ pub(super) fn capture(
     Ok(())
 }
 
-fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<(), Error> {
+fn compressed_capture(view: &mut dyn ScreenRead, wire: &Wire<'_>) -> Result<(), Error> {
     const MAX_WIDTH: usize = 480;
     const PACKED_CAPACITY: usize = MAX_WIDTH + MAX_WIDTH.div_ceil(128) + 1;
     let (width, height) = view.dimensions();
@@ -129,8 +121,8 @@ fn compressed_capture(view: &mut dyn ScreenRead, wire: &mut Wire<'_>) -> Result<
                 .position(|&color| color == pixel)
                 .unwrap_or(0) as u8;
         }
-        let size = packbits::encode(packed, PACKED_CAPACITY..source_end)
-            .map_err(|_| Error::Display)?;
+        let size =
+            packbits::encode(packed, PACKED_CAPACITY..source_end).map_err(|_| Error::Display)?;
         wire.write(&(size as u16).to_le_bytes())?;
         wire.write(packed.get(..size).ok_or(Error::Display)?)?;
     }

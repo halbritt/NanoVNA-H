@@ -129,6 +129,10 @@ fn exercise<B: Profile<P>, const P: usize>() {
                 format::TIF,
                 format::BIN,
             ] {
+                let picture = matches!(kind, format::BMP | format::TIF);
+                if picture {
+                    shell(dev.state, dev.port, io, b"refresh on");
+                }
                 let FileSaved::Name(length) = dev.save_file(kind, false, &mut name) else {
                     panic!("failed to save kind {kind}")
                 };
@@ -138,6 +142,24 @@ fn exercise<B: Profile<P>, const P: usize>() {
                 );
                 if B::CAPS.long_filenames {
                     assert_eq!(&name[..17], b"VNA_260304_050607");
+                }
+                if picture {
+                    let saved = io.output.take();
+                    let (w, h) = B::CAPS.lcd_size;
+                    assert_eq!(saved.len(), usize::from(h) * 22);
+                    for (i, frame) in saved.chunks_exact(22).enumerate() {
+                        let y = if kind == format::BMP {
+                            h - 1 - i as u16
+                        } else {
+                            i as u16
+                        };
+                        assert_eq!(&frame[..6], b"fill\r\n");
+                        assert_eq!(&frame[6..8], &(w - 1).to_le_bytes());
+                        assert_eq!(&frame[8..10], &y.to_le_bytes());
+                        assert_eq!(&frame[10..14], &[1, 0, 1, 0]);
+                        assert_eq!(&frame[14..16], &dev.port.ui_bg.0.to_le_bytes());
+                        assert_eq!(&frame[16..], b"ch> \r\n");
+                    }
                 }
                 let selected = if kind == format::CAL { 1 } else { 0 };
                 if kind == format::BIN {
@@ -191,6 +213,23 @@ fn exercise<B: Profile<P>, const P: usize>() {
                     ),
                     "load kind {kind}"
                 );
+                if picture {
+                    let loaded = io.output.take();
+                    let (w, h) = B::CAPS.lcd_size;
+                    let length = 14 + usize::from(w) * 2 + 6;
+                    let mut rows = std::vec![false; usize::from(h)];
+                    for frame in loaded[..length * usize::from(h)].chunks_exact(length) {
+                        assert_eq!(&frame[..8], b"bulk\r\n\0\0");
+                        let y = u16::from_le_bytes(frame[8..10].try_into().unwrap()) as usize;
+                        assert!(!rows[y]);
+                        rows[y] = true;
+                        assert_eq!(&frame[10..12], &w.to_le_bytes());
+                        assert_eq!(&frame[12..14], &[1, 0]);
+                        assert_eq!(&frame[length - 6..], b"ch> \r\n");
+                    }
+                    assert!(rows.iter().all(|&row| row));
+                    shell(dev.state, dev.port, io, b"refresh off");
+                }
                 if kind == format::S1P || kind == format::S2P {
                     assert_eq!(dev.state.measured[0][7], [0.25, -0.5]);
                     if kind == format::S1P {

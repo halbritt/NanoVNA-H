@@ -1,3 +1,4 @@
+use core::cell::{Cell, RefCell};
 use vna_hal::{Cdc, Monotonic, Ticks, Uart};
 
 use crate::fmt::{self, Arg, Decimal, Sink};
@@ -50,14 +51,14 @@ pub enum Error {
 
 /// Retain the wire across service points so stalls survive command boundaries.
 pub struct Wire<'a> {
-    usb: &'a mut dyn Cdc,
-    uart: &'a mut dyn Serial,
+    usb: RefCell<&'a mut dyn Cdc>,
+    uart: RefCell<&'a mut dyn Serial>,
     clock: &'a dyn Monotonic,
-    connection: Connection,
-    generation: u32,
-    stalled: bool,
-    discarded: bool,
-    quiet: bool,
+    connection: Cell<Connection>,
+    generation: Cell<u32>,
+    stalled: Cell<bool>,
+    discarded: Cell<bool>,
+    quiet: Cell<bool>,
 }
 
 impl<'a> Wire<'a> {
@@ -69,83 +70,96 @@ impl<'a> Wire<'a> {
     ) -> Self {
         let generation = usb.generation();
         Self {
-            usb,
-            uart,
+            usb: RefCell::new(usb),
+            uart: RefCell::new(uart),
             clock,
-            connection,
-            generation,
-            stalled: false,
-            discarded: false,
-            quiet: false,
+            connection: Cell::new(connection),
+            generation: Cell::new(generation),
+            stalled: Cell::new(false),
+            discarded: Cell::new(false),
+            quiet: Cell::new(false),
         }
     }
 
-    pub(super) fn select(&mut self, connection: Connection) {
-        if self.connection != connection {
-            self.connection = connection;
-            self.usb.reset(connection == Connection::Usb);
-            self.uart.reset();
-            self.stalled = false;
-            self.discarded = false;
-            self.generation = self.usb.generation();
+    pub(super) fn select(&self, connection: Connection) {
+        if self.connection.get() != connection {
+            self.connection.set(connection);
+            self.usb.borrow_mut().reset(connection == Connection::Usb);
+            self.uart.borrow_mut().reset();
+            self.stalled.set(false);
+            self.discarded.set(false);
+            self.generation.set(self.usb.borrow().generation());
         }
+    }
+
+    /// The USB peripheral can disconnect independently of the selected shell transport.
+    pub fn usb_connected(&self) -> bool {
+        self.usb.borrow().connected()
     }
 
     pub(super) fn connected(&self) -> bool {
-        self.connection == Connection::Serial || self.usb.connected()
+        self.connection.get() == Connection::Serial || self.usb_connected()
     }
 
     pub(super) fn session_generation(&self) -> u32 {
-        if self.connection == Connection::Usb {
-            self.usb.generation()
+        if self.connection.get() == Connection::Usb {
+            self.usb.borrow().generation()
         } else {
             0
         }
     }
 
-    pub(super) fn begin_reply(&mut self) {
-        self.begin_reply_for(self.usb.generation());
+    pub(super) fn begin_reply(&self) {
+        self.begin_reply_for(self.usb.borrow().generation());
     }
 
-    pub(super) fn begin_reply_for(&mut self, generation: u32) {
-        if self.generation != generation {
-            self.generation = generation;
-            self.stalled = false;
+    pub(super) fn begin_reply_for(&self, generation: u32) {
+        if self.generation.get() != generation {
+            self.generation.set(generation);
+            self.stalled.set(false);
         }
         self.begin_reply_in_session();
     }
 
     // Keep the generation observed when the console accepted this session.
-    pub(super) fn begin_reply_in_session(&mut self) {
-        self.discarded = false;
+    pub(super) fn begin_reply_in_session(&self) {
+        self.discarded.set(false);
     }
 
     pub(super) fn reply_discarded(&self) -> bool {
-        self.discarded
+        self.discarded.get()
     }
 
-    pub(super) fn set_quiet(&mut self, quiet: bool) -> bool {
-        core::mem::replace(&mut self.quiet, quiet)
+    pub(super) fn finish_region(&self, quiet: bool, discarded: bool) {
+        self.quiet.set(quiet);
+        if discarded {
+            self.discarded.set(true);
+        }
+    }
+
+    pub(super) fn set_quiet(&self, quiet: bool) -> bool {
+        self.quiet.replace(quiet)
     }
 
     pub fn connection(&self) -> Connection {
-        self.connection
+        self.connection.get()
     }
 
-    pub fn serial_baud(&mut self, baud: u32) -> Result<(), Error> {
+    pub fn serial_baud(&self, baud: u32) -> Result<(), Error> {
         self.uart
+            .borrow_mut()
             .set_console_baud(baud)
             .then_some(())
             .ok_or(Error::Serial)
     }
 
-    pub fn write(&mut self, mut src: &[u8]) -> Result<(), Error> {
-        if self.quiet || self.discarded {
+    pub fn write(&self, mut src: &[u8]) -> Result<(), Error> {
+        if self.quiet.get() || self.discarded.get() {
             return Ok(());
         }
-        if self.connection == Connection::Serial {
+        if self.connection.get() == Connection::Serial {
             while !src.is_empty() {
-                let sent = self.uart.write(src, SERIAL_WRITE_TIMEOUT);
+                let sent = self.uart.borrow_mut().write(src, SERIAL_WRITE_TIMEOUT);
                 src = after_write(src, sent)?;
             }
         } else {
@@ -156,33 +170,34 @@ impl<'a> Wire<'a> {
 
     #[inline(never)]
     fn usb_session_active(&self, generation: u32) -> bool {
-        self.usb.connected() && self.usb.generation() == generation
+        let usb = self.usb.borrow();
+        usb.connected() && usb.generation() == generation
     }
 
-    fn write_usb(&mut self, mut src: &[u8]) -> Result<(), Error> {
+    fn write_usb(&self, mut src: &[u8]) -> Result<(), Error> {
         while !src.is_empty() {
-            if !self.usb_session_active(self.generation) {
-                self.stalled = false;
-                self.discarded = true;
+            if !self.usb_session_active(self.generation.get()) {
+                self.stalled.set(false);
+                self.discarded.set(true);
                 break;
             }
 
             // Accept the first available prefix as the probe when stalled.
             // A partial timed write may report progress and a timeout together.
-            let probe = self.stalled;
+            let probe = self.stalled.get();
             let started = self.clock.now();
             let timeout = if probe {
                 Ticks::ZERO
             } else {
                 CONSOLE_WRITE_TIMEOUT
             };
-            let sent = self.usb.write(src, timeout);
+            let sent = self.usb.borrow_mut().write(src, timeout);
             if sent > src.len() {
                 return Err(Error::InvalidTransfer);
             }
-            if !self.usb_session_active(self.generation) {
-                self.stalled = false;
-                self.discarded = true;
+            if !self.usb_session_active(self.generation.get()) {
+                self.stalled.set(false);
+                self.discarded.set(true);
                 break;
             }
             if sent == 0
@@ -190,25 +205,25 @@ impl<'a> Wire<'a> {
                     && sent < src.len()
                     && self.clock.now().elapsed_since(started).0 >= timeout.0)
             {
-                self.stalled = true;
-                self.discarded = true;
+                self.stalled.set(true);
+                self.discarded.set(true);
                 break;
             }
-            self.stalled = false;
+            self.stalled.set(false);
             src = after_write(src, sent)?;
         }
         Ok(())
     }
 
     #[inline(never)]
-    pub(super) fn write_word(&mut self, word: u32) -> Result<(), Error> {
+    pub(super) fn write_word(&self, word: u32) -> Result<(), Error> {
         #[repr(align(4))]
         struct AlignedWord([u8; 4]);
         self.write(&AlignedWord(word.to_le_bytes()).0)
     }
 
-    pub fn print(&mut self, pattern: &[u8], args: &[Arg<'_>]) -> Result<(), Error> {
-        if self.quiet || self.discarded {
+    pub fn print(&self, pattern: &[u8], args: &[Arg<'_>]) -> Result<(), Error> {
+        if self.quiet.get() || self.discarded.get() {
             return Ok(());
         }
         let mut sink = FormatWriter {
@@ -217,16 +232,16 @@ impl<'a> Wire<'a> {
         };
         match fmt::format(&mut sink, pattern, args, Decimal::Dot) {
             Ok(_) => Ok(()),
-            Err(fmt::Error::Sink) if sink.wire.discarded => Ok(()),
+            Err(fmt::Error::Sink) if sink.wire.reply_discarded() => Ok(()),
             Err(error) => Err(sink.error.unwrap_or(Error::Format(error))),
         }
     }
 
-    pub(super) fn try_read(&mut self) -> Result<Option<u8>, Error> {
+    pub(super) fn try_read(&self) -> Result<Option<u8>, Error> {
         let mut byte = [0];
-        let count = match self.connection {
-            Connection::Usb => self.usb.read(&mut byte),
-            Connection::Serial => self.uart.read(&mut byte, Ticks::ZERO),
+        let count = match self.connection.get() {
+            Connection::Usb => self.usb.borrow_mut().read(&mut byte),
+            Connection::Serial => self.uart.borrow_mut().read(&mut byte, Ticks::ZERO),
         };
         match count {
             0 => Ok(None),
@@ -235,14 +250,14 @@ impl<'a> Wire<'a> {
         }
     }
 
-    pub(super) fn bridge(&mut self, bytes: &[u8], timeout_ms: u32) -> Result<(), Error> {
-        if self.connection != Connection::Usb {
+    pub(super) fn bridge(&self, bytes: &[u8], timeout_ms: u32) -> Result<(), Error> {
+        if self.connection.get() != Connection::Usb {
             return Ok(());
         }
         let timeout = Ticks::from_ms(timeout_ms);
         for mut part in [bytes, NEWLINE] {
             while !part.is_empty() {
-                let sent = self.uart.write(part, timeout);
+                let sent = self.uart.borrow_mut().write(part, timeout);
                 if sent == 0 {
                     // Timed serial I/O may complete with a short write; C
                     // proceeds to the reply wait on timeout.
@@ -253,12 +268,12 @@ impl<'a> Wire<'a> {
         }
         let mut response = [0; 64];
         loop {
-            let count = self.uart.read(&mut response, timeout);
+            let count = self.uart.borrow_mut().read(&mut response, timeout);
             if count == 0 {
                 return Ok(());
             }
             self.write(response.get(..count).ok_or(Error::InvalidTransfer)?)?;
-            if self.discarded {
+            if self.discarded.get() {
                 return Ok(());
             }
         }
@@ -273,14 +288,14 @@ fn after_write(src: &[u8], count: usize) -> Result<&[u8], Error> {
 }
 
 struct FormatWriter<'a, 'io> {
-    wire: &'a mut Wire<'io>,
+    wire: &'a Wire<'io>,
     error: Option<Error>,
 }
 
 impl Sink for FormatWriter<'_, '_> {
     fn write(&mut self, bytes: &[u8]) -> Result<(), fmt::Error> {
         match self.wire.write(bytes) {
-            Ok(()) if self.wire.discarded => Err(fmt::Error::Sink),
+            Ok(()) if self.wire.reply_discarded() => Err(fmt::Error::Sink),
             Ok(()) => Ok(()),
             Err(error) => {
                 self.error = Some(error);
@@ -290,7 +305,7 @@ impl Sink for FormatWriter<'_, '_> {
     }
 }
 
-pub(super) fn send_region(wire: &mut Wire<'_>, region: Region<'_>) -> Result<(), Error> {
+pub(super) fn send_region(wire: &Wire<'_>, region: Region<'_>) -> Result<(), Error> {
     let [a, b, c, d, end, lf] = *if region.fill {
         b"fill\r\n"
     } else {
