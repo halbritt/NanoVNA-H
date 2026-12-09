@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 static void oracle_reset(void);
+static void oracle_enter_dfu(void);
 static void oracle_draw_all(void);
 static void oracle_touchcal(void);
 static void oracle_touchtest(void);
@@ -35,7 +36,9 @@ static bool write_transcript(void) {
 
 enum { DUMP_TRANSCRIPT_MODE = 4, EXTENDED_MODE = 5, CONTINUE_MODE = 128 };
 
-static bool reset_requested, touch_test_requested, serial_read_done;
+static bool reset_requested, reset_dfu, touch_test_requested, serial_read_done;
+static bool serial_read_seen, serial_write_seen;
+static uint32_t serial_read_timeout, serial_write_timeout;
 static uint8_t serial_sent[64];
 static size_t serial_sent_length;
 
@@ -43,16 +46,29 @@ static size_t serial_sent_length;
  * sweep thread after dispatching a queued command. Direct capture still
  * exercises the pinned command and its pixel stand-in. */
 static void oracle_draw_all(void) {}
-static void oracle_reset(void) { reset_requested = true; }
+static void oracle_reset(void) {
+    reset_requested = true;
+    reset_dfu = false;
+}
+static void oracle_enter_dfu(void) {
+    reset_requested = true;
+    reset_dfu = true;
+}
 static void oracle_touchcal(void) {
     int16_t points[] = {320, 480, 3600, 3500};
     memcpy(config._touch_cal, points, sizeof(points));
 }
 static void oracle_touchtest(void) { touch_test_requested = true; }
 
+static void record_serial_timeout(bool *seen, uint32_t *timeout, uint32_t ticks) {
+    if (*seen && *timeout != ticks) abort();
+    *timeout = ticks;
+    *seen = true;
+}
+
 static size_t oracle_serial_read(void *port, uint8_t *bytes, size_t count, uint32_t ticks) {
     (void)port;
-    (void)ticks;
+    record_serial_timeout(&serial_read_seen, &serial_read_timeout, ticks);
     static const uint8_t reply[] = "UART reply\r\n";
     if (serial_read_done || count < sizeof(reply) - 1) return 0;
     serial_read_done = true;
@@ -62,7 +78,7 @@ static size_t oracle_serial_read(void *port, uint8_t *bytes, size_t count, uint3
 
 static size_t oracle_serial_write(void *port, const uint8_t *bytes, size_t count, uint32_t ticks) {
     (void)port;
-    (void)ticks;
+    record_serial_timeout(&serial_write_seen, &serial_write_timeout, ticks);
     if (count > sizeof(serial_sent) - serial_sent_length) abort();
     memcpy(serial_sent + serial_sent_length, bytes, count);
     serial_sent_length += count;
@@ -84,20 +100,32 @@ static void extended_fixture(void) {
     g_sd_size = 17;
     g_flash_writes = 0;
     reset_requested = touch_test_requested = serial_read_done = false;
+    serial_read_seen = serial_write_seen = false;
     serial_sent_length = 0;
     for (int i = 0; i < TRACES_MAX; i++) trace[i].enabled = i == 0;
     trace[0].refpos = 0;
 }
 
+static void capture_timeout(uint32_t ticks) {
+    for (unsigned int shift = 0; shift < 32; shift += 8)
+        capture_put(NULL, (uint8_t)(ticks >> shift));
+}
+
 static bool observe(const char *line) {
     if (strcmp(line, "@resume") == 0) capture_put(NULL, (sweep_mode & SWEEP_ENABLE) != 0);
     else if (strcmp(line, "@refresh") == 0) capture_put(NULL, (sweep_mode & SWEEP_REMOTE) != 0);
-    else if (strcmp(line, "@reset") == 0) capture_put(NULL, reset_requested);
-    else if (strcmp(line, "@touchtest") == 0) capture_put(NULL, touch_test_requested);
+    else if (strcmp(line, "@reset") == 0) {
+        capture_put(NULL, reset_requested);
+        if (reset_requested) capture_put(NULL, reset_dfu);
+    } else if (strcmp(line, "@touchtest") == 0) capture_put(NULL, touch_test_requested);
     else if (strcmp(line, "@flash") == 0) capture_put(NULL, g_flash_writes > 0);
     else if (strcmp(line, "@slot1") == 0) capture_put(NULL, get_properties(1) != NULL);
     else if (strcmp(line, "@serial") == 0) capture_write(NULL, serial_sent, serial_sent_length);
-    else return false;
+    else if (strcmp(line, "@serial-timeouts") == 0) {
+        if (!serial_read_seen || !serial_write_seen) return false;
+        capture_timeout(serial_read_timeout);
+        capture_timeout(serial_write_timeout);
+    } else return false;
     return true;
 }
 
