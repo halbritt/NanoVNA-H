@@ -125,7 +125,30 @@ def main(argv: list[str]) -> int:
         ("flash.bin demanded for erases only", 'or (counts or {}).get("flash_programs", 0) > 0', "or False"),
         ("flash.bin demanded from C counts only", "for counts in (c_counts, r_counts)", "for counts in (c_counts,)"),
         ("Rust spi_timing intake check bypassed", 'if r_spi_timing != expected_spi_timing:', "if False:"),
-        ("allow-build-time-diff skips expect-reply on info", 'elif b["kind"] == "reply":', 'elif b["kind"] == "reply" and not (name == "info" and allow_build_time_diff):'),
+        ("allow-build-time-diff skips expect-reply on info", 'if rrep != b["bytes"]:', 'if name != "info" and rrep != b["bytes"]:'),
+        ("data non-two-column check bypassed", 'if len(cr) != 2:', "if False:"),
+        (
+            "scan column width check bypassed (old range)",
+            'if len(cr) != expected_scan_cols:\n'
+            '                errors.append(\n'
+            '                    f"console cmd #{idx} (scan) row {r_i}: expected {expected_scan_cols} columns for outmask={scan_mask}, got {len(cr)}"\n'
+            '                )\n'
+            '                continue\n'
+            '            first_float = 1 if has_freq else 0\n'
+            '            for p_start in range(first_float, len(cr), 2):',
+            'first_float = 1 if has_freq else 0\n'
+            '            for p_start in range(first_float, len(cr) - 1, 2):',
+        ),
+        (
+            "non-magnitude expectations silently marked evaluated on numeric commands",
+            'if _evaluate_non_magnitude_exp(idx, name, rrep, r_dir, b, errors):\n                evaluated.add(b["_idx"])',
+            'if name in ("data", "scan") or _evaluate_non_magnitude_exp(idx, name, rrep, r_dir, b, errors):\n                evaluated.add(b["_idx"])',
+        ),
+        (
+            "info Build Time deletion instead of in-place normalization",
+            'b"Build Time: <normalized>" if line.startswith(b"Build Time:") else line\n        for line in reply.split(b"\\r\\n")',
+            'line\n        for line in reply.split(b"\\r\\n")\n        if not line.startswith(b"Build Time:")',
+        ),
     ]
     extra_killed = 0
     for label, pat, repl in extra_checks:

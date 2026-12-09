@@ -125,7 +125,9 @@ def compare_manifest(
             continue
         try:
             data = json.loads(mp.read_text("utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            if not isinstance(data, dict):
+                raise ValueError("expected JSON object")
+        except (OSError, ValueError) as exc:
             errors.append(f"{label}: malformed manifest.json: {exc}")
             continue
         ex = data.get("exit_status")
@@ -327,15 +329,17 @@ def parse_scenario_expectations(scenario_path: Path | None, errors: list[str]) -
         line = "".join(cleaned).strip()
         if not line:
             continue
-        if line.startswith("send "):
+        if line.startswith("send ") or line == "send":
             m = re.match(r'^send\s+"((?:\\.|[^"\\])*)"$', line)
-            if m:
-                payload = _unescape_send(m.group(1))
-                # Each \r submits one console command.
-                n_cmds = max(1, payload.count(b"\r"))
-                for _ in range(n_cmds):
-                    last_cmd_idx = cmd_count
-                    cmd_count += 1
+            if not m:
+                errors.append(f"scenario line {lineno}: malformed send directive")
+                continue
+            payload = _unescape_send(m.group(1))
+            # Each \r submits one console command.
+            n_cmds = max(1, payload.count(b"\r"))
+            for _ in range(n_cmds):
+                last_cmd_idx = cmd_count
+                cmd_count += 1
             continue
         toks = line.split()
         if toks[0] == "frame" and len(toks) == 2:
@@ -344,14 +348,33 @@ def parse_scenario_expectations(scenario_path: Path | None, errors: list[str]) -
             exps.append({"kind": "capture", "cmd_idx": last_cmd_idx, "frame": last_frame, "line": lineno})
         elif toks[0] == "expect-reply":
             m_rep = re.match(r'^expect-reply\s+"((?:\\.|[^"\\])*)"$', line)
-            if m_rep:
-                exps.append({"kind": "reply", "cmd_idx": last_cmd_idx, "bytes": _unescape_send(m_rep.group(1)), "line": lineno})
-        elif toks[0] == "expect-magnitude" and len(toks) >= 2:
-            rec: dict = {"kind": toks[1], "cmd_idx": last_cmd_idx, "line": lineno}
+            if not m_rep:
+                errors.append(f"scenario line {lineno}: malformed expect-reply directive")
+                continue
+            exps.append({"kind": "reply", "cmd_idx": last_cmd_idx, "bytes": _unescape_send(m_rep.group(1)), "line": lineno})
+        elif toks[0] == "expect-magnitude":
+            rec: dict = {"kind": toks[1] if len(toks) >= 2 else "", "cmd_idx": last_cmd_idx, "line": lineno}
+            bad_mag = len(toks) < 2 or rec["kind"] not in ("data", "scan")
             for t in toks[2:]:
-                if "=" in t:
-                    k, v = t.split("=", 1)
+                if "=" not in t:
+                    bad_mag = True
+                    break
+                k, v = t.split("=", 1)
+                try:
                     rec[k] = int(v) if k == "points" else float(v)
+                except ValueError:
+                    bad_mag = True
+                    break
+            if not bad_mag:
+                if "tol" not in rec:
+                    bad_mag = True
+                elif rec["kind"] == "data" and "s" not in rec:
+                    bad_mag = True
+                elif rec["kind"] == "scan" and "s11" not in rec and "s21" not in rec:
+                    bad_mag = True
+            if bad_mag:
+                errors.append(f"scenario line {lineno}: malformed expect-magnitude directive")
+                continue
             exps.append(rec)
     return exps
 
@@ -413,16 +436,18 @@ def _compare_numeric_reply(
     rrep: bytes,
     data_tol: float,
     bound_exps: list[dict],
+    evaluated: set[int],
     errors: list[str],
 ) -> tuple[float, float]:
     scan_mask = 0
     if name == "scan":
         scan_mask = int(cmd_args[4]) if len(cmd_args) >= 5 and cmd_args[4].isdigit() else 0
-        if scan_mask == 0 or (scan_mask & 0x80):
+        if (scan_mask & 7) == 0 or (scan_mask & 0x80):
             if crep != rrep:
                 errors.append(f"console cmd #{idx} (scan): non-text reply differs")
             for exp in bound_exps:
                 if exp["kind"] in ("data", "scan"):
+                    evaluated.add(exp["_idx"])
                     errors.append(f"expect-magnitude {exp['kind']} on cmd #{idx}: scan outmask={scan_mask} has no text floats")
             return 0.0, 0.0
     has_freq = (name == "scan") and bool(scan_mask & 1)
@@ -440,18 +465,33 @@ def _compare_numeric_reply(
             errors.append(f"console cmd #{idx} ({name}): non-float reply differs")
         for exp in bound_exps:
             if exp["kind"] in ("data", "scan"):
+                evaluated.add(exp["_idx"])
                 errors.append(f"expect-magnitude {exp['kind']} on cmd #{idx}: non-float reply ({c_err})")
         return 0.0, 0.0
     if r_err is not None:
         errors.append(f"console cmd #{idx} ({name}) {r_err}")
+        for exp in bound_exps:
+            if exp["kind"] in ("data", "scan"):
+                evaluated.add(exp["_idx"])
         return 0.0, 0.0
     if c_crlf != r_crlf:
         errors.append(f"console cmd #{idx} ({name}): line-ending syntax differs (trailing CRLF C={c_crlf} Rust={r_crlf})")
+        for exp in bound_exps:
+            if exp["kind"] in ("data", "scan"):
+                evaluated.add(exp["_idx"])
         return 0.0, 0.0
     if len(crows) != len(rrows):
         errors.append(f"console cmd #{idx} ({name}): row count C={len(crows)} Rust={len(rrows)}")
+        for exp in bound_exps:
+            if exp["kind"] in ("data", "scan"):
+                evaluated.add(exp["_idx"])
         return 0.0, 0.0
 
+    expected_scan_cols = (
+        int(bool(scan_mask & 1))
+        + 2 * int(bool(scan_mask & 2))
+        + 2 * int(bool(scan_mask & 4))
+    )
     max_diff = 0.0
     max_dev = 0.0
     for r_i, (cr, rr) in enumerate(zip(crows, rrows)):
@@ -482,18 +522,25 @@ def _compare_numeric_reply(
         if fmt_bad:
             continue
         if name == "data":
-            if len(cr) == 2:
-                c0, c1 = float(cr[0]), float(cr[1])
-                r0, r1 = float(rr[0]), float(rr[1])
-                diff = math.hypot(r0 - c0, r1 - c1)
-                max_diff = max(max_diff, diff)
-                if diff > data_tol:
-                    errors.append(
-                        f"console cmd #{idx} (data) row {r_i}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
-                    )
+            if len(cr) != 2:
+                errors.append(f"console cmd #{idx} (data) row {r_i}: expected 2 columns, got {len(cr)}")
+                continue
+            c0, c1 = float(cr[0]), float(cr[1])
+            r0, r1 = float(rr[0]), float(rr[1])
+            diff = math.hypot(r0 - c0, r1 - c1)
+            max_diff = max(max_diff, diff)
+            if diff > data_tol:
+                errors.append(
+                    f"console cmd #{idx} (data) row {r_i}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
+                )
         else:
+            if len(cr) != expected_scan_cols:
+                errors.append(
+                    f"console cmd #{idx} (scan) row {r_i}: expected {expected_scan_cols} columns for outmask={scan_mask}, got {len(cr)}"
+                )
+                continue
             first_float = 1 if has_freq else 0
-            for p_start in range(first_float, len(cr) - 1, 2):
+            for p_start in range(first_float, len(cr), 2):
                 c0, c1 = float(cr[p_start]), float(cr[p_start + 1])
                 r0, r1 = float(rr[p_start]), float(rr[p_start + 1])
                 diff = math.hypot(r0 - c0, r1 - c1)
@@ -503,9 +550,10 @@ def _compare_numeric_reply(
                         f"console cmd #{idx} (scan) row {r_i} cols {p_start}:{p_start+1}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
                     )
 
-    # Evaluate every scenario expectation bound to this exact command.
+    # Evaluate every scenario magnitude expectation bound to this exact command.
     for exp in bound_exps:
         if exp["kind"] == "data":
+            evaluated.add(exp["_idx"])
             if name != "data":
                 errors.append(f"expect-magnitude data bound to non-data cmd #{idx} ({name})")
                 continue
@@ -513,7 +561,6 @@ def _compare_numeric_reply(
                 errors.append(f"console cmd #{idx} (data): expected {exp['points']} rows, got {len(rrows)}")
             for r_i, rr in enumerate(rrows):
                 if len(rr) != 2:
-                    errors.append(f"console cmd #{idx} (data) row {r_i}: expected 2 columns, got {len(rr)}")
                     break
                 dev = abs(math.hypot(float(rr[0]), float(rr[1])) - exp["s"])
                 max_dev = max(max_dev, dev)
@@ -522,10 +569,11 @@ def _compare_numeric_reply(
                         f"console cmd #{idx} (data) row {r_i}: |mag-{exp['s']}|={dev:.3e} > tol {exp['tol']:.3e}"
                     )
         elif exp["kind"] == "scan":
+            evaluated.add(exp["_idx"])
             if name != "scan":
                 errors.append(f"expect-magnitude scan bound to non-scan cmd #{idx} ({name})")
                 continue
-            outmask = int(cmd_args[4]) if len(cmd_args) >= 5 and cmd_args[4].isdigit() else 7
+            outmask = scan_mask
             has_freq = bool(outmask & 1)
             has_s11 = bool(outmask & 2)
             has_s21 = bool(outmask & 4)
@@ -556,6 +604,39 @@ def _compare_numeric_reply(
                             f"console cmd #{idx} (scan) row {r_i}: |s21-{exp['s21']}|={dev:.3e} > tol {exp['tol']:.3e}"
                         )
     return max_diff, max_dev
+
+
+def _evaluate_non_magnitude_exp(
+    idx: int,
+    name: str,
+    rrep: bytes,
+    r_dir: Path,
+    b: dict,
+    errors: list[str],
+) -> bool:
+    if b["kind"] == "capture":
+        if name != "capture":
+            errors.append(f"expect-capture bound to non-capture cmd #{idx} ({name})")
+            return True
+        fname = b.get("frame")
+        fp = (r_dir / f"{fname}.rgb565") if fname else None
+        if fp is None or not fp.is_file():
+            errors.append(f"expect-capture on cmd #{idx}: missing frame {fname}.rgb565")
+        elif rrep != fp.read_bytes():
+            errors.append(f"expect-capture on cmd #{idx}: capture bytes differ from {fname}.rgb565")
+        return True
+    if b["kind"] == "reply":
+        if rrep != b["bytes"]:
+            errors.append(f"expect-reply on cmd #{idx}: got {rrep!r} want {b['bytes']!r}")
+        return True
+    return False
+
+
+def _normalize_info_build_time(reply: bytes) -> list[bytes]:
+    return [
+        b"Build Time: <normalized>" if line.startswith(b"Build Time:") else line
+        for line in reply.split(b"\r\n")
+    ]
 
 
 def compare_console(
@@ -600,36 +681,29 @@ def compare_console(
                 f"console cmd #{idx} ({name}): trailing prompt differs (C={c_has_p} Rust={r_has_p})"
             )
         bound = by_cmd.get(idx, [])
+        remaining: list[dict] = []
         for b in bound:
-            evaluated.add(b["_idx"])
+            if _evaluate_non_magnitude_exp(idx, name, rrep, r_dir, b, errors):
+                evaluated.add(b["_idx"])
+            else:
+                remaining.append(b)
         if name in ("data", "scan"):
             d_diff, d_dev = _compare_numeric_reply(
-                idx, name, verb, crep, rrep, data_tol, bound, errors
+                idx, name, verb, crep, rrep, data_tol, remaining, evaluated, errors
             )
             max_float_diff = max(max_float_diff, d_diff)
             max_dut_dev = max(max_dut_dev, d_dev)
         else:
             if name == "info" and allow_build_time_diff:
-                clines = [l for l in crep.split(b"\r\n") if not l.startswith(b"Build Time:")]
-                rlines = [l for l in rrep.split(b"\r\n") if not l.startswith(b"Build Time:")]
-                if clines != rlines:
+                if _normalize_info_build_time(crep) != _normalize_info_build_time(rrep):
                     errors.append(f"console cmd #{idx} (info): non-Build-Time lines differ")
             elif crep != rrep:
                 errors.append(
                     f"console cmd #{idx} ({name}): reply differs (C {len(crep)}B vs Rust {len(rrep)}B)"
                 )
-            for b in bound:
-                if b["kind"] == "capture":
-                    fname = b.get("frame")
-                    fp = (r_dir / f"{fname}.rgb565") if fname else None
-                    if fp is None or not fp.is_file():
-                        errors.append(f"expect-capture on cmd #{idx}: missing frame {fname}.rgb565")
-                    elif rrep != fp.read_bytes():
-                        errors.append(f"expect-capture on cmd #{idx}: capture bytes differ from {fname}.rgb565")
-                elif b["kind"] == "reply":
-                    if rrep != b["bytes"]:
-                        errors.append(f"expect-reply on cmd #{idx}: got {rrep!r} want {b['bytes']!r}")
-                elif b["kind"] in ("data", "scan"):
+            for b in remaining:
+                if b["kind"] in ("data", "scan"):
+                    evaluated.add(b["_idx"])
                     errors.append(f"expect-magnitude {b['kind']} bound to non-numeric cmd #{idx} ({name})")
 
     for e_idx, exp in enumerate(expectations):
@@ -686,8 +760,8 @@ def compare_lcd_trace(r_dir: Path, errors: list[str], summary: dict) -> None:
             continue
         if toks[0] == "2C":
             ramwr += 1
-        elif toks[0] == "36" and len(toks) >= 2:
-            madctls.append(toks[1])
+        elif toks[0] == "36":
+            madctls.append(toks[1] if len(toks) >= 2 else "<missing>")
     if ramwr == 0:
         errors.append("lcd.trace has zero RAMWR (2C) commands")
     if not madctls:
@@ -1599,6 +1673,138 @@ def build_self_check_cases(
         _bind_manifest_scenario(d, scn_cap_nf)
     _resign_sums(cnf_ref)
     check_neg("expect-capture-missing-frame", cnf_cand, "missing frame nonexistent_frame.rgb565", ref_dir=cnf_ref, scn=scn_cap_nf)
+
+    # 25. R53b findings + whole-file audit controls:
+    # (a) Non-two-column data row WITHOUT expect-magnitude (exact R53b #1 repro: 3rd col differs 0.0 vs 0.1).
+    scn_no_mag = work_dir / "ctrl-data-no-mag.scn"
+    scn_no_mag.write_text(
+        scenario.read_text("utf-8").replace("expect-magnitude data s=0.5 points=101 tol=1e-4\n", ""),
+        encoding="utf-8",
+    )
+    dn2_ref = _make_copy(c_dir, work_dir / "ctrl-data-3col-nomag-ref")
+    dn2_cand = _make_copy(c_dir, work_dir / "ctrl-data-3col-nomag-cand")
+    (dn2_ref / "console.bin").write_bytes(raw_dc[:dce] + b" 0.000000000" + raw_dc[dce:])
+    (dn2_cand / "console.bin").write_bytes(raw_dc[:dce] + b" 0.100000000" + raw_dc[dce:])
+    for d in (dn2_ref, dn2_cand):
+        _bind_manifest_scenario(d, scn_no_mag)
+    _resign_sums(dn2_ref)
+    check_neg("data-non-two-column-without-expect", dn2_cand, "console cmd #2 (data) row 0: expected 2 columns, got 3", ref_dir=dn2_ref, scn=scn_no_mag)
+
+    # (b) Scan row with extra odd column WITHOUT expect-magnitude (would silently skip trailing float).
+    scn_scan_nomag = work_dir / "ctrl-scan-nomag.scn"
+    scn_scan_nomag.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 7\\r"\nrun until console-wait\nend',
+        ),
+        encoding="utf-8",
+    )
+    sodd_ref = _make_copy(c_dir, work_dir / "ctrl-scan-odd-ref")
+    sodd_cand = _make_copy(c_dir, work_dir / "ctrl-scan-odd-cand")
+    sodd_r = (
+        b"scan 1000000 2000000 2 7\r\n"
+        b"1000000 0.500000000 0.000000000 0.800000000 0.000000000 0.000000000 \r\n"
+        b"2000000 0.500000000 0.000000000 0.800000000 0.000000000 \r\nch> "
+    )
+    sodd_c = sodd_r.replace(b"0.000000000 \r\n2000000", b"0.100000000 \r\n2000000", 1)
+    (sodd_ref / "console.bin").write_bytes((sodd_ref / "console.bin").read_bytes() + sodd_r)
+    (sodd_cand / "console.bin").write_bytes((sodd_cand / "console.bin").read_bytes() + sodd_c)
+    for d in (sodd_ref, sodd_cand):
+        _bind_manifest_scenario(d, scn_scan_nomag)
+    _resign_sums(sodd_ref)
+    check_neg("scan-wrong-width-without-expect", sodd_cand, "expected 5 columns for outmask=7, got 6", ref_dir=sodd_ref, scn=scn_scan_nomag)
+
+    # (c) R53b #2: expect-reply and expect-capture bound to data and scan MUST NOT pass unevaluated.
+    scn_er_data = work_dir / "ctrl-er-on-data.scn"
+    scn_er_data.write_text(
+        scenario.read_text("utf-8").replace(
+            "expect-magnitude data s=0.5 points=101 tol=1e-4",
+            'expect-reply "WRONG\\r\\n"',
+        ),
+        encoding="utf-8",
+    )
+    erd_ref = _make_copy(c_dir, work_dir / "ctrl-erd-ref")
+    erd_cand = _make_copy(c_dir, work_dir / "ctrl-erd-cand")
+    for d in (erd_ref, erd_cand):
+        _bind_manifest_scenario(d, scn_er_data)
+    _resign_sums(erd_ref)
+    check_neg("expect-reply-on-data-mismatch", erd_cand, "expect-reply on cmd #2:", ref_dir=erd_ref, scn=scn_er_data)
+
+    scn_er_scan = work_dir / "ctrl-er-on-scan.scn"
+    scn_er_scan.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 7\\r"\nrun until console-wait\nexpect-reply "WRONG\\r\\n"\nend',
+        ),
+        encoding="utf-8",
+    )
+    ers_ref = _make_copy(scan_ref, work_dir / "ctrl-ers-ref")
+    ers_cand = _make_copy(scan_ref, work_dir / "ctrl-ers-cand")
+    for d in (ers_ref, ers_cand):
+        _bind_manifest_scenario(d, scn_er_scan)
+    _resign_sums(ers_ref)
+    check_neg("expect-reply-on-scan-mismatch", ers_cand, "expect-reply on cmd #3:", ref_dir=ers_ref, scn=scn_er_scan)
+
+    scn_ec_data = work_dir / "ctrl-ec-on-data.scn"
+    scn_ec_data.write_text(
+        scenario.read_text("utf-8").replace(
+            "expect-magnitude data s=0.5 points=101 tol=1e-4",
+            "expect-capture",
+        ),
+        encoding="utf-8",
+    )
+    ecd_ref = _make_copy(c_dir, work_dir / "ctrl-ecd-ref")
+    ecd_cand = _make_copy(c_dir, work_dir / "ctrl-ecd-cand")
+    for d in (ecd_ref, ecd_cand):
+        _bind_manifest_scenario(d, scn_ec_data)
+    _resign_sums(ecd_ref)
+    check_neg("expect-capture-on-data", ecd_cand, "expect-capture bound to non-capture cmd #2 (data)", ref_dir=ecd_ref, scn=scn_ec_data)
+
+    scn_ec_scan = work_dir / "ctrl-ec-on-scan.scn"
+    scn_ec_scan.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 7\\r"\nrun until console-wait\nexpect-capture\nend',
+        ),
+        encoding="utf-8",
+    )
+    ecs_ref = _make_copy(scan_ref, work_dir / "ctrl-ecs-ref")
+    ecs_cand = _make_copy(scan_ref, work_dir / "ctrl-ecs-cand")
+    for d in (ecs_ref, ecs_cand):
+        _bind_manifest_scenario(d, scn_ec_scan)
+    _resign_sums(ecs_ref)
+    check_neg("expect-capture-on-scan", ecs_cand, "expect-capture bound to non-capture cmd #3 (scan)", ref_dir=ecs_ref, scn=scn_ec_scan)
+
+    # (d) Audit fixes: dropped Build Time line under --allow-build-time-diff, malformed scenario
+    #     directives, bare LCD MADCTL (36), and non-object manifest JSON.
+    c_nobt = _make_copy(c_dir, work_dir / "ctrl-info-missing-bt")
+    raw_nbt = (c_nobt / "console.bin").read_bytes()
+    nbt_i = raw_nbt.index(b"Build Time: ")
+    nbt_e = raw_nbt.index(b"\r\n", nbt_i) + 2
+    (c_nobt / "console.bin").write_bytes(raw_nbt[:nbt_i] + raw_nbt[nbt_e:])
+    check_neg("info-missing-build-time-with-allow-bt", c_nobt, "(info): non-Build-Time lines differ", allow_build_time_diff=True)
+
+    for tag, bad_line, want_msg in (
+        ("send", "send unquoted\n", "malformed send directive"),
+        ("expect-reply", "expect-reply unquoted\n", "malformed expect-reply directive"),
+        ("expect-magnitude", "expect-magnitude data s=0.5\n", "malformed expect-magnitude directive"),
+    ):
+        scn_bad_d = work_dir / f"ctrl-malformed-{tag}.scn"
+        scn_bad_d.write_text(scenario.read_text("utf-8").replace("\nend", "\n" + bad_line + "end", 1), encoding="utf-8")
+        mb_ref = _make_copy(c_dir, work_dir / f"ctrl-malformed-{tag}-ref")
+        mb_cand = _make_copy(c_dir, work_dir / f"ctrl-malformed-{tag}-cand")
+        for d in (mb_ref, mb_cand):
+            _bind_manifest_scenario(d, scn_bad_d)
+        _resign_sums(mb_ref)
+        check_neg(f"scenario-malformed-{tag}", mb_cand, want_msg, ref_dir=mb_ref, scn=scn_bad_d)
+
+    c_lcd4 = _make_copy(c_dir, work_dir / "ctrl-lcd-bare-madctl")
+    (c_lcd4 / "lcd.trace").write_text((c_lcd4 / "lcd.trace").read_text("utf-8") + "999999 36\n", encoding="utf-8")
+    check_neg("lcd-trace-bare-madctl", c_lcd4, "lcd.trace has unexpected MADCTL value(s): ['<missing>']")
+
+    c_marr = _make_copy(c_dir, work_dir / "ctrl-manifest-json-array")
+    (c_marr / "manifest.json").write_text("[]\n", encoding="utf-8")
+    check_neg("manifest-non-object-json", c_marr, "Rust: malformed manifest.json: expected JSON object")
     return pos_cases, neg_cases
 
 
