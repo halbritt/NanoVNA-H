@@ -254,11 +254,9 @@ fn check_h4_coverage(text: &str) -> Result<(), String> {
             }
         }
     }
-    // Modes 1..=6 require >= 3 H4 cases (normal, branch/clamp, degenerate);
-    // mode 7 (resonance) retains its 2 pre-existing H4 cases (cable_h4, many_resonances_h4).
+    // Modes 1..=7 require >= 3 H4 cases (normal, branch/clamp, degenerate).
     for mode in 1..=7usize {
-        let min_h4 = if mode == 7 { 2 } else { 3 };
-        if counts[mode] < min_h4 {
+        if counts[mode] < 3 {
             return Err(format!("mode {mode}: only {} H4 cases", counts[mode]));
         }
     }
