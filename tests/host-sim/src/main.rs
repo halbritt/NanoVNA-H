@@ -3,7 +3,8 @@
 //!   parse-scenario <FILE>        Validate a `nanovna-scenario 1` file (exit 0 or 2).
 //!   decode-i2c-trace <FILE>      Replay 0x60 writes from an i2c.trace through si5351_decode.
 //!   cap-control                  Runaway-loop & trace-cap guard negative control (exits 3).
-//!   run <SCENARIO> <OUTDIR>      Execute production `vna-app::Instrument` (awaits vna-app pin).
+//!   run [--spi-timing timed|zero-tick] <SCENARIO> <OUTDIR>
+//!                                Execute production `vna-app` against C bus models.
 
 use std::cell::RefCell;
 use std::env;
@@ -196,11 +197,20 @@ fn cmd_cap_control() -> ExitCode {
     }
 }
 
-fn cmd_run(scenario: &str, out_dir: &str) -> ExitCode {
+fn cmd_run(scenario: &str, out_dir: &str, spi_timing: &str) -> ExitCode {
     #[cfg(feature = "instrument")]
     {
         use std::path::Path;
-        match nanovna_host_sim::runner::run_scenario(Path::new(scenario), Path::new(out_dir)) {
+        use nanovna_host_sim::runner::{SpiTiming, run_scenario_with_timing};
+        let timing = match spi_timing {
+            "timed" => SpiTiming::Timed,
+            "zero-tick" => SpiTiming::ZeroTick,
+            other => {
+                eprintln!("host-sim: invalid --spi-timing '{other}' (expected 'timed' or 'zero-tick')");
+                return ExitCode::from(2);
+            }
+        };
+        match run_scenario_with_timing(Path::new(scenario), Path::new(out_dir), timing) {
             Ok(0) => ExitCode::SUCCESS,
             Ok(code) => ExitCode::from(code.clamp(1, 255) as u8),
             Err(e) => {
@@ -211,7 +221,7 @@ fn cmd_run(scenario: &str, out_dir: &str) -> ExitCode {
     }
     #[cfg(not(feature = "instrument"))]
     {
-        let _ = out_dir;
+        let _ = (out_dir, spi_timing);
         if cmd_parse_scenario(scenario) != ExitCode::SUCCESS {
             return ExitCode::from(2);
         }
@@ -228,10 +238,13 @@ fn main() -> ExitCode {
         Some("parse-scenario") if args.len() == 3 => cmd_parse_scenario(&args[2]),
         Some("decode-i2c-trace") if args.len() == 3 => cmd_decode_i2c_trace(&args[2]),
         Some("cap-control") if args.len() == 2 => cmd_cap_control(),
-        Some("run") if args.len() == 4 => cmd_run(&args[2], &args[3]),
+        Some("run") if args.len() == 4 => cmd_run(&args[2], &args[3], "timed"),
+        Some("run") if args.len() == 6 && args[2] == "--spi-timing" => {
+            cmd_run(&args[4], &args[5], &args[3])
+        }
         _ => {
             eprintln!(
-                "usage: nanovna-host-sim {{parse-scenario FILE|decode-i2c-trace FILE|cap-control|run SCENARIO OUTDIR}}"
+                "usage: nanovna-host-sim {{parse-scenario FILE|decode-i2c-trace FILE|cap-control|run [--spi-timing timed|zero-tick] SCENARIO OUTDIR}}"
             );
             ExitCode::from(2)
         }

@@ -92,6 +92,7 @@ pub struct RecordBundle<'a> {
     pub flash_bytes: Option<&'a [u8]>,
     pub events_log: &'a str,
     pub limits: SimLimits,
+    pub spi_timing: &'a str,
     pub exit_status: i32,
 }
 
@@ -133,7 +134,7 @@ impl RecordBundle<'_> {
             .map_err(|e| format!("write SHA256SUMS: {e}"))?;
 
         let manifest = format!(
-            "{{\n  \"board\": \"{}\",\n  \"exit_status\": {},\n  \"float_note\": \"Host x86-64 IEEE-754 floats; ARM F072 libgcc bit-exactness is owned by T12 Unicorn\",\n  \"limits\": {{\n    \"max_console_bytes\": {},\n    \"max_interrupts_per_directive\": {},\n    \"max_loop_steps\": {},\n    \"max_trace_bytes\": {},\n    \"max_virtual_ticks\": {}\n  }},\n  \"scenario\": \"{}\",\n  \"scenario_sha256\": \"{}\",\n  \"schema\": \"nanovna-host-sim/1\",\n  \"tick_unit\": \"10us\"\n}}\n",
+            "{{\n  \"board\": \"{}\",\n  \"exit_status\": {},\n  \"float_note\": \"Host x86-64 IEEE-754 floats; ARM F072 libgcc bit-exactness is owned by T12 Unicorn\",\n  \"limits\": {{\n    \"max_console_bytes\": {},\n    \"max_interrupts_per_directive\": {},\n    \"max_loop_steps\": {},\n    \"max_trace_bytes\": {},\n    \"max_virtual_ticks\": {}\n  }},\n  \"scenario\": \"{}\",\n  \"scenario_sha256\": \"{}\",\n  \"schema\": \"nanovna-host-sim/1\",\n  \"spi_timing\": \"{}\",\n  \"tick_unit\": \"10us\"\n}}\n",
             self.board,
             self.exit_status,
             self.limits.max_console_bytes,
@@ -143,6 +144,7 @@ impl RecordBundle<'_> {
             self.limits.max_virtual_ticks,
             self.scenario_name,
             self.scenario_sha256,
+            self.spi_timing,
         );
         fs::write(out_dir.join("manifest.json"), manifest)
             .map_err(|e| format!("write manifest.json: {e}"))?;
