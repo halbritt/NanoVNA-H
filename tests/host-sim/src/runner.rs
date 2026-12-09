@@ -1253,9 +1253,14 @@ fn execute_directives(
                     WorkerReply::FlashSlice(Some(b)) => {
                         if let Some((idx, &val)) = b.iter().enumerate().find(|(_, v)| **v != 0xFF) {
                             checks_failed += 1;
-                            events.push_str(&format!("{last_tick} expect-flash erased -> FAIL byte at 0x{:08x} is 0x{val:02x}\n", at + idx as u32));
+                            events.push_str(&format!(
+                                "{last_tick} expect-flash erased at=0x{at:08x} size={size} -> FAIL byte at 0x{:08x} is 0x{val:02x}\n",
+                                at + idx as u32
+                            ));
                         } else {
-                            events.push_str(&format!("{last_tick} expect-flash erased -> pass {size} bytes erased\n"));
+                            events.push_str(&format!(
+                                "{last_tick} expect-flash erased at=0x{at:08x} size={size} -> pass {size} bytes erased\n"
+                            ));
                         }
                     }
                     WorkerReply::Aborted { tick, reason, exit_status } => {
@@ -1269,7 +1274,9 @@ fn execute_directives(
                     }
                     _ => {
                         checks_failed += 1;
-                        events.push_str(&format!("{last_tick} expect-flash erased -> FAIL outside save area\n"));
+                        events.push_str(&format!(
+                            "{last_tick} expect-flash erased at=0x{at:08x} size={size} -> FAIL outside save area\n"
+                        ));
                     }
                 }
             }
@@ -1281,12 +1288,18 @@ fn execute_directives(
                         let sum = p_checksum(&b[..b.len() - 4]);
                         if got_magic != *magic {
                             checks_failed += 1;
-                            events.push_str(&format!("{last_tick} expect-flash record -> FAIL magic 0x{got_magic:08x}\n"));
+                            events.push_str(&format!(
+                                "{last_tick} expect-flash record at=0x{at:08x} size={size} magic=0x{magic:08x} -> FAIL magic 0x{got_magic:08x}\n"
+                            ));
                         } else if sum != stored {
                             checks_failed += 1;
-                            events.push_str(&format!("{last_tick} expect-flash record -> FAIL checksum 0x{sum:08x}, stored 0x{stored:08x}\n"));
+                            events.push_str(&format!(
+                                "{last_tick} expect-flash record at=0x{at:08x} size={size} magic=0x{magic:08x} -> FAIL checksum 0x{sum:08x}, stored 0x{stored:08x}\n"
+                            ));
                         } else {
-                            events.push_str(&format!("{last_tick} expect-flash record -> pass magic, checksum 0x{sum:08x}\n"));
+                            events.push_str(&format!(
+                                "{last_tick} expect-flash record at=0x{at:08x} size={size} magic=0x{magic:08x} -> pass magic, checksum 0x{sum:08x}\n"
+                            ));
                         }
                     }
                     WorkerReply::Aborted { tick, reason, exit_status } => {
@@ -1300,7 +1313,9 @@ fn execute_directives(
                     }
                     _ => {
                         checks_failed += 1;
-                        events.push_str(&format!("{last_tick} expect-flash record -> FAIL outside save area\n"));
+                        events.push_str(&format!(
+                            "{last_tick} expect-flash record at=0x{at:08x} size={size} magic=0x{magic:08x} -> FAIL outside save area\n"
+                        ));
                     }
                 }
             }

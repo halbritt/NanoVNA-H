@@ -307,6 +307,73 @@ def compare_manifest(
     }
 
 
+def _parse_firmware_int(text: str) -> int:
+    """Match firmware common.c:my_atoi (optional '-', optional '+', decimal prefix)."""
+    i = 0
+    neg = False
+    if i < len(text) and text[i] == "-":
+        neg = True
+        i += 1
+    if i < len(text) and text[i] == "+":
+        i += 1
+    val = 0
+    while i < len(text) and "0" <= text[i] <= "9":
+        val = (val * 10 + (ord(text[i]) - 48)) & 0xFFFFFFFF
+        i += 1
+    if val >= 0x80000000:
+        val -= 0x100000000
+    return -val if neg else val
+
+
+def _data_expects_numeric_rows(cmd_args: list[str]) -> bool:
+    """True when firmware main.c:cmd_data emits float rows rather than usage."""
+    if not cmd_args or cmd_args[0] != "data":
+        return False
+    if len(cmd_args) == 2:
+        sel = _parse_firmware_int(cmd_args[1])
+        return 0 <= sel < 7
+    return True
+
+
+def _format_flash_receipt(kind: str, at: int, size: int, magic: int | None = None) -> str:
+    if kind == "erased":
+        return f"erased@0x{at:08x}+{size}"
+    return f"record@0x{at:08x}+{size}:0x{magic:08x}"
+
+
+def _parse_flash_pass_receipt(rest: str) -> tuple[str | None, str | None]:
+    """Validate an events.log `expect-flash ... -> pass ...` receipt's range & length."""
+    left, right = rest.split(" -> pass ", 1)
+    left = left.split("#", 1)[0].strip()
+    ltoks = left.split()
+    rtext = right.strip()
+    if not ltoks:
+        return None, f"malformed expect-flash receipt {rest!r}"
+    if ltoks[0] == "erased":
+        if len(ltoks) != 3:
+            return None, f"malformed expect-flash erased receipt {rest!r}"
+        at, e1 = _parse_kv_u32(ltoks[1], "at", 0)
+        sz, e2 = _parse_kv_u32(ltoks[2], "size", 0)
+        m = re.fullmatch(r"(\d+) bytes erased", rtext)
+        if e1 or e2 or at is None or sz is None or sz == 0 or not m:
+            return None, f"malformed expect-flash erased receipt {rest!r}"
+        passed_n = _parse_strict_uint(m.group(1), min_val=1, max_val=0xFFFFFFFF)
+        if passed_n != sz:
+            return None, f"malformed expect-flash erased receipt {rest!r} (erased length {passed_n} != size {sz})"
+        return _format_flash_receipt("erased", at, sz), None
+    if ltoks[0] == "record":
+        if len(ltoks) != 4:
+            return None, f"malformed expect-flash record receipt {rest!r}"
+        at, e1 = _parse_kv_u32(ltoks[1], "at", 0)
+        sz, e2 = _parse_kv_u32(ltoks[2], "size", 0)
+        mg, e3 = _parse_kv_u32(ltoks[3], "magic", 0)
+        m = re.fullmatch(r"magic, checksum 0x([0-9a-fA-F]{8})", rtext)
+        if e1 or e2 or e3 or at is None or sz is None or mg is None or (at % 4 != 0) or (sz % 4 != 0) or sz < 8 or not m:
+            return None, f"malformed expect-flash record receipt {rest!r}"
+        return _format_flash_receipt("record", at, sz, mg), None
+    return None, f"malformed expect-flash receipt {rest!r}"
+
+
 def _parse_events_log(path: Path, label: str, errors: list[str]) -> tuple[dict[str, int] | None, list[str]]:
     if not path.is_file():
         errors.append(f"{label}: missing events.log")
@@ -326,9 +393,11 @@ def _parse_events_log(path: Path, label: str, errors: list[str]) -> tuple[dict[s
         elif " -> FAIL" in line:
             errors.append(f"{label}: events.log contains directive FAIL: {line.strip()}")
         if len(parts) >= 3 and parts[1] == "expect-flash" and " -> pass " in parts[2]:
-            sub = parts[2].split(None, 1)[0]
-            if sub in ("erased", "record"):
-                flash_passes.append(sub)
+            receipt, rerr = _parse_flash_pass_receipt(parts[2])
+            if rerr is not None:
+                errors.append(f"{label}: events.log:{lineno}: {rerr}")
+            elif receipt is not None:
+                flash_passes.append(receipt)
         if len(parts) >= 3 and parts[1] == "summary":
             kv = {}
             for tok in parts[2].split():
@@ -886,7 +955,7 @@ def _parse_scenario_bytes(raw_bytes: bytes) -> tuple[dict, list[str]]:
             if e1 or e2 or e3 or (at % 4 != 0) or (sz % 4 != 0) or sz < 8:
                 parse_errors.append(e1 or e2 or e3 or f"scenario line {lineno}: bad expect-flash record alignment/size")
             else:
-                flash_expects.append("record")
+                flash_expects.append(_format_flash_receipt("record", at, sz, mg))
                 directives.append({"kind": "expect-flash-record", "line": lineno, "at": at, "size": sz, "magic": mg})
         elif w0 == "expect-flash" and w1 == "erased" and len(toks) == 4 and w2 and w3:
             at, e1 = _parse_kv_u32(w2, "at", lineno)
@@ -894,7 +963,7 @@ def _parse_scenario_bytes(raw_bytes: bytes) -> tuple[dict, list[str]]:
             if e1 or e2 or sz == 0:
                 parse_errors.append(e1 or e2 or f"scenario line {lineno}: bad expect-flash erased size")
             else:
-                flash_expects.append("erased")
+                flash_expects.append(_format_flash_receipt("erased", at, sz))
                 directives.append({"kind": "expect-flash-erased", "line": lineno, "at": at, "size": sz})
         else:
             parse_errors.append(f"scenario line {lineno}: unknown or malformed directive {w0!r}")
@@ -1009,6 +1078,7 @@ def _compare_numeric_reply(
     rrep: bytes,
     data_tol: float,
     board: str,
+    expected_data_points: int | None,
     bound_exps: list[dict],
     evaluated: set[int],
     errors: list[str],
@@ -1016,6 +1086,7 @@ def _compare_numeric_reply(
     scan_mask = 0
     scan_points: int | None = None
     is_scan = name in ("scan", "scan_bin")
+    max_pts = 401 if board == "F303" else 101
     if is_scan:
         raw_mask = _parse_firmware_uint(cmd_args[4]) if len(cmd_args) >= 5 else 0
         scan_mask = ((raw_mask or 0) | 0x80) if name == "scan_bin" else (raw_mask or 0)
@@ -1023,7 +1094,6 @@ def _compare_numeric_reply(
             s0 = _parse_firmware_uint(cmd_args[1])
             s1 = _parse_firmware_uint(cmd_args[2])
             pts = _parse_firmware_uint(cmd_args[3])
-            max_pts = 401 if board == "F303" else 101
             if s0 and s1 and s0 <= s1 and pts and 1 <= pts <= max_pts:
                 scan_points = pts
         if (scan_mask & 7) == 0 or (scan_mask & 0x80):
@@ -1042,6 +1112,9 @@ def _compare_numeric_reply(
                     evaluated.add(exp["_idx"])
                     errors.append(f"expect-magnitude {exp['kind']} on cmd #{idx}: scan outmask={scan_mask} has no text floats")
             return 0.0, 0.0
+    must_be_numeric = _data_expects_numeric_rows(cmd_args) if name == "data" else (
+        is_scan and scan_points is not None and (scan_mask & 7) != 0 and (scan_mask & 0x80) == 0
+    )
     has_freq = is_scan and bool(scan_mask & 1)
     allow_ts = is_scan
     c_crlf, c_ts, crows, cvals, c_err, c_nf = _parse_strict_numeric_reply(
@@ -1057,8 +1130,14 @@ def _compare_numeric_reply(
                 evaluated.add(exp["_idx"])
         return 0.0, 0.0
     if c_err is not None:
-        # C reply itself is non-float (e.g., usage/error reply): compare exact bytes,
-        # and fail any expect-magnitude bound to this command!
+        if must_be_numeric:
+            errors.append(f"console cmd #{idx} ({name}): expected numeric reply, got {c_err}")
+            for exp in bound_exps:
+                if exp["kind"] in ("data", "scan"):
+                    evaluated.add(exp["_idx"])
+            return 0.0, 0.0
+        # Invalid data/scan arguments legitimately emit usage/error text: compare exact
+        # bytes and fail any expect-magnitude bound to this command.
         if crep != rrep:
             errors.append(f"console cmd #{idx} ({name}): non-float reply differs")
         for exp in bound_exps:
@@ -1086,6 +1165,8 @@ def _compare_numeric_reply(
         return 0.0, 0.0
     if is_scan and scan_points is not None and len(crows) != scan_points:
         errors.append(f"console cmd #{idx} (scan): expected {scan_points} rows for scan points={scan_points}, got {len(crows)}")
+    if name == "data" and expected_data_points is not None and len(crows) != expected_data_points:
+        errors.append(f"console cmd #{idx} (data): expected {expected_data_points} rows for current sweep points, got {len(crows)}")
 
     expected_scan_cols = (
         int(bool(scan_mask & 1))
@@ -1283,6 +1364,10 @@ def compare_console(
 
     max_float_diff = 0.0
     max_dut_dev = 0.0
+    max_pts = 401 if board == "F303" else 101
+    cap_w, cap_h = _board_frame_dims(board)
+    want_capture_bytes = cap_w * cap_h * 2
+    current_points: int | None = 101
     for idx, ((ccmd, crep, c_has_p), (rcmd, rrep, r_has_p)) in enumerate(zip(c_segs, r_segs)):
         if ccmd != rcmd:
             errors.append(f"console cmd #{idx}: echo differs C={ccmd!r} Rust={rcmd!r}")
@@ -1310,11 +1395,17 @@ def compare_console(
                 remaining.append(b)
         if name in ("data", "scan", "scan_bin"):
             d_diff, d_dev = _compare_numeric_reply(
-                idx, name, verb, crep, rrep, data_tol, board, remaining, evaluated, errors
+                idx, name, verb, crep, rrep, data_tol, board, current_points, remaining, evaluated, errors
             )
             max_float_diff = max(max_float_diff, d_diff)
             max_dut_dev = max(max_dut_dev, d_dev)
         else:
+            if name == "capture" and len(verb) == 1:
+                if len(crep) != want_capture_bytes or len(rrep) != want_capture_bytes:
+                    errors.append(
+                        f"console cmd #{idx} (capture): expected {want_capture_bytes} bytes for {board}, "
+                        f"got C={len(crep)} Rust={len(rrep)}"
+                    )
             if name == "info" and allow_build_time_diff:
                 if _normalize_info_build_time(crep) != _normalize_info_build_time(rrep):
                     errors.append(f"console cmd #{idx} (info): non-Build-Time lines differ")
@@ -1326,6 +1417,28 @@ def compare_console(
                 if b["kind"] in ("data", "scan"):
                     evaluated.add(b["_idx"])
                     errors.append(f"expect-magnitude {b['kind']} bound to non-numeric cmd #{idx} ({name})")
+        # Track active sweep point count so unasserted `data` commands enforce exact row shape.
+        if name == "sweep":
+            if len(verb) == 1:
+                stoks = crep.decode("ascii", "replace").strip().split()
+                if len(stoks) == 3:
+                    sp = _parse_strict_uint(stoks[2], min_val=1, max_val=max_pts)
+                    if sp is not None:
+                        current_points = sp
+            elif len(verb) == 4:
+                sp = _parse_firmware_uint(verb[3])
+                if sp is not None and 1 <= sp <= max_pts:
+                    current_points = sp
+        elif name in ("scan", "scan_bin") and len(verb) >= 4:
+            s0 = _parse_firmware_uint(verb[1])
+            s1 = _parse_firmware_uint(verb[2])
+            sp = _parse_firmware_uint(verb[3])
+            if s0 and s1 and s0 <= s1 and sp is not None and 1 <= sp <= max_pts:
+                current_points = sp
+        elif name == "recall":
+            current_points = None
+        elif name in ("clearconfig", "reset"):
+            current_points = 101
 
     for e_idx, exp in enumerate(expectations):
         if e_idx not in evaluated:
@@ -2634,7 +2747,7 @@ def build_self_check_cases(
     for d in (ef_ref, ef_cand):
         _bind_manifest_scenario(d, scn_ef)
     _resign_sums(ef_ref)
-    check_neg("events-log-missing-expect-flash-outcome", ef_cand, "events.log expect-flash pass sequence [] != scenario ['erased']", ref_dir=ef_ref, scn=scn_ef)
+    check_neg("events-log-missing-expect-flash-outcome", ef_cand, "events.log expect-flash pass sequence [] != scenario ['erased@0x08018000+32768']", ref_dir=ef_ref, scn=scn_ef)
 
     fbm_ref = _make_copy(c_dir, work_dir / "ctrl-fb-missing-declared-ref")
     fbm_cand = _make_copy(c_dir, work_dir / "ctrl-fb-missing-declared-cand")
@@ -2705,6 +2818,81 @@ def build_self_check_cases(
         (d / "flash.bin").write_bytes(b"")
     _resign_sums(eflash_ref)
     check_neg("flash-bin-empty-both", eflash_cand, "flash.bin is empty", ref_dir=eflash_ref)
+
+    # 28. R53d MEDIUM-3 INTAKE CONTROLS: flash receipt validation & unasserted data/capture shape.
+    scn_ef_rng = work_dir / "ctrl-ef-range.scn"
+    scn_ef_rng.write_text(
+        scn_no_mag.read_text("utf-8").replace("\nend", "\nexpect-flash erased at=0x08019800 size=26624\nend", 1),
+        encoding="utf-8",
+    )
+    efr_ref = _make_copy(c_dir, work_dir / "ctrl-ef-range-ref")
+    efr_cand = _make_copy(c_dir, work_dir / "ctrl-ef-range-cand")
+    efr_ok_line = "134825 expect-flash erased at=0x08019800 size=26624 -> pass 26624 bytes erased\n"
+    efr_sub_line = "134825 expect-flash erased at=0x08018000 size=32768 -> pass 32768 bytes erased\n"
+    (efr_ref / "events.log").write_text((efr_ref / "events.log").read_text("utf-8") + efr_ok_line, encoding="utf-8")
+    (efr_cand / "events.log").write_text((efr_cand / "events.log").read_text("utf-8") + efr_sub_line, encoding="utf-8")
+    for d in (efr_ref, efr_cand):
+        _bind_manifest_scenario(d, scn_ef_rng)
+    _resign_sums(efr_ref)
+    check_neg(
+        "events-log-flash-substituted-receipt",
+        efr_cand,
+        "Rust: events.log expect-flash pass sequence ['erased@0x08018000+32768'] != scenario ['erased@0x08019800+26624']",
+        ref_dir=efr_ref,
+        scn=scn_ef_rng,
+    )
+
+    eflen_cand = _make_copy(efr_ref, work_dir / "ctrl-ef-bad-len-cand")
+    (eflen_cand / "events.log").write_text(
+        (eflen_cand / "events.log").read_text("utf-8").replace("-> pass 26624 bytes erased", "-> pass 32768 bytes erased"),
+        encoding="utf-8",
+    )
+    check_neg(
+        "events-log-flash-erased-length-mismatch",
+        eflen_cand,
+        "malformed expect-flash erased receipt",
+        ref_dir=efr_ref,
+        scn=scn_ef_rng,
+    )
+
+    dg_ref = _make_copy(c_dir, work_dir / "ctrl-data-unasserted-garbage-ref")
+    dg_cand = _make_copy(c_dir, work_dir / "ctrl-data-unasserted-garbage-cand")
+    dg_blob = raw_dc[:dcp] + b"garbage\r\n" + PROMPT
+    for d in (dg_ref, dg_cand):
+        (d / "console.bin").write_bytes(dg_blob)
+        _bind_manifest_scenario(d, scn_no_mag)
+    _resign_sums(dg_ref)
+    check_neg("data-unasserted-garbage-both", dg_cand, "console cmd #2 (data): expected numeric reply", ref_dir=dg_ref, scn=scn_no_mag)
+
+    de_ref = _make_copy(c_dir, work_dir / "ctrl-data-unasserted-empty-ref")
+    de_cand = _make_copy(c_dir, work_dir / "ctrl-data-unasserted-empty-cand")
+    de_blob = raw_dc[:dcp] + PROMPT
+    for d in (de_ref, de_cand):
+        (d / "console.bin").write_bytes(de_blob)
+        _bind_manifest_scenario(d, scn_no_mag)
+    _resign_sums(de_ref)
+    check_neg("data-unasserted-empty-both", de_cand, "console cmd #2 (data): expected numeric reply, got empty reply", ref_dir=de_ref, scn=scn_no_mag)
+
+    dr_ref = _make_copy(c_dir, work_dir / "ctrl-data-unasserted-short-rows-ref")
+    dr_cand = _make_copy(c_dir, work_dir / "ctrl-data-unasserted-short-rows-cand")
+    dr_blob = raw_dc[:dcp] + b"0.500000000 0.000000000\r\n" + PROMPT
+    for d in (dr_ref, dr_cand):
+        (d / "console.bin").write_bytes(dr_blob)
+        _bind_manifest_scenario(d, scn_no_mag)
+    _resign_sums(dr_ref)
+    check_neg("data-unasserted-short-rows-both", dr_cand, "console cmd #2 (data): expected 101 rows for current sweep points, got 1", ref_dir=dr_ref, scn=scn_no_mag)
+
+    scn_cap_unass = work_dir / "ctrl-cap-unasserted.scn"
+    scn_cap_unass.write_text(scn_no_mag.read_text("utf-8").replace("data 0", "capture"), encoding="utf-8")
+    cu_ref = _make_copy(c_dir, work_dir / "ctrl-cap-unasserted-short-ref")
+    cu_cand = _make_copy(c_dir, work_dir / "ctrl-cap-unasserted-short-cand")
+    cu_cut = raw_dc.index(b"data 0\r\n")
+    cu_blob = raw_dc[:cu_cut] + b"capture\r\nxyz" + PROMPT
+    for d in (cu_ref, cu_cand):
+        (d / "console.bin").write_bytes(cu_blob)
+        _bind_manifest_scenario(d, scn_cap_unass)
+    _resign_sums(cu_ref)
+    check_neg("capture-unasserted-short-both", cu_cand, "console cmd #2 (capture): expected 153600 bytes for F072, got C=3 Rust=3", ref_dir=cu_ref, scn=scn_cap_unass)
 
     return pos_cases, neg_cases
 
