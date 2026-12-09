@@ -295,20 +295,30 @@ def main(argv: list[str]) -> int:
             "if not (allow_c_candidate and _is_c_oracle_manifest(data)):",
             "if not _is_c_oracle_manifest(data):",
         ),
-        # R53e imported-record intake logic mutants:
+        # R53e / R53f imported-record intake & exact i2c_bus.c / final-flash logic mutants:
         (
-            "i2c.trace event grammar validation bypassed (R53e-2)",
-            "if not _valid_i2c_event(ev):",
-            "if False:",
+            "i2c.trace exact i2c_bus.c validator bypassed (R53f-3)",
+            "bad = _validate_i2c_trace_events(events)",
+            "bad = None",
         ),
         (
-            "i2c.trace event grammar checks Rust only (R53e-2)",
+            "i2c.trace validator checks Rust only (R53f-3)",
             'for label, events in (("C", cl), ("Rust", rl)):',
             'for label, events in (("Rust", rl),):',
         ),
         (
-            "i2c.trace codec annotation address check bypassed (R53e-2)",
-            'if m.group("ann") and m.group("addr") != "18":',
+            "i2c.trace codec annotation equality bypassed (R53f-3)",
+            'if m.group("ann") != expected_ann:',
+            "if False:",
+        ),
+        (
+            "i2c.trace codec page==1 state guard bypassed (R53f-3)",
+            "elif codec_page == 1 and reg == 0x37:",
+            "elif reg == 0x37:",
+        ),
+        (
+            "i2c.trace codec route_to_input decode bypassed (R53f-3)",
+            "if in3 and not in1:",
             "if False:",
         ),
         (
@@ -320,6 +330,36 @@ def main(argv: list[str]) -> int:
             "events.log expect-flash record checksum parity bypassed (R53e-2)",
             "if cc is not None and rc is not None and c_passes == r_passes and c_checksums != r_checksums:",
             "if False:",
+        ),
+        (
+            "final flash vs receipt/image check bypassed (R53f-2)",
+            "ferr = _check_final_flash_directive(img, board, fdir, rcsum)",
+            "ferr = None",
+        ),
+        (
+            "final flash recomputed P-CHECKSUM check bypassed (R53f-2)",
+            "if calc != stored:",
+            "if False:",
+        ),
+        (
+            "final flash receipt checksum agreement bypassed (R53f-2)",
+            "if receipt_csum != want_csum:",
+            "if False:",
+        ),
+        (
+            "final flash erased-bytes check bypassed (R53f-2)",
+            'if region != b"\\xff" * size:',
+            "if False:",
+        ),
+        (
+            "final flash requires flash.bin bypassed (R53f-2)",
+            "flash_required = flash_written or bool(final_flash_directives)",
+            "flash_required = flash_written",
+        ),
+        (
+            "final flash checks Rust only (R53f-2)",
+            'for label, img, passes, r_csums in (\n                    ("C", cb, c_passes, c_checksums),\n                    ("Rust", rb, r_passes, r_checksums),\n                ):',
+            'for label, img, passes, r_csums in (\n                    ("Rust", rb, r_passes, r_checksums),\n                ):',
         ),
     ]
     extra_killed = 0
@@ -335,7 +375,7 @@ def main(argv: list[str]) -> int:
         else:
             unallowed_survived.append((0, "LOGIC_MUTANT", label))
 
-    # Verify CLI refuses missing --scenario (R33b D).
+    # Verify CLI refuses missing --scenario (R33b D) and writes JSON ok:false on invalid UTF-8 (R53f-4).
     cli_proc = subprocess.run(
         [sys.executable, "-I", "-B", str(cmp_path), "--c-dir", str(args.c_dir), "--rust-dir", str(args.c_dir)],
         text=True,
@@ -345,11 +385,41 @@ def main(argv: list[str]) -> int:
     if not cli_ok:
         unallowed_survived.append((0, "CLI", "--scenario not required"))
 
+    utf8_json = args.work_dir / "cli-invalid-utf8.json"
+    utf8_json.unlink(missing_ok=True)
+    utf8_proc = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            str(cmp_path),
+            "--c-dir",
+            str(args.work_dir / "ctrl-r53f-i2c-bad-utf8-ref"),
+            "--rust-dir",
+            str(args.work_dir / "ctrl-r53f-i2c-bad-utf8-cand"),
+            "--scenario",
+            str(args.scenario),
+            "--allow-c-candidate",
+            "--json-out",
+            str(utf8_json),
+        ],
+        text=True,
+        capture_output=True,
+    )
+    import json as _json
+    utf8_ok = False
+    if utf8_proc.returncode == 1 and "Traceback" not in utf8_proc.stderr and utf8_json.is_file():
+        utf8_data = _json.loads(utf8_json.read_text("utf-8"))
+        utf8_ok = (utf8_data.get("ok") is False) and any("invalid UTF-8" in e for e in utf8_data.get("errors", []))
+    if not utf8_ok:
+        unallowed_survived.append((0, "CLI", "invalid UTF-8 trace did not produce clean JSON ok:false"))
+
     print(
         f"check_mutants.py: reporting sites killed {killed}/{len(sites)} "
         f"(allow-listed defensive survivors: {len(allowed_survived)}, unallowed: {len(unallowed_survived)}); "
         f"regex/logic mutants killed {extra_killed}/{len(extra_checks)}; "
-        f"CLI --scenario required: {'OK' if cli_ok else 'FAIL'}"
+        f"CLI --scenario required: {'OK' if cli_ok else 'FAIL'}; "
+        f"CLI invalid-UTF8 JSON: {'OK' if utf8_ok else 'FAIL'}"
     )
     for ln, fn, snip in unallowed_survived:
         print(f"  UNALLOWED SURVIVOR line {ln} ({fn}): {snip}", file=sys.stderr)
