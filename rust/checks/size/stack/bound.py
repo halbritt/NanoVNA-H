@@ -213,7 +213,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections import defaultdict
+from collections import defaultdict, deque
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -1837,6 +1837,56 @@ def no_stack_args(img, flows):
     return ok
 
 
+def cycle_nodes(succ):
+    """Nodes of the directed graph `succ` that lie on at least one cycle (in a strongly connected
+    component of size > 1 or with a self-loop), computed by iterative Tarjan's algorithm."""
+    n = len(succ)
+    index = [-1] * n
+    low = [0] * n
+    on_stack = [False] * n
+    stack = []
+    cyc = set()
+    next_idx = 0
+    for start in range(n):
+        if index[start] != -1:
+            continue
+        frames = [(start, 0)]
+        index[start] = low[start] = next_idx
+        next_idx += 1
+        stack.append(start)
+        on_stack[start] = True
+        while frames:
+            v, ei = frames[-1]
+            if ei < len(succ[v]):
+                frames[-1] = (v, ei + 1)
+                w = succ[v][ei]
+                if index[w] == -1:
+                    index[w] = low[w] = next_idx
+                    next_idx += 1
+                    stack.append(w)
+                    on_stack[w] = True
+                    frames.append((w, 0))
+                elif on_stack[w] and index[w] < low[v]:
+                    low[v] = index[w]
+            else:
+                frames.pop()
+                if frames:
+                    p = frames[-1][0]
+                    if low[v] < low[p]:
+                        low[p] = low[v]
+                if low[v] == index[v]:
+                    comp = []
+                    while True:
+                        u = stack.pop()
+                        on_stack[u] = False
+                        comp.append(u)
+                        if u == v:
+                            break
+                    if len(comp) > 1 or comp[0] in succ[comp[0]]:
+                        cyc.update(comp)
+    return cyc
+
+
 class Flow:
     """The control flow graph of one function, the state at each instruction, and the queries
     that follow every path back from an instruction (module docstring)."""
@@ -1914,32 +1964,46 @@ class Flow:
         for k, s in enumerate(self.succ):
             for j in s:
                 self.preds[j].append(k)
+        self.cycle = cycle_nodes(self.succ)
         self.state = self.depth = self.consts = self.outs = None
         self.exact = False
         self.escaped = None
 
-    def forward(self):
+    def forward(self, budget=None):
         """The state before every instruction (module docstring) and after it."""
         img, ins, succ, n = self.img, self.ins, self.succ, len(self.ins)
         st = [None] * n
 
         changes = [0] * n
+        limit = max(50000, 2000 * n) if budget is None else budget
+        steps = 0
 
-        def run(work):
+        def run(seeds):
+            nonlocal steps
+            work = deque(seeds)
+            in_work = [False] * n
+            for k in seeds:
+                in_work[k] = True
             while work:
-                k = work.pop()
+                steps += 1
+                if steps > limit:
+                    raise ToolError(f"{img.label[self.f]}: dataflow iteration exceeded budget ({limit} steps)")
+                k = work.popleft()
+                in_work[k] = False
                 out = step(img, ins[k], st[k])
                 for s in succ[k]:
                     new = out if st[s] is None else join(st[s], out)
                     if new != st[s]:
                         if new[0] > 0x10000:
                             raise ToolError(f"{img.label[self.f]} {ins[s][0]:#x}: the frame grows without bound")
-                        if st[s] is not None:
+                        if st[s] is not None and s in self.cycle:
                             changes[s] += 1
                             if changes[s] > 8:
                                 new = widen(st[s], new)
                         st[s] = new
-                        work.append(s)
+                        if not in_work[s]:
+                            work.append(s)
+                            in_work[s] = True
         if n:
             st[0] = START
             run([0])
@@ -3565,7 +3629,7 @@ CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_view
             "control_t2_mem_wb", "control_t2_wide_ops", "control_conservative_default", "control_fpu_ext_frame",
             "control_basepri_lock", "control_t2_writeback", "control_t2_quiet_callee",
             "control_outlined_inline", "control_outlined_refuse", "control_compiler_helpers",
-            "control_vmov_taint")
+            "control_vmov_taint", "control_widen_cycle")
 
 
 def controls(check, raises, failures):
@@ -4693,6 +4757,80 @@ def control_vmov_taint(check, raises):
            lambda: one("w", [(W, "vldr", "s0, [r4, r5]"), (W + 4, "bx", "lr")]), "unmodeled VFP memory")
     raises("unmodeled ldrex reg-offset refused",
            lambda: one("w", [(W, "ldrex", "r0, [r4, r5]"), (W + 4, "bx", "lr")]), "unmodeled exclusive")
+
+
+def control_widen_cycle(check, raises):
+    """P2 D2c: widen only at nodes on a cycle (Tarjan SCCs over the whole CFG including jump
+    tables and inlined outlined bodies), with a fixed-budget ToolError:
+    (1) an acyclic merge with >8 predecessors keeps its exact floor;
+    (2) a single-entry loop still widens to MINKEY and terminates;
+    (3) an irreducible loop entered at two distinct nodes still widens to MINKEY and terminates;
+    (4) exceeding the iteration budget raises ToolError."""
+    LA, lit = 0x2A00, F + 0x70
+    extra = {LA: ("la", [(LA, "bx", "lr")])}
+    # (1) Acyclic 10-way fan-in via inline tbb: arms 0..9 load sp+56, sp+52, ..., sp+20 (all > sp+4)
+    # into r4, meeting at merge M (outside any cycle). M keeps floor -52 > -68, so str [r4, r2]
+    # does not kill the literal stored at [sp, #4] (key -68) and blx r3 resolves to LA.
+    # Setup: F..F+12, tbb at F+12 -> table at F+16 (10 bytes: F+16..F+25, pad F+26..F+27)
+    arms_start = F + 0x1C
+    merge_addr = arms_start + 10 * 4
+    ins_acyc = [
+        (F, "push", "{r4, lr}"), (F + 2, "sub", "sp, #64"),
+        (F + 4, "ldr", f"r3, [pc, #{lit - ((F + 8) & ~3)}]"), (F + 6, "str", "r3, [sp, #4]"),
+        (F + 8, "nop", ""), (F + 12, "tbb", "[pc, r0]"),
+    ]
+    mem = {}
+    for i in range(10):
+        arm_a = arms_start + 4 * i
+        mem[F + 16 + i] = (arm_a - (F + 16)) // 2
+        ins_acyc.append((arm_a, "add", f"r4, sp, #{56 - 4 * i}"))
+        ins_acyc.append((arm_a + 2, "b", f"{merge_addr:x} <f+{merge_addr - F:#x}>"))
+    mem[F + 26] = mem[F + 27] = 0
+    ins_acyc += [
+        (merge_addr, "str", "r1, [r4, r2]"), (merge_addr + 2, "ldr", "r3, [sp, #4]"),
+        (merge_addr + 4, "blx", "r3"), (merge_addr + 6, "add", "sp, #64"),
+        (merge_addr + 8, "pop", "{r4, pc}"),
+    ]
+    ba = one("_ZN1f", ins_acyc, extra, words={lit: LA | 1}, mem=mem)
+    m_idx = next(k for k, x in enumerate(ba.flow[F].ins) if x[0] == merge_addr)
+    check("acyclic 10-way merge: merge not on cycle and keeps exact floor -52",
+          (m_idx in ba.flow[F].cycle, ba.flow[F].state[m_idx][3].get("r4")), (False, -52))
+    check("acyclic 10-way merge: spill at [sp, #4] survives -> resolves LA",
+          ([r[3] for r in ba.resolved if r[0] == F], len(ba.unresolved)), ([[LA]], 0))
+    # (2) Real single-entry loop decrements r4 -> widens to MINKEY, kills [sp, #4]
+    ins_loop = [
+        (F, "push", "{r4, lr}"), (F + 2, "sub", "sp, #64"),
+        (F + 4, "ldr", f"r3, [pc, #{lit - ((F + 8) & ~3)}]"), (F + 6, "str", "r3, [sp, #4]"),
+        (F + 8, "add", "r4, sp, #56"),
+        (F + 12, "subs", "r4, r4, #4"), (F + 16, "cmp", "r0, #0"),
+        (F + 20, "bne", f"{F + 12:x} <f+0xc>"),
+        (F + 24, "str", "r1, [r4, #0]"), (F + 28, "ldr", "r3, [sp, #4]"),
+        (F + 32, "blx", "r3"), (F + 36, "add", "sp, #64"), (F + 40, "pop", "{r4, pc}"),
+    ]
+    bl = one("_ZN1f", ins_loop, extra, words={lit: LA | 1})
+    check("single-entry loop widens r4 to MINKEY and kills spill",
+          (5 in bl.flow[F].cycle, bl.flow[F].state[5][3].get("r4"), len(bl.unresolved)),
+          (True, MINKEY, 1))
+    # (3) Irreducible loop entered at two distinct nodes (A and B) -> both in SCC, widens to MINKEY
+    # Entry branches either to A (F+16) or to B (F+28); A <-> B form an irreducible 2-entry cycle.
+    ins_irr = [
+        (F, "push", "{r4, lr}"), (F + 2, "sub", "sp, #64"),
+        (F + 4, "ldr", f"r3, [pc, #{lit - ((F + 8) & ~3)}]"), (F + 6, "str", "r3, [sp, #4]"),
+        (F + 8, "add", "r4, sp, #56"), (F + 12, "beq", f"{F + 28:x} <f+0x1c>"),
+        (F + 16, "subs", "r4, r4, #4"), (F + 20, "cbz", f"r1, {F + 36:x} <f+0x24>"),
+        (F + 24, "b", f"{F + 28:x} <f+0x1c>"),
+        (F + 28, "subs", "r4, r4, #4"), (F + 32, "bne", f"{F + 16:x} <f+0x10>"),
+        (F + 36, "str", "r1, [r4, #0]"), (F + 40, "ldr", "r3, [sp, #4]"),
+        (F + 44, "blx", "r3"), (F + 48, "add", "sp, #64"), (F + 52, "pop", "{r4, pc}"),
+    ]
+    bi = one("_ZN1f", ins_irr, extra, words={lit: LA | 1})
+    check("irreducible 2-entry loop: both A & B in cycle, widens to MINKEY, kills spill",
+          (6 in bi.flow[F].cycle and 9 in bi.flow[F].cycle,
+           bi.flow[F].state[6][3].get("r4"), len(bi.unresolved)),
+          (True, MINKEY, 1))
+    # (4) Exceeding the fixed iteration budget raises ToolError
+    raises("exceeding dataflow iteration budget raises ToolError",
+           lambda: bl.flow[F].forward(budget=5), "exceeded budget")
 
 
 def run_controls(other=None):

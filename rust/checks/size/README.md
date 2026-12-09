@@ -583,7 +583,11 @@ The self-test covers:
 - the R46h Finding 2 taint-preservation control (`control_vmov_taint`): all
   `vmov`/`vmov.f32`/`vmov.f64` forms normalized to `s0-s31`, `vabs`/`vneg` and
   VFP ALU propagation, `vpush`/`vpop`/`vldr`/`vstr`/`vldm`/`vstm`, IT moves,
-  zero/unknown shifts, `bfc`/`bfi`, `ldrex`/`strex`, and fail-closed refusals.
+  zero/unknown shifts, `bfc`/`bfi`, `ldrex`/`strex`, and fail-closed refusals;
+- the P2 cycle-only widening control (`control_widen_cycle`): acyclic 10-way
+  `tbb` fan-in keeps its exact floor, single-entry and irreducible two-entry
+  loops widen to `MINKEY` via Tarjan SCCs, and exceeding the iteration budget
+  raises `ToolError`.
 
 Limits:
 - The bound is as good as `h.toml`: a wrong target set, table size, interrupt
