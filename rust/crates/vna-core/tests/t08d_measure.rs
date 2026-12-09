@@ -286,23 +286,43 @@ fn h4_coverage_guard_rejects_dummy_and_short_cases() {
              op mode {mode}\nop prepare\n  accepted 1\n  memory {mode} 00000000\nend\n"
         )
     };
-    let build_with_mode1 = |mode1_blocks: &str| {
+    let build_for_mode = |target_mode: u8, target_blocks: &str| {
         let mut text = String::from("data d401 401\ndata d101 101\n");
-        text.push_str(mode1_blocks);
-        for mode in 2..=7u8 {
-            for i in 0..3 {
-                text.push_str(&valid_block(&format!("m{mode}_{i}"), "d401", mode));
+        for mode in 1..=7u8 {
+            if mode == target_mode {
+                text.push_str(target_blocks);
+            } else {
+                for i in 0..3 {
+                    text.push_str(&valid_block(&format!("m{mode}_{i}"), "d401", mode));
+                }
             }
         }
         text
     };
 
     // Valid baseline for every mode 1..=7 (3 blocks per mode at the guard floor) must pass.
-    let valid_m1: String = (0..3).map(|i| valid_block(&format!("m1_{i}"), "d401", 1)).collect();
-    check_h4_coverage(&build_with_mode1(&valid_m1))
+    let valid_m1: String = (0..3)
+        .map(|i| valid_block(&format!("m1_{i}"), "d401", 1))
+        .collect();
+    check_h4_coverage(&build_for_mode(1, &valid_m1))
         .unwrap_or_else(|e| panic!("valid baseline all modes failed: {e}"));
 
-    // One defect at a time in mode 1 only while modes 2..=7 stay valid; error must name mode 1.
+    // L1: every mode N in 1..=7 requires 3 blocks (two valid blocks for N must fail "mode N:").
+    for mode in 1..=7u8 {
+        let two_blocks: String = (0..2)
+            .map(|i| valid_block(&format!("two_{mode}_{i}"), "d401", mode))
+            .collect();
+        let text = build_for_mode(mode, &two_blocks);
+        let err =
+            check_h4_coverage(&text).expect_err(&format!("mode {mode}: two blocks must fail"));
+        let prefix = format!("mode {mode}:");
+        assert!(
+            err.starts_with(&prefix),
+            "mode {mode}: expected {prefix:?}, got {err}"
+        );
+    }
+
+    // One defect at a time in mode 1 only while modes 2..=7 stay valid; error must start "mode 1:".
     let no_prep_no_mem: String = (0..3)
         .map(|i| {
             format!(
@@ -311,7 +331,9 @@ fn h4_coverage_guard_rejects_dummy_and_short_cases() {
             )
         })
         .collect();
-    let short_101: String = (0..3).map(|i| valid_block(&format!("s{i}"), "d101", 1)).collect();
+    let short_101: String = (0..3)
+        .map(|i| valid_block(&format!("s{i}"), "d101", 1))
+        .collect();
     let prep_no_mem: String = (0..3)
         .map(|i| {
             format!(
@@ -337,17 +359,39 @@ fn h4_coverage_guard_rejects_dummy_and_short_cases() {
         })
         .collect();
 
+    // L2: two valid blocks for mode 1 plus one defective third block for remaining guard lines.
+    let two_valid_m1: String = (0..2)
+        .map(|i| valid_block(&format!("v1_{i}"), "d401", 1))
+        .collect();
+    let h4_zero_third = format!(
+        "{two_valid_m1}\
+         case z0 d401 h4=0 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+         op mode 1\nop prepare\n  accepted 1\n  memory 1 00000000\nend\n"
+    );
+    let missing_dataset_third = format!("{two_valid_m1}{}", valid_block("miss0", "missing", 1));
+    let mode_clears_prepare_third = format!(
+        "{two_valid_m1}\
+         case c0 d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+         op mode 1\nop prepare\nop mode 2\n  memory 1 00000000\nend\n"
+    );
+
     for (label, blocks) in [
         ("no prepare, no memory", no_prep_no_mem),
         ("101-point data", short_101),
         ("prepare, no memory", prep_no_mem),
         ("wrong mode memory", wrong_mode_mem),
         ("memory before prepare", mem_before_prep),
+        ("h4=0 header", h4_zero_third),
+        ("data set without a data line", missing_dataset_third),
+        ("memory after a later op mode", mode_clears_prepare_third),
     ] {
-        let text = build_with_mode1(&blocks);
+        let text = build_for_mode(1, &blocks);
         let err = check_h4_coverage(&text)
             .expect_err(&format!("{label}: expected check_h4_coverage to fail"));
-        assert!(err.contains("mode 1:"), "{label}: expected mode 1 error, got {err}");
+        assert!(
+            err.starts_with("mode 1:"),
+            "{label}: expected mode 1 error, got {err}"
+        );
     }
 }
 
