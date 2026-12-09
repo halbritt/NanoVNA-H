@@ -1614,3 +1614,71 @@ fn nested_service_preserves_split_input_and_cancels_a_waiter_on_reconnect() {
         assert_eq!(&*host.output.borrow(), b"trace\r\nerr: busy\r\nch> touch 3 4\r\nch> release\r\nch> touch 7 8\r\nch> release\r\nch> ");
     }
 }
+
+#[test]
+fn stored_wait_command_survives_input_wait_while_immediate_query_is_refused() {
+    for caps in [&H, &H4] {
+        let mut fixture = Fixture::new(0, false);
+        let clock = TestClock::default();
+        let host = UsbHost::new();
+        let mut usb = TimedCdc(&host, &clock);
+        let mut serial = SerialPort::default();
+        let wire = Wire::new(&mut usb, &mut serial, &clock, Connection::Usb);
+        let console = console::Console::default();
+        console
+            .poll(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+
+        // A stored wait-flag command (`config`) survives entering Activity::INPUT_WAIT
+        // and runs once the UI clears.
+        fixture.activity = Activity::UI;
+        host.output.borrow_mut().clear();
+        host.input.borrow_mut().extend(b"config flip 1\r");
+        console
+            .poll_nested(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert!(console.has_pending());
+        assert_eq!(&*host.output.borrow(), b"config flip 1\r\n");
+
+        fixture.activity = Activity::UI | Activity::INPUT_WAIT;
+        console
+            .poll_nested(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        console
+            .dispatch(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert!(console.has_pending());
+        assert_eq!(fixture.mutations.get(), 0);
+        assert_eq!(&*host.output.borrow(), b"config flip 1\r\n");
+
+        fixture.activity = Activity::default();
+        console
+            .dispatch(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert!(!console.has_pending());
+        assert_eq!(fixture.mutations.get(), 1);
+        assert_eq!(&*host.output.borrow(), b"config flip 1\r\nch> ");
+
+        // An immediate query stored under timed UI is refused on entry into INPUT_WAIT.
+        fixture.activity = Activity::UI;
+        host.output.borrow_mut().clear();
+        host.input.borrow_mut().extend(b"version\r");
+        console
+            .poll_nested(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert!(console.has_pending());
+        fixture.activity = Activity::UI | Activity::INPUT_WAIT;
+        console
+            .poll_nested(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert!(!console.has_pending());
+        assert_eq!(&*host.output.borrow(), b"version\r\nerr: busy\r\nch> ");
+    }
+}
