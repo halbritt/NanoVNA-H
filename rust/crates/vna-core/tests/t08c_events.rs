@@ -159,6 +159,9 @@ struct TestHost<const POINTS: usize, const H4: bool> {
     /// The directory reads of every walk, as `f_readdir` of the oracle
     /// counts them.
     dir_reads: u32,
+    /// Tracks `AppState::measurement_io_active` so transitions from active to
+    /// inactive record `"end_io"` in the exact order of `end_measurement_io`.
+    io_active: bool,
 }
 
 /// `file_opt[].ext`, ui.c:2141-2152.
@@ -315,19 +318,38 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             card_restore: false,
             capture: 0,
             dir_reads: 0,
+            io_active: false,
         }
     }
 
-    /// Add a line to the record. The record has a size limit: a loop of the
-    /// UI or of this host that does not end fails the test instead of
-    /// filling the memory of the machine.
-    fn record(&mut self, line: String) {
+    /// Record `"end_io"` whenever `AppState::end_measurement_io` clears the
+    /// reservation, matching `host_end_io` in `oracle.c` so the ordering with
+    /// `release_sd`, display calls and message boxes is compared line for line.
+    fn sync_io(&mut self) {
+        let active = self.app.measurement_io_active();
+        if self.io_active && !active {
+            self.io_active = false;
+            self.push_record("end_io".to_owned());
+        } else {
+            self.io_active = active;
+        }
+    }
+
+    fn push_record(&mut self, line: String) {
         assert!(
             self.log.len() < RECORD_LINES,
             "the record passed {RECORD_LINES} lines; the last: {:?}",
             &self.log[self.log.len() - 12..]
         );
         self.log.push(line);
+    }
+
+    /// Add a line to the record. The record has a size limit: a loop of the
+    /// UI or of this host that does not end fails the test instead of
+    /// filling the memory of the machine.
+    fn record(&mut self, line: String) {
+        self.sync_io();
+        self.push_record(line);
     }
 
     fn apply_schedule(&mut self) {
@@ -663,12 +685,15 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
     type Plot = Plot;
 
     fn app(&mut self) -> &mut AppState<POINTS> {
+        self.sync_io();
         &mut self.app
     }
     fn app_plot(&mut self) -> (&mut AppState<POINTS>, &mut Plot) {
+        self.sync_io();
         (&mut self.app, &mut self.plot)
     }
     fn ui(&mut self) -> &mut Ui {
+        self.sync_io();
         &mut self.ui
     }
 
@@ -4045,6 +4070,7 @@ fn browser_matches_c() {
                 "load",
                 "unlink",
                 "release_sd",
+                "end_io",
                 "claim",
                 "clear",
             ],
@@ -4186,7 +4212,7 @@ fn save_file_matches_c() {
         assert_reached(
             target,
             &reached,
-            &["open", "save", "release_sd", "claim", "draw_all"],
+            &["open", "save", "release_sd", "end_io", "claim", "draw_all"],
         );
     }
 }

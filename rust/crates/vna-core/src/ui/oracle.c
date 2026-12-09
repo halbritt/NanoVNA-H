@@ -196,8 +196,13 @@ static trace_info_t host_trace_info[HOST_TRACE_TYPES];
 // scripted card), the functions of main.c that only the file half calls, and
 // the savers and loaders of ui.c:1509-2085.
 static void host_release_sd(void);
+static void host_end_io(void) {
+  host_log("end_io");
+  end_measurement_io();
+}
 static int host_capture, host_card_restore;
 #define shell_ui_release_sd() host_release_sd()
+#define end_measurement_io() host_end_io()
 #define draw_all() host_log("draw_all")
 // The viewer loop of `browser_open_file` (vna_browser.c:188) spins for 100 ms
 // in `delayMilliseconds`; the port waits 100 ms in `Host::wait`.
