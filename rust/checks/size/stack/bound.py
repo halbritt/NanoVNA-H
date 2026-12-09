@@ -618,12 +618,16 @@ def step(img, insn, state):
                                                       if type(key) is tuple or key >= -depth]), None)
         if given is not None:  # a callee given a stack address may store it at or above itself, or return it
             hold(("ge", given), RECEIVED)
+        mr = getattr(img, "must_writes_ret", None)
+        written = mr.get(tgt, set()) if (mn == "bl" and mr is not None) else set()
         for r in CLOBBER:
             consts.pop(r, None)
             sp.pop(r, None)
-            may.pop(r, None)
+            if r in written:
+                may.pop(r, None)
         if given is not None:
-            may["r0"] = may["r1"] = RECEIVED
+            may["r0"] = lower(may.get("r0"), RECEIVED)
+            may["r1"] = lower(may.get("r1"), RECEIVED)
         return depth, consts, sp, may, spw, out
     if mn in ("pop", "ldmia", "stmia"):
         regs = reglist(ops) if mn != "stmia" else []
@@ -858,16 +862,28 @@ def _entry_insn_rw(img, f, insn, targets=None):
     if mn == "blx":
         return True, {ops.strip()} & args, set(), set(), True
     if mn == "bl":
-        c = enters(img, f, int(ops.split()[0], 16), a, call=True)
-        return True, set(), set(), ({c} if c is not None else set()), False
+        t = int(ops.split()[0], 16)
+        c = enters(img, f, t, a, call=True)
+        if c is None or t != c:
+            return True, set(), set(), set(), True
+        return True, set(), set(), {c}, False
     if COND_BRANCH.match(mn) and ops:
-        c = enters(img, f, int(ops.split()[0], 16), a)
+        t = int(ops.split()[0], 16)
+        c = enters(img, f, t, a)
+        if c is not None and t != c:
+            return True, set(), set(), set(), True
         return True, set(), set(), ({c} if c is not None else set()), False
     if mn in ("mov", "add") and ops.startswith("pc,"):
         src = ops.split(",")[1].strip()
         ts = targets.get(a) if targets is not None else None
         if isinstance(ts, list):
-            cs = {c for t in ts if (c := enters(img, f, t, a)) is not None}
+            cs = set()
+            for t in ts:
+                c = enters(img, f, t, a)
+                if c is not None:
+                    if t != c:
+                        return True, {src} & args, set(), set(), True
+                    cs.add(c)
             return True, {src} & args, set(), cs, False
         return True, {src} & args, set(), set(), True
     if mn == "push":
@@ -918,17 +934,21 @@ def _entry_insn_rw(img, f, insn, targets=None):
     return False, set(), set(), set(), False
 
 
-def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None):
+def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None, must_ret=None):
     """Which of r0-r3 each function may read before writing them on every path: forward
     must-written dataflow (intersection at joins), closed over direct callees and external branches.
-    An indirect call or tail call (blx/bx rN), an instruction not modelled here, a variadic entry,
-    or a read not named by DWARF formal parameters fails closed to all four."""
+    An indirect call or tail call (blx/bx rN), an intra-function bl, a branch/jump/call into
+    another function past its start, an instruction not modelled here, a variadic entry, or a
+    read not named by DWARF formal parameters fails closed to all four. If `must_ret` is given,
+    it is populated with the registers of r0-r3 must-written at every return/external tail of
+    each function (empty on fail-closed paths so callers never pop preserved stack addresses)."""
     all4 = set(ARGS)
-    local_reads, callees_of = {}, defaultdict(set)
+    local_reads, callees_of, ret_writes = {}, defaultdict(set), {}
     for f in img.starts:
         flow = flows.get(f)
         if flow is None or not flow.ins:
             local_reads[f] = set(all4)
+            ret_writes[f] = set()
             continue
         n = len(flow.ins)
         must_in = [None] * n
@@ -943,26 +963,33 @@ def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None):
                 if nxt != must_in[s]:
                     must_in[s] = nxt
                     work.append(s)
-        reads = set()
+        reads, ret_outs, safe_ret = set(), [], True
         for k in range(n):
             mw = must_in[k]
             if mw is None:
                 continue
-            ok, r, _, cs, fail4 = _entry_insn_rw(img, f, flow.ins[k], targets)
+            ok, r, w, cs, fail4 = _entry_insn_rw(img, f, flow.ins[k], targets)
             if not ok:
                 reads = set(all4)
+                safe_ret = False
                 break
             if fail4:
                 reads |= all4 - mw
+                safe_ret = False
             reads |= r - mw
             for c in cs:
                 callees_of[f].add((c, frozenset(mw)))
+            _, mn, ops = flow.ins[k]
+            if (mn == "bx" and ops == "lr") or (mn == "pop" and "pc" in ops) or (mn != "bl" and cs):
+                ret_outs.append(mw | w)
         local_reads[f] = reads
+        ret_writes[f] = set.intersection(*ret_outs) if (safe_ret and ret_outs) else set()
     er = {f: set(local_reads[f]) for f in img.starts}
     if dwarf_args:
         for f, (_, variadic) in dwarf_args.items():
             if f in er and variadic:
                 er[f] = set(all4)
+                ret_writes[f] = set()
     seen_mismatch = {}
     changed = True
     while changed:
@@ -981,11 +1008,15 @@ def entry_reads(img, flows, dwarf_args=None, targets=None, mismatches=None):
                     if not variadic and (er[f] - dr) and er[f] != all4:
                         seen_mismatch.setdefault(f, (set(er[f]), set(dr)))
                         er[f] = set(all4)
+                        ret_writes[f] = set()
                         changed = True
                     elif not variadic and (er[f] - dr) and f not in seen_mismatch:
                         seen_mismatch[f] = (set(er[f]), set(dr))
+                        ret_writes[f] = set()
     if mismatches is not None:
         mismatches.extend((f, sorted(r), sorted(dr)) for f, (r, dr) in sorted(seen_mismatch.items(), key=lambda x: (img.label[x[0]], x[0])))
+    if must_ret is not None:
+        must_ret.update(ret_writes)
     return er
 
 
@@ -1618,8 +1649,9 @@ class Bound:
         # stack-argument passing (step, no_stack_args) until the quiet set converges.
         dwarf_args = getattr(img, "dwarf_args", None)
         self.dwarf_mismatches = []
+        img.must_writes_ret = {}
         img.entry_reads = entry_reads(img, self.flow, dwarf_args=dwarf_args, targets=targets,
-                                      mismatches=self.dwarf_mismatches)
+                                      mismatches=self.dwarf_mismatches, must_ret=img.must_writes_ret)
         img.no_stack_args = set()
         for _ in range(4):
             self.frames, self.calls, sites, jumps = analyse(img, self.flow, self.switches)
@@ -2280,8 +2312,7 @@ def main(argv):
             over.append(k)
     named = sum(1 for v in vtables if v.get("how") == "DWARF")
     if b.dwarf_mismatches:
-        names = ", ".join(img.label[f] for f, _, _ in b.dwarf_mismatches)
-        print(f"dwarf entry fallback ({len(b.dwarf_mismatches)}): {names}")
+        print(f"dwarf entry fallback: {len(b.dwarf_mismatches)} mismatches")
     print(f"{len(b.resolved)} register calls resolved, {len(b.unresolved)} unresolved, {len(b.jumps)} jump "
           f"tables read, {len(vtables)} vtables ({named} named in DWARF)")
     if args.without or frames:
@@ -2575,7 +2606,7 @@ CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_view
             "control_provenance", "control_sp_register", "control_prefix", "control_spill_kill",
             "control_lost_base", "control_escape", "control_negative_offset", "control_arch", "control_jump_entries",
             "control_writeback", "control_writeback_count", "control_quiet_callee", "control_reading_callee",
-            "control_entry_reads", "control_entry_reads_fail_closed")
+            "control_entry_reads", "control_entry_reads_fail_closed", "control_r46f_soundness")
 
 
 def controls(check, raises, failures):
@@ -3098,6 +3129,45 @@ def control_entry_reads_fail_closed(check, raises):
           quiet_run([(Q, "push", "{r4, lr}"), (Q + 2, "sub", "sp, #8"), (Q + 4, "str", "r1, [sp, #0]"),
                      (Q + 6, "ldr", "r0, [r0, #0]"), (Q + 8, "add", "sp, #8"),
                      (Q + 10, "pop", "{r4, pc}")], stale_r1=True), ([], 1))
+
+
+def control_r46f_soundness(check, raises):
+    """R46f verdict findings 1-3 at 12fa6a8: a pass-through return register (r0 or r1) that a
+    callee does not must-write at every return keeps its caller stack address across bl (not
+    clobbered in step); branches/calls into another function past its start and intra-function bl
+    fail closed to all four (all seven failing inputs fail on 12fa6a8)."""
+    vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
+
+    def pass_through(callee, ret="r0", dwarf_args=None):
+        body = [("push", "{r4, r5, r6, r7, lr}"), ("sub", "sp, #16"),
+                ("ldr", "r1, [r0, #4]"), ("ldr", "r1, [r1, #20]"), ("str", "r1, [sp, #8]"),
+                ("add", f"{ret}, sp, #8"), ("bl", f"{Q:x} <q>"),
+                ("ldr", f"r1, [{ret}, #0]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2"),
+                ("add", "sp, #16"), ("pop", "{r4, r5, r6, r7, pc}")]
+        ins = []
+        for mn, ops in body:
+            ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2) if ins else F, mn, ops))
+        b = one("_ZN1f", ins, {**METHODS, Q: ("_ZN1q", callee)}, traits={F: {"T"}}, vtables=vts, dwarf_args=dwarf_args)
+        return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
+
+    check("BUG-1a: pass-through r0 without DWARF", pass_through([(Q, "bx", "lr")]), ([], 1))
+    check("BUG-1b: pass-through r0 with DWARF r0", pass_through([(Q, "bx", "lr")], dwarf_args={Q: ({"r0"}, False)}), ([], 1))
+    check("BUG-1c: pass-through r1 with DWARF r0 r1",
+          pass_through([(Q, "movs", "r0, #0"), (Q + 2, "bx", "lr")], ret="r1", dwarf_args={Q: ({"r0", "r1"}, False)}),
+          ([], 1))
+    check("BUG-1d: pass-through r0 across push/pop with DWARF r0",
+          pass_through([(Q, "push", "{r4, lr}"), (Q + 2, "nop", ""), (Q + 4, "pop", "{r4, pc}")],
+                       dwarf_args={Q: ({"r0"}, False)}), ([], 1))
+    check("BUG-1e: pass-through r0 unwritten on one path",
+          pass_through([(Q, "cmp", "r2, #0"), (Q + 2, "beq", f"{Q + 6:x} <q+0x6>"),
+                        (Q + 4, "movs", "r0, #0"), (Q + 6, "bx", "lr")]), ([], 1))
+    check("BUG-2a: mid-function external branch fails closed",
+          quiet_run([(Q, "b", f"{Q2 + 2:x} <q2+0x2>")],
+                    {Q2: ("q2", [(Q2, "movs", "r1, #0"), (Q2 + 2, "ldr", "r0, [r1, #0]"), (Q2 + 4, "bx", "lr")])},
+                    stale_r1=True), ([], 1))
+    check("BUG-3b: intra-function bl fails closed",
+          quiet_run([(Q, "push", "{r4, lr}"), (Q + 2, "bl", f"{Q + 8:x} <q+0x8>"), (Q + 6, "pop", "{r4, pc}"),
+                     (Q + 8, "ldr", "r0, [r1, #0]"), (Q + 10, "bx", "lr")], stale_r1=True), ([], 1))
 
 
 def control_arch(check, raises):
