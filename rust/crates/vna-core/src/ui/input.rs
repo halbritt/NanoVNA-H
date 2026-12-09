@@ -88,10 +88,22 @@ pub fn btn_check<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u8 {
     status
 }
 
-/// `btn_wait_release`, ui.c:285. With `STEP`, gives zero instead of
-/// `event::CLICK` when the stored lever state has the push and `dt` (`held`)
-/// is at least `DOWN_LONG_TICKS` (500 ms).
-fn wait_release<const STEP: bool, const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u8 {
+/// `btn_wait_release` (ui.c:285) for a step loop, which runs until the result
+/// is zero (`while ((status = btn_wait_release()) != 0)`). Every caller in C
+/// is a step loop.
+///
+/// One change against C (lead, 2026-12-08, COMPAT `compat-lever-rule-long-tick`):
+/// the click event gives zero when the stored lever state has the push and
+/// that call's `dt`, counted from the lever sample that began the loop
+/// (`btn_check`, ui.c:272), is at least `DOWN_LONG_TICKS` (500 ms). With the
+/// push stored, C can return zero only while `dt < 500 ms` (push down, kept
+/// or pressed again, with a changed direction); once `dt >= 500 ms`, every
+/// sample gives either `DOWN_LONG` (push down) or `CLICK` (push released),
+/// stores nothing (ui.c:297-300), and the step loop never ends. Checking
+/// `held >= DOWN_LONG_TICKS` preserves every path that ends in C while ending
+/// every loop that C never ends at the first click event whose `dt`, counted
+/// from the lever sample that began the loop, is 500 ms or more.
+pub fn btn_wait_step<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u8 {
     loop {
         let ticks = host.now();
         let held = ticks.wrapping_sub(host.ui().button_down_ticks);
@@ -103,7 +115,7 @@ fn wait_release<const STEP: bool, const POINTS: usize, H: Host<POINTS>>(host: &m
             return event::DOWN_LONG;
         }
         if changed & button::PUSH != 0 {
-            if STEP && ui.buttons & button::PUSH != 0 && held >= DOWN_LONG_TICKS {
+            if ui.buttons & button::PUSH != 0 && held >= DOWN_LONG_TICKS {
                 return 0;
             }
             return event::CLICK;
@@ -125,28 +137,6 @@ fn wait_release<const STEP: bool, const POINTS: usize, H: Host<POINTS>>(host: &m
             return status;
         }
     }
-}
-
-/// `btn_wait_release`, ui.c:285: zero when the lever is released, a repeat
-/// event while it is held, a click when the push contact changes.
-pub fn btn_wait_release<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u8 {
-    wait_release::<false, POINTS, H>(host)
-}
-
-/// `btn_wait_release` for a step loop, which runs until the result is zero
-/// (`while ((status = btn_wait_release()) != 0)`).
-///
-/// One change against C (lead, 2026-12-08, COMPAT `compat-lever-rule-long-tick`):
-/// the click event gives zero when the stored lever state has the push and
-/// that call's `dt` is at least `DOWN_LONG_TICKS` (500 ms). With the push
-/// stored, C can return zero only while `dt < 500 ms` (when the push is down
-/// again and a direction changes); once `dt >= 500 ms`, every sample gives
-/// either `DOWN_LONG` (push down) or `CLICK` (push released), stores nothing
-/// (ui.c:297-300), and the step loop never ends. Checking `held >= DOWN_LONG_TICKS`
-/// preserves every path that ends in C while ending every loop that C never
-/// ends at the first click event from 500 ms on.
-pub fn btn_wait_step<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u8 {
-    wait_release::<true, POINTS, H>(host)
 }
 
 /// `touch_status`, ui.c:379.

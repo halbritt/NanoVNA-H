@@ -10,6 +10,7 @@
 //! All state is in [`Ui`]. The image owns one `Ui` beside its application state
 //! and lends both through [`Host`], so a UI function takes one pointer.
 
+pub mod browser;
 pub mod callbacks;
 pub mod draw;
 pub mod input;
@@ -129,15 +130,48 @@ pub enum TouchAxis {
 /// One argument of a text pattern: the argument type of `vna_core::fmt` (T07).
 pub use crate::fmt::Arg;
 
-/// The screens and flows of the last milestone, for [`Host::pending_screen`].
-pub mod screen {
-    /// `ui_mode_browser`, vna_browser.c (M3). The argument is the file format.
-    pub const BROWSER: u8 = 5;
-    /// `ui_save_file` with an automatic name, ui.c:2170 (M3). The argument is
-    /// the file format.
-    pub const SAVE_AUTO: u8 = 6;
-    /// `ui_save_file` with the keypad text as the name (M3).
-    pub const SAVE_NAMED: u8 = 7;
+/// The bytes of a file name with its extension and a final zero byte:
+/// `files::SAVE_NAME_BYTES` of T09b and one more, which is also the name of a
+/// directory entry (`FF_LFN_BUF + 1`).
+pub const FILE_NAME_BYTES: usize = 33;
+
+/// What [`Host::save_file`] reports, for the message of ui.c:2208-2216.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileSaved {
+    /// The file is written and closed. Its name has this many bytes.
+    Name(u8),
+    /// The file was not created, not written in full or not closed.
+    WriteFailed,
+    /// The scan in memory lacks a channel of the format
+    /// (`TOUCHSTONE_MISSING_CHANNEL`); no file was created.
+    MissingChannel,
+}
+
+/// What [`Host::browser_file`] reports of a file that a loader has read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileLoaded {
+    /// The text of vna_browser.c:122-134 for a load that is not clean
+    /// (`files::browser::LoadReport::message` of T09b).
+    pub error: Option<&'static [u8]>,
+    /// The file did not close (`sd_close_file`, vna_browser.c:126).
+    pub close_failed: bool,
+    /// The bytes of the file name.
+    pub name: u8,
+}
+
+/// What [`Host::browser_file`] reports of a browser file action
+/// (vna_browser.c:103-161).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowserFile {
+    /// Mounting the card failed (`f_mount != FR_OK`, vna_browser.c:151). C
+    /// releases the SD claim before ending measurement I/O on this path.
+    MountFailed,
+    /// The card mounted, and no file was loaded (no directory, no such file,
+    /// deleted, format without a loader, or `f_open` failed). C ends
+    /// measurement I/O before releasing the SD claim on this path.
+    None,
+    /// A loader ran on the file; `name` holds the file name.
+    Loaded(FileLoaded),
 }
 
 /// What the UI needs outside its own state. One implementation per image.
@@ -350,19 +384,84 @@ pub trait Host<const POINTS: usize> {
     /// `RCC->BDCR`, ui.c:722), not from the internal oscillator.
     fn rtc_on_crystal(&mut self) -> bool;
 
-    // ---- Not ported yet: each method goes away with its milestone ----
+    // ---- SD card: `vna_core::files` (T09b), the claim and the plot ----
 
-    /// A screen or flow of [`screen`] (M3).
-    fn pending_screen(&mut self, screen: u8, argument: u8);
-    /// The lever handler of the browser mode (M3).
-    fn pending_lever(&mut self, mode: u8, status: u8);
-    /// The touch handler of the browser mode (M3).
-    fn pending_touch(&mut self, mode: u8, x: i16, y: i16);
+    /// `shell_ui_release_sd`, main.c:276: the end of the claim `UI_BUSY`,
+    /// then the redraw that a display flip asked for during the claim.
+    fn ui_release_sd(&mut self);
+    /// `draw_all`, plot.c:1779: draw now what is requested.
+    fn draw_all(&mut self);
+    /// The directory walk of `browser_draw_page`, vna_browser.c:219-244
+    /// (`files::browser::page`): mount the card and count the files of the
+    /// format `kind` ([`browser::format`]) in the order of the directory,
+    /// capped at `u16::MAX` (65,535; COMPAT `compat-browser-count-cap`).
+    /// `file` gets each file from number `first` on, up to the files of one
+    /// page ([`browser::files_per_page`]) and strictly below ordinal 65,535:
+    /// its place on the page from zero and its name. The calls come in the
+    /// order of the directory; they may come after the walk. With
+    /// `count_known` the walk may end with the page. Return
+    /// `Some(count.min(u16::MAX))`, or `None` when there is no card or no
+    /// directory (C: "NO CARD").
+    ///
+    /// Adapter notes:
+    /// - `files::browser::page` returns `usize` whereas C stores `uint16_t`
+    ///   (`vna_browser.c:20`, which wraps as `u16`). Under
+    ///   `compat-browser-count-cap`, cap `usize` with
+    ///   `count.min(u16::MAX as usize) as u16` (not a wrapping `as u16`) and
+    ///   stop delivering files at ordinal 65,535; `draw_page` still preserves
+    ///   `Ui::page_drawn` through the erase loop if a count ever wraps.
+    /// - `files::browser::page` returns `Err` on a directory read error in the
+    ///   middle of the walk, whereas C ends the loop quietly
+    ///   (`vna_browser.c:232`); mapping every `Err` to `None` displays
+    ///   `"NO CARD"`.
+    /// - `draw_file` sets the menu background only when `place == 0` and has
+    ///   no guard for `place >= files_per_page`, so calling `file` out of
+    ///   order or with `place >= files_per_page` draws off the grid (no panic,
+    ///   wrong layout).
+    fn browser_page(
+        &mut self,
+        kind: u8,
+        first: u16,
+        count_known: bool,
+        file: fn(&mut Self, u16, &[u8]),
+    ) -> Option<u16>;
+    /// `browser_run_file_io` with its mount, vna_browser.c:105-138 and 151
+    /// (`files::browser::delete` and `load`): mount the card, find file number
+    /// `index` of the format `kind`, and either remove it (`delete`) or load
+    /// it. Returns [`BrowserFile::MountFailed`] if `f_mount` fails (so the UI
+    /// preserves C's release order: SD claim before measurement I/O),
+    /// [`BrowserFile::None`] if the card mounted and no loader ran (no
+    /// directory, no such file, removed file, format without a loader, or
+    /// `f_open` failed), or [`BrowserFile::Loaded`] with `name` filled.
+    ///
+    /// Adapter notes:
+    /// - After finding the file and before opening it, C sets display colours
+    ///   to foreground on background (`lcd_set_colors(LCD_FG_COLOR,
+    ///   LCD_BG_COLOR)`, 1 on 0, `vna_browser.c:117`) for loaders that draw
+    ///   and for the subsequent `lcd_clear_screen()` on a loader error; this
+    ///   method owns that call at the same point.
+    /// - When the loader itself succeeds and only `sd_close_file` fails
+    ///   (`vna_browser.c:125-128`), pass `FileLoaded { error: Some(b"File
+    ///   loaded"), close_failed: true, .. }` (as `files::browser::LoadReport::
+    ///   message` produces).
+    fn browser_file(
+        &mut self,
+        kind: u8,
+        index: u16,
+        delete: bool,
+        name: &mut [u8; FILE_NAME_BYTES],
+    ) -> BrowserFile;
+    /// The file part of `ui_save_file`, ui.c:2191-2222 (`files::create`):
+    /// name the file from the keypad text ([`Ui::keypad_buffer`]) with
+    /// `named` and from the clock without, prepare a Touchstone export,
+    /// create, write and close the file, and restore the domain mode after
+    /// an export in the time domain. `name` gets the name of a written file.
+    fn save_file(&mut self, kind: u8, named: bool, name: &mut [u8; FILE_NAME_BYTES]) -> FileSaved;
 }
 
-/// The statics of ui.c:51-190 and 2900 that the ported parts use. 52 bytes; the
-/// same C objects take 66 (the menu stack is five pointers there, and the
-/// keypad layout is a pointer).
+/// The statics of ui.c:51-190, 2900 and vna_browser.c:20-23. 60 bytes; the
+/// same C objects take 75 (the menu stack is five pointers there, the keypad
+/// layout is a pointer, and `page_count` is stored beside `file_count`).
 #[derive(Clone, Copy, Debug)]
 pub struct Ui {
     /// `last_button_down_ticks` and `last_button_repeat_ticks`, ui.c:52-53.
@@ -396,9 +495,22 @@ pub struct Ui {
     pub(crate) keyboard_temp: bool,
     /// `kp_buf`, ui.c:181: the keypad text and its final zero byte.
     pub(crate) kp_buf: [u8; keypad::BUFFER],
+    /// `browser_mode`, vna_browser.c:23, and `save_retry_notice`, ui.c:2168:
+    /// bits of `browser::flag`.
+    pub(crate) file_flags: u8,
+    /// Number of file buttons painted by `browser::draw_file` on the current
+    /// `draw_page` pass; preserved through the erase loop. Fits in alignment
+    /// padding (0 B growth).
+    pub(crate) page_drawn: u8,
+    /// `file_count`, vna_browser.c:20: the files of the format on the card,
+    /// zero until the first page is drawn. `page_count` follows from it.
+    pub(crate) file_count: u16,
+    /// `current_page`, vna_browser.c:22, from one.
+    pub(crate) page: u16,
 }
 
-const _: () = assert!(core::mem::size_of::<Ui>() == 52);
+// C: 77 B in ui.o, of which the browser and the save notice have 9 B.
+const _: () = assert!(core::mem::size_of::<Ui>() == 60);
 
 impl Ui {
     /// The C initializers. `board` gives the first menu button height
@@ -421,6 +533,10 @@ impl Ui {
             keypad_mode: 0,
             keyboard_temp: false,
             kp_buf: [0; keypad::BUFFER],
+            file_flags: 0,
+            page_drawn: 0,
+            file_count: 0,
+            page: 0,
         }
     }
 
@@ -471,6 +587,13 @@ impl Ui {
         )
     }
 
+    /// The file browser and the save notice: `file_count` and `current_page`
+    /// (vna_browser.c:20-22), then `browser_mode` in bits 0 and 1 and
+    /// `save_retry_notice` (ui.c:2168) in bit 2.
+    pub const fn browser_state(&self) -> (u16, u16, u8) {
+        (self.file_count, self.page, self.file_flags)
+    }
+
     /// `keyboard_temp`, ui.c:2167: a save from the menu paused the sweep.
     pub const fn save_paused_sweep(&self) -> bool {
         self.keyboard_temp
@@ -509,8 +632,9 @@ pub fn mode_normal<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     host.ui().mode = mode::NORMAL;
 }
 
-/// `ui_process`, ui.c:4058, without its two SD card retry notices (M3).
+/// `ui_process`, ui.c:4058.
 pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
+    browser::retry_notices(host);
     if host.requests() & op::LEVER != 0 {
         let status = input::btn_check(host);
         if status != 0 {
@@ -519,7 +643,7 @@ pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
                 mode::NORMAL => normal::lever(host, status),
                 mode::MENU => menu::lever(host, status),
                 mode::KEYPAD => keypad::lever(host, status),
-                _ => host.pending_lever(mode, status),
+                _ => browser::lever(host, status),
             }
         }
     }
@@ -533,7 +657,7 @@ pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
                 mode::NORMAL => normal::touch(host, x, y),
                 mode::MENU => menu::touch(host, x, y),
                 mode::KEYPAD => keypad::touch(host, x, y),
-                _ => host.pending_touch(mode, x, y),
+                _ => browser::touch(host, x, y),
             }
         }
     }

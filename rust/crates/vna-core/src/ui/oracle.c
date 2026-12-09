@@ -190,16 +190,50 @@ static trace_info_t host_trace_info[HOST_TRACE_TYPES];
 #define search_nearest_index(x, y, t) host_nearest((x), (y), (t))
 #define redraw_marker(marker) host_redraw_marker(marker)
 
-// Saving a file (`ui_save_file`, ui.c:2170) and the screens of
-// `menu_config_cb`, the DFU item, the brightness item and the file browser
-// come with later milestones. The port sends each to one function of its
-// host; the save has the same stand-in here. The macros rename the
-// definition in ui.c and send its two calls to the stand-in.
-static void host_save_file(char *name, int format);
-#define T08C_SAVE_char t08c_ui_save_file(char
-#define T08C_SAVE_NULL host_save_file(NULL
-#define T08C_SAVE_kp_buf host_save_file(kp_buf
-#define ui_save_file(a, b) T08C_SAVE_##a, b)
+// The SD card. `ui_save_file` (ui.c:2170) and vna_modules/vna_browser.c run
+// as they are. Their file half is `vna_core::files` in the port, behind three
+// methods of `ui::Host`, and has stand-ins here: FatFs (below, with a
+// scripted card), the functions of main.c that only the file half calls, and
+// the savers and loaders of ui.c:1509-2085.
+static void host_release_sd(void);
+static void host_end_io(void) {
+  host_log("end_io");
+  end_measurement_io();
+}
+static int host_capture, host_card_restore;
+#define shell_ui_release_sd() host_release_sd()
+#define end_measurement_io() host_end_io()
+#define draw_all() host_log("draw_all")
+// The viewer loop of `browser_open_file` (vna_browser.c:188) spins for 100 ms
+// in `delayMilliseconds`; the port waits 100 ms in `Host::wait`.
+#define delayMilliseconds(ms) host_sleep(ms)
+#define prepare_touchstone_export(channels) ((void)(channels), (touchstone_capture_t)host_capture)
+#define restore_domain_mode() ((void)0)
+#define restore_after_cal_read_error(domain) ((void)(domain), host_card_restore != 0)
+#define remeasure_import_grid(frozen) ((void)(frozen))
+#define sweep_capture_is_frozen() false
+// `file_opt` (ui.c:2140) names each saver and loader without an argument
+// list, so it takes the stand-in declared here. A function macro of the same
+// name gives the definition in ui.c, which has an argument list, another
+// name.
+#define T08C_SAVERS(X) X(save_snp) X(save_bmp) X(save_tiff) X(save_cal) X(save_bin)
+#define T08C_LOADERS(X) X(load_snp) X(load_bmp) X(load_tiff) X(load_cal) X(load_cmd)
+#define X(name) static FRESULT name(FIL *f, uint8_t format);
+T08C_SAVERS(X)
+#undef X
+#define X(name) static const char *name(FIL *f, FILINFO *fno, uint8_t format);
+T08C_LOADERS(X)
+#undef X
+#define save_snp(f, format) t08c_save_snp(f, format)
+#define save_bmp(f, format) t08c_save_bmp(f, format)
+#define save_tiff(f, format) t08c_save_tiff(f, format)
+#define save_cal(f, format) t08c_save_cal(f, format)
+#define save_bin(f, format) t08c_save_bin(f, format)
+#define load_snp(f, fno, format) t08c_load_snp(f, fno, format)
+#define load_bmp(f, fno, format) t08c_load_bmp(f, fno, format)
+#define load_tiff(f, fno, format) t08c_load_tiff(f, fno, format)
+#define load_cal(f, fno, format) t08c_load_cal(f, fno, format)
+#define load_cmd(f, fno, format) t08c_load_cmd(f, fno, format)
 
 // The spin loop of `touch_wait_release` (ui.c:517) has no sleep. The port
 // waits `IDLE_WAIT`, 1 ms, on each pass after the first check, and so does
@@ -284,6 +318,16 @@ static bool host_touch_pickup_marker(int x, int y) {
 
 #include "ui.c"
 #undef main
+#undef save_snp
+#undef save_bmp
+#undef save_tiff
+#undef save_cal
+#undef save_bin
+#undef load_snp
+#undef load_bmp
+#undef load_tiff
+#undef load_cal
+#undef load_cmd
 
 static void msObjectInit(MemoryStream *msp, uint8_t *buffer, size_t size, size_t eos) {
   (void)msp; (void)buffer; (void)size; (void)eos;
@@ -415,6 +459,12 @@ int main(int argc, char **argv) {
   printf("\ntouchmark\t%d\t%d\t%d\t%d\t", TOUCH_MARK_W, TOUCH_MARK_H, TOUCH_MARK_X, TOUCH_MARK_Y);
   for (size_t i = 0; i < sizeof(touch_bitmap); i++) printf("%02x", touch_bitmap[i]);
   putchar('\n');
+  printf("browser\t%d\n", FILES_PER_PAGE);
+  for (int i = 0; i < FILE_BUTTON_FILE + FILES_PER_PAGE; i++) {
+    browser_btn_t b;
+    browser_get_button_pos(i, &b);
+    printf("browserbtn\t%d\t%d\t%d\t%d\t%d\t%d\n", i, b.x, b.y, b.w, b.h, b.ofs);
+  }
   for (int i = 0; info_about[i]; i++) {
     printf("info\t%d\t", i);
     print_hex(info_about[i]);
@@ -537,7 +587,7 @@ void adc_stop_analog_watchdog(void) { host_log("wdg 0"); }
 // formatter prints them, which keeps the line count and the length rule.
 static int host_vrender(char *out, int size, const char *fmt, va_list ap) {
   int n = 0;
-#define PUT(c) do { if (n < size - 1) out[n++] = (c); } while (0)
+#define PUT(c) do { char _c = (c); if (n < size - 1) out[n++] = _c; } while (0)
   for (; *fmt; fmt++) {
     if (*fmt != '%') { PUT(*fmt); continue; }
     const char *spec = ++fmt;
@@ -548,7 +598,7 @@ static int host_vrender(char *out, int size, const char *fmt, va_list ap) {
     if (conversion == 's') {
       const char *s = va_arg(ap, const char *);
       if (s == NULL) s = "(null)";
-      while (*s) PUT(*s++);
+      for (; *s; s++) PUT(*s);
       continue;
     }
     char value[32];
@@ -632,9 +682,75 @@ static uint32_t host_slot_mask;
 static properties_t host_slot;
 
 static void host_claim(int flag) { host_log("claim %d", flag); sweep_mode |= flag; }
-static void host_save_file(char *name, int format) {
-  host_log("pending screen %d %d", name == NULL ? 6 : 7, format);
+
+// -------- The SD card --------
+// The scripted card: whether it mounts, how many files of each format it
+// has, and what the file half reports. File `i` of a format is `F000i.ext`.
+static int host_card, host_card_files, host_card_load, host_card_close, host_card_open, host_card_save;
+static unsigned host_dir_next, host_dir_reads;
+enum { HOST_DIR_READS = 1000000 };
+
+static void host_release_sd(void) {
+  host_log("release_sd %d", measurement_io_active);
+  sweep_mode &= ~SWEEP_UI_BUSY;
 }
+uint32_t rtc_get_FAT(void) { return 0x5d88a2c0; }
+FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE opt) {
+  (void)fs; (void)path; (void)opt;
+  return host_card ? FR_OK : FR_NOT_READY;
+}
+FRESULT f_opendir(DIR *dp, const TCHAR *path) {
+  (void)path;
+  host_log("opendir %s", dp->pat);
+  host_dir_next = 0;
+  return FR_OK;
+}
+// The state line has the count of these reads: where the walk of the port
+// ends is not in the display record.
+FRESULT f_readdir(DIR *dp, FILINFO *fno) {
+  if (++host_dir_reads > HOST_DIR_READS) { fprintf(stderr, "runaway directory walk\n"); exit(3); }
+  fno->fattrib = 0;
+  fno->fname[0] = 0;
+  if (host_dir_next < (unsigned)host_card_files)
+    snprintf(fno->fname, sizeof fno->fname, "F%04u.%s", host_dir_next++, dp->pat);
+  return FR_OK;
+}
+FRESULT f_closedir(DIR *dp) { (void)dp; return FR_OK; }
+FRESULT f_unlink(const TCHAR *path) {
+  printf("unlink "); host_hex(path); putchar('\n');
+  if (host_card_files > 0) host_card_files--;
+  return FR_OK;
+}
+FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) {
+  (void)fp;
+  printf("open "); host_hex(path); printf(" %c\n", mode & FA_CREATE_ALWAYS ? 'w' : 'r');
+  return host_card_open ? FR_NO_FILE : FR_OK;
+}
+FRESULT f_close(FIL *fp) { (void)fp; return host_card_close ? FR_DISK_ERR : FR_OK; }
+#define X(name) \
+  static FRESULT name(FIL *f, uint8_t format) { \
+    (void)f; \
+    host_log("save %d", format); \
+    return host_card_save ? FR_DISK_ERR : FR_OK; \
+  }
+T08C_SAVERS(X)
+#undef X
+// What a loader gives: nothing for a clean load, or one of the texts of
+// ui.c:1597-2060.
+#define X(name) \
+  static const char *name(FIL *f, FILINFO *fno, uint8_t format) { \
+    (void)f; \
+    printf("load %d ", format); host_hex(fno->fname); putchar('\n'); \
+    switch (host_card_load) { \
+      case 1: return partial_import; \
+      case 2: return cal_crc_warning; \
+      case 3: return "Format err"; \
+      case 4: return "Read err"; \
+      default: return NULL; \
+    } \
+  }
+T08C_LOADERS(X)
+#undef X
 static void host_area(int width, int height) { host_log("area %d %d", width, height); }
 static void host_cal_collect(int standard) {
   host_log("cal_collect %d", standard);
@@ -770,6 +886,8 @@ static void host_state(void) {
          velocity_factor, bits(current_props._electrical_delay[0]), bits(current_props._electrical_delay[1]),
          bits(current_props._var_delay), bits(s21_offset), (unsigned)var_freq, get_smooth_factor(),
          lastsaveid, bits(real_cable_len), host_stored, host_rtc_output);
+  printf(" | fc=%d pg=%d ff=%d io=%d dr=%u", file_count, current_page,
+         browser_mode | save_retry_notice << 2, measurement_io_active, host_dir_reads);
   for (int t = 0; t < TRACES_MAX; t++)
     printf(" | T%d %d,%d,%d,%d,%08x,%08x", t, trace[t].enabled, trace[t].type, trace[t].channel,
            trace[t].smith_format, bits(trace[t].scale), bits(trace[t].refpos));
@@ -812,6 +930,10 @@ static void host_poke(const char *name, long long v) {
   SETF("edelay0", current_props._electrical_delay[0]) SETF("edelay1", current_props._electrical_delay[1])
   SETF("var_delay", current_props._var_delay) SETF("cable", real_cable_len) SETF("rtc_cal", host_rtc_cal)
   SETF("s21", s21_offset) SETF("measure_r", config._measure_r)
+  SET("card", host_card) SET("card_files", host_card_files) SET("card_load", host_card_load)
+  SET("card_close", host_card_close) SET("card_open", host_card_open) SET("card_save", host_card_save)
+  SET("card_restore", host_card_restore) SET("capture", host_capture)
+  SET("direct", direct_command_active)
 #undef SET
 #undef SETF
   fprintf(stderr, "no field %s\n", name);

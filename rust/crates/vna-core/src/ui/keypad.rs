@@ -3,7 +3,7 @@
 
 use super::draw::{self, Button, FONT_STR_HEIGHT, border, color};
 use super::input::{self, event};
-use super::{Arg, Board, Host, TICKS_PER_MS, mode, mode_normal, screen};
+use super::{Arg, Board, Host, TICKS_PER_MS, browser, mode, mode_normal};
 use crate::app::Stimulus;
 
 /// `sizeof(kp_buf)`, ui.c:183: 18 file name characters and the final zero.
@@ -779,7 +779,7 @@ pub(crate) fn callback<const POINTS: usize, H: Host<POINTS>>(
         _ => {
             // `input_filename`, ui.c:3499: the keypad text names the file.
             if button.is_none() {
-                host.pending_screen(screen::SAVE_NAMED, data);
+                browser::save_file(host, true, data);
             }
         }
     }

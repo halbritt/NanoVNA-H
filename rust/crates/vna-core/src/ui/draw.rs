@@ -15,6 +15,7 @@ pub(crate) mod color {
     pub const MENU_ACTIVE: u8 = 5;
     pub const TRACE_1: u8 = 6;
     pub const TRACE_2: u8 = 7;
+    pub const LOW_BAT: u8 = 13;
     pub const RISE_EDGE: u8 = 15;
     pub const FALLEN_EDGE: u8 = 16;
     pub const INPUT_TEXT: u8 = 19;
