@@ -22,7 +22,7 @@ Coverage rules outside `## Console`:
 - Applicable verification classes follow the pinned C source lines cited for the row in [INVENTORY.md](INVENTORY.md): `query` (inspects or displays live state, labels, checkmarks, readouts, listings, or recalled records), `set` (mutates settings, saves data, or processes lever, keypad, touch, or menu actions), `error` (rejects invalid input, degenerate data, missing markers, truncated images, or I/O faults), `admission` (defers or denies requests while busy or modal), and `effect` (direct output, bus/file traffic, rendering, or math performed by the row's C lines, verified directly against C rather than solely through a shared module stub). A row remains `PARTIAL` whenever any applicable operation within a represented class is absent, and `Applicability reason` must name the missing operation.
 - A single host test without target parameterization may support both `H` and `H4` cells only when the row's pinned C implementation, its called C callees, and its target build constants have no target-dependent constant or branch; document this as `"board-independent"` in `Applicability reason`.
 - Behavior tested solely against an intentional divergence documented in [COMPAT.md](COMPAT.md) is **not** a C comparison; identify that `COMPAT.md` entry in `Applicability reason` (and mark contract-only items with `CONTRACT`).
-- Ignored/skipped and hardware scope: the three `#[ignore]`d tests (`rust/crates/vna-core/tests/t08b_frames.rs:1782` `dump_values`, `rust/crates/vna-core/tests/t08b_frames.rs:1891` `dump_frames`, and `rust/crates/vna-core/tests/t09b_files.rs:1303` `read_only_device_backups_match_the_c_loader`) remain excluded and grant no matrix evidence; physical hardware cells (`H hardware`, `H4 hardware`) remain `IMPLEMENTED, NOT VERIFIED` / `UNIMPLEMENTED` (`NOT APPLICABLE` where feature is board-excluded).
+- Ignored/skipped and hardware scope: the three `#[ignore]`d tests (`rust/crates/vna-core/tests/t08b_frames.rs:1782` `dump_values`, `rust/crates/vna-core/tests/t08b_frames.rs:1891` `dump_frames`, and `rust/crates/vna-core/tests/t09b_files.rs:1303` `read_only_device_backups_match_the_c_loader`) remain excluded and grant no matrix evidence; physical hardware cells (`H hardware`, `H4 hardware`) remain `IMPLEMENTED, NOT VERIFIED` / `UNIMPLEMENTED` (`NOT APPLICABLE` where feature is board-excluded). The H4 board and retained C rows use `PENDING` because [physical H4 checks are blocked](HARDWARE-HANDOFF.md#5-nanovna-h4-stm32f303xc-blocked-hardware-checks).
 
 ## Console
 
@@ -161,46 +161,166 @@ Coverage rules outside `## Console`:
 
 ## USB, clocks and board hardware
 
+See [H4 board and retained C evidence](#h4-board-and-retained-c-evidence) for the linked checks and their scope.
+
 | Feature ID | H host test | H build or emulation | H simulation | H hardware | H4 host test | H4 build or emulation | H4 simulation | H4 hardware | Applicability reason |
 |---|---|---|---|---|---|---|---|---|---|
-| BRD-MCU | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-CLOCK | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-GPIO | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-SPI | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-I2C | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-I2S | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-TOUCH | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
+| BRD-MCU | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-CLOCK | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-GPIO | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-SPI | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-I2C | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-I2S | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-TOUCH | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
 | BRD-LCD-H | 71147be rust/crates/vna-drivers/tests/t08a_lcd_oracle.rs::ili9341_matches_c_oracle<br>71147be rust/crates/vna-drivers/tests/t08a_lcd_oracle.rs::st7789v_and_p3_match_c_oracle<br>71147be rust/crates/vna-drivers/tests/t08a_lcd_oracle.rs::gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote<br>2e5a73e rust/crates/vna-core/tests/t08a_gfx_oracle.rs::h_gfx_primitives_and_cells_match_c_oracle | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | H4 uses ST7796S. |
-| BRD-LCD-H4 | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | 71147be rust/crates/vna-drivers/tests/t08a_lcd_oracle.rs::st7796s_matches_c_oracle<br>71147be rust/crates/vna-drivers/tests/t08a_lcd_oracle.rs::gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote<br>2e5a73e rust/crates/vna-core/tests/t08a_gfx_oracle.rs::h4_gfx_primitives_and_cells_match_c_oracle<br>0a21d8c rust/crates/vna-core/tests/t08c_events.rs::screens_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | H uses ILI9341 or ST7789; screens_match_c compares the DAC brightness code via the backlight stand-in. |
-| BRD-CONSOLE | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-USB-ID | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-USB-CDC | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-DFU | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-RTC | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-VBAT | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-SWITCHES | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| BRD-M4DSP | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | 71147be rust/crates/vna-core/tests/dsp_golden.rs::matches_the_c_firmware | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | Cortex-M0 uses the scalar DSP path. |
+| BRD-LCD-H4 | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | 71147be rust/crates/vna-drivers/tests/t08a_lcd_oracle.rs::st7796s_matches_c_oracle<br>71147be rust/crates/vna-drivers/tests/t08a_lcd_oracle.rs::gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote<br>2e5a73e rust/crates/vna-core/tests/t08a_gfx_oracle.rs::h4_gfx_primitives_and_cells_match_c_oracle<br>0a21d8c rust/crates/vna-core/tests/t08c_events.rs::screens_match_c | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING | H uses ILI9341 or ST7789; screens_match_c compares the DAC brightness code via the backlight stand-in. |
+| BRD-CONSOLE | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-USB-ID | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-USB-CDC | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-DFU | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-RTC | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-VBAT | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-SWITCHES | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |  |
+| BRD-M4DSP | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | 71147be rust/crates/vna-core/tests/dsp_golden.rs::matches_the_c_firmware | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING | Cortex-M0 uses the scalar DSP path. |
 | BRD-DISABLED | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | These optional capabilities are disabled on both targets. |
 
 ## Retained C integration
+
+See [H4 board and retained C evidence](#h4-board-and-retained-c-evidence) for the linked checks and their scope.
 
 These rows extend the feature matrix with integration checks for the retained C backend in [decision revision 3](DECISION.md) at `0371d49`. The C baseline maps identify the existing components. Evidence here must cover their integration with the Rust executor and board boundary on H and H4. The Rust device drivers and filesystem ownership wrapper have their functional rows above.
 
 | Component ID | C input and integration scope | H host test | H build or emulation | H simulation | H hardware | H4 host test | H4 build or emulation | H4 simulation | H4 hardware |
 |---|---|---|---|---|---|---|---|---|---|
-| RET-CHIBIOS-KERNEL | ChibiOS kernel, target CPU port and RT OSAL. Verify boot and tick. Retained IRQ handlers have no Rust wakers. When both tasks are idle, the executor masks IRQs and rechecks input queues, timers and interrupt flags before WFI. Verify wakeup across that boundary. Size the ChibiOS main stack with `USE_PROCESS_STACKSIZE` under E5 and verify the Rust build omits `waThread1`. `Makefile:117–136`, `main.c:334,3602–3608,3694`, decision §1 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-CHIBIOS-HAL | STM32 HAL initialization, serial and USB low-level/CDC paths and interrupt-driven queues. Verify that the executor uses `TIME_IMMEDIATE` non-blocking calls. During synchronous FatFs calls, check USB backpressure and byte loss when the 64-byte USART1 queue fills without flow control. `Makefile:117–129,151–171`, `halconf.h:134–163,298–322`, `main.c:3329–3381`, decision §1 and §4 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-BOARD | Board GPIO presets, system clocks and ROM handoff. H checks reset magic or lever in early init. H4 early init sets clocks and its explicit DFU path reads the ROM vector. Verify that Rust quiesces DMA and peripherals before calling `boardDFUEnter()` on H4. `NANOVNA_STM32_F072/board.c:65–110`, `NANOVNA_STM32_F303/board.c:65–85`, decision §2 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-HARDWARE | `hardware.c` target selection, retained TIM3 setup and start functions, and the C-to-Rust board ABI. Verify one C `main()` calls the Rust entry after board initialization and Rust exports `config` with the C layout of `config_t` for USB and ADC. `hardware.c:25–129`, `Makefile:167,253–257`, `nanovna.h:1039–1057,1090`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-I2C | Register I2C transfer and timing driver beneath the Rust synthesizer and codec protocols. `hardware.c:35–43`, `hardware.h:50–82` | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-I2S | Register I2S2 RX and half/full DMA interrupt. Verify that `i2s_lld_serve_rx_interrupt` hands each half-buffer to the accumulators without locking. Exercise sample ordering, overruns and IRQ timing under E2. `hardware.c:67–75`, `hardware.h:276–280`, `NANOVNA_STM32_F072/i2s.c:23–65`, `NANOVNA_STM32_F303/i2s.c:23–65`, `main.c:1193–1219`, decision §1 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-ADC | Register ADC and touch watchdog. Verify that retained TIM3 triggers the watchdog and that Rust `handle_touch_interrupt` records the event and masks the watchdog until the executor serves it. Both ADC drivers read `config._vbat_offset` from the Rust-exported object. `hardware.c:25–33,109–129`, `hardware.h:30–45`, `NANOVNA_STM32_F072/adc_v1.c:122,157`, `NANOVNA_STM32_F303/adc_v3.c:205,241`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-DAC | DAC register backend and enabled callers on H4. The default H build disables the DAC console and brightness control and drops the unreferenced DAC sections at link time. `hardware.c:57–65`, `main.c:3622–3626`, `nanovna.h:42–49`, `ui.c:1424–1428` | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-RTC | Target RTC initialization, source fallback, time/calibration and backup domain access. Verify the `get_fattime` seam from FatFs through the retained RTC reading via `rtc_get_FAT`. `hardware.c:45–55`, `hardware.h:92–151`, `lcd.c:1435–1437`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-EXTI | Target EXTI driver and input edge delivery. Verify that Rust `handle_button_interrupt` records the edge. `hardware.c:100–107`, `NANOVNA_STM32_F072/exti_v1.c:23–65`, `NANOVNA_STM32_F303/exti_v1.c:23–86`, `ui.c:4079–4083,4131–4145`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-FLASH | Register erase, program, read and failure status across the bounded saved-data API. `hardware.c:77–82`, `hardware.h:171–205` | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-GPIO | Register pin configuration and I/O wired to the board boundary. `hardware.c:84–91`, `hardware.h:215–268` | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-DMA | Retained DMA register layer. New SPI1 and DMA integration under `rust/` provides asynchronous display transfers and blocking FatFs transfers after display DMA completes. Verify shared bus ownership, F303 audio and display/SD workspace buffers in main SRAM, and the linker assertion that excludes CCM. `hardware.c:93–98`, `hardware.h:273–295`, decision §1 and §8 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-USBCFG | Application descriptor and endpoint configuration, UID and CDC callbacks feeding the Rust byte pipe. Verify serial descriptor selection via `config._vna_mode` on the Rust-exported `config_t` object. `usbcfg.c:35–141,150–259,273–356` (UID check at line 255), `nanovna.h:1421`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-FATFS | Synchronous FatFs C library and target filesystem options. Verify all six hooks individually (`disk_initialize`, `disk_status`, `disk_read`, `disk_write`, `disk_ioctl`, `get_fattime`), shared bus ownership and blocking SPI after display DMA, and volume/file lifetimes including detach on close failure. Exercise FAT on both targets and writable exFAT and LFN on H4. `Makefile:159–160`, `FatFs/ff.c:3694–3741,4241–4280`, `FatFs/ff.h:27–33`, `FatFs/ffconf_072.h:116,234`, `FatFs/ffconf_303.h:116–117,234`, `lcd.c:1435–1441,1539–1545,1583,1631` (C baseline hooks), decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
-| RET-LIBGCC | Retained compiler helpers and newlib `libg_nano.a` for `strchr` and `mem*` dependencies (104 B H, 88 B H4 in the C maps). Verify under E1 that libgcc supplies every linked `__aeabi_*` routine and that the image links no second float runtime. Check the F072 audio IRQ software-float instruction and stack costs under E2 and E5. [C link maps](BASELINE.md#flash-by-linked-input), decision §2 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |
+| RET-CHIBIOS-KERNEL | ChibiOS kernel, target CPU port and RT OSAL. Verify boot and tick. Retained IRQ handlers have no Rust wakers. When both tasks are idle, the executor masks IRQs and rechecks input queues, timers and interrupt flags before WFI. Verify wakeup across that boundary. Size the ChibiOS main stack with `USE_PROCESS_STACKSIZE` under E5 and verify the Rust build omits `waThread1`. `Makefile:117–136`, `main.c:334,3602–3608,3694`, decision §1 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-CHIBIOS-HAL | STM32 HAL initialization, serial and USB low-level/CDC paths and interrupt-driven queues. Verify that the executor uses `TIME_IMMEDIATE` non-blocking calls. During synchronous FatFs calls, check USB backpressure and byte loss when the 64-byte USART1 queue fills without flow control. `Makefile:117–129,151–171`, `halconf.h:134–163,298–322`, `main.c:3329–3381`, decision §1 and §4 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-BOARD | Board GPIO presets, system clocks and ROM handoff. H checks reset magic or lever in early init. H4 early init sets clocks. On H4, `vna_dfu` in `rust/backend/board_glue.c` quiesces DMA, IRQ sources and peripherals, then points VTOR at the ROM vector table, loads MSP from it and branches to the ROM reset handler. `NANOVNA_STM32_F072/board.c:65–110`, `NANOVNA_STM32_F303/board.c:65–85`, decision §2 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-HARDWARE | `hardware.c` target selection, retained TIM3 setup and start functions, and the C-to-Rust board ABI. Verify one C `main()` calls the Rust entry after board initialization and Rust exports `config` with the C layout of `config_t` for USB and ADC. `hardware.c:25–129`, `Makefile:167,253–257`, `nanovna.h:1039–1057,1090`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-I2C | Register I2C transfer and timing driver beneath the Rust synthesizer and codec protocols. `hardware.c:35–43`, `hardware.h:50–82` | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-I2S | Register I2S2 RX and half/full DMA interrupt. Verify that `i2s_lld_serve_rx_interrupt` hands each half-buffer to the accumulators without locking. Exercise sample ordering, overruns and IRQ timing under E2. `hardware.c:67–75`, `hardware.h:276–280`, `NANOVNA_STM32_F072/i2s.c:23–65`, `NANOVNA_STM32_F303/i2s.c:23–65`, `main.c:1193–1219`, decision §1 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-ADC | Register ADC and touch watchdog. Verify that retained TIM3 triggers the watchdog and that Rust `handle_touch_interrupt` records the event and masks the watchdog until the executor serves it. Both ADC drivers read `config._vbat_offset` from the Rust-exported object. `hardware.c:25–33,109–129`, `hardware.h:30–45`, `NANOVNA_STM32_F072/adc_v1.c:122,157`, `NANOVNA_STM32_F303/adc_v3.c:205,241`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-DAC | DAC register backend and enabled callers on H4. The default H build disables the DAC console and brightness control and drops the unreferenced DAC sections at link time. `hardware.c:57–65`, `main.c:3622–3626`, `nanovna.h:42–49`, `ui.c:1424–1428` | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-RTC | Target RTC initialization, source fallback, time/calibration and backup domain access. Verify the `get_fattime` seam from FatFs through the retained RTC reading via `rtc_get_FAT`. `hardware.c:45–55`, `hardware.h:92–151`, `lcd.c:1435–1437`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-EXTI | Target EXTI driver and input edge delivery. Verify that Rust `handle_button_interrupt` records the edge. `hardware.c:100–107`, `NANOVNA_STM32_F072/exti_v1.c:23–65`, `NANOVNA_STM32_F303/exti_v1.c:23–86`, `ui.c:4079–4083,4131–4145`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-FLASH | Register erase, program, read and failure status across the bounded saved-data API. `hardware.c:77–82`, `hardware.h:171–205` | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-GPIO | Register pin configuration and I/O wired to the board boundary. `hardware.c:84–91`, `hardware.h:215–268` | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-DMA | Retained DMA register layer. New SPI1 and DMA integration under `rust/` provides asynchronous display transfers and blocking FatFs transfers after display DMA completes. Verify shared bus ownership, F303 audio and display/SD workspace buffers in main SRAM, and the linker assertion that excludes CCM. `hardware.c:93–98`, `hardware.h:273–295`, decision §1 and §8 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-USBCFG | Application descriptor and endpoint configuration, UID and CDC callbacks feeding the Rust byte pipe. Verify serial descriptor selection via `config._vna_mode` on the Rust-exported `config_t` object. `usbcfg.c:35–141,150–259,273–356` (UID check at line 255), `nanovna.h:1421`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-FATFS | Synchronous FatFs C library and target filesystem options. Verify all six hooks individually (`disk_initialize`, `disk_status`, `disk_read`, `disk_write`, `disk_ioctl`, `get_fattime`), shared bus ownership and blocking SPI after display DMA, and volume/file lifetimes including detach on close failure. Exercise FAT on both targets and writable exFAT and LFN on H4. `Makefile:159–160`, `FatFs/ff.c:3694–3741,4241–4280`, `FatFs/ff.h:27–33`, `FatFs/ffconf_072.h:116,234`, `FatFs/ffconf_303.h:116–117,234`, `lcd.c:1435–1441,1539–1545,1583,1631` (C baseline hooks), decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-LIBGCC | Retained arithmetic helpers from `libgcc.a` and memory helpers from newlib `libc_nano.a`. Use the production link map to verify ownership of the linked `__aeabi_*` helpers and that the image links a single arithmetic runtime. Check the F072 audio IRQ software-float instruction and stack costs under E2 and E5. [C link maps](BASELINE.md#flash-by-linked-input), decision §2 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+
+### H4 board and retained C evidence
+
+The H4 build/emulation cells use `IMPLEMENTED, NOT VERIFIED` where the
+observations below do not have an active Rust test reference for the matrix
+cell. The notes identify the linked image or probe and the checks it supports.
+The host instrument simulator [accepts only F072 at execution time](../../tests/host-sim/src/runner.rs#L1425-L1427).
+F303 scenario execution is unwired. H4 hardware cells are `PENDING` under
+[the unavailable-board rule](HARDWARE-HANDOFF.md#5-nanovna-h4-stm32f303xc-blocked-hardware-checks).
+
+#### Reproduce the linked checks
+
+The observations use the firmware and fixtures at
+`64fa214e940574e9bfa43c2b8a7979ede4c9d645`. The production instrument ELF
+used for the standalone I²C checks had SHA-256
+`5eaed3e0a7f22097f2052df02a76724554838595874faa4cb6689dd64f029aad`.
+Run these commands from the repository root with a scratch `CARGO_TARGET_DIR`
+and `BOOT_PYTHON` pointing to Python with Unicorn 2.1.4.
+
+- `rust/run instrument` links the production H4 image and exercises the eight
+  H4 scenarios in [instrument-images](../../rust/checks/instrument-images).
+  For one scenario, run `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario version`.
+  Set `elf` to
+  `$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4`.
+- `rust/run boot` and `rust/run transport` exercise the default target images.
+  The default H4 ELF is
+  `$CARGO_TARGET_DIR/thumbv7em-none-eabihf/release/nanovna-h4`.
+- `rust/run boundary` builds separate stack-probe images. Its SPI fault,
+  flash-program, DAC and ROM-vector checks apply to those linked probes.
+- Use the [standalone I²Cv2 commands](../../rust/README.md) with the production
+  ELF and the strict judge and fixture at
+  `f1a425d0ba2421268afa941461c9911b4fa17c82`. The oracle uses later C
+  `4837afc`. The standard comparison baseline remains `cb6427c`.
+
+#### Observations by row
+
+- **`BRD-MCU`, `RET-CHIBIOS-KERNEL`.** Inspect the production ELF with
+  `arm-none-eabi-readelf -h -A -lW "$elf"` and
+  `arm-none-eabi-nm -S "$elf"`. The image uses ARM v7E-M and VFPv4 hard float.
+  The flash load ends at `0x0801e55c` in the observed ELF, before saved data at
+  `0x08023800`. [Link assertions](../../rust/backend/invariants.ld) also bound
+  the main SRAM allocation below the DFU word. The ELF reserves 640 B MSP and
+  2304 B PSP and omits `waThread1`. Default boot reaches the first pulse.
+  The linked `version` and `script-display-uart` scenarios exercise
+  PRIMASK/BASEPRI guards, modeled IRQ wakeup and stack reserves. The UART
+  scenario observed 1720 B against the 1744 B PSP check including exception
+  space. Timing and stack usage outside the modeled scenarios are open.
+- **`BRD-CLOCK`, `BRD-GPIO`, `RET-GPIO`, `RET-EXTI`.** Default boot asserts
+  RCC register values and a 1 ms pulse at the configured TIM2 tick rate.
+  The pinned F303 board presets and [board glue](../../rust/backend/board_glue.c)
+  configure GPIO and EXTI. The linked `version` scenario injects the Rust
+  push callback and observes the GPIO read. The retained EXTI vector and
+  burst delivery, actual clock frequency and pin behavior still need proof.
+- **`BRD-SPI`, `BRD-LCD-H4`, `RET-DMA`.** Linked `sd-list`, `capture`
+  and `script-display` and `script-display-uart` exercise reads and shared SPI
+  with modeled SD and LCD. The H4 UART scenario compares 268 fills and
+  865 bulk records totaling 673,056 LCD wire bytes. The boundary probe
+  tests that the audio IRQ preserves SPI DMA error bits until the SPI join.
+  The production map places `audio_dma` (384 B) and `spi_buffer` (4096 B)
+  in main SRAM. The linker excludes CCM for these buffers. The host ST7796S
+  and graphics comparisons remain in the LCD row. Audio loss and restart
+  are outside these checks.
+- **`BRD-I2C`, `RET-I2C`.** The pinned H4 board configures PB8/PB9 AF4, and
+  default boot checks working `TIMINGR = 0x00aa2841`. The production
+  `vna_i2c_transfer` in [board_glue.c](../../rust/backend/board_glue.c)
+  passes the 20-case strict judge, including 14 post-fault retries, the shared
+  20 ms deadline, and retained RX prefixes. The linked check also exercises
+  256-byte write and 257-byte read reloads. Host T10 checks use device models.
+  Pin waveforms and RF reinitialization across a link failure are open.
+- **`BRD-I2S`, `RET-I2S`, `BRD-M4DSP`.** The pinned F303 I2S2 code sets
+  circular DMA1 channel 4. Linked scenarios feed modeled half/full callbacks
+  with 48 pairs and exercise acquisition. `arm-none-eabi-objdump -d "$elf"`
+  shows `smlalbb` in the linked H4 audio callback. The retained host DSP
+  reference checks F303 accumulator values. Missing-DMA recovery and
+  interrupt timing need separate proof.
+- **`BRD-TOUCH`, `BRD-VBAT`, `RET-ADC`, `RET-DAC`.** The default boot
+  check reaches ADC initialization and checks the H4 DAC enable bit.
+  [The app's H4 host tests](../../rust/crates/vna-app/src/tests.rs) exercise
+  touch line setup and DAC brightness calculations with modeled devices.
+  The boundary probe checks DAC register writes. The linked instrument
+  fixture feeds constant ADC values. The TIM3-to-ADC2 watchdog IRQ and rearm
+  sequence, ADC1 VBAT offset/cache behavior and physical analog levels are open.
+- **`BRD-CONSOLE`, `BRD-USB-ID`, `BRD-USB-CDC`, `RET-CHIBIOS-HAL`,
+  `RET-USBCFG`.** The production ELF contains device ID `0483:5740`, a
+  67-byte configuration, 64-byte bulk endpoints `0x01`/`0x81` and the 8-byte
+  interrupt endpoint `0x82`. Default boot and transport exercise the retained
+  event wrapper and all four concrete queues with immediate and finite waits.
+  Linked scenarios cover saved UART baud, queue stalls and sampled nested UART
+  traffic while SD scripts run. The UART display scenario checks 174 exact
+  bytes. Dynamic UID selection, sustained USART loss and on-wire requests
+  and enumeration need separate proof.
+- **`BRD-DFU`, `RET-BOARD`, `RET-HARDWARE`.** The default boot covers the
+  retained reset and C board initialization before entering Rust. C compile
+  assertions check the exported 116-byte `config_t` layout. Linked
+  `version` restores a seeded flash config and uses its baud rate. It also
+  restores settings from independently seeded RTC backup registers. The H4
+  direct DFU path lives in `vna_dfu` in
+  [board_glue.c](../../rust/backend/board_glue.c). The boundary probe checks
+  peripheral quiescence, VTOR, MSP and the branch to a modeled ROM vector.
+  This stops before any ROM code or USB enumeration.
+- **`BRD-RTC`, `RET-RTC`, `RET-FLASH`, `RET-FATFS`.** Linked `version`
+  checks BCD reads, writes, rejected writes and backup restore, including
+  reading the seeded flash config. The stack probe checks flash program
+  stores. The production image links all six FatFs callbacks, including the
+  `get_fattime` seam to `rtc_get_FAT`. The H4 FAT12 listing and script
+  scenarios exercise reads. The [F303 exFAT/LFN host round trip](../../rust/crates/vna-fatfs/tests/t09a_fatfs.rs)
+  exercises the library and Rust wrapper. Linked writable exFAT, RTC
+  timestamp writes, close and detach failures, oscillator fallback and
+  full flash erase and persistence remain open.
+- **`BRD-SWITCHES`, `RET-LIBGCC`.** `COMMON_OPTIONS` in
+  [board.rs](../../rust/crates/vna-hal/src/board.rs) is an inventory.
+  Use the separate feature rows for behavior evidence. The production
+  `firmware.map` under the H4 instrument build's `out/` directory attributes
+  arithmetic to GNU Arm 8.2.1 hard-float `libgcc.a` and memory helpers to
+  `libc_nano.a`. [The linker wrapper](../../rust/backend/retained-lld) removes
+  `libcompiler_builtins` from that retained link.
