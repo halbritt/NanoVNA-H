@@ -28,7 +28,7 @@
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use vna_core::storage::{Error, Flash, a24};
+use vna_core::storage::{Error, Flash, ImageError, a24};
 
 const PAGE: usize = 2048;
 const SLOTS: usize = a24::SLOTS as usize;
@@ -41,6 +41,8 @@ const PROPERTIES_MAGIC: u32 = 0x434f_4e54;
 const CONFIG_MAGIC: u32 = 0x434f_4e56;
 /// No operation of the layout needs this many flash events. More fails the test.
 const EVENT_LIMIT: u64 = 20_000;
+/// More reads of the flash than this in one operation fail the test.
+const VIEW_LIMIT: u64 = 100_000;
 
 #[derive(Clone)]
 struct Rng(u64);
@@ -109,6 +111,8 @@ struct Cells {
     fault: Fault,
     /// The fault `Stuck` changed a halfword.
     fired: bool,
+    /// The reads since the start of the operation.
+    views: std::cell::Cell<u64>,
     /// The first event and the length of each program call of the operation.
     calls: Vec<(u64, u64)>,
 }
@@ -126,6 +130,7 @@ impl Cells {
             half_erased: vec![None; PAGES],
             fault: Fault::None,
             fired: false,
+            views: std::cell::Cell::new(0),
             calls: Vec::new(),
         }
     }
@@ -204,6 +209,7 @@ impl Cells {
         self.off = false;
         self.budget = u64::MAX;
         self.events = 0;
+        self.views.set(0);
         self.read_unfinished(decay);
     }
 
@@ -221,6 +227,11 @@ impl Flash for Cells {
     type Error = Stopped;
 
     fn view(&self, address: u32, length: usize) -> Result<&[u8], Stopped> {
+        self.views.set(self.views.get() + 1);
+        assert!(
+            self.views.get() <= VIEW_LIMIT,
+            "an operation read the flash more than {VIEW_LIMIT} times"
+        );
         let offset = self.offset(address, length);
         Ok(&self.data[offset..offset + length])
     }
@@ -368,6 +379,7 @@ impl Op {
 
 fn run(flash: &mut Cells, op: &Op) -> Result<(), Error<Stopped>> {
     flash.events = 0;
+    flash.views.set(0);
     flash.calls.clear();
     match op {
         Op::Slot(slot, record) => a24::save_slot(flash, *slot as u16, &halfwords(record)),
@@ -595,6 +607,13 @@ fn model_line(op: &Op) -> String {
         Op::Config(config) => format!("config {}\n", hex(config)),
         Op::Clear => "clear\n".to_string(),
     }
+}
+
+fn unhex(text: &str) -> Vec<u8> {
+    text.as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
 }
 
 /// The content of the region after each operation, from the Python model.
@@ -1057,7 +1076,7 @@ fn the_sequence_number_wraps_past_the_mark_of_an_empty_entry() {
     // the sequence number of a device near the end of the range.
     let mut input = format!("start {}\n", hex(&vec![0xff; REGION]));
     input.extend(first.iter().map(model_line));
-    input += "sequence fffffffd\n";
+    input += "header sequence fffffffd\n";
     input.extend(later.iter().map(model_line));
     let images = model_run(input, first.len() + 1 + later.len());
 
@@ -1085,12 +1104,7 @@ fn the_sequence_number_wraps_past_the_mark_of_an_empty_entry() {
     for (op, image) in first.iter().zip(&images) {
         step(&mut flash, op, image);
     }
-    let near_the_end: Vec<u8> = images[first.len()]
-        .as_bytes()
-        .chunks(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
-        .collect();
-    let mut flash = Cells::new(near_the_end, 13);
+    let mut flash = Cells::new(unhex(&images[first.len()]), 13);
     let mut newest = Vec::new();
     for (index, (op, image)) in later.iter().zip(&images[first.len() + 1..]).enumerate() {
         step(&mut flash, op, image);
@@ -1098,6 +1112,55 @@ fn the_sequence_number_wraps_past_the_mark_of_an_empty_entry() {
         newest.push(a24_sequence(&flash, (index + 1) % 2));
     }
     assert_eq!(newest, [0xffff_fffe, 0, 1, 2, 3, 4]);
+}
+
+/// A metadata page or a slot tag with a right CRC is still not read when it
+/// has another magic, version, length or slot number, or no commit word. The
+/// model writes such headers and tags; the firmware never does.
+#[test]
+fn a_header_or_a_tag_of_another_format_is_not_read() {
+    let mut rng = Rng(0xa24_000d);
+    let (flash, _) = seeded(&mut rng, Cells::erased(14));
+    let before = observe_with_labels(&flash);
+    assert!(before.config.is_some() && before.slots.iter().all(Option::is_some));
+    let read = |line: &str| {
+        let input = format!("start {}\n{line}\n", hex(&flash.data));
+        observe_with_labels(&Cells::new(unhex(&model_run(input, 1)[0]), 15))
+    };
+    // Controls: a header or a tag that the model writes again with the same
+    // content, or with another sequence number, is read as before.
+    for line in [
+        "header version 1",
+        "header sequence 12345678",
+        "tag 1 slot 1",
+    ] {
+        assert_eq!(read(line), before, "{line}");
+    }
+    let nothing = Seen {
+        slots: Default::default(),
+        config: None,
+    };
+    for line in [
+        "header magic 45384d58",
+        "header version 2",
+        "header length 4a8",
+        "header commit ffff",
+        "header commit 100",
+    ] {
+        assert_eq!(read(line), nothing, "{line}");
+    }
+    let mut without_slot_1 = before.clone();
+    without_slot_1.slots[1] = None;
+    for line in [
+        "tag 1 magic 45384358",
+        "tag 1 version 2",
+        "tag 1 slot 3",
+        "tag 1 transaction 0",
+        "tag 1 commit ffff",
+        "tag 1 commit 100",
+    ] {
+        assert_eq!(read(line), without_slot_1, "{line}");
+    }
 }
 
 /// A page that does not erase stops the operation with nothing lost when it
@@ -1288,12 +1351,46 @@ fn reads_refuse_what_c_refuses() {
     // No configuration was saved: the page holds erased bytes there.
     let mut output = vec![0; CONFIG];
     assert!(a24::recall_config(&flash, &mut output).is_err());
-    // A record that does not carry the C magic is stored as given, and the
-    // reads refuse it as C refuses such an image.
-    let mut bytes = record(&mut rng);
-    bytes[0] ^= 1;
-    a24::save_slot(&mut flash, 4, &halfwords(&bytes)).unwrap();
-    assert_eq!(a24::slot_label(&flash, 4), None);
+    // A record that does not carry the C magic or the C checksum is stored as
+    // given, and the reads refuse it as C refuses such an image.
+    let sealed = record(&mut rng);
+    for (at, error) in [
+        (0, ImageError::Magic),
+        (30, ImageError::Checksum),
+        (2000, ImageError::Checksum),
+        (RECORD - 1, ImageError::Checksum),
+    ] {
+        let mut bytes = sealed.clone();
+        bytes[at] ^= 0x10;
+        a24::save_slot(&mut flash, 4, &halfwords(&bytes)).unwrap();
+        assert_eq!(a24::slot_label(&flash, 4), None, "byte {at}");
+        let mut output = vec![0; RECORD];
+        assert_eq!(
+            a24::recall_slot(&flash, 4, &mut output),
+            Err(Error::Image(error)),
+            "byte {at}"
+        );
+        assert!(output.iter().all(|&byte| byte == 0));
+    }
+    a24::save_slot(&mut flash, 4, &halfwords(&sealed)).unwrap();
+    let mut output = vec![0; RECORD];
+    assert_eq!(a24::recall_slot(&flash, 4, &mut output), Ok(()));
+    assert_eq!(output, sealed);
+    let sealed = config(&mut rng);
+    for at in [0, 50, CONFIG - 1] {
+        let mut bytes = sealed.clone();
+        bytes[at] ^= 0x10;
+        a24::save_config(&mut flash, &halfwords(&bytes)).unwrap();
+        let mut output = vec![0; CONFIG];
+        assert!(
+            a24::recall_config(&flash, &mut output).is_err(),
+            "byte {at}"
+        );
+    }
+    a24::save_config(&mut flash, &halfwords(&sealed)).unwrap();
+    let mut output = vec![0; CONFIG];
+    assert_eq!(a24::recall_config(&flash, &mut output), Ok(()));
+    assert_eq!(output, sealed);
 }
 
 /// The `Storage` type in front of the two layouts. With the feature
