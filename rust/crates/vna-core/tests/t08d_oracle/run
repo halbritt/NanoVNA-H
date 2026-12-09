@@ -14,7 +14,8 @@
 #
 # The C side is the F072 image (101 points) and the F303 image built with
 # -ffp-contract=off (401 points; the shipped F303 code may fuse multiply-add).
-# Output goes under ~/.cache, never into the checkout. At most three build jobs
+# Both are built from the pinned copies of the C baseline and its ChibiOS
+# (rust/checks/c-baseline). Output goes under ~/.cache, never into the checkout. At most three build jobs
 # (JOBS); on a shared host also bound the memory, e.g.
 #   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- .../run check
 set -euo pipefail
@@ -22,12 +23,11 @@ jobs=${JOBS:-3}
 export CARGO_BUILD_JOBS=$jobs
 
 here=$(cd "$(dirname "$0")" && pwd)
-repo=$(git -C "$here" rev-parse --show-toplevel)
-out=${ORACLE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/t08d-$(basename "$repo")}
-chibios=${CHIBIOS:-$HOME/.cache/toolchains/chibios-nanovna-h/ChibiOS}
+rust=$(cd "$here/../../../.." && pwd)
+checkout=$(basename "$(git -C "$here" rev-parse --show-toplevel)")  # c-source-guard: allow (the name of the checkout)
+out=${ORACLE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/t08d-$checkout}
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 export PATH="$arm_bin:$PATH"
-baseline=cb6427c9c20002ebe26efd55808e50daee837bce
 
 command=${1:-}
 case "$command" in
@@ -36,19 +36,17 @@ case "$command" in
 esac
 
 build() {
-    [[ -f $chibios/os/hal/hal.mk ]] || {
-        echo "ChibiOS not found: extract $repo/ChibiOS.7z and set CHIBIOS (now $chibios)" >&2
-        exit 2
-    }
-    git -C "$repo" diff --quiet "$baseline" -- '*.c' '*.h' Makefile NANOVNA_STM32_F072 NANOVNA_STM32_F303 \
-        ':(exclude)rust' ||
-        { echo "C sources differ from the baseline $baseline" >&2; exit 2; }
+    local baseline chibios
+    baseline=$("$rust/checks/c-baseline")
+    chibios=$("$rust/checks/c-baseline" chibios)
     mkdir -p "$out"
     local builds=(F072:F072: F303:F303-unfused:-ffp-contract=off)
     [[ $command == fused ]] && builds+=(F303:F303:) # as shipped
     for build in "${builds[@]}"; do
         IFS=: read -r chip name copt <<<"$build"
-        make -C "$repo" -j"$jobs" TARGET="$chip" CHIBIOS="$chibios" BUILDDIR="$out/$name" VERSION=oracle \
+        # From nothing: make would take an object of another source tree as current.
+        rm -rf "${out:?}/$name"
+        make -C "$baseline" -j"$jobs" TARGET="$chip" CHIBIOS="$chibios" BUILDDIR="$out/$name" VERSION=oracle \
             USE_COPT="$copt" >"$out/$name.log" 2>&1 || { tail -30 "$out/$name.log" >&2; exit 1; }
     done
 
@@ -71,8 +69,8 @@ LD
     # the toolchain.
     probe=$out/probe-crate
     rm -rf "$probe" && mkdir -p "$probe"
-    sed "s|path = \"../../..\"|path = \"$repo/rust/crates/vna-core\"|" "$here/probe/Cargo.toml" >"$probe/Cargo.toml"
-    cp "$repo/rust/Cargo.lock" "$probe/Cargo.lock"
+    sed "s|path = \"../../..\"|path = \"$rust/crates/vna-core\"|" "$here/probe/Cargo.toml" >"$probe/Cargo.toml"
+    cp "$rust/Cargo.lock" "$probe/Cargo.lock"
     ln -s "$here/probe/src" "$here/probe/build.rs" "$here/probe/probe.ld" "$probe/"
     # The F072 probe runs on libgcc's float routines, as the firmware does.
     rm -rf "$out/libgcc" && mkdir -p "$out/libgcc"
@@ -104,7 +102,7 @@ python="$out/venv/bin/python"
 }
 # -B: no __pycache__ in the checkout.
 export ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" READELF="$arm_bin/arm-none-eabi-readelf" \
-    ADDR2LINE="$arm_bin/arm-none-eabi-addr2line" OBJDUMP="$arm_bin/arm-none-eabi-objdump" REPO="$repo"
+    ADDR2LINE="$arm_bin/arm-none-eabi-addr2line" OBJDUMP="$arm_bin/arm-none-eabi-objdump"
 case "$command" in
     check) "$python" -B "$here/check.py" "$@" ;;
     stale) "$python" -B "$here/check.py" --stale "$@" ;;

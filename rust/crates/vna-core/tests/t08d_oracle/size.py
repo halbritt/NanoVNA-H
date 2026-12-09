@@ -17,8 +17,11 @@ import re
 import subprocess
 from collections import defaultdict
 
-OUT, NM, REPO = os.environ["ORACLE_DIR"], os.environ["NM"], os.environ["REPO"]
+OUT, NM = os.environ["ORACLE_DIR"], os.environ["NM"]
 OBJDUMP, ADDR2LINE = os.environ["OBJDUMP"], os.environ["ADDR2LINE"]
+RUST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "..")
+# The C sources are the pinned copy of the baseline.
+BASELINE = subprocess.check_output([os.path.join(RUST, "checks/c-baseline")], text=True).strip()
 
 # plot.c's part of the module: dispatch table, mode setter, channel query.
 PLOT_ITEMS = ["measure", "plot_set_measure_mode", "plot_get_measure_channels"]
@@ -57,7 +60,7 @@ def c_size(elf):
     data = sum(size for kind, size in rows.values() if kind == "r")
     ram = sum(size for kind, size in rows.values() if kind in "bd")
     # String literals are merged into anonymous .rodata: count them from source.
-    source = open(os.path.join(REPO, "measure.c")).read()
+    source = open(os.path.join(BASELINE, "measure.c")).read()
     source = re.sub(r"(?s)/\*.*?\*/|//[^\n]*|#if 0.*?#else|#if 0.*?#endif|_Static_assert\(.*?\);", "", source)
     glyphs = dict(S_OHM="\x1e", S_DELTA="\x17", S_Hz="Hz", S_HENRY="H", S_FARAD="F", S_METRE="m", S_dB="dB")
     literals = set()

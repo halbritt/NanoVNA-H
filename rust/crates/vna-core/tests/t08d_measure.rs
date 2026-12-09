@@ -86,7 +86,7 @@ impl Log for Lines {
                 Arg::Signed(v) => write!(line, " d{:08x}", v as u32).unwrap(),
                 Arg::Unsigned(v) => write!(line, " u{v:08x}").unwrap(),
                 Arg::Char(v) => write!(line, " c{v:02x}").unwrap(),
-                Arg::Str(_) | Arg::NullStr => panic!("measure.c passes no string argument"),
+                Arg::Str(_) | Arg::NullStr => panic!("the modules pass no string argument"),
             }
         }
         self.push(line);
