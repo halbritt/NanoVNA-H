@@ -2,7 +2,7 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-workspace=$(basename "$(git rev-parse --show-toplevel)")
+workspace=$(basename "$(cd .. && pwd)")
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/$workspace}
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 target=thumbv6m-none-eabi

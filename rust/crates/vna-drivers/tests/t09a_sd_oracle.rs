@@ -256,6 +256,23 @@ fn sha256_hex(data: &[u8]) -> String {
     )
 }
 
+fn c_baseline_dir() -> &'static PathBuf {
+    use std::sync::OnceLock;
+    static BASELINE_DIR: OnceLock<PathBuf> = OnceLock::new();
+    BASELINE_DIR.get_or_init(|| {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let out = Command::new(manifest_dir.join("../../checks/c-baseline"))
+            .output()
+            .expect("run checks/c-baseline");
+        assert!(
+            out.status.success(),
+            "checks/c-baseline failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+    })
+}
+
 fn compile_oracle(use_crc: bool) -> &'static PathBuf {
     use std::sync::OnceLock;
     static STD_BIN: OnceLock<PathBuf> = OnceLock::new();
@@ -263,8 +280,8 @@ fn compile_oracle(use_crc: bool) -> &'static PathBuf {
     let slot = if use_crc { &CRC_BIN } else { &STD_BIN };
     slot.get_or_init(|| {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let repo_root = manifest_dir.join("../../../");
-        let lcd_bytes = fs::read(repo_root.join("lcd.c")).expect("read lcd.c bytes");
+        let baseline = c_baseline_dir();
+        let lcd_bytes = fs::read(baseline.join("lcd.c")).expect("read lcd.c from c-baseline");
         assert_eq!(
             sha256_hex(&lcd_bytes),
             CB6427C_LCD_C_SHA256,

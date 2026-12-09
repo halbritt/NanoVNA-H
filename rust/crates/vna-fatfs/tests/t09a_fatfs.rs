@@ -1025,7 +1025,16 @@ fn arm_fatfs_objects_match_firmware_flags() {
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_dir = manifest_dir.join("../../");
-    let fatfs_dir = manifest_dir.join("../../../FatFs");
+    let baseline_out = Command::new(workspace_dir.join("checks/c-baseline"))
+        .output()
+        .expect("run checks/c-baseline");
+    assert!(
+        baseline_out.status.success(),
+        "checks/c-baseline failed: {}",
+        String::from_utf8_lossy(&baseline_out.stderr)
+    );
+    let fatfs_dir =
+        PathBuf::from(String::from_utf8(baseline_out.stdout).unwrap().trim()).join("FatFs");
     let target_dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_dir.join("target"));

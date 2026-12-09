@@ -265,7 +265,20 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ARM_GCC_BIN");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let fatfs_dir = manifest_dir.join("../../../FatFs");
+    let helper = manifest_dir.join("../../checks/c-baseline");
+    let helper_pin = manifest_dir.join("../../checks/c-baseline.pin");
+    println!("cargo:rerun-if-changed={}", helper.display());
+    println!("cargo:rerun-if-changed={}", helper_pin.display());
+    let out = Command::new(&helper)
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {}: {e}", helper.display()));
+    assert!(
+        out.status.success(),
+        "checks/c-baseline failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let baseline = PathBuf::from(String::from_utf8(out.stdout).unwrap().trim());
+    let fatfs_dir = baseline.join("FatFs");
     for file in [
         "ff.c",
         "ffunicode.c",
