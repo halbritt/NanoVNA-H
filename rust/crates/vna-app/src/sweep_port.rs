@@ -1,9 +1,10 @@
-use crate::{Audio, Hal, Profile};
+use crate::{Audio, Hal, Profile, commands::Device};
 use vna_core::{
     app::{AppState, sweep_mode},
     console::{Console, wire::Wire},
     plot::Board as _,
     sweep::{self, Acquisition},
+    ui,
 };
 use vna_drivers::{
     lcd::Lcd,
@@ -130,10 +131,14 @@ impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
         self.graph.request_battery_redraw(app, self.last_battery);
     }
     fn draw_all(&mut self, app: &mut AppState<N>) {
-        if self.flip_redraw_pending && app.sweep_mode() & sweep_mode::UI_BUSY != 0 {
+        let flip = self.flip_redraw_pending;
+        if flip && app.sweep_mode() & sweep_mode::UI_BUSY != 0 {
             return;
         }
         self.flip_redraw_pending = false;
         self.draw(app);
+        if flip && self.ui.mode() == ui::mode::MENU {
+            ui::menu::draw(&mut Device { state: app, port: self }, u32::MAX);
+        }
     }
 }
