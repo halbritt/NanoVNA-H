@@ -327,10 +327,10 @@ fn stored_marker_state_out_of_range() {
     }
 }
 
-/// Where C would read through a null pointer or the previous module's bytes,
-/// the port prints an empty header and zeros.
+/// Before a module has computed, C prints its lines from the bytes at hand. The
+/// port prints nothing (COMPAT).
 #[test]
-fn series_annotation_before_its_first_result() {
+fn no_annotation_before_the_module_has_computed() {
     let empty = vec![[0, 0]; 101];
     let setup = Setup {
         h4: false,
@@ -346,14 +346,15 @@ fn series_annotation_before_its_first_result() {
     };
     let mut bench = Bench::new(setup, [&empty, &empty]);
     let mut log = Lines::default();
-    bench.step(Op::Mode(2), &mut log);
-    bench.step(Op::Draw(0, 64), &mut log);
-    assert_eq!(
-        log.0,
-        [
-            "accepted 1",
-            r#"print 10 16 """#,
-            r#"print 10 28 "Not found""#
-        ]
-    );
+    // Shunt: nothing computed yet. Filter: the shunt result is still stored.
+    for mode in [2, 5] {
+        bench.step(Op::Mode(mode), &mut log);
+        log.0.clear();
+        bench.step(Op::Draw(0, 64), &mut log);
+        assert!(log.0.is_empty(), "mode {mode}: {:?}", log.0);
+        bench.step(Op::Prepare, &mut log);
+        log.0.clear();
+        bench.step(Op::Draw(0, 64), &mut log);
+        assert!(!log.0.is_empty(), "mode {mode}");
+    }
 }

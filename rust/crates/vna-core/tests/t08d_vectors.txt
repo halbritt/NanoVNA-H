@@ -1491,8 +1491,6 @@ op prepare
 op mode 1
   accepted 1
 op draw 0 64
-  print 10 16 "L/C match for source Z0 = %0.1f\x1e" f00000000
-  print 10 28 "No need for LC match"
 op prepare
   rect 0 2 5 4
   memory 1 01505f54 f42480000 f00000000 f4376a44f fc215feb4 f00000000 fc376a443 fc253e0eb fc10dad60 fc20d17a4 f00000000 f410dad60 fc251c6dc f00000000 00000004
@@ -1504,8 +1502,6 @@ op draw 0 64
 op mode 4
   accepted 1
 op draw 0 64
-  print 10 16 ""
-  print 10 28 "Not found"
 op prepare
   rect 0 2 5 4
   markmap
@@ -1516,8 +1512,6 @@ op draw 0 64
 op mode 5
   accepted 1
 op draw 0 64
-  print 10 16 "S21 FILTER"
-  print 10 28 "f: %.6FHz (%FdB)" f00000000 f00000000
 op prepare
   rect 0 2 5 6
   memory 5 f00000000 fff800000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000 f00000000
@@ -1526,8 +1520,6 @@ op draw 0 64
 op mode 6
   accepted 1
 op draw 0 64
-  print 10 16 "S11 CABLE"
-  print 10 28 "Loss = %FdB at %.4FHz" f00000000 f00000000
 op prepare
   move -1 8
   rect 0 2 5 4
@@ -1541,8 +1533,6 @@ op draw 0 64
 op mode 7
   accepted 1
 op draw 0 64
-  print 10 16 "S11 RESONANCE"
-  print 10 28 "Not found"
 op prepare
   move -1 8
   move -1 16

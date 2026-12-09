@@ -9,7 +9,8 @@
 //! The arithmetic is in C source order. The F072 build compiles `measure.c` that
 //! way too (its `-Os` pragma keeps IEEE order), so on that board the results and
 //! the text are those of the C firmware. The exceptions are the zeroed start
-//! described at [`Results`] and which payload a NaN result carries.
+//! described at [`Results`], no annotation before a module's first result and
+//! which payload a NaN result carries.
 
 mod cable;
 mod cell;
@@ -246,8 +247,8 @@ impl Redraw {
 /// The result of the last module run: C's `measure_memory` union.
 ///
 /// C keeps the previous module's bytes after a mode change; here a module
-/// starts from zeros, as C does after power-up. The difference shows only if C
-/// draws before the new module has written its result.
+/// starts from zeros, as C does after power-up. The difference shows where the
+/// new module leaves a field unwritten.
 #[derive(Clone, Copy)]
 pub enum Results {
     Empty,
@@ -355,7 +356,9 @@ impl Measure {
     }
 
     /// `cell_draw_measure`: print the active module's annotation into the cell
-    /// whose origin is (`x0`, `y0`).
+    /// whose origin is (`x0`, `y0`). Nothing is printed while the stored result
+    /// is of another type, where C would print what its union holds; the plot
+    /// prepares before it draws and never sees that state.
     pub fn draw<I: Instrument, T: CellText + ?Sized>(
         &self,
         instrument: &I,
@@ -367,46 +370,25 @@ impl Measure {
         let Some(mode) = active_mode(instrument) else {
             return;
         };
-        let mut zeroed = Results::Empty;
-        let results = if self.results.family() == mode.family() {
-            &self.results
-        } else {
-            zeroed.reset(mode);
-            &zeroed
-        };
+        if self.results.family() != mode.family() {
+            return;
+        }
+        let layout = &board.layout;
         let mut cell = Cell {
             text,
-            x: board.layout.x - x0,
-            y: board.layout.y - y0,
-            height: board.layout.height,
+            x: layout.x - x0,
+            y: layout.y - y0,
+            height: layout.height,
         };
-        let velocity_factor = instrument.velocity_factor();
-        annotate(
-            results,
-            &mut cell,
-            &board.layout,
-            self.cable_length,
-            velocity_factor,
-        );
-    }
-}
-
-/// The `draw_*` function of the result at hand. Not inlined, so that choosing the
-/// result does not copy it into every arm.
-#[inline(never)]
-fn annotate<T: CellText + ?Sized>(
-    results: &Results,
-    cell: &mut Cell<'_, T>,
-    layout: &Layout,
-    cable_length: f32,
-    velocity_factor: u8,
-) {
-    match results {
-        Results::Empty => {}
-        Results::LcMatch(result) => result.draw(cell, layout),
-        Results::Series(result) => result.draw(cell),
-        Results::Filter(result) => result.draw(cell, layout.width),
-        Results::Cable(result) => result.draw(cell, cable_length, velocity_factor),
-        Results::Resonances(result) => result.draw(cell),
+        match &self.results {
+            Results::Empty => {}
+            Results::LcMatch(result) => result.draw(&mut cell, layout),
+            Results::Series(result) => result.draw(&mut cell),
+            Results::Filter(result) => result.draw(&mut cell, layout.width),
+            Results::Cable(result) => {
+                result.draw(&mut cell, self.cable_length, instrument.velocity_factor());
+            }
+            Results::Resonances(result) => result.draw(&mut cell),
+        }
     }
 }

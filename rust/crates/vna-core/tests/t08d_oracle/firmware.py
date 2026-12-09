@@ -9,10 +9,11 @@ The measurement code that runs is the image's own, with three rules of this
 harness around it.
 
 (a) The Rust port gives each module its own zeroed result where C reuses one
-    union. The harness zeroes measure_memory when the result type changes, and
-    reads zeros for a module that has not computed, so the comparison does not
-    see that difference. `run stale` (keep_memory) leaves C's bytes alone and
-    lists what then differs.
+    union, and prints nothing before the module has computed. The harness
+    zeroes measure_memory when the result type changes, reads zeros for a
+    module that has not computed and does not call its draw function, so the
+    comparison does not see these differences. `run stale` (keep_memory) leaves
+    C's bytes alone, draws from them and lists what then differs.
 (b) A series module that never computed has a null header pointer. C reads
     address 0 through it, where both images hold the initial stack pointer
     0x20000100, whose first byte is 0. The harness reads an empty string.
@@ -315,13 +316,10 @@ class Firmware:
         mode = self._enabled_mode()
         if mode is None or not self.table[mode][2]:
             return
-        memory = self.img.addr("measure_memory")
-        saved = self.img.read(memory, 76)
         if self.owner != FAMILY[mode] and not self.keep_memory:  # rule (a)
-            self.img.write(memory, bytes(76))
+            return
         x = 10 if self.points_max == 101 else 15  # STR_MEASURE_X
         self._call(self.table[mode][2], [x - x0, 80 - y0], 1_000_000)
-        self.img.write(memory, saved)
 
     def _call(self, address, ints, count):
         """Call a measure[] callback; `count` bounds its instructions."""
