@@ -16,7 +16,7 @@ const fn align_slack_worst<T>(base_align: usize) -> usize {
 }
 
 pub(crate) const fn worst_case_workspace_bytes<V: FatFsVariant>() -> usize {
-    align_slack_worst::<V::FatFs>(4)
+    align_slack_worst::<V::FatFs>(1)
         + core::mem::size_of::<V::FatFs>()
         + align_slack_worst::<V::Fil>(1)
         + core::mem::size_of::<V::Fil>()
@@ -177,48 +177,9 @@ impl<'m, const HALF: usize, V: FatFsVariant> MountedVolume<'m, HALF, V> {
         storage: &'m mut StorageWorkspace<'_, HALF>,
         disk: &mut dyn DiskBackend,
     ) -> Result<Self, FatError> {
-        const {
-            assert!(worst_case_workspace_bytes::<V>() <= HALF);
-        }
-
-        let mount_guard = V::hook_slot().try_acquire_mount()?;
         let (scratch, objects) = storage.parts();
-        let base = objects.as_mut_ptr();
-        let fs_off = base.align_offset(core::mem::align_of::<V::FatFs>());
-        // SAFETY: The compile-time bound guarantees `fs_ptr` is aligned and inside `objects`.
-        let fs_ptr = unsafe { base.add(fs_off).cast::<V::FatFs>() };
-        // SAFETY: `fs_off + size_of::<FatFs>()` stays within `objects`.
-        let after_fs = unsafe { base.add(fs_off + core::mem::size_of::<V::FatFs>()) };
-        let fil_off = after_fs.align_offset(core::mem::align_of::<V::Fil>());
-        // SAFETY: `fil_ptr` is aligned and stays within `objects` by the compile-time bound.
-        let fil_ptr = unsafe { after_fs.add(fil_off).cast::<V::Fil>() };
-        debug_assert!(
-            fs_off + core::mem::size_of::<V::FatFs>() + fil_off + core::mem::size_of::<V::Fil>()
-                <= HALF
-        );
-
-        // SAFETY: `fs_ptr` and `fil_ptr` are valid, aligned, non-overlapping slots within `objects`.
-        unsafe {
-            fs_ptr.write_bytes(0, 1);
-            fil_ptr.write_bytes(0, 1);
-        }
-
-        let volume = Volume {
-            fs_ptr,
-            fil_ptr,
-            mount_guard: Some(mount_guard),
-            _lifetime: PhantomData,
-        };
-        let handle = Self { volume, scratch };
-
-        let root = [0 as c_char];
-        let rc = {
-            let _hook = V::hook_slot().enter(disk);
-            // SAFETY: `fs_ptr` points to zeroed aligned `FATFS` owned for the lifetime `'m`.
-            unsafe { V::f_mount(handle.volume.fs_ptr, root.as_ptr(), 1) }
-        };
-        FatError::from_fresult(rc)?;
-        Ok(handle)
+        let volume = Volume::mount_objects(objects, disk)?;
+        Ok(Self { volume, scratch })
     }
 
     /// Borrow the volume engine and first-half scratch buffer separately so a file can
@@ -291,6 +252,53 @@ impl<'m, const HALF: usize, V: FatFsVariant> MountedVolume<'m, HALF, V> {
 }
 
 impl<'m, V: FatFsVariant> Volume<'m, V> {
+    /// Mount using the object half from [`StorageWorkspace::parts`]. The caller
+    /// can borrow the scratch half before calling this method.
+    pub fn mount_objects<const HALF: usize>(
+        objects: &'m mut [u8; HALF],
+        disk: &mut dyn DiskBackend,
+    ) -> Result<Self, FatError> {
+        const {
+            assert!(worst_case_workspace_bytes::<V>() <= HALF);
+        }
+
+        let mount_guard = V::hook_slot().try_acquire_mount()?;
+        let base = objects.as_mut_ptr();
+        let fs_off = base.align_offset(core::mem::align_of::<V::FatFs>());
+        // SAFETY: The compile-time bound guarantees `fs_ptr` is aligned and inside `objects`.
+        let fs_ptr = unsafe { base.add(fs_off).cast::<V::FatFs>() };
+        // SAFETY: `fs_off + size_of::<FatFs>()` stays within `objects`.
+        let after_fs = unsafe { base.add(fs_off + core::mem::size_of::<V::FatFs>()) };
+        let fil_off = after_fs.align_offset(core::mem::align_of::<V::Fil>());
+        // SAFETY: `fil_ptr` is aligned and stays within `objects` by the compile-time bound.
+        let fil_ptr = unsafe { after_fs.add(fil_off).cast::<V::Fil>() };
+        debug_assert!(
+            fs_off + core::mem::size_of::<V::FatFs>() + fil_off + core::mem::size_of::<V::Fil>()
+                <= HALF
+        );
+
+        // SAFETY: `fs_ptr` and `fil_ptr` are valid, aligned, non-overlapping slots within `objects`.
+        unsafe {
+            fs_ptr.write_bytes(0, 1);
+            fil_ptr.write_bytes(0, 1);
+        }
+
+        let volume = Self {
+            fs_ptr,
+            fil_ptr,
+            mount_guard: Some(mount_guard),
+            _lifetime: PhantomData,
+        };
+        let root = [0 as c_char];
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fs_ptr` points to zeroed aligned `FATFS` owned for the lifetime `'m`.
+            unsafe { V::f_mount(volume.fs_ptr, root.as_ptr(), 1) }
+        };
+        FatError::from_fresult(rc)?;
+        Ok(volume)
+    }
+
     fn ensure_mounted(&self) -> Result<(), FatError> {
         if self.mount_guard.is_some() {
             Ok(())
