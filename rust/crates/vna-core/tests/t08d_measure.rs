@@ -310,7 +310,7 @@ fn stored_marker_state_out_of_range() {
         markers: [(60_000, 1_000_000); 8],
     };
     // "at %.4FHz" of the cable loss line: the last point, or no marker.
-    for (active, loss_at) in [(0, 2_000_000.0), (100, 0.0)] {
+    for (active, loss_at) in [(0, 2_000_000.0), (8, 0.0), (100, 0.0), (-2, 0.0)] {
         let mut bench = Bench::new(Setup { active, ..setup }, [&s11, &s21]);
         let mut log = Lines::default();
         for op in [Op::Mode(1), Op::Prepare, Op::Draw(0, 64)] {

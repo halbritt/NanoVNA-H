@@ -50,7 +50,8 @@ pub trait Instrument {
     fn set_measure_mode(&mut self, mode: u8);
     /// `(props_mode & DOMAIN_MODE) == DOMAIN_TIME`.
     fn time_domain(&self) -> bool;
-    /// `sweep_points`.
+    /// `sweep_points`. The modules assume at least one; the firmware keeps at
+    /// least 21.
     fn sweep_points(&self) -> u16;
     /// `frequency0` and `frequency1`, the configured ends of the sweep.
     fn sweep_range(&self) -> (u32, u32);
