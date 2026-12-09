@@ -1,7 +1,8 @@
 //! Author differential check of the sweep against main.c, compiled for the host
 //! (`src/sweep/oracle.c`) from the pinned copy of the C baseline that
-//! `rust/checks/c-baseline` prints. Expected values come from the C program. Both sides run the same script under the same model of time,
-//! audio blocks, driver calls and inputs; the model is described in the oracle.
+//! `rust/checks/c-baseline` prints. Expected values come from the C program.
+//! Both sides run the same script under the same model of time, audio blocks,
+//! driver calls and inputs; the model is described in the oracle.
 //!
 //! One difference from C is by design (docs/rust-port/DECISION.md, "Idle
 //! wait"). A paused pass of the C loop waits for one interrupt. The Rust pass
@@ -9,6 +10,10 @@
 //! For such a pass the time and the number of waits are not compared with C.
 //! They are checked against that rule, and the script then sets one time on
 //! both sides (`settime`).
+//!
+//! The audio clock runs throughout the script. A wait for an interrupt also
+//! ends after 1 ms without one; `stopped_audio_keeps_the_console` covers that
+//! with written expectations, because the model of C has one thread.
 //!
 //! Electrical delay, the S21 offset, smoothing and the time-domain transform
 //! are not in the Rust sweep yet, so the script leaves them off.
@@ -39,6 +44,9 @@ const AT_LAST_BLOCK: u32 = 0x8000_0000;
 /// operation of the script has about 220,000 waits and a trace of 12 KiB (both
 /// on F303). A sweep that does not end fails here.
 const WAIT_LIMIT: u32 = 2_000_000;
+/// A wait for an interrupt ends after 1 ms without one
+/// (`SystemControl::wait_for_interrupt`).
+const WAIT_BOUND: u32 = 100;
 const TRACE_LIMIT: usize = 1 << 20;
 /// `OP_CONSOLE`, nanovna.h:1473.
 const OP_CONSOLE: u8 = 4;
@@ -67,6 +75,9 @@ enum Fault {
     /// The audio wait reads the console after its test for pending blocks: it
     /// sleeps although the last block arrived while a command ran.
     SleepAfterPoll,
+    /// An input that arrives while the audio clock is stopped is seen one
+    /// wait later.
+    StoppedAudioInputLate,
 }
 
 /// The DSP of the oracle: sums over the accumulated blocks.
@@ -109,6 +120,8 @@ struct Port<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGI
     sums: Sums,
     /// False for a board whose audio interrupt does not run: no block arrives.
     audio: bool,
+    /// The audio clock stops after the wait `.0` of an operation, for `.1` waits.
+    audio_stop: (u32, u32),
     now: u32,
     set_frequency_ticks: u32,
     spurious: u32,
@@ -141,6 +154,13 @@ struct Port<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGI
     /// A console command with a break request arrived with the last block of
     /// an acquisition, and no driver call followed.
     final_block_break: bool,
+    /// Counted in the current operation: waits that ended on their bound, and
+    /// commands that the poll after such a wait dispatched. The frequency of
+    /// the acquisition that the first of these waits belonged to.
+    bounded_waits: u32,
+    after_bound: bool,
+    served_after_bound: u32,
+    stalled_frequency: u32,
 }
 
 impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
@@ -158,6 +178,7 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
                 reference: 0,
             },
             audio: true,
+            audio_stop: (0, 0),
             now: 0xffff_f000,
             set_frequency_ticks: 30,
             spurious: 0,
@@ -180,6 +201,10 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             idle_inputs: 0,
             completed_in_poll: 0,
             final_block_break: false,
+            bounded_waits: 0,
+            after_bound: false,
+            served_after_bound: 0,
+            stalled_frequency: 0,
         }
     }
 
@@ -400,7 +425,9 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         while !self.queued && !self.inbox.is_empty() {
             let (code, argument) = self.inbox.remove(0);
             self.run_command(app, code, argument);
+            self.served_after_bound += u32::from(self.after_bound);
         }
+        self.after_bound = false;
         if pending && self.acquisition.pending() == 0 {
             self.completed_in_poll += 1;
             if self.fault == Fault::SleepAfterPoll {
@@ -412,7 +439,6 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
     }
 
     fn wait_for_interrupt(&mut self) {
-        assert!(self.audio, "a wait for an interrupt that never comes");
         assert!(
             self.acquisition.pending() != 0,
             "a wait for an interrupt with no block pending"
@@ -421,6 +447,21 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         self.unpolled = true;
         self.wakes += 1;
         assert!(self.wakes < WAIT_LIMIT, "an audio wait that does not end");
+        let (after, waits) = self.audio_stop;
+        if !self.audio || (self.wakes > after && self.wakes - after <= waits) {
+            // No audio interrupt comes: the wait ends on its bound, and no
+            // block was delivered in it.
+            if self.bounded_waits == 0 {
+                self.stalled_frequency = self.frequency;
+            }
+            let audio = core::mem::replace(&mut self.audio, false);
+            self.advance(WAIT_BOUND);
+            self.audio = audio;
+            self.bounded_waits += 1;
+            self.after_bound = true;
+            self.arrive(false, self.fault == Fault::StoppedAudioInputLate);
+            return;
+        }
         // Every `spurious`-th return is for another interrupt, 7 ticks later.
         let ticks = if self.spurious != 0 && self.wakes.is_multiple_of(self.spurious) {
             7
@@ -789,6 +830,9 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         port.acquisitions = 0;
         port.busy_ticks = 0;
         port.final_block_break = false;
+        port.bounded_waits = 0;
+        port.after_bound = false;
+        port.served_after_bound = 0;
         let mut result = 0;
         let mut measurement = true;
         match name {
@@ -1346,10 +1390,10 @@ fn h4_sweep_matches_c() {
 }
 
 /// A paused pass must not depend on an interrupt (DECISION.md, "Idle wait").
-/// On this board no interrupt ever comes: no audio block arrives, and the port
-/// fails in a wait for an interrupt. Each pass sleeps once for `IDLE_WAIT` and
-/// serves the input that arrived during the sleep. The expected values are
-/// written by hand from that rule and from main.c:296–309.
+/// On this board no interrupt ever comes: no audio block arrives. Each pass
+/// sleeps once for `IDLE_WAIT`, never waits for an interrupt, and serves the
+/// input that arrived during the sleep. The expected values are written by
+/// hand from that rule and from main.c:296–309.
 #[test]
 fn paused_pass_needs_no_interrupt() {
     let mut bench = Bench::<H_POINTS, 50, 300, 15>::new(&H_DEFAULT_CONFIG, Fault::None);
@@ -1392,12 +1436,70 @@ fn paused_pass_needs_no_interrupt() {
     assert_eq!(request(&bench.port.trace), 0);
 }
 
-/// C has no check of the calibration grid in `cal_interpolate` and reads
-/// outside its arrays with an invalid one (main.c:2208), so there is no C value
-/// for this case. The Rust sweep reads nothing and corrects with the terms of
-/// an ideal instrument. Its samples must equal those of the sweep with the
-/// correction off, which the comparison with C covers (a zero may differ in
-/// its sign). A valid grid is the control: its sweep is corrected.
+/// The audio clock stops during an acquisition, as with a codec or clock
+/// fault. C has no value for the Rust wait here: its sweep thread stays in
+/// `DSP_WAIT` (main.c:1225) while its console thread still runs. The expected
+/// values are written by hand from that and from the bound of the wait:
+/// - a wait without audio ends on its bound, and the sweep waits again;
+/// - a command that arrives in such a wait is dispatched by the poll that
+///   follows it, so a direct command runs while the audio is stopped;
+/// - a break request does not end the acquisition. The sweep ends when the
+///   point is complete (main.c:1360), after the audio is back, at the point
+///   whose acquisition was stopped.
+#[test]
+fn stopped_audio_keeps_the_console() {
+    // The audio stops after wait 40 of the sweep, for 5 waits. `pause` arrives
+    // in the third of them and `power 3` in the last.
+    let run = |fault, stop| {
+        let mut bench = Bench::<H_POINTS, 50, 300, 15>::new(&H_DEFAULT_CONFIG, fault);
+        for op in [
+            ("boot", 0, 0, 0),
+            ("nomarkers", 0, 0, 0),
+            ("points", 21, 0, 0),
+        ] {
+            bench.apply(op);
+        }
+        bench.port.audio_stop = stop;
+        bench.apply(("inject", 43, 3, 0));
+        bench.apply(("inject", 45, 5, 3));
+        let complete = bench.apply(("sweep", 1, 3, 0));
+        let (app, port) = (&bench.app, &bench.port);
+        let stalled_point = app.frequency(app.sweep_point()) == port.stalled_frequency
+            && port.frequency == port.stalled_frequency;
+        (
+            (complete, port.bounded_waits, port.served_after_bound),
+            (app.sweep_mode() & sweep_mode::ENABLE, app.props.power),
+            (port.power_calls, port.power_value),
+            stalled_point,
+            app.sweep_point(),
+        )
+    };
+    let stopped = run(Fault::None, (40, 5));
+    // Interrupted; five waits on the bound; both commands served in the stop.
+    assert_eq!(stopped.0, (0, 5, 2));
+    // `pause` and `power 3` took effect, the power at the synthesizer too.
+    assert_eq!(stopped.1, (0, 3));
+    assert_eq!(stopped.2, (1, 3));
+    assert!(stopped.3, "the sweep did not end at the stopped point");
+    // The same inputs with the audio running end the sweep at the same point.
+    let running = run(Fault::None, (40, 0));
+    assert_eq!(running.0, (0, 0, 0));
+    assert_eq!((running.1, running.2), (stopped.1, stopped.2));
+    assert_eq!(running.4, stopped.4);
+    assert!(stopped.4 > 0 && stopped.4 < 20);
+    // Control: with each input seen one wait late, the last command is not
+    // served before the audio is back.
+    assert_eq!(run(Fault::StoppedAudioInputLate, (40, 5)).0, (0, 5, 1));
+}
+
+/// C has no check of the calibration grid in `cal_interpolate` (main.c:2206).
+/// With no calibration points it reads outside its arrays. With reversed
+/// endpoints it corrects every point with the terms of the first or the last
+/// calibration point. The Rust sweep differs on purpose and has no C value
+/// here: it reads nothing and corrects with the terms of an ideal instrument.
+/// Its samples must equal those of the sweep with the correction off, which
+/// the comparison with C covers (a zero may differ in its sign). A valid grid
+/// is the control: its sweep is corrected.
 #[test]
 fn invalid_calibration_grid_measures_uncorrected() {
     let run = |mask: u32, grid: Op| {

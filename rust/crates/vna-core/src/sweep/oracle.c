@@ -10,7 +10,9 @@
  *   receives it at that time, whatever the thread does: each model action
  *   that takes time delivers the blocks of its interval.
  * - __WFI returns at the next audio block. Every `spurious`-th return of an
- *   operation is another interrupt instead, 7 ticks later.
+ *   operation is another interrupt instead, 7 ticks later. The audio clock
+ *   never stops here: this model has one thread, and the sweep thread of C
+ *   would stay in DSP_WAIT. tests/t06_sweep.rs has that case for Rust alone.
  * - A sample depends on the time of its block, the selected input and the last
  *   frequency. The DSP is a sum over the accumulated blocks, so a result shows
  *   which blocks were accumulated.

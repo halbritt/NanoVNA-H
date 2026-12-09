@@ -19,9 +19,10 @@
 //!   command that needs the sweep thread in C (`CMD_WAIT_MUTEX`) runs in
 //!   [`loop_step`] after the sweep returned, never inside it.
 //! * No wait can lose an input. The audio wait sleeps only while blocks are
-//!   pending, and the audio interrupt is periodic. Every other wait is a thread
-//!   sleep that ends on the kernel timer, followed by a poll (docs/rust-port/
-//!   DECISION.md, "Waits" and "Idle wait").
+//!   pending; it ends at the next interrupt and after 1 ms at the latest, and a
+//!   poll follows it. Every other wait is a thread sleep that ends on the
+//!   kernel timer, followed by a poll (docs/rust-port/DECISION.md, "Waits" and
+//!   "Idle wait").
 //! * The sweep itself does not use the display/SD workspace. Its progress line
 //!   is a display fill, so a caller that holds the SD card selected must not
 //!   start a sweep; C has the same rule through `SWEEP_UI_BUSY` (main.c:3482).
@@ -82,17 +83,24 @@ pub trait Instrument<const POINTS: usize> {
     ///
     /// Returns true while a command is stored.
     fn poll_console(&mut self, app: &mut AppState<POINTS>) -> bool;
-    /// `__WFI` of `DSP_WAIT`, main.c:1223: stop until the next interrupt, with
-    /// interrupts enabled. Only the audio wait calls it, after it found blocks
-    /// pending.
+    /// `__WFI` of `DSP_WAIT`, main.c:1223: stop until the next interrupt, and
+    /// for 1 ms at the latest, with interrupts enabled
+    /// (`SystemControl::wait_for_interrupt`). Only the audio wait calls it,
+    /// after it found blocks pending. An implementation must return at every
+    /// interrupt, and after 1 ms without one.
     ///
     /// The test and this call are not one masked step, as in C. A last block
     /// that completes between them does not end this wait; the next audio
     /// interrupt does. That interrupt comes once per block (250 us), whether
     /// or not an acquisition is pending (main.c:1194–1198), so an acquisition
-    /// is seen complete at most one block late, as in C. An implementation
-    /// must return at every interrupt and must keep the audio interrupt
-    /// running while an acquisition is pending.
+    /// is seen complete at most one block late, as in C.
+    ///
+    /// The bound is for an audio clock that stops. The acquisition then stays
+    /// pending and the sweep waits, as the sweep thread of C does in
+    /// `DSP_WAIT`. The audio wait still reads the console every millisecond,
+    /// as the console thread of C still runs. A break request takes effect
+    /// when the point is complete (main.c:1360), so not before the audio is
+    /// back.
     fn wait_for_interrupt(&mut self);
     /// The idle wait, `SystemControl::idle`: a thread sleep of `IDLE_WAIT`
     /// (1 ms). It ends on the kernel timer and never on an event, so it needs
@@ -257,11 +265,13 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
             // The error terms are fetched while the input settles, once per point.
             if calibrate && (channel == 0 || mask & sweep_mask::CH0_MEASURE == 0) {
                 if mask & sweep_mask::USE_INTERPOLATION != 0 {
-                    // C has no grid check here. With an invalid calibration
-                    // grid it reads outside the arrays (main.c:2208). Here
-                    // nothing is read and the terms stay: the sweep is stored
-                    // without correction. Returning the failure instead costs
-                    // 80 bytes on thumbv6m.
+                    // C has no grid check here (main.c:2206). With a point
+                    // count that the arrays do not have it reads outside
+                    // them; with reversed endpoints it takes the terms of
+                    // the first or the last point for every frequency. Here
+                    // an invalid grid reads nothing and the terms stay: the
+                    // sweep is stored without correction. Returning the
+                    // failure instead costs 80 bytes on thumbv6m.
                     let level = |hz| port.harmonic_level(hz);
                     let _ = app.props.interpolate(frequency, &level, &mut terms);
                 } else {
