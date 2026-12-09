@@ -61,12 +61,10 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     }
     fn ui_claim(&mut self, flag: u8) {
         self.state.set_sweep_mode(flag);
-        if let Some(pair) = self.port.console.take() {
-            let (console, wire) = &mut *pair;
-            if console.cancel_pending(self, wire).is_err() {
-                self.port.command_break = true;
-            }
-            self.port.console = Some(pair);
+        if let Some((console, wire)) = self.port.idle_console()
+            && console.cancel_pending(self, wire).is_err()
+        {
+            self.port.command_break = true;
         }
     }
     fn buttons(&mut self) -> u8 {
@@ -97,13 +95,13 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     }
     fn lcd_fill(&mut self, x: i16, y: i16, width: i16, height: i16) {
         if width > 0 && height > 0 {
-            self.port.panel.fill(
-                &mut self.port.spi,
+            self.port.fill(
+                self.state,
                 x as u16,
                 y as u16,
                 width as u16,
                 height as u16,
-                self.port.ui_bg.0,
+                self.port.ui_bg,
             );
         }
     }
@@ -115,36 +113,26 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         };
     }
     fn lcd_text(&mut self, x: i16, y: i16, bytes: &[u8]) {
-        self.port.draw_ui(
-            &mut self.draw,
-            &self.state.config.palette,
-            x,
-            y,
-            UiDraw::Text(bytes),
-        );
+        self.port
+            .draw_ui(&mut self.draw, self.state, x, y, UiDraw::Text(bytes));
     }
     fn lcd_bitmap(&mut self, x: i16, y: i16, width: u8, height: u8, bits: &[u8]) {
         self.port.draw_ui(
             &mut self.draw,
-            &self.state.config.palette,
+            self.state,
             x,
             y,
             UiDraw::Bitmap(width, height, bits),
         );
     }
     fn lcd_digit(&mut self, glyph: u8, x: i16, y: i16) {
-        self.port.draw_ui(
-            &mut self.draw,
-            &self.state.config.palette,
-            x,
-            y,
-            UiDraw::Digit(glyph),
-        );
+        self.port
+            .draw_ui(&mut self.draw, self.state, x, y, UiDraw::Digit(glyph));
     }
     fn lcd_char_size(&mut self, ch: u8, x: i16, y: i16, size: u8) {
         self.port.draw_ui(
             &mut self.draw,
-            &self.state.config.palette,
+            self.state,
             x,
             y,
             UiDraw::Character(ch, size),
@@ -153,7 +141,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     fn lcd_text_size(&mut self, bytes: &[u8], x: i16, y: i16, size: u8) {
         self.port.draw_ui(
             &mut self.draw,
-            &self.state.config.palette,
+            self.state,
             x,
             y,
             UiDraw::ScaledText(bytes, size),
@@ -170,7 +158,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         };
         self.port.draw_ui(
             &mut self.draw,
-            &self.state.config.palette,
+            self.state,
             x,
             y,
             UiDraw::Print(pattern, args, decimal),
@@ -178,18 +166,11 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     }
     fn lcd_clear(&mut self) {
         let (w, h) = H::Board::CAPS.lcd_size;
-        self.port
-            .panel
-            .fill(&mut self.port.spi, 0, 0, w, h, self.port.ui_bg.0);
+        self.port.fill(self.state, 0, 0, w, h, self.port.ui_bg);
     }
     fn lcd_line(&mut self, x0: i16, y0: i16, x1: i16, y1: i16) {
-        self.port.draw_ui(
-            &mut self.draw,
-            &self.state.config.palette,
-            x0,
-            y0,
-            UiDraw::Line(x1, y1),
-        );
+        self.port
+            .draw_ui(&mut self.draw, self.state, x0, y0, UiDraw::Line(x1, y1));
     }
     fn backlight(&mut self, code: u16) {
         if H::Board::CAPS.backlight_dac {
@@ -375,7 +356,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         SynthControl::set_tcxo(self, hz);
     }
     fn update_serial_speed(&mut self, baud: u32) {
-        if let Some((_, wire)) = &mut self.port.console {
+        if let Some((_, wire)) = self.port.idle_console() {
             let _ = wire.serial_baud(baud);
         }
         System::update_serial_speed(self, baud);

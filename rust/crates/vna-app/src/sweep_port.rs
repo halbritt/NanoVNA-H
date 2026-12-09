@@ -26,7 +26,8 @@ pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) card: vna_drivers::sd::SdCard,
     pub(crate) audio: H::Audio,
     pub(crate) clock: &'io H::Clock,
-    pub(crate) console: Option<&'io mut (Console, Wire<'io>)>,
+    pub(crate) console: Option<&'io (Console, Wire<'io>)>,
+    pub(crate) servicing_console: bool,
     pub(crate) flash: H::Flash,
     pub(crate) storage: vna_core::storage::Storage<N>,
     pub(crate) rtc: H::Rtc,
@@ -44,16 +45,20 @@ pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) grid_color: u16,
 }
 
-impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
-    fn progress(&mut self, from: u16, width: u16, color: u16) {
+impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
+    pub(crate) fn idle_console(&self) -> Option<&'io (Console, Wire<'io>)> {
+        self.console.filter(|_| !self.servicing_console)
+    }
+
+    fn progress(&mut self, app: &mut AppState<N>, from: u16, width: u16, color: u16) {
         // OFFSETX + CELLOFFSETX, main.c:1366.
-        self.panel.fill(
-            &mut self.spi,
+        self.fill(
+            app,
             H::Board::OFFSET_X as u16 + 5 + from,
             0,
             width,
             1,
-            color,
+            vna_core::gfx::Pixel(color),
         );
     }
 }
@@ -100,16 +105,15 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
     fn scanning(&mut self, active: bool) {
         H::drive_scan_led(&mut self.system, !active);
     }
-    fn draw_progress(&mut self, from: u16, width: u16) {
-        self.progress(from, width, self.sweep_color);
+    fn draw_progress(&mut self, app: &mut AppState<N>, from: u16, width: u16) {
+        self.progress(app, from, width, self.sweep_color);
     }
-    fn erase_progress(&mut self, width: u16) {
-        self.progress(0, width, self.grid_color);
+    fn erase_progress(&mut self, app: &mut AppState<N>, width: u16) {
+        self.progress(app, 0, width, self.grid_color);
     }
     fn poll_console(&mut self, app: &mut AppState<N>) -> bool {
         self.service(app, false);
-        self.console
-            .as_ref()
+        self.idle_console()
             .is_some_and(|(console, _)| console.has_pending())
     }
     fn idle(&mut self) {

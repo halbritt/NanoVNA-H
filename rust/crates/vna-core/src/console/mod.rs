@@ -8,6 +8,7 @@ pub mod wire;
 mod file;
 mod handlers;
 
+use core::cell::{Cell, RefCell};
 use vna_hal::board::Capabilities;
 
 use crate::fmt::Arg;
@@ -25,22 +26,22 @@ use self::{
 /// change requires a busy reply. Reads never wait for input.
 #[derive(Default)]
 pub struct Console {
-    line: Line,
-    pending: Option<&'static CommandSpec>,
-    connected: Option<Connection>,
-    generation: u32,
+    line: RefCell<Line>,
+    pending: Cell<Option<&'static CommandSpec>>,
+    connected: Cell<Option<Connection>>,
+    generation: Cell<u32>,
 }
 
 impl Console {
     /// Whether `Frontend::poll_console` should report a stored sweep-thread command.
     pub fn has_pending(&self) -> bool {
-        self.pending.is_some()
+        self.pending.get().is_some()
     }
 
     pub fn poll(
-        &mut self,
+        &self,
         backend: &mut dyn Backend,
-        wire: &mut Wire<'_>,
+        wire: &Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
         if backend
@@ -56,10 +57,10 @@ impl Console {
             return Ok(());
         }
         let generation = wire.session_generation();
-        if self.connected != Some(connection) || self.generation != generation {
+        if self.connected.get() != Some(connection) || self.generation.get() != generation {
             self.clear_connection();
-            self.connected = Some(connection);
-            self.generation = generation;
+            self.connected.set(Some(connection));
+            self.generation.set(generation);
             wire.begin_reply_for(generation);
             wire.write(GREETING)?;
             wire.write(PROMPT)?;
@@ -68,7 +69,7 @@ impl Console {
                 return Ok(());
             }
         }
-        if self.pending.is_some() {
+        if self.pending.get().is_some() {
             if blocked(backend.activity()) {
                 return self.cancel_pending(backend, wire);
             }
@@ -78,7 +79,7 @@ impl Console {
             let Some(byte) = wire.try_read()? else {
                 break;
             };
-            let echo = self.line.push(byte);
+            let echo = self.line.borrow_mut().push(byte);
             wire.begin_reply_in_session();
             match echo {
                 Echo::None => (),
@@ -102,23 +103,28 @@ impl Console {
     }
 
     /// Stream a remote frame after the console has greeted the current USB session.
-    pub fn send_region(&self, wire: &mut Wire<'_>, region: Region<'_>) -> Result<(), Error> {
-        if self.connected == Some(Connection::Usb)
+    pub fn send_region(&self, wire: &Wire<'_>, region: Region<'_>) -> Result<(), Error> {
+        if self.connected.get() == Some(Connection::Usb)
             && wire.connection() == Connection::Usb
-            && self.generation == wire.session_generation()
+            && self.generation.get() == wire.session_generation()
             && wire.connected()
         {
-            wire.begin_reply_for(self.generation);
-            wire::send_region(wire, region)?;
+            // A display update can occur inside a command, including a quiet SD script.
+            let quiet = wire.set_quiet(false);
+            let discarded = wire.reply_discarded();
+            wire.begin_reply_for(self.generation.get());
+            let result = wire::send_region(wire, region);
+            wire.finish_region(quiet, discarded);
+            result?;
         }
         Ok(())
     }
 
     /// Run a deferred command at the instrument loop's sweep service point.
     pub fn dispatch(
-        &mut self,
+        &self,
         backend: &mut dyn Backend,
-        wire: &mut Wire<'_>,
+        wire: &Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
         if backend
@@ -127,7 +133,7 @@ impl Console {
         {
             return Ok(());
         }
-        while let Some(command) = self.pending {
+        while let Some(command) = self.pending.get() {
             if !self.same_session(backend, wire) {
                 self.clear_connection();
                 break;
@@ -141,11 +147,13 @@ impl Console {
             }
             let mut words = Tokens::default();
             wire.begin_reply_in_session();
-            let result = if words.parse(self.line.bytes()) == Ok(true) {
+            let line = self.line.borrow();
+            let result = if words.parse(line.bytes()) == Ok(true) {
                 run(backend, wire, board, command, words.args())
             } else {
                 Ok(())
             };
+            drop(line);
             self.finish(backend, wire, result)?;
             self.poll(backend, wire, board)?;
         }
@@ -153,12 +161,8 @@ impl Console {
     }
 
     /// Call when a UI workspace or remote modal claim takes effect.
-    pub fn cancel_pending(
-        &mut self,
-        backend: &dyn Backend,
-        wire: &mut Wire<'_>,
-    ) -> Result<(), Error> {
-        if self.pending.is_none()
+    pub fn cancel_pending(&self, backend: &dyn Backend, wire: &Wire<'_>) -> Result<(), Error> {
+        if self.pending.get().is_none()
             || backend
                 .activity()
                 .intersects(Activity::CONSOLE_COMMAND_ACTIVE)
@@ -175,21 +179,22 @@ impl Console {
     }
 
     fn admit(
-        &mut self,
+        &self,
         backend: &mut dyn Backend,
-        wire: &mut Wire<'_>,
+        wire: &Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
         wire.begin_reply_in_session();
         let mut words = Tokens::default();
-        let result = match parse(self.line.bytes(), &mut words, wire) {
+        let line = self.line.borrow();
+        let result = match parse(line.bytes(), &mut words, wire) {
             Ok(Some(command)) => match command.admission(backend.activity()) {
                 Admission::Busy => wire.write(BUSY),
                 Admission::SweepUi { break_sweep } => {
                     if break_sweep {
                         backend.break_sweep();
                     }
-                    self.pending = Some(command);
+                    self.pending.set(Some(command));
                     return Ok(());
                 }
                 Admission::Direct { break_sweep } => {
@@ -202,17 +207,18 @@ impl Console {
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
+        drop(line);
         self.finish(backend, wire, result)
     }
 
     fn finish(
-        &mut self,
+        &self,
         backend: &dyn Backend,
-        wire: &mut Wire<'_>,
+        wire: &Wire<'_>,
         result: Result<(), Error>,
     ) -> Result<(), Error> {
-        self.pending = None;
-        self.line.reset();
+        self.pending.set(None);
+        self.line.borrow_mut().reset();
         if self.same_session(backend, wire) {
             return result.and(wire.write(PROMPT));
         }
@@ -220,15 +226,15 @@ impl Console {
     }
 
     fn same_session(&self, backend: &dyn Backend, wire: &Wire<'_>) -> bool {
-        self.connected == Some(backend.connection())
-            && self.generation == wire.session_generation()
+        self.connected.get() == Some(backend.connection())
+            && self.generation.get() == wire.session_generation()
             && wire.connected()
     }
 
-    fn clear_connection(&mut self) {
-        self.pending = None;
-        self.line.reset();
-        self.connected = None;
+    fn clear_connection(&self) {
+        self.pending.set(None);
+        self.line.borrow_mut().reset();
+        self.connected.set(None);
     }
 }
 
@@ -239,7 +245,7 @@ fn blocked(activity: Activity) -> bool {
 
 fn run(
     backend: &mut dyn Backend,
-    wire: &mut Wire<'_>,
+    wire: &Wire<'_>,
     board: &Capabilities,
     command: &CommandSpec,
     args: &[&[u8]],
@@ -260,7 +266,7 @@ fn run(
 fn parse<'a>(
     input: &'a [u8],
     words: &mut Tokens<'a>,
-    wire: &mut Wire<'_>,
+    wire: &Wire<'_>,
 ) -> Result<Option<&'static CommandSpec>, Error> {
     match words.parse(input) {
         Ok(true) => (),
@@ -282,7 +288,7 @@ fn parse<'a>(
 /// Execute an already framed line at a sweep service point, without echo.
 pub fn execute(
     backend: &mut dyn Backend,
-    wire: &mut Wire<'_>,
+    wire: &Wire<'_>,
     board: &Capabilities,
     input: &[u8],
 ) -> Result<(), Error> {
@@ -316,7 +322,7 @@ pub fn script_command<'a>(bytes: &'a [u8], words: &mut Tokens<'a>) -> Option<&'s
     (command.flags & SCRIPT != 0).then_some(command)
 }
 
-pub type ScriptOperation<'a> = dyn FnMut(&mut dyn Backend, &mut Wire<'_>) -> Result<(), Error> + 'a;
+pub type ScriptOperation<'a> = dyn FnMut(&mut dyn Backend, &Wire<'_>) -> Result<(), Error> + 'a;
 
 pub trait ScriptHost: Backend {
     /// Borrow the live wire for a script command that cannot enter a UI wait.

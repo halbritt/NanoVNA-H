@@ -296,7 +296,7 @@ impl UiControl for Fixture<'_> {
         self.message_active = Some(self.activity.intersects(Activity::CONSOLE_COMMAND_ACTIVE));
         self.change();
         if delay == 0
-            && let Some((mut console, mut wire)) = self.script_console.take()
+            && let Some((console, mut wire)) = self.script_console.take()
         {
             let remote = self.activity.intersects(Activity::REMOTE_MODAL);
             self.activity.set(Activity::REMOTE_MODAL, true);
@@ -623,7 +623,7 @@ fn run_command_with_fixture(
     let clock = TestClock::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let result = if line == b"@region" {
-        let mut console = console::Console::default();
+        let console = console::Console::default();
         assert!(console.poll(fixture, &mut wire, board).is_ok());
         output.borrow_mut().clear();
         console.send_region(
@@ -803,7 +803,7 @@ fn stored_command_is_visible_until_the_sweep_point_or_cancellation() {
         let mut uart = SerialPort::default();
         let clock = TestClock::default();
         let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-        let mut console = console::Console::default();
+        let console = console::Console::default();
         assert!(!console.has_pending());
         assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
         assert!(console.has_pending());
@@ -830,7 +830,7 @@ fn scan_waits_for_the_sweep_point_and_writes_short_chunks_once() {
     let mut uart = SerialPort::default();
     let clock = TestClock::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     assert_eq!(fixture.breaks, 1);
     assert_eq!(fixture.mutations.get(), 0);
@@ -867,7 +867,7 @@ fn pending_config_waits_in_an_ordinary_modal_and_replies_busy_in_a_remote_modal(
     let mut uart = SerialPort::default();
     let clock = TestClock::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     output.borrow_mut().clear();
     assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
@@ -893,7 +893,7 @@ fn ui_claim_cancels_even_a_command_allowed_to_run_during_the_modal() {
     let mut uart = SerialPort::default();
     let clock = TestClock::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     output.borrow_mut().clear();
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
@@ -925,7 +925,7 @@ fn a_wait_during_an_interactive_command_has_no_service_point() {
     let mut uart = SerialPort::default();
     let clock = TestClock::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     fixture.set_console_command_active(true);
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     assert!(output.borrow().is_empty());
@@ -1240,7 +1240,7 @@ fn recoverable_capture_error_keeps_the_prompt() {
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let mut fixture = Fixture::new(0, false);
     fixture.fail_capture = true;
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     assert!(matches!(
         console.dispatch(&mut fixture, &mut wire, &H),
@@ -1262,7 +1262,7 @@ fn reconfiguration_during_greeting_preserves_the_new_session_input() {
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let mut fixture = Fixture::new(0, false);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     assert!(host.output.borrow().is_empty());
     assert_eq!(host.input.borrow().front().copied(), Some(b'v'));
@@ -1281,7 +1281,7 @@ fn remote_region_waits_for_the_usb_greeting() {
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let mut fixture = Fixture::new(0, false);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     let region = || Region {
         x: 1,
         y: 2,
@@ -1313,7 +1313,7 @@ fn usb_timeout_drops_the_current_suffix_and_prompt_and_probes_before_waiting_aga
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let mut fixture = Fixture::new(0, false);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     host.output.borrow_mut().clear();
     let started = clock.now();
@@ -1344,7 +1344,7 @@ fn usb_accepts_a_slow_reader_and_resets_stall_on_reconfigure() {
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let mut fixture = Fixture::new(0, false);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     host.room.set(0);
     host.ready_at.set(Some(Ticks::from_ms(99)));
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
@@ -1376,7 +1376,7 @@ fn usb_reconfiguration_during_a_read_discards_the_old_line() {
     let mut uart = SerialPort::default();
     let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
     let mut fixture = Fixture::new(0, false);
-    let mut console = console::Console::default();
+    let console = console::Console::default();
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     host.output.borrow_mut().clear();
 

@@ -515,24 +515,23 @@ impl<H: Hal<N>, const N: usize> vna_core::console::ScriptHost for Device<'_, '_,
         &mut self,
         operation: &mut vna_core::console::ScriptOperation<'_>,
     ) -> Result<(), vna_core::console::wire::Error> {
-        let pair = self
+        let (_, wire) = self
             .port
-            .console
-            .take()
+            .idle_console()
             .ok_or(vna_core::console::wire::Error::InvalidTransfer)?;
-        let result = operation(self, &mut pair.1);
-        self.port.console = Some(pair);
+        self.port.servicing_console = true;
+        let result = operation(self, wire);
+        self.port.servicing_console = false;
         result
     }
 }
 
 impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
     pub fn service(&mut self, state: &mut AppState<N>, deferred: bool) {
-        // While the pair is borrowed, a nested service call returns here.
-        let Some(pair) = self.console.take() else {
+        let Some((console, wire)) = self.idle_console() else {
             return;
         };
-        let (console, wire) = &mut *pair;
+        self.servicing_console = true;
         if deferred {
             self.command_break = false;
         }
@@ -551,6 +550,9 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         {
             dev.port.command_break = true;
         }
-        self.console = Some(pair);
+        self.servicing_console = false;
+        if !wire.usb_connected() {
+            state.clear_sweep_mode(sweep_mode::REMOTE);
+        }
     }
 }

@@ -22,7 +22,7 @@ use vna_core::{
 };
 use vna_drivers::sd::DiskResult;
 use vna_fatfs::{DiskBackend, SdDisk, pack_fattime};
-use vna_hal::{ProgramFlash, Rtc, SpiBus};
+use vna_hal::{ProgramFlash, Rtc};
 
 type SharedPort<'a, 'io, H, const N: usize> = RefCell<&'a mut Port<'io, H, N>>;
 
@@ -242,7 +242,7 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
                             H::Board::UI.lcd_height as i16 - 3 * ui::draw::FONT_STR_HEIGHT as i16;
                         device.port.borrow_mut().draw_ui(
                             &mut DrawScratch::File(scratch),
-                            &device.state.config.palette,
+                            device.state,
                             0,
                             y,
                             UiDraw::Text(selected),
@@ -467,20 +467,12 @@ impl<H: Hal<N>, const N: usize> image::Screen for FileDevice<'_, '_, '_, H, N> {
     fn draw_row(&mut self, y: u16, row: &[u8]) -> Result<(), Error> {
         let mut board = self.port.borrow_mut();
         let p = &mut **board;
-        p.panel
-            .bulk(&mut p.spi, 0, y, H::Board::UI.lcd_width, 1, row)
-            .map_err(|_| Error::Display)?;
-        if p.spi.take_fault() {
-            Err(Error::Display)
-        } else {
-            Ok(())
-        }
+        p.picture_row(self.state, y, row)
     }
     fn progress(&mut self, y: u16) {
         let mut board = self.port.borrow_mut();
         let p = &mut **board;
-        p.panel
-            .fill(&mut p.spi, H::Board::UI.lcd_width - 1, y, 1, 1, p.ui_bg.0);
+        p.fill(self.state, H::Board::UI.lcd_width - 1, y, 1, 1, p.ui_bg);
     }
 }
 impl<H: Hal<N>, const N: usize> script::ScriptExecutor for FileDevice<'_, '_, '_, H, N> {

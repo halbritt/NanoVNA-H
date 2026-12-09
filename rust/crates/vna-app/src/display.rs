@@ -1,12 +1,13 @@
 //! The plot uses the display owner's single DMA path for both boards.
 use crate::{Hal, Port, Profile};
 use vna_core::{
-    app::{AppState, PlotHooks},
+    app::{AppState, PlotHooks, sweep_mode},
+    console::{Console, backend::Region, wire::Wire},
     fmt,
     gfx::{self, CellPos, CellSurface, FontSet, Pixel},
     math, plot,
 };
-use vna_drivers::lcd::{LcdDisplay, LcdPort, NoRemote};
+use vna_drivers::lcd::{LcdDisplay, LcdPort, RemoteMirror};
 use vna_hal::RtcControl;
 
 /// The directory page keeps names in the second cell after the file closes.
@@ -115,13 +116,65 @@ fn rect(r: plot::Rect) -> gfx::Rect {
         h: r.h,
     }
 }
-struct Output<'a, H: Hal<N>, const N: usize> {
-    display: LcdDisplay<'a, H::Pin, <H::Board as Profile<N>>::Panel, H::Spi>,
+struct Desktop<'io> {
+    console: Option<&'io (Console, Wire<'io>)>,
+    stop: bool,
+}
+
+impl<'io> Desktop<'io> {
+    fn new<const N: usize>(app: &AppState<N>, console: Option<&'io (Console, Wire<'io>)>) -> Self {
+        Self {
+            console: console.filter(|_| app.sweep_mode() & sweep_mode::REMOTE != 0),
+            stop: false,
+        }
+    }
+
+    fn send(&mut self, region: Region<'_>) {
+        if let Some((console, wire)) = self.console
+            && (console.send_region(wire, region).is_err() || !wire.usb_connected())
+        {
+            self.console = None;
+            self.stop = true;
+        }
+    }
+
+    fn finish<const N: usize>(self, app: &mut AppState<N>) {
+        if self.stop {
+            app.clear_sweep_mode(sweep_mode::REMOTE);
+        }
+    }
+}
+
+impl RemoteMirror for Desktop<'_> {
+    fn on_fill(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16) {
+        self.send(Region {
+            x: x as i16,
+            y: y as i16,
+            width: w as i16,
+            height: h as i16,
+            fill: true,
+            pixels: &color.to_le_bytes(),
+        });
+    }
+    fn on_bulk(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) {
+        self.send(Region {
+            x: x as i16,
+            y: y as i16,
+            width: w as i16,
+            height: h as i16,
+            fill: false,
+            pixels,
+        });
+    }
+}
+
+struct Output<'a, 'io, H: Hal<N>, const N: usize> {
+    display: LcdDisplay<'a, H::Pin, <H::Board as Profile<N>>::Panel, H::Spi, Desktop<'io>>,
     rtc: &'a mut H::Rtc,
     slot: u16,
     battery: i16,
 }
-impl<H: Hal<N>, const N: usize> plot::Screen for Output<'_, H, N> {
+impl<H: Hal<N>, const N: usize> plot::Screen for Output<'_, '_, H, N> {
     fn stream_cells(
         &mut self,
         next: &mut dyn FnMut(&mut [u8; plot::CELL_BYTES]) -> Option<plot::Rect>,
@@ -138,7 +191,7 @@ impl<H: Hal<N>, const N: usize> plot::Screen for Output<'_, H, N> {
         gfx::Screen::bitmap(&mut self.display, rect(r), bits, Pixel(c), Pixel(b));
     }
 }
-impl<H: Hal<N>, const N: usize> plot::System for Output<'_, H, N> {
+impl<H: Hal<N>, const N: usize> plot::System for Output<'_, '_, H, N> {
     fn battery_millivolts(&mut self) -> i16 {
         self.battery
     }
@@ -163,24 +216,64 @@ impl<H: Hal<N>, const N: usize> PlotHooks for Port<'_, H, N> {
     }
 }
 impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
-    pub(crate) fn draw_boot(&mut self, palette: &[u16; 32]) {
+    pub(crate) fn fill(
+        &mut self,
+        app: &mut AppState<N>,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        pixel: Pixel,
+    ) {
+        let mut desktop = Desktop::new(app, self.console);
+        let mut target = LcdPort {
+            lcd: &mut self.panel,
+            spi: &mut self.spi,
+            remote: &mut desktop,
+        };
+        gfx::DisplayTarget::fill(&mut target, x, y, w, h, pixel);
+        desktop.finish(app);
+    }
+
+    pub(crate) fn picture_row(
+        &mut self,
+        app: &mut AppState<N>,
+        y: u16,
+        pixels: &[u8],
+    ) -> Result<(), vna_core::files::Error> {
+        use vna_core::files::Error;
+        use vna_hal::SpiBus;
+        let w = H::Board::UI.lcd_width;
+        self.panel
+            .bulk(&mut self.spi, 0, y, w, 1, pixels)
+            .map_err(|_| Error::Display)?;
+        if self.spi.take_fault() {
+            return Err(Error::Display);
+        }
+        let mut desktop = Desktop::new(app, self.console);
+        desktop.on_bulk(0, y, w, 1, &pixels[..usize::from(w) * 2]);
+        desktop.finish(app);
+        Ok(())
+    }
+
+    pub(crate) fn draw_boot(&mut self, app: &mut AppState<N>) {
         use gfx::ColorId::{Bg, Fg, Trace2};
         let (w, h) = H::Board::CAPS.lcd_size;
-        self.panel.fill(&mut self.spi, 0, 0, w, h, Pixel::BLACK.0);
-        self.ui_bg = Pixel(palette[Bg as usize]);
-        self.ui_fg = Pixel(palette[Trace2 as usize]);
+        self.fill(app, 0, 0, w, h, Pixel::BLACK);
+        self.ui_bg = Pixel(app.config.palette[Bg as usize]);
+        self.ui_fg = Pixel(app.config.palette[Trace2 as usize]);
         self.draw_ui(
             &mut DrawScratch::Full,
-            palette,
+            app,
             5,
             5,
             UiDraw::ScaledText(H::Board::NAME, 3),
         );
         let y = i16::from(Platform::<N>::FONTS.small.height) * 4 + 10;
-        self.ui_fg = Pixel(palette[Fg as usize]);
+        self.ui_fg = Pixel(app.config.palette[Fg as usize]);
         self.draw_ui(
             &mut DrawScratch::Full,
-            palette,
+            app,
             5,
             y,
             UiDraw::ScaledText(b"Starting...", 1),
@@ -190,17 +283,17 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
     pub(crate) fn draw_ui(
         &mut self,
         scratch: &mut DrawScratch<'_>,
-        palette: &[u16; 32],
+        app: &mut AppState<N>,
         x: i16,
         y: i16,
         item: UiDraw<'_>,
     ) {
         let fonts = Platform::<N>::FONTS;
-        let mut colors = gfx::ColorState::new(palette);
+        let mut colors = gfx::ColorState::new(&app.config.palette);
         colors.foreground = self.ui_fg;
         colors.background = self.ui_bg;
         let mut gfx = gfx::Gfx::new(colors, fonts);
-        let mut mirror = NoRemote;
+        let mut mirror = Desktop::new(app, self.console);
         let scratch = match scratch {
             DrawScratch::File(first_half) => &mut first_half[..],
             DrawScratch::FirstCell => match self.workspace.as_deref_mut() {
@@ -253,6 +346,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
             }
             UiDraw::ScaledText(bytes, size) => gfx.draw_string_size(&mut ctx, bytes, x, y, size),
         }
+        mirror.finish(app);
     }
 
     /// Draw the pending plot requests on the instrument thread.
@@ -264,7 +358,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         let Some(workspace) = self.workspace.as_deref_mut() else {
             return;
         };
-        let mut mirror = NoRemote;
+        let mut mirror = Desktop::new(app, self.console);
         let display = LcdDisplay::new(
             &mut self.panel,
             &mut self.spi,
@@ -284,5 +378,6 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
                 .redraw_marker(app, &mut out, self.measurements, marker),
             None => self.graph.draw_all(app, &mut out, self.measurements),
         }
+        mirror.finish(app);
     }
 }

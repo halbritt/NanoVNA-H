@@ -26,7 +26,7 @@ fn channel_name(channel: u8) -> &'static [u8] {
 
 pub(super) struct Context<'a, 'io> {
     pub backend: &'a mut dyn Backend,
-    pub wire: &'a mut Wire<'io>,
+    pub wire: &'a Wire<'io>,
     pub board: &'a Capabilities,
 }
 
@@ -36,7 +36,7 @@ pub(super) fn scan_command(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let board = context.board;
     scan(backend, wire, board, args, cmd == Command::ScanBin)
 }
@@ -47,7 +47,7 @@ pub(super) fn data(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let array = if let [arg] = args { signed(arg) } else { 0 };
     if !(0..7).contains(&array) {
         return wire.write(b"usage: data [array]\r\n");
@@ -65,7 +65,7 @@ pub(super) fn frequencies(
     _args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     for point in 0..backend.point_count() {
         wire.print(b"%u\r\n", &[Unsigned(backend.frequency(point))])?;
     }
@@ -78,7 +78,7 @@ pub(super) fn freq(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [hz] = args {
         backend.change_sweep(SweepChange::Pause);
         backend.set_frequency(unsigned(hz));
@@ -94,7 +94,7 @@ pub(super) fn sweep_command(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     sweep(backend, wire, args)
 }
 
@@ -104,7 +104,7 @@ pub(super) fn power(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [value] = args {
         let value = signed(value) as u8;
         backend.change_sweep(SweepChange::Power(if value <= 3 { value } else { 255 }));
@@ -123,7 +123,7 @@ pub(super) fn offset(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [hz] = args {
         backend.set_offset(signed(hz));
     } else {
@@ -142,7 +142,7 @@ pub(super) fn bandwidth(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let value = match args {
         [count] => Some(unsigned(count) as u16),
         [hz, _] => {
@@ -173,7 +173,7 @@ pub(super) fn time_command(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     time(backend, wire, args)
 }
 
@@ -183,7 +183,7 @@ pub(super) fn sd_list(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     match args {
         [] => return file::list(backend, wire, b"*.*"),
         [pattern] => return file::list(backend, wire, pattern),
@@ -202,7 +202,7 @@ pub(super) fn sd_read(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [name] = args {
         return file::read(backend, wire, name);
     }
@@ -215,7 +215,7 @@ pub(super) fn sd_delete(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [name] = args {
         return file::delete(backend, wire, name);
     }
@@ -228,7 +228,7 @@ pub(super) fn saveconfig(
     _args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let text: &[u8] = if backend.save_config() {
         b"Config saved\r\n"
     } else {
@@ -243,7 +243,7 @@ pub(super) fn clearconfig(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let [key] = args else {
         return wire.write(b"usage: clearconfig {protection key}\r\n");
     };
@@ -262,7 +262,7 @@ pub(super) fn dump(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let lane = if let [lane] = args {
         Some(signed(lane) != 1)
     } else {
@@ -284,7 +284,7 @@ pub(super) fn touchcal(
     _args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     wire.write(b"first touch upper left, then lower right...")?;
     let [a, b, c, d] = backend.touch_calibration();
     wire.print(
@@ -354,7 +354,7 @@ pub(super) fn cal(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let Some(option) = args.first() {
         if let Some(operation) = keyword(option, CAL) {
             backend.calibrate(operation);
@@ -392,7 +392,7 @@ pub(super) fn slot(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let board = context.board;
     let slot = match args {
         [number] => unsigned(number),
@@ -427,7 +427,7 @@ pub(super) fn trace_command(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     trace(backend, wire, args)
 }
 
@@ -437,7 +437,7 @@ pub(super) fn marker_command(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     marker(backend, wire, args)
 }
 
@@ -447,7 +447,7 @@ pub(super) fn edelay(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let mut channel = 0;
     let update = if let Some(arg) = args.first() {
         if let Some(selected) = keyword(arg, b"s11|s21") {
@@ -483,7 +483,7 @@ pub(super) fn s21offset(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [db] = args {
         backend.change_sweep(SweepChange::S21Offset(float(db)));
     } else {
@@ -498,7 +498,7 @@ pub(super) fn capture(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     file::capture(backend, wire, !args.is_empty())
 }
 
@@ -508,7 +508,7 @@ pub(super) fn measure(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [mode] = args
         && let Some(mode) = keyword(mode, MEASURES)
     {
@@ -552,7 +552,7 @@ pub(super) fn vbat(
     _args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     wire.print(b"%d mV\r\n", &[Signed(i32::from(backend.battery_mv()))])
 }
 
@@ -562,7 +562,7 @@ pub(super) fn tcxo(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [hz] = args {
         backend.set_tcxo(unsigned(hz));
     } else {
@@ -577,7 +577,7 @@ pub(super) fn reset(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     let dfu = matches!(args, [mode] if *mode == b"dfu");
     let message: &[u8] = if dfu {
         b"Performing reset to DFU mode\r\n"
@@ -595,7 +595,7 @@ pub(super) fn smooth(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [factor] = args {
         backend.change_sweep(SweepChange::Smoothing(unsigned(factor)));
     } else {
@@ -610,7 +610,7 @@ pub(super) fn config(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [mode, value] = args
         && let Some(mode) = keyword(mode, MODES)
     {
@@ -627,7 +627,7 @@ pub(super) fn usart_cfg(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [baud] = args {
         let baud = unsigned(baud).max(300);
         wire.serial_baud(baud)?;
@@ -643,7 +643,7 @@ pub(super) fn usart(
     _cmd: Command,
     args: &[&[u8]],
 ) -> Result<(), Error> {
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     match args {
         [text] => return wire.bridge(text, 200),
         [text, ms] => return wire.bridge(text, unsigned(ms)),
@@ -658,7 +658,7 @@ pub(super) fn vbat_offset(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [offset] = args {
         backend.set_battery_offset(signed(offset) as i16);
     } else {
@@ -673,7 +673,7 @@ pub(super) fn transform(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     for value in args {
         let Some(mode) = keyword(value, TRANSFORMS) else {
             return transform_usage(wire);
@@ -692,7 +692,7 @@ pub(super) fn threshold(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [value] = args {
         backend.set_threshold(unsigned(value).clamp(260_000_000, 300_000_110));
     } else {
@@ -710,7 +710,7 @@ pub(super) fn help(
     _cmd: Command,
     _args: &[&[u8]],
 ) -> Result<(), Error> {
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     wire.write(b"Commands:")?;
     for spec in COMMANDS.iter() {
         wire.write(b" ")?;
@@ -725,7 +725,7 @@ pub(super) fn info(
     _args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     wire.write(backend.info())
 }
 
@@ -735,7 +735,7 @@ pub(super) fn version(
     _args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     wire.write(backend.version())?;
     wire.write(NEWLINE)?;
     Ok(())
@@ -747,7 +747,7 @@ pub(super) fn color(
     args: &[&[u8]],
 ) -> Result<(), Error> {
     let backend = &mut *context.backend;
-    let wire = &mut *context.wire;
+    let wire = context.wire;
     if let [index, color] = args {
         let index = unsigned(index) as u16;
         if index < 32 {
@@ -768,20 +768,20 @@ pub(super) fn color(
     Ok(())
 }
 
-fn usage_current(wire: &mut Wire<'_>, name: &[u8], value: u32) -> Result<(), Error> {
+fn usage_current(wire: &Wire<'_>, name: &[u8], value: u32) -> Result<(), Error> {
     wire.print(
         b"usage: %s\r\ncurrent: %u\r\n",
         &[Str(name), Unsigned(value)],
     )
 }
 
-fn transform_usage(wire: &mut Wire<'_>) -> Result<(), Error> {
+fn transform_usage(wire: &Wire<'_>) -> Result<(), Error> {
     usage_words(wire, b"usage: transform {", TRANSFORMS, b"} [...]\r\n")
 }
 
 fn scan(
     backend: &mut dyn Backend,
-    wire: &mut Wire<'_>,
+    wire: &Wire<'_>,
     board: &Capabilities,
     args: &[&[u8]],
     force_binary: bool,
@@ -855,7 +855,7 @@ fn scan(
     Ok(())
 }
 
-fn sweep(backend: &mut dyn Backend, wire: &mut Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
+fn sweep(backend: &mut dyn Backend, wire: &Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
     if args.is_empty() {
         let grid = backend.grid();
         return wire.print(
@@ -898,7 +898,7 @@ fn sweep(backend: &mut dyn Backend, wire: &mut Wire<'_>, args: &[&[u8]]) -> Resu
     Ok(())
 }
 
-fn time(backend: &mut dyn Backend, wire: &mut Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
+fn time(backend: &mut dyn Backend, wire: &Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
     let (mut date, mut time) = backend.rtc_bcd();
     match args {
         [mode, date, time] if *mode == b"b" => {
@@ -942,7 +942,7 @@ fn time(backend: &mut dyn Backend, wire: &mut Wire<'_>, args: &[&[u8]]) -> Resul
     wire.write(b"usage: time {[y|m|d|h|min|sec|ppm] 0-99} or {b 0xYYMMDD 0xHHMMSS}\r\n")
 }
 
-fn trace(backend: &mut dyn Backend, wire: &mut Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
+fn trace(backend: &mut dyn Backend, wire: &Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
     let [id, args @ ..] = args else {
         for i in 0..4 {
             let trace = backend.trace(i);
@@ -1017,7 +1017,7 @@ fn trace(backend: &mut dyn Backend, wire: &mut Wire<'_>, args: &[&[u8]]) -> Resu
     Ok(())
 }
 
-fn trace_usage(wire: &mut Wire<'_>) -> Result<(), Error> {
+fn trace_usage(wire: &Wire<'_>) -> Result<(), Error> {
     usage_words(wire, b"trace {0|1|2|3|all} [", TRACE_TYPES, b"] [src]\r\n")?;
     usage_words(
         wire,
@@ -1028,18 +1028,13 @@ fn trace_usage(wire: &mut Wire<'_>) -> Result<(), Error> {
 }
 
 #[inline(never)]
-fn usage_words(
-    wire: &mut Wire<'_>,
-    prefix: &[u8],
-    words: &[u8],
-    suffix: &[u8],
-) -> Result<(), Error> {
+fn usage_words(wire: &Wire<'_>, prefix: &[u8], words: &[u8], suffix: &[u8]) -> Result<(), Error> {
     wire.write(prefix)?;
     wire.write(words)?;
     wire.write(suffix)
 }
 
-fn marker(backend: &mut dyn Backend, wire: &mut Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
+fn marker(backend: &mut dyn Backend, wire: &Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
     let [id, args @ ..] = args else {
         for i in 0..8 {
             let value = backend.marker(i);
