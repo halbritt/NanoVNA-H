@@ -9,12 +9,12 @@ The feature IDs match [INVENTORY.md](INVENTORY.md) at C baseline `cb6427c9c20002
 
 Cell values:
 
-- `HASH PATH::TEST`: verified against the pinned C baseline for this target across every class declared for the row (including `effect` when declared), where `HASH` matches the `HEAD` blob of `PATH`, `TEST` is an active top-level `#[test]` in `HEAD:PATH` (no `#[ignore]` or `#[cfg(...)]`), and `// matrix: <ROW_ID> <H|H4|H,H4> [<class>,...]` tags in `TEST` match the cell.
+- `HASH PATH::TEST`: verified against the pinned C baseline for this target across every class declared for the row (including `effect` when declared). `rust/checks/matrix` mechanically verifies that `HASH` is an ancestor commit matching `HEAD:PATH` (`the test file only`; imported helpers/crates are verified from clean workspace sources, not by `HASH`), that `TEST` is an active compiled non-ignored top-level or module `#[test]` without `#[cfg(...)]` or `#![cfg(...)]`, and that single-line `// matrix: <ROW_ID> <H|H4|H,H4> [<class>,...]` tags (`/* ... */` block comments are rejected) union to cover the row's `Classes:` over all plain `<br>` entries in the cell; code review verifies that those declared tags match real C comparisons in `TEST`.
 - `PARTIAL HASH PATH::TEST [classes]`: verified against pinned C for the bracketed subset of classes only (`usage`, `query`, `set`, `error`, `admission`, `effect`; reply bytes only unless `effect` is listed). Separate multiple entries in one cell with `<br>`.
 - `CONTRACT HASH PATH::TEST`: verified against an explicit defined Rust expectation in [COMPAT.md](COMPAT.md) or protocol/wire test rather than a pinned C oracle (may accompany a `PARTIAL` entry via `<br>`).
 - `IMPLEMENTED, NOT VERIFIED`: the Rust code is on `HEAD` for this target, with no pinned C comparison or contract test in this column yet.
 - `UNIMPLEMENTED`: the Rust implementation for this feature is not yet present for this target on `HEAD`.
-- `PENDING`: verification is queued on an external gate or unavailable hardware board.
+- `PENDING`: verification is queued on an external gate or unavailable hardware board (valid in non-host-test columns only).
 - `NOT APPLICABLE`: the capability is absent in that target's baseline configuration (`Applies` / `Target` in [INVENTORY.md](INVENTORY.md)); `Applicability reason` must state why.
 
 Coverage rules outside `## Console`:
