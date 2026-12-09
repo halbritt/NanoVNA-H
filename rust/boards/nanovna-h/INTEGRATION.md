@@ -2,16 +2,16 @@
 
 ## T13 repair images
 
-The repair image at `36f1b9f38672f9c5b37298c9871380a76f4fe728` includes the console, plot and markers, UI and browser, measurement, and files. Its normal release links give the following sizes in bytes. Free SRAM is the space below the DFU words after static data and both stack reservations.
+The final integrated instrument image at `805ddb2cdecd181333042c55c52858e20a6c1eb0` (landed in `203a46a17e4d475d0dc90db27a7e8585820cf83b`) includes the console, plot and markers, UI and browser, measurement, and files. Its normal release links give the following sizes in bytes. Free SRAM is the space below the DFU words after static data and both stack reservations.
 
 | Board | Application flash | Flash used | Aligned static SRAM | Free SRAM | Process stack reserved | Interrupt stack reserved |
 |---|---:|---:|---:|---:|---:|---:|
-| H (F072) | 98,304 | 125,704 | 13,520 | 416 | 1,792 | 640 |
-| H4 (F303) | 145,408 | 124,712 | 37,176 | 836 | 2,304 | 640 |
+| H (F072) | 98,304 | 125,060 | 13,520 | 416 | 1,792 | 640 |
+| H4 (F303) | 145,408 | 124,044 | 37,176 | 836 | 2,304 | 640 |
 
-H exceeds its application flash by 27,400 bytes. Its normal linker rejects the image at the saved-data boundary. Unicorn uses a separate H analysis ELF with the production code addresses and RAM layout. The normal H4 ELF links with 20,696 bytes of flash available.
+H exceeds its application flash by 26,756 bytes. Its normal linker rejects the image at the saved-data boundary. Unicorn uses a separate H analysis ELF with the production code addresses and RAM layout. The normal H4 ELF links with 21,364 bytes of flash available.
 
-All eight linked scenarios ran on each board. The largest observed process stack depth, including an exception or saved writer context, was 1,680 bytes on H and 1,720 bytes on H4. On H4, the CDC display writer reached 1,668 bytes and the USART writer reached 1,596 bytes. With the R46g site checked at this image, analyzer `91d052b` resolves all 176 H register calls and reports 1,764 bytes of process stack and 388 bytes of interrupt stack. This figure is provisional pending the independent check at the final integration pin.
+All eight linked scenarios ran on each board (16 linked scenarios total). The largest observed process stack depth, including an exception or saved writer context, was 1,680 bytes on H (`script-display`) and 1,720 bytes on H4 (`script-busy`, `script-display`, and `script-display-uart`). On H4, the CDC display writer reached 1,668 bytes and the USART writer reached 1,596 bytes. The provisional static H bound at `805ddb2` reported 1,764 bytes of process stack (deepest 1,732 B; interruptible 1,696 + 68 B IRQ) and 388 bytes of interrupt stack, and is reopened for re-verification (`R46k`) rather than settled gate-grade proof after `fadc5db6` found `bound.py` at `91d052b` silently mis-resolved 7 indirect calls on H and 3 on H4 (see [INDEX.md](../../../docs/rust-port/INDEX.md)).
 
 The following sections record earlier integration builds and the reservations in effect at the time.
 
