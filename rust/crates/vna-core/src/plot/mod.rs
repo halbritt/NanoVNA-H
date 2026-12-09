@@ -176,7 +176,8 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         }
     }
 
-    /// `draw_all`: serves the redraw requests and clears them.
+    /// `draw_all`: serves the redraw requests and clears them. If the display
+    /// loses part of the cells, they stay requested for the next call.
     pub fn draw_all<E: Screen + System, O: Overlay<N>>(
         &mut self,
         state: &mut AppState<N>,
@@ -190,6 +191,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             self.place_traces(state, overlay);
         }
         let requests = state.redraw_requests();
+        let mut sent = true;
         if self.area_width != 0 {
             if requests & redraw::CLRSCR != 0 {
                 let whole = Rect {
@@ -222,7 +224,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
                 | redraw::REFERENCE
                 | redraw::AREA;
             if requests & CELL_REQUESTS != 0 {
-                self.draw_cells(state, env, overlay);
+                sent = self.draw_cells(state, env, overlay);
             }
             // C reads the live requests: a measurement may have added some.
             let requests = state.redraw_requests();
@@ -236,16 +238,22 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
                 self.draw_battery(state, env);
             }
         }
-        state.take_redraw_requests();
+        if sent {
+            state.take_redraw_requests();
+        } else {
+            // Every request stands, and the cells are still marked.
+            state.request_to_redraw(redraw::CELLS);
+        }
     }
 
-    /// `draw_all_cells`: sends every marked cell and clears the map.
+    /// `draw_all_cells`: sends every marked cell, and clears the map once all
+    /// of them arrived. C does not see a bus fault; here the display says.
     fn draw_cells<S: Screen, O: Overlay<N>>(
         &mut self,
         state: &mut AppState<N>,
         screen: &mut S,
         overlay: &mut O,
-    ) {
+    ) -> bool {
         if let Some(area) = overlay.prepare(state, self) {
             self.map.invalidate(area.x0, area.y0, area.x1, area.y1);
             if area.markers {
@@ -257,7 +265,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         // The walk over the map keeps its place between two calls.
         let (mut row, mut column) = (0i32, 0i32);
         let (plot, state) = (&mut *self, &*state);
-        screen.stream_cells(&mut move |cell| {
+        let sent = screen.stream_cells(&mut move |cell| {
             while row < rows {
                 let marks = plot.map.rows.get(row as usize).copied().unwrap_or(0);
                 let marked = u32::from(marks).wrapping_shr(column as u32) & 1 != 0;
@@ -273,7 +281,10 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             }
             None
         });
-        self.map.set_all(0);
+        if sent {
+            self.map.set_all(0);
+        }
+        sent
     }
 
     /// `redraw_marker`: redraws one marker and the marker text at once, for a
