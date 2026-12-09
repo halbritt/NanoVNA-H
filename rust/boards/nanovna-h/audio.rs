@@ -37,6 +37,11 @@ pub(super) fn install(board: &mut crate::Board) {
 }
 
 fn audio(_: u32, _: bool, block: &AudioBlock) {
+    #[cfg(board_h4)]
+    if GATE.pending() == 0 {
+        GATE.note_idle_callback();
+        return;
+    }
     // Only the non-reentrant I2S handler owns IRQ_SUMS. GATE publishes the result.
     let counted = GATE.block(
         unsafe { &mut *(&raw mut IRQ_SUMS) },
@@ -87,8 +92,9 @@ fn capture_audio(
     lane: Option<bool>,
     samples: &mut [[u8; 2]; 192],
     system: &mut impl SystemControl,
-) {
+) -> bool {
     let count = samples.len();
+    let blocks = (count / vna_hal::AUDIO_FRAMES) as u16;
     critical_section::with(|cs| {
         let cell = DUMP.borrow(cs);
         let channel = lane.map_or(cell.get().lane, u8::from);
@@ -98,15 +104,37 @@ fn capture_audio(
             lane: channel,
         });
     });
-    GATE.start_blocks(
-        now,
-        delay,
-        bandwidth.wrapping_add(2),
-        (count / vna_hal::AUDIO_FRAMES) as u16,
-    );
+    GATE.start_blocks(now, delay, bandwidth.wrapping_add(2), blocks);
+    #[cfg(board_h4)]
+    let deadline = sweep::dma_deadline(now, delay, blocks);
     while critical_section::with(|cs| DUMP.borrow(cs).get().remaining) != 0 {
+        #[cfg(board_h4)]
+        {
+            let now = BoardClock.now().0;
+            if sweep::deadline_reached(now, deadline) {
+                return critical_section::with(|cs| {
+                    let cell = DUMP.borrow(cs);
+                    let mut dump = cell.get();
+                    if dump.remaining == 0 {
+                        return true;
+                    }
+                    GATE.cancel_pending();
+                    dump.remaining = 0;
+                    cell.set(dump);
+                    false
+                });
+            }
+            let remaining = deadline.wrapping_sub(now);
+            if remaining <= 100 {
+                system.sleep_dma_ticks(vna_hal::Ticks(remaining.min(sweep::H4_DMA_BUFFER_TICKS)));
+            } else {
+                system.wait_for_interrupt();
+            }
+        }
+        #[cfg(not(board_h4))]
         system.wait_for_interrupt();
     }
+    true
 }
 pub(super) fn update_reference(hz: i32) {
     let mut table = SinCosTable::ZERO;
@@ -135,7 +163,7 @@ impl vna_app::Audio for BoardAudio {
         lane: Option<bool>,
         samples: &mut [[u8; 2]; 192],
         system: &mut impl SystemControl,
-    ) {
-        capture_audio(now, delay, bandwidth, lane, samples, system);
+    ) -> bool {
+        capture_audio(now, delay, bandwidth, lane, samples, system)
     }
 }

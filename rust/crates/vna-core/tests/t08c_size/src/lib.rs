@@ -463,6 +463,7 @@ impl Host<POINTS> for Image {
         let mut loaded = FileLoaded {
             error: None,
             close_failed: false,
+            trace_unavailable: false,
             name: 0,
         };
         match unsafe { files_browser_file(self, kind, index, delete, name, &mut loaded) } {

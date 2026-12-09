@@ -78,6 +78,7 @@ fn exercise<B: Profile<P>, const P: usize>() {
                 BrowserFile::Loaded(FileLoaded {
                     error: None,
                     close_failed: false,
+                    trace_unavailable: false,
                     name: 7
                 })
             );
@@ -102,6 +103,7 @@ fn exercise<B: Profile<P>, const P: usize>() {
                 BrowserFile::Loaded(FileLoaded {
                     error: Some(b"Format err"),
                     close_failed: false,
+                    trace_unavailable: false,
                     name: 10
                 })
             );

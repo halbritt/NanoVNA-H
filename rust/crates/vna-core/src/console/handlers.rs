@@ -6,7 +6,7 @@ use crate::fmt::{
 };
 
 use super::{
-    backend::{Backend, PlotChange, Scan, SdError, SweepChange},
+    backend::{AcquisitionStatus, Backend, PlotChange, Scan, SdError, SweepChange},
     dispatch::{COMMANDS, Command},
     file,
     input::keyword,
@@ -30,6 +30,14 @@ pub(super) struct Context<'a, 'io> {
     pub board: &'a Capabilities,
 }
 
+fn acquisition_reply(backend: &dyn Backend) -> Option<&'static [u8]> {
+    match backend.acquisition_status() {
+        AcquisitionStatus::Ready => None,
+        AcquisitionStatus::TraceUnavailable => Some(b"Trace unavailable\r\n"),
+        AcquisitionStatus::VerifyDma => Some(b"Acquisition unavailable\r\n"),
+    }
+}
+
 pub(super) fn scan_command(
     context: &mut Context<'_, '_>,
     cmd: Command,
@@ -38,6 +46,9 @@ pub(super) fn scan_command(
     let backend = &mut *context.backend;
     let wire = context.wire;
     let board = context.board;
+    if let Some(reply) = acquisition_reply(backend) {
+        return wire.write(reply);
+    }
     scan(backend, wire, board, args, cmd == Command::ScanBin)
 }
 
@@ -51,6 +62,9 @@ pub(super) fn data(
     let array = if let [arg] = args { signed(arg) } else { 0 };
     if !(0..7).contains(&array) {
         return wire.write(b"usage: data [array]\r\n");
+    }
+    if array < 2 && backend.acquisition_status() == AcquisitionStatus::TraceUnavailable {
+        return wire.write(b"Trace unavailable\r\n");
     }
     for point in 0..backend.point_count() {
         let [re, im] = backend.data(array as u8, point);
@@ -80,6 +94,9 @@ pub(super) fn freq(
     let backend = &mut *context.backend;
     let wire = context.wire;
     if let [hz] = args {
+        if backend.acquisition_status() == AcquisitionStatus::TraceUnavailable {
+            return wire.write(b"Trace unavailable\r\n");
+        }
         backend.change_sweep(SweepChange::Pause);
         backend.set_frequency(unsigned(hz));
     } else {
@@ -269,7 +286,13 @@ pub(super) fn dump(
     } else {
         None
     };
-    let samples = backend.dump(lane).ok_or(Error::InvalidTransfer)?;
+    if let Some(reply) = acquisition_reply(backend) {
+        return wire.write(reply);
+    }
+    let Some(samples) = backend.dump(lane) else {
+        return acquisition_reply(backend)
+            .map_or(Err(Error::InvalidTransfer), |reply| wire.write(reply));
+    };
     for row in samples.chunks_exact(12) {
         for &sample in row {
             wire.print(b"%6d ", &[Signed(i32::from(i16::from_le_bytes(sample)))])?;
@@ -372,7 +395,17 @@ pub(super) fn cal(
     let wire = context.wire;
     if let Some(option) = args.first() {
         if let Some(operation) = keyword(option, CAL) {
+            if operation < 5
+                && let Some(reply) = acquisition_reply(backend)
+            {
+                return wire.write(reply);
+            }
             backend.calibrate(operation);
+            if operation < 5
+                && let Some(reply) = acquisition_reply(backend)
+            {
+                return wire.write(reply);
+            }
         } else {
             return usage_words(wire, b"usage: cal [", CAL, b"]\r\n");
         }
@@ -862,6 +895,9 @@ fn scan(
         mask,
         explicit_mask,
     });
+    if let Some(reply) = acquisition_reply(backend) {
+        return wire.write(reply);
+    }
     if mask == 0 {
         return Ok(());
     }

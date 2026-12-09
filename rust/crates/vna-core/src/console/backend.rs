@@ -52,7 +52,17 @@ pub struct Scan {
     pub explicit_mask: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AcquisitionStatus {
+    Ready,
+    TraceUnavailable,
+    VerifyDma,
+}
+
 pub trait SweepControl {
+    fn acquisition_status(&self) -> AcquisitionStatus {
+        AcquisitionStatus::Ready
+    }
     fn grid(&self) -> SweepGrid;
     fn point_count(&self) -> u16;
     fn frequency(&self, point: u16) -> u32;
@@ -220,8 +230,8 @@ pub const fn encode_remote_header(
     let wb = w.to_le_bytes();
     let hb = h.to_le_bytes();
     [
-        opcode[0], opcode[1], opcode[2], opcode[3], opcode[4], opcode[5],
-        xb[0], xb[1], yb[0], yb[1], wb[0], wb[1], hb[0], hb[1],
+        opcode[0], opcode[1], opcode[2], opcode[3], opcode[4], opcode[5], xb[0], xb[1], yb[0],
+        yb[1], wb[0], wb[1], hb[0], hb[1],
     ]
 }
 

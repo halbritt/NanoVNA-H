@@ -146,7 +146,7 @@ pub trait Audio {
     fn start(&mut self) {}
     fn gate(&self) -> &sweep::Acquisition<Self::Sums>;
     fn reference(&mut self, offset: i32);
-    /// Write signed little-endian samples and wait for the last producer write.
+    /// Write signed little-endian samples and return whether the capture completed.
     fn capture(
         &mut self,
         now: u32,
@@ -155,7 +155,7 @@ pub trait Audio {
         lane: Option<bool>,
         samples: &mut [[u8; 2]; 192],
         system: &mut impl hal::SystemControl,
-    );
+    ) -> bool;
 }
 
 pub trait Hal<const N: usize> {

@@ -54,6 +54,16 @@ impl<H: Hal<N>, const N: usize> DispatchControl for Device<'_, '_, H, N> {
 }
 
 impl<H: Hal<N>, const N: usize> SweepControl for Device<'_, '_, H, N> {
+    fn acquisition_status(&self) -> AcquisitionStatus {
+        use vna_core::app::DmaRecovery;
+        match self.state.dma_recovery() {
+            DmaRecovery::Idle => AcquisitionStatus::Ready,
+            DmaRecovery::DisplayGrid | DmaRecovery::FrozenGrid => {
+                AcquisitionStatus::TraceUnavailable
+            }
+            DmaRecovery::Verify => AcquisitionStatus::VerifyDma,
+        }
+    }
     fn grid(&self) -> SweepGrid {
         let grid = self.state.props.sweep();
         SweepGrid {
@@ -106,10 +116,10 @@ impl<H: Hal<N>, const N: usize> SweepControl for Device<'_, '_, H, N> {
         match change {
             SweepChange::Pause => self.state.pause_sweep(),
             SweepChange::Resume => {
-                if !self.state.restore_sweep_grid(self.port) {
+                if self.state.sweep_mode() & sweep_mode::SCAN_GRID == 0 {
                     self.state.update_frequencies(self.port);
                 }
-                self.state.set_sweep_mode(sweep_mode::ENABLE);
+                self.state.resume_sweep(self.port);
             }
             SweepChange::Frequency { mode, hz } => {
                 if let Some(s) = Stimulus::from_index(mode.into()) {
@@ -156,14 +166,17 @@ impl<H: Hal<N>, const N: usize> SweepControl for Device<'_, '_, H, N> {
         let (pairs, _) = scratch.as_chunks_mut::<2>();
         let samples = pairs.first_chunk_mut::<192>()?;
         samples.fill([0; 2]);
-        self.port.audio.capture(
+        if !self.port.audio.capture(
             self.port.clock.now().0,
             Port::<H, N>::SWEEP_START_DELAY,
             self.state.config.bandwidth,
             lane,
             samples,
             &mut self.port.system,
-        );
+        ) {
+            self.state.dma_capture_timed_out();
+            return None;
+        }
         Some(samples)
     }
 }

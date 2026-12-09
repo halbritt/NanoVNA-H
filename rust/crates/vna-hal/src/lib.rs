@@ -197,6 +197,10 @@ pub trait SystemControl {
     /// An interrupt-context or masked call halts the target. The caller tests its
     /// condition again after every return.
     fn wait_for_interrupt(&mut self);
+    /// A scheduler alarm lets acquisition waits expire with no audio interrupt.
+    fn sleep_dma_ticks(&mut self, _: Ticks) {
+        self.wait_for_interrupt();
+    }
 }
 
 /// Gregorian civil date/time. The board adapter checks register validity.

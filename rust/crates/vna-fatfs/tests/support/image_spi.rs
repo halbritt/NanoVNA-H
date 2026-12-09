@@ -5,6 +5,7 @@ use self::std::vec::Vec;
 pub(crate) struct ImageSpiCard<S> {
     sectors: S,
     pub(crate) present: bool,
+    read_failure: Option<(u32, usize)>,
     rx_queue: Vec<u8>,
     rx_pos: usize,
     cmd_buf: [u8; 6],
@@ -18,10 +19,17 @@ struct PendingWrite {
 }
 
 impl<S: AsMut<[u8]>> ImageSpiCard<S> {
+    /// Reject reads of this sector after the given number of successful reads.
+    #[allow(dead_code)] // Used by the browser's application tests.
+    pub(crate) fn fail_sector_reads_after(&mut self, sector: u32, successful_reads: usize) {
+        self.read_failure = Some((sector, successful_reads));
+    }
+
     pub(crate) fn new(sectors: S) -> Self {
         Self {
             sectors,
             present: true,
+            read_failure: None,
             rx_queue: Vec::new(),
             rx_pos: 0,
             cmd_buf: [0; 6],
@@ -88,6 +96,15 @@ impl<S: AsMut<[u8]>> ImageSpiCard<S> {
                 .rx_queue
                 .extend_from_slice(&[0x00, 0x40, 0xFF, 0x80, 0x00]),
             17 => {
+                if let Some((sector, successful_reads)) = &mut self.read_failure
+                    && *sector == arg
+                {
+                    if *successful_reads == 0 {
+                        self.rx_queue.push(0x04);
+                        return;
+                    }
+                    *successful_reads -= 1;
+                }
                 self.rx_queue.push(0x00);
                 self.rx_queue.push(0xFE);
                 let start = (arg as usize) * 512;

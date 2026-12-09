@@ -1,6 +1,7 @@
 extern crate std;
 use super::*;
 mod browser;
+mod dma_recovery;
 mod fixture;
 #[path = "../../vna-fatfs/tests/support/image_spi.rs"]
 mod image_spi;
@@ -360,8 +361,7 @@ fn rtc_register_read_matches_console_status_and_fatfs_for_out_of_range_digits() 
             assert_eq!(port.rtc.read_bcd().fattime(), 0x56ad_f8ea);
             let reply = shell(app, port, io, b"time");
             assert!(
-                reply.windows(19)
-                    .any(|s| s == b"2023/1A/3F 2A:6A:7F"),
+                reply.windows(19).any(|s| s == b"2023/1A/3F 2A:6A:7F"),
                 "{reply:?}"
             );
         },
@@ -1328,7 +1328,10 @@ fn console_save_and_recall_validate_whole_slot_tokens_without_flash_or_state_mut
                 assert_eq!(&reply[b"recall 0x04".len()..], b"\r\nch> ");
                 assert_eq!(port.storage.last_slot(), Some(4));
                 assert_eq!(app.props.power, if last == 4 { 3 } else { 2 });
-                assert_eq!(app.props.sweep_start, if last == 4 { 16_000_000 } else { 14_000_000 });
+                assert_eq!(
+                    app.props.sweep_start,
+                    if last == 4 { 16_000_000 } else { 14_000_000 }
+                );
             },
         );
     }
