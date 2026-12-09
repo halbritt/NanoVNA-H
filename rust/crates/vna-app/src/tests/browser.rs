@@ -293,6 +293,8 @@ fn screenshots_draw_the_flipped_plot_before_the_first_pixel_read() {
 
 #[test]
 fn h_and_h4_browser_touchstone_rejects_invalid_ri_and_preserves_capture() {
+    // matrix: SD-S1P-LOAD H,H4 [set,error,effect]
+    // matrix: SD-S2P-LOAD H,H4 [set,error,effect]
     fn check<B: Profile<P>, const P: usize>() {
         with_board::<B, P>(
             |_, _| {},

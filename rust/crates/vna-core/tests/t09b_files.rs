@@ -1023,6 +1023,8 @@ fn load_touchstone(
 
 #[test]
 fn touchstone_ri_validation_matches_caf53b4_on_both_boards() {
+    // matrix: SD-S1P-LOAD H,H4 [query,set,error,effect]
+    // matrix: SD-S2P-LOAD H,H4 [query,set,error,effect]
     for (chip, points) in BOARDS {
         let initial = Capture::new(points).channels;
         // Valid caf53b4 S2P 5-, 7-, and 9-column rows with exponents, near-FLT_MAX,
