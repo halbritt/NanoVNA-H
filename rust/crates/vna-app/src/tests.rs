@@ -227,6 +227,23 @@ fn boot_prepares_the_touch_lines_before_arming_the_watchdog() {
 }
 
 #[test]
+fn console_touchcal_restores_the_screen_after_the_two_corner_presses() {
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            app.take_redraw_requests();
+            // A press is confirmed on Y before and after reading both axes, then released.
+            io.touch_samples
+                .borrow_mut()
+                .extend([3000, 400, 500, 3000, 0, 3000, 3500, 3600, 3000, 0]);
+            let reply = shell(app, port, io, b"touchcal");
+            assert!(reply.ends_with(b"touch cal params: 500 400 3600 3500\r\nch> "));
+            assert_eq!(app.redraw_requests() & redraw::ALL, redraw::ALL);
+        },
+    );
+}
+
+#[test]
 fn invalid_rtc_year_is_unavailable() {
     with_board::<H, N>(
         |_, _| {},
