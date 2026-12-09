@@ -169,13 +169,24 @@ impl<H: Hal<N>, const N: usize> PlotHooks for Port<'_, H, N> {
     }
 }
 impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
+    pub(crate) fn draw_boot(&mut self, palette: &[u16; 32]) {
+        use gfx::ColorId::{Bg, Fg, Trace2};
+        let (w, h) = H::Board::CAPS.lcd_size;
+        self.panel.fill(&mut self.spi, 0, 0, w, h, Pixel::BLACK.0);
+        self.ui_bg = Pixel(palette[Bg as usize]);
+        self.ui_fg = Pixel(palette[Trace2 as usize]);
+        self.draw_ui(palette, 5, 5, UiDraw::ScaledText(H::Board::NAME, 3));
+        let y = i16::from(Platform::<N>::FONTS.small.height) * 4 + 10;
+        self.ui_fg = Pixel(palette[Fg as usize]);
+        self.draw_ui(palette, 5, y, UiDraw::ScaledText(b"Starting...", 1));
+    }
+
     pub(crate) fn draw_ui(&mut self, palette: &[u16; 32], x: i16, y: i16, item: UiDraw<'_>) {
         let fonts = Platform::<N>::FONTS;
         let mut colors = gfx::ColorState::new(palette);
         colors.foreground = self.ui_fg;
         colors.background = self.ui_bg;
         let mut gfx = gfx::Gfx::new(colors, fonts);
-        gfx.set_font(self.ui_font);
         let mut mirror = NoRemote;
         let mut display = LcdDisplay::new(
             &mut self.panel,
@@ -187,7 +198,13 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         let mut ctx = display.draw_ctx();
         let (x, y) = (x as u16, y as u16);
         match item {
-            UiDraw::Text(bytes) => gfx.draw_text_bytes(&mut ctx, x, y, bytes),
+            UiDraw::Text(bytes) => {
+                gfx.set_font(self.ui_font);
+                gfx.draw_text_bytes(&mut ctx, x, y, bytes);
+                // A color control byte in one string affects the next draw.
+                self.ui_fg = gfx.colors.foreground;
+                self.ui_bg = gfx.colors.background;
+            }
             UiDraw::Bitmap(width, height, bits) => {
                 gfx.blit_bitmap(&mut ctx, x, y, width.into(), height.into(), bits)
             }
@@ -197,9 +214,6 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
             }
             UiDraw::ScaledText(bytes, size) => gfx.draw_string_size(&mut ctx, bytes, x, y, size),
         }
-        // Colour control bytes in one string affect the next draw, as in lcd_printf.
-        self.ui_fg = gfx.colors.foreground;
-        self.ui_bg = gfx.colors.background;
     }
 
     /// Draw the pending plot requests on the instrument thread.

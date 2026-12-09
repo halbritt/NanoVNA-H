@@ -61,6 +61,34 @@ fn lcd_boot_clears_gram_after_display_on_and_before_backlight_and_rf() {
 }
 
 #[test]
+fn boot_glyphs_use_the_board_font_and_configured_trace_and_foreground_colors() {
+    use vna_core::gfx::{ColorId, Pixel};
+    let trace = Pixel::from_rgb(200, 50, 150);
+    let fg = Pixel::from_rgb(30, 230, 30);
+    fn check<B: Profile<P>, const P: usize>(trace: Pixel, fg: Pixel, expected: (usize, usize)) {
+        with_board::<B, P>(
+            |app, _| {
+                app.config.palette[ColorId::Trace2 as usize] = trace.0;
+                app.config.palette[ColorId::Fg as usize] = fg.0;
+            },
+            |_, _, io| {
+                let bytes = io.boot_pixels.borrow();
+                let count = |c: Pixel| {
+                    bytes
+                        .chunks_exact(2)
+                        .filter(|p| *p == c.to_wire_bytes())
+                        .count()
+                };
+                assert_eq!((count(trace), count(fg)), expected);
+            },
+        );
+    }
+    // Set pixels in the title and Starting... respectively, from C lcd_init on each board.
+    check::<H, N>(trace, fg, (1404, 119));
+    check::<plot::H4, { storage::H4_POINTS }>(trace, fg, (2763, 201));
+}
+
+#[test]
 fn backlight_boot_uses_the_h4_dac_and_stored_brightness() {
     with_board::<plot::H4, { storage::H4_POINTS }>(
         |app, _| app.config.brightness = 23,
