@@ -341,7 +341,7 @@ static bool state_op(const char *name, unsigned long a, unsigned long b, unsigne
     return true;
 }
 
-#if !defined(ORACLE_SWEEP) && !defined(ORACLE_SETTINGS)
+#if !defined(ORACLE_SWEEP) && !defined(ORACLE_SETTINGS) && !defined(ORACLE_MIGRATION)
 int main(void) {
   char name[16];
   unsigned long a, b, c;
