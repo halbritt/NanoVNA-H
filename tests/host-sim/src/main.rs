@@ -21,9 +21,18 @@ use nanovna_host_sim::adapters::{
 use nanovna_host_sim::ffi::{CdcPipeModel, I2cBusModel, LcdModel, Si5351Decode};
 use nanovna_host_sim::limits::{LimitExceeded, SimLimits, catch_sim_abort};
 use nanovna_host_sim::run_bounded_loop;
-use nanovna_host_sim::scenario::parse_scenario;
+use nanovna_host_sim::scenario::{Directive, parse_scenario};
 
-fn cmd_parse_scenario(path: &str) -> ExitCode {
+fn hex_bytes(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for &x in b {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{x:02x}");
+    }
+    s
+}
+
+fn cmd_parse_scenario(path: &str, as_json: bool) -> ExitCode {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -33,10 +42,55 @@ fn cmd_parse_scenario(path: &str) -> ExitCode {
     };
     match parse_scenario(&text) {
         Ok(sc) => {
-            println!(
-                "scenario={} board={:?} refl={} trans={} directives={}",
-                sc.name, sc.board, sc.dut.refl, sc.dut.trans, sc.directives.len()
-            );
+            if as_json {
+                let mut dirs = Vec::with_capacity(sc.directives.len());
+                for d in &sc.directives {
+                    let obj = match d {
+                        Directive::RunFor { line, ticks } => {
+                            format!(r#"{{"kind":"run-for","line":{line},"ticks":{ticks}}}"#)
+                        }
+                        Directive::RunUntilConsoleWait { line, limit_ticks } => {
+                            format!(r#"{{"kind":"run-until-console-wait","line":{line},"limit_ticks":{limit_ticks}}}"#)
+                        }
+                        Directive::Send { line, bytes } => {
+                            format!(r#"{{"kind":"send","line":{line},"bytes_hex":"{}"}}"#, hex_bytes(bytes))
+                        }
+                        Directive::Frame { line, name } => {
+                            format!(r#"{{"kind":"frame","line":{line},"name":"{name}"}}"#)
+                        }
+                        Directive::ExpectCapture { line } => {
+                            format!(r#"{{"kind":"expect-capture","line":{line}}}"#)
+                        }
+                        Directive::ExpectReply { line, bytes } => {
+                            format!(r#"{{"kind":"expect-reply","line":{line},"bytes_hex":"{}"}}"#, hex_bytes(bytes))
+                        }
+                        Directive::ExpectMagnitudeData { line, mag, points, tol } => {
+                            format!(r#"{{"kind":"expect-magnitude-data","line":{line},"s":{mag:?},"points":{points},"tol":{tol:?}}}"#)
+                        }
+                        Directive::ExpectMagnitudeScan { line, s11, s21, tol } => {
+                            let s11_j = s11.map_or_else(|| "null".to_string(), |v| format!("{v:?}"));
+                            let s21_j = s21.map_or_else(|| "null".to_string(), |v| format!("{v:?}"));
+                            format!(r#"{{"kind":"expect-magnitude-scan","line":{line},"s11":{s11_j},"s21":{s21_j},"tol":{tol:?}}}"#)
+                        }
+                        Directive::ExpectFlashRecord { line, at, size, magic } => {
+                            format!(r#"{{"kind":"expect-flash-record","line":{line},"at":{at},"size":{size},"magic":{magic}}}"#)
+                        }
+                        Directive::ExpectFlashErased { line, at, size } => {
+                            format!(r#"{{"kind":"expect-flash-erased","line":{line},"at":{at},"size":{size}}}"#)
+                        }
+                    };
+                    dirs.push(obj);
+                }
+                println!(
+                    r#"{{"scenario":"{}","board":"{:?}","refl":{:?},"trans":{:?},"directives":[{}]}}"#,
+                    sc.name, sc.board, sc.dut.refl, sc.dut.trans, dirs.join(",")
+                );
+            } else {
+                println!(
+                    "scenario={} board={:?} refl={} trans={} directives={}",
+                    sc.name, sc.board, sc.dut.refl, sc.dut.trans, sc.directives.len()
+                );
+            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -236,7 +290,7 @@ fn cmd_run(scenario: &str, out_dir: &str, spi_timing: &str, wall_timeout_ms: Opt
     #[cfg(not(feature = "instrument"))]
     {
         let _ = (out_dir, spi_timing, wall_timeout_ms);
-        if cmd_parse_scenario(scenario) != ExitCode::SUCCESS {
+        if cmd_parse_scenario(scenario, false) != ExitCode::SUCCESS {
             return ExitCode::from(2);
         }
         eprintln!(
@@ -284,7 +338,8 @@ fn parse_run_args(rest: &[String]) -> Result<(&str, &str, &str, Option<u64>), St
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("parse-scenario") if args.len() == 3 => cmd_parse_scenario(&args[2]),
+        Some("parse-scenario") if args.len() == 3 => cmd_parse_scenario(&args[2], false),
+        Some("parse-scenario") if args.len() == 4 && args[2] == "--json" => cmd_parse_scenario(&args[3], true),
         Some("decode-i2c-trace") if args.len() == 3 => cmd_decode_i2c_trace(&args[2]),
         Some("cap-control") if args.len() == 2 => cmd_cap_control(),
         Some("run") => match parse_run_args(&args[2..]) {

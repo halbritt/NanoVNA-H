@@ -427,8 +427,14 @@ end
         );
         let raw_non_ascii = good.replace("\\xc3\\xa9", "é");
         assert!(parse_scenario(&raw_non_ascii).is_err());
+        let tab_send = good.replace("send \"info\\r\"", "send\t\"info\\r\"");
+        assert_eq!(parse_scenario(&tab_send).unwrap().directives[2], sc.directives[2]);
         assert!(parse_scenario("scenario missing_header\nend\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 5us\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nsend \"a\"b\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nsend \"\"\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nframe f\nframe f\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-magnitude data s=0.5 s=0.5 points=1 tol=1e-4\nend\n").is_err());
     }
 }
