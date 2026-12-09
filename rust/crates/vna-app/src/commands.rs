@@ -447,7 +447,7 @@ impl<H: Hal<N>, const N: usize> System for Device<'_, '_, H, N> {
         }
     }
     fn version(&self) -> &[u8] {
-        b"1.2.50"
+        crate::VERSION.as_bytes()
     }
     fn info(&self) -> &[u8] {
         H::Board::INFO

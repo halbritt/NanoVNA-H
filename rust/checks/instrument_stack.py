@@ -2,6 +2,7 @@
 
 import argparse
 from collections import deque
+import os
 import struct
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from unicorn import arm_const as reg
 
 from boot import FLASH, RTC, TIMER, elapse_sleep, run
 from boundary import I2c
-from instrument_modal import ModalConsole
+from instrument_modal import ModalConsole, VERSION
 from instrument_display import DisplayRecords
 from spi_model import SdCard, SpiDma
 from stack import disk_image
@@ -222,7 +223,7 @@ def experiment(
     rtc_writes = []
     rtc_init_polls = 0
     if scenario == "version":
-        usb_input.extend(b"time b 0x230229 0x123456\rtime\rtime b 0x23fa7f 0xaa6aff\rtime\rtime d 11\rversion\r")
+        usb_input.extend(b"time b 0x230229 0x123456\rtime\rtime b 0x23fa7f 0xaa6aff\rtime\rtime d 11\rversion\rinfo\r")
 
         def rtc_write(machine, access, address, size, value, unused):
             assert size == 4
@@ -633,7 +634,7 @@ def experiment(
         and wakeups > (1 if scenario in ("capture", "sd-list") else 100)
         and display_cells
         and button_reads
-        and b"1.2.50" in output
+        and VERSION in output
     )
     assert bus.sent and not usb_input
     assert word(symbols["BOOT_HEARTBEAT"]) >= 2
@@ -642,12 +643,13 @@ def experiment(
             (RTC, 0x123456), (RTC + 4, 0x230229), (RTC, 0xaa6aff), (RTC + 4, 0x23fa7f),
         ], rtc_writes
         assert rtc_init_polls >= 4 * 65536 - 1, rtc_init_polls
-        assert b"ch> time d 11\r\nerr: rtc write failed\r\nch> version" in output, output
+        assert b"ch> time d 11\r\nerr: rtc write failed\r\nch> version\r\n" + VERSION + b"\r\nch> info\r\nBoard: NanoVNA-H" in output, output
+        assert b"Version: " + VERSION + b" [" in output, output
         assert b"2023/02/29 12:34:56\r\n" in output, output
         assert b"2023/1A/3F 2A:6A:7F\r\n" in output, output
     if scenario == "capture":
         reply = b"err: unavailable\r\n" if capture_unavailable else bytes(frame_bytes)
-        assert b"capture\r\n" + reply + b"ch> version\r\n1.2.50\r\nch> " in output
+        assert b"capture\r\n" + reply + b"ch> version\r\n" + VERSION + b"\r\nch> " in output
         print(
             "CDC capture: unavailable"
             if capture_unavailable
@@ -657,7 +659,7 @@ def experiment(
         expected = (
             b"\r\nNanoVNA Shell\r\nch> sd_list *.s1p\r\n"
             b"BETA.S1P 7\r\nALPHA.S1P 311\r\nch> sd_list *.bmp\r\n"
-            b"ch> version\r\n1.2.50\r\nch> "
+            b"ch> version\r\n" + VERSION + b"\r\nch> "
         )
         assert output == expected, output
         assert card.reads and not card.writes
@@ -665,7 +667,7 @@ def experiment(
     elif scenario == "queue-full":
         assert (
             len(queue_waits) == 1
-            and unknown + b"\r\nversion\r\n1.2.50\r\nch> " in output
+            and unknown + b"\r\nversion\r\n" + VERSION + b"\r\nch> " in output
         )
         ticks, depth = queue_waits[0]
         print(

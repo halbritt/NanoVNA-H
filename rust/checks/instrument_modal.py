@@ -1,9 +1,14 @@
 """Drive the real UI and read its console reply from the linked ChibiOS output queue."""
 
+import os
 import struct
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE, arm_const as reg
 from boot import FLASH
 from stack import disk_image
+
+# Deliberate expectation update from baseline 1.2.50 per C 4837afc:
+# vna-app defaults to 1.2.50-h1 unless VERSION sets a non-empty override.
+VERSION = os.environ.get("VERSION", "").strip().encode() or b"1.2.50-h1"
 
 
 class ModalConsole:
@@ -99,7 +104,7 @@ class ModalConsole:
         if self.script and data == b"err: busy\r\n":
             assert self.in_dialog
             self.checked_reply = True
-        if data == b"1.2.50":
+        if data == VERSION:
             assert not self.in_dialog, "version executed within the message box"
             self.checked_reply = True
 
@@ -215,7 +220,7 @@ class ModalConsole:
         # Saturation was established with zero-filled fixture packets. Every
         # subsequent byte, from the first echo to the final prompt, is data.
         received = bytes(self.received).lstrip(b"\0")
-        version = b"version\r\n1.2.50\r\nch> "
+        version = b"version\r\n" + VERSION + b"\r\nch> "
         expected = (b"trace\r\nerr: busy\r\nch> touch 180 70\r\nch> release\r\nch> "
                     if self.script else version) + version
         if self.display:
