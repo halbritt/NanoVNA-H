@@ -48,11 +48,13 @@ static systime_t oracle_now(void) {
 }
 #define chVTGetSystemTimeX() oracle_now()
 
+#define RX_SENTINEL 0xAAu
+
 typedef struct { uint32_t CR1, CR2, TIMINGR, ISR, ICR, TXDR, RXDR; } i2c_regs_t;
 static i2c_regs_t regs;
 static uint32_t held, fail_on, fault, starts[4];
-static uint8_t sent[8];
-static unsigned nstarts, nsent, left, berr_clears, pe_low_reads;
+static uint8_t sent[8], rx_feed[8];
+static unsigned nstarts, nsent, nrecv, rx_feed_len, hold_rxne_after, left, berr_clears, pe_low_reads;
 static bool receiving, active, track_pe_low;
 
 static i2c_regs_t *model(void) {
@@ -81,12 +83,15 @@ static i2c_regs_t *model(void) {
     regs.TXDR = UINT32_MAX;
     --left;
   } else if (regs.ISR & I2C_ISR_RXNE) {
-    assert(left == 1);
+    assert(left > 0 && nrecv < rx_feed_len);
+    regs.RXDR = rx_feed[nrecv++];
     --left;
+    regs.ISR = I2C_ISR_BUSY;
+    return &regs;
   }
   uint32_t next = left ? (receiving ? I2C_ISR_RXNE : I2C_ISR_TXIS)
                        : ((regs.CR2 & I2C_CR2_AUTOEND) ? I2C_ISR_STOPF : I2C_ISR_TC);
-  bool is_held = (held == next);
+  bool is_held = (held == next) && (next != I2C_ISR_RXNE || nrecv >= hold_rxne_after);
   regs.ISR = (is_held ? 0u : next) | (next == fail_on ? fault : 0u);
   if (next != I2C_ISR_STOPF || is_held) regs.ISR |= I2C_ISR_BUSY;
   return &regs;
@@ -95,13 +100,30 @@ static i2c_regs_t *model(void) {
 #define I2C1 model()
 #include "i2c_v2.c"
 
+static void set_rx_feed(const uint8_t *feed, unsigned n) {
+  assert(n <= sizeof(rx_feed));
+  for (unsigned i = 0; i < n; ++i) {
+    assert(feed[i] != RX_SENTINEL);
+    rx_feed[i] = feed[i];
+  }
+  rx_feed_len = n;
+}
+
+static unsigned observe_rx_prefix(const uint8_t *buf, unsigned len) {
+  unsigned n = 0;
+  while (n < len && buf[n] != RX_SENTINEL) ++n;
+  return n;
+}
+
 static void reset_bus(systime_t start_tick, systime_t step) {
+  static const uint8_t default_rx[] = {0x78};
   memset(&regs, 0, sizeof(regs));
   regs.TXDR = UINT32_MAX;
-  regs.RXDR = 0x78;
+  regs.RXDR = RX_SENTINEL;
+  set_rx_feed(default_rx, 1);
   host_systime = start_tick;
   g_step_ticks = step;
-  g_polls = nstarts = nsent = left = berr_clears = pe_low_reads = 0;
+  g_polls = nstarts = nsent = nrecv = hold_rxne_after = left = berr_clears = pe_low_reads = 0;
   g_busy_release_at = 0;
   active = track_pe_low = false;
   held = fail_on = fault = 0;
@@ -147,7 +169,7 @@ static retry_obs_t run_clean_retry(const uint8_t *w, size_t wn) {
   /* Clearing PE=0 resets STM32 I2Cv2 peripheral status flags (RM0316). */
   regs.ISR = 0;
   active = false;
-  nstarts = nsent = left = berr_clears = 0;
+  nstarts = nsent = nrecv = hold_rxne_after = left = berr_clears = 0;
   held = fail_on = fault = 0;
   g_busy_release_at = 0;
   g_polls = 0;
@@ -166,9 +188,11 @@ static retry_obs_t run_clean_retry(const uint8_t *w, size_t wn) {
 static bool g_first_case = true;
 static void emit_case(const char *id, const char *commit, bool ok, unsigned polls,
                       uint32_t elapsed_ticks, const uint32_t *ev, unsigned ev_n,
-                      const uint8_t *tx, unsigned tx_n, const uint8_t *rx, unsigned rx_n,
+                      const uint8_t *tx, unsigned tx_n,
+                      const uint8_t *rx_init, const uint8_t *rx_after, unsigned rx_buf_n,
                       unsigned berr_clr, bool pe_enabled, unsigned pe_reads,
                       const retry_obs_t *retry) {
+  unsigned rx_prefix_n = rx_buf_n ? observe_rx_prefix(rx_after, rx_buf_n) : 0u;
   printf("%s    {\n", g_first_case ? "" : ",\n");
   g_first_case = false;
   printf("      \"id\": \"%s\",\n", id);
@@ -180,7 +204,9 @@ static void emit_case(const char *id, const char *commit, bool ok, unsigned poll
   printf("      \"start_events\": "); print_start_events(ev, ev_n); printf(",\n");
   printf("      \"bytes_sent\": %u,\n", tx_n);
   printf("      \"tx_bytes\": "); print_hex_bytes(tx, tx_n); printf(",\n");
-  printf("      \"rx_bytes\": "); print_hex_bytes(rx, rx_n); printf(",\n");
+  printf("      \"rx_buf_init\": "); print_hex_bytes(rx_init, rx_buf_n); printf(",\n");
+  printf("      \"rx_buf_after\": "); print_hex_bytes(rx_after, rx_buf_n); printf(",\n");
+  printf("      \"rx_bytes\": "); print_hex_bytes(rx_after, rx_prefix_n); printf(",\n");
   printf("      \"berr_clears\": %u,\n", berr_clr);
   printf("      \"pe_enabled_after\": %s,\n", pe_enabled ? "true" : "false");
   printf("      \"pe_low_apb_reads\": %u,\n", pe_reads);
@@ -198,7 +224,7 @@ static void emit_case(const char *id, const char *commit, bool ok, unsigned poll
 
 int main(void) {
   const uint8_t w[] = {0x21, 0x67};
-  uint8_t r = 0;
+  uint8_t r_init[2], r_buf[2];
   systime_t t0;
   uint32_t snap_starts[4];
   uint8_t snap_tx[8];
@@ -215,7 +241,8 @@ int main(void) {
   printf("    \"stm32_i2c_init_t\": \"0x%08x\",\n", (unsigned)STM32_I2C_INIT_T);
   printf("    \"stm32_i2c_timingr\": \"0x%08x\",\n", (unsigned)STM32_I2C_TIMINGR);
   printf("    \"deadline_ms\": 20,\n");
-  printf("    \"deadline_ticks\": %u\n", (unsigned)MS2ST(20));
+  printf("    \"deadline_ticks\": %u,\n", (unsigned)MS2ST(20));
+  printf("    \"rx_buf_sentinel\": \"0x%02x\"\n", (unsigned)RX_SENTINEL);
   printf("  },\n");
   printf("  \"cases\": [\n");
 
@@ -224,39 +251,53 @@ int main(void) {
   bool ok = i2c_transfer(0x60, w, 2);
   assert(ok && nstarts == 1 && nsent == 2 && !memcmp(sent, w, 2));
   assert(starts[0] == ((0x60u << 1) | (2u << 16) | I2C_CR2_AUTOEND | I2C_CR2_START));
-  emit_case("tx_normal_wrap", "c373b72", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, NULL, 0, berr_clears, (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
+  emit_case("tx_normal_wrap", "c373b72", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, NULL, NULL, 0, berr_clears, (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
 
-  reset_bus(UINT32_MAX - 7u, 1); t0 = host_systime; r = 0;
-  ok = i2c_receive(0x18, w, 1, &r, 1);
-  assert(ok && r == 0x78 && nsent == 1 && sent[0] == 0x21 && nstarts == 2);
+  reset_bus(UINT32_MAX - 7u, 1); t0 = host_systime;
+  r_init[0] = r_buf[0] = RX_SENTINEL;
+  ok = i2c_receive(0x18, w, 1, r_buf, 1);
+  assert(ok && r_buf[0] == 0x78 && nsent == 1 && sent[0] == 0x21 && nstarts == 2);
   assert(starts[0] == ((0x18u << 1) | (1u << 16) | I2C_CR2_START));
   assert(starts[1] == ((0x18u << 1) | (1u << 16) | I2C_CR2_RD_WRN | I2C_CR2_START | I2C_CR2_AUTOEND));
-  emit_case("rx_repeated_start", "c373b72", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, &r, 1, berr_clears, (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
+  emit_case("rx_repeated_start", "c373b72", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, r_init, r_buf, 1, berr_clears, (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
 
-  reset_bus(UINT32_MAX - 7u, 1); t0 = host_systime; r = 0;
-  ok = i2c_receive(0x18, NULL, 0, &r, 1);
-  assert(ok && r == 0x78 && nsent == 0 && nstarts == 1);
+  reset_bus(UINT32_MAX - 7u, 1); t0 = host_systime;
+  r_init[0] = r_buf[0] = RX_SENTINEL;
+  ok = i2c_receive(0x18, NULL, 0, r_buf, 1);
+  assert(ok && r_buf[0] == 0x78 && nsent == 0 && nstarts == 1);
   assert(starts[0] == ((0x18u << 1) | (1u << 16) | I2C_CR2_RD_WRN | I2C_CR2_START | I2C_CR2_AUTOEND));
-  emit_case("rx_only_single_start", "c373b72", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, &r, 1, berr_clears, (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
+  emit_case("rx_only_single_start", "c373b72", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, r_init, r_buf, 1, berr_clears, (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
 
   reset_bus(100, 1); t0 = host_systime;
   ok = i2c_transfer(0x18, NULL, 0) || i2c_transfer(0x18, w, 256);
   assert(!ok && nstarts == 0 && nsent == 0);
-  emit_case("invalid_len_rejected", "c373b72", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, NULL, 0, berr_clears, (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
+  emit_case("invalid_len_rejected", "c373b72", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, NULL, NULL, 0, berr_clears, (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
 
-  /* 2. Single 20 ms (2000-tick) deadline across all 5 phases + clean post-PE-reset retry. */
-  const struct { const char *name; uint32_t flag; } phases[] = {
-    {"timeout_busy_20ms", I2C_ISR_BUSY},
-    {"timeout_txis_20ms", I2C_ISR_TXIS},
-    {"timeout_tc_20ms", I2C_ISR_TC},
-    {"timeout_rxne_20ms", I2C_ISR_RXNE},
-    {"timeout_stopf_20ms", I2C_ISR_STOPF},
+  /* 2. Single 20 ms (2000-tick) deadline across all 5 phases + RX zero/partial prefix + clean post-PE-reset retry. */
+  const struct {
+    const char *name;
+    uint32_t flag;
+    unsigned rn;
+    unsigned hold_after;
+    uint8_t feed[2];
+  } phases[] = {
+    {"timeout_busy_20ms", I2C_ISR_BUSY, 1, 0, {0x78, 0}},
+    {"timeout_txis_20ms", I2C_ISR_TXIS, 1, 0, {0x78, 0}},
+    {"timeout_tc_20ms", I2C_ISR_TC, 1, 0, {0x78, 0}},
+    {"timeout_rxne_20ms", I2C_ISR_RXNE, 1, 0, {0x78, 0}},
+    {"timeout_stopf_20ms", I2C_ISR_STOPF, 1, 0, {0x78, 0}},
+    {"timeout_stopf_20ms_rx_zero", I2C_ISR_STOPF, 1, 0, {0x00, 0}},
+    {"timeout_rxne_20ms_partial_prefix", I2C_ISR_RXNE, 2, 1, {0x00, 0x78}},
   };
   for (size_t i = 0; i < sizeof(phases) / sizeof(phases[0]); ++i) {
-    reset_bus(UINT32_MAX - 500u, 1); t0 = host_systime; r = 0;
+    reset_bus(UINT32_MAX - 500u, 1); t0 = host_systime;
+    set_rx_feed(phases[i].feed, phases[i].rn);
+    memset(r_init, RX_SENTINEL, phases[i].rn);
+    memset(r_buf, RX_SENTINEL, phases[i].rn);
     held = phases[i].flag;
+    hold_rxne_after = phases[i].hold_after;
     if (held == I2C_ISR_BUSY) regs.ISR = I2C_ISR_BUSY;
-    ok = i2c_receive(0x18, w, 1, &r, 1);
+    ok = i2c_receive(0x18, w, 1, r_buf, phases[i].rn);
     assert(!ok && !(regs.CR1 & I2C_CR1_PE) && pe_low_reads >= 3);
     unsigned f_polls = g_polls, f_starts = nstarts, f_sent = nsent, f_berr = berr_clears, f_pe_reads = pe_low_reads;
     uint32_t f_elapsed = host_systime - t0;
@@ -264,7 +305,7 @@ int main(void) {
     memcpy(snap_starts, starts, f_starts * sizeof(uint32_t));
     memcpy(snap_tx, sent, f_sent);
     retry_obs_t retry = run_clean_retry(w, 2);
-    emit_case(phases[i].name, "c373b72", ok, f_polls, f_elapsed, snap_starts, f_starts, snap_tx, f_sent, NULL, 0, f_berr, f_pe, f_pe_reads, &retry);
+    emit_case(phases[i].name, "c373b72", ok, f_polls, f_elapsed, snap_starts, f_starts, snap_tx, f_sent, r_init, r_buf, phases[i].rn, f_berr, f_pe, f_pe_reads, &retry);
   }
 
   /* 3. Cumulative multi-phase stall under ONE shared 20 ms deadline. */
@@ -279,7 +320,7 @@ int main(void) {
     memcpy(snap_starts, starts, f_starts * sizeof(uint32_t));
     memcpy(snap_tx, sent, f_sent);
     retry_obs_t retry = run_clean_retry(w, 2);
-    emit_case("shared_single_deadline_busy_then_txis", "c373b72", ok, f_polls, f_elapsed, snap_starts, f_starts, snap_tx, f_sent, NULL, 0, f_berr, f_pe, f_pe_reads, &retry);
+    emit_case("shared_single_deadline_busy_then_txis", "c373b72", ok, f_polls, f_elapsed, snap_starts, f_starts, snap_tx, f_sent, NULL, NULL, 0, f_berr, f_pe, f_pe_reads, &retry);
   }
 
   /* 4. Spurious master-mode BERR (ES0204 2.5.7): cleared without abort or deadline extension. */
@@ -287,13 +328,13 @@ int main(void) {
   fail_on = I2C_ISR_TXIS; fault = I2C_ISR_BERR;
   ok = i2c_transfer(0x60, w, 2);
   assert(ok && nsent == 2 && !memcmp(sent, w, 2) && (berr_clears > 0 || regs.ICR == I2C_ICR_BERRCF));
-  emit_case("spurious_berr_on_txis_succeeds", "0a0134a", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, NULL, 0, berr_clears + (regs.ICR == I2C_ICR_BERRCF ? 1u : 0u), (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
+  emit_case("spurious_berr_on_txis_succeeds", "0a0134a", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, NULL, NULL, 0, berr_clears + (regs.ICR == I2C_ICR_BERRCF ? 1u : 0u), (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
 
   reset_bus(UINT32_MAX - 7u, 1); t0 = host_systime;
   fail_on = I2C_ISR_STOPF; fault = I2C_ISR_BERR;
   ok = i2c_transfer(0x60, w, 2);
   assert(ok && nsent == 2 && !memcmp(sent, w, 2) && (berr_clears > 0 || regs.ICR == I2C_ICR_BERRCF));
-  emit_case("spurious_berr_on_stopf_succeeds", "0a0134a", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, NULL, 0, berr_clears + (regs.ICR == I2C_ICR_BERRCF ? 1u : 0u), (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
+  emit_case("spurious_berr_on_stopf_succeeds", "0a0134a", ok, g_polls, host_systime - t0, starts, nstarts, sent, nsent, NULL, NULL, 0, berr_clears + (regs.ICR == I2C_ICR_BERRCF ? 1u : 0u), (regs.CR1 & I2C_CR1_PE) != 0, pe_low_reads, NULL);
 
   reset_bus(UINT32_MAX - 500u, 1); t0 = host_systime;
   held = fail_on = I2C_ISR_TXIS; fault = I2C_ISR_BERR;
@@ -306,7 +347,7 @@ int main(void) {
     memcpy(snap_starts, starts, f_starts * sizeof(uint32_t));
     memcpy(snap_tx, sent, f_sent);
     retry_obs_t retry = run_clean_retry(w, 2);
-    emit_case("spurious_berr_does_not_extend_deadline", "0a0134a", ok, f_polls, f_elapsed, snap_starts, f_starts, snap_tx, f_sent, NULL, 0, f_berr, f_pe, f_pe_reads, &retry);
+    emit_case("spurious_berr_does_not_extend_deadline", "0a0134a", ok, f_polls, f_elapsed, snap_starts, f_starts, snap_tx, f_sent, NULL, NULL, 0, f_berr, f_pe, f_pe_reads, &retry);
   }
 
   /* 5. Late final-byte NACKF / ARLO / OVR / (BERR|NACKF) on STOPF and NACKF on TC + clean retry. */
@@ -318,9 +359,10 @@ int main(void) {
     {"nack_on_tc_before_repeated_start", I2C_ISR_TC, I2C_ISR_NACKF, true},
   };
   for (size_t i = 0; i < sizeof(errs) / sizeof(errs[0]); ++i) {
-    reset_bus(UINT32_MAX - 7u, 1); t0 = host_systime; r = 0;
+    reset_bus(UINT32_MAX - 7u, 1); t0 = host_systime;
+    r_init[0] = r_buf[0] = RX_SENTINEL;
     fail_on = errs[i].on; fault = errs[i].err;
-    ok = errs[i].rx ? i2c_receive(0x18, w, 1, &r, 1) : i2c_transfer(0x60, w, 2);
+    ok = errs[i].rx ? i2c_receive(0x18, w, 1, r_buf, 1) : i2c_transfer(0x60, w, 2);
     assert(!ok && !(regs.CR1 & I2C_CR1_PE) && pe_low_reads >= 3);
     unsigned f_polls = g_polls, f_starts = nstarts, f_sent = nsent, f_berr = berr_clears, f_pe_reads = pe_low_reads;
     uint32_t f_elapsed = host_systime - t0;
@@ -328,7 +370,9 @@ int main(void) {
     memcpy(snap_starts, starts, f_starts * sizeof(uint32_t));
     memcpy(snap_tx, sent, f_sent);
     retry_obs_t retry = run_clean_retry(w, 2);
-    emit_case(errs[i].name, "c373b72+0a0134a", ok, f_polls, f_elapsed, snap_starts, f_starts, snap_tx, f_sent, NULL, 0, f_berr, f_pe, f_pe_reads, &retry);
+    emit_case(errs[i].name, "c373b72+0a0134a", ok, f_polls, f_elapsed, snap_starts, f_starts, snap_tx, f_sent,
+              errs[i].rx ? r_init : NULL, errs[i].rx ? r_buf : NULL, errs[i].rx ? 1u : 0u,
+              f_berr, f_pe, f_pe_reads, &retry);
   }
 
   printf("\n  ]\n}\n");
