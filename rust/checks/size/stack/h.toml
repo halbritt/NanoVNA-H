@@ -3,8 +3,10 @@
 # resolve by itself, bounded recursion, interrupt masking, context rules and the two stacks.
 # Every entry states its evidence. Addresses and source lines in `why` refer to the image and the
 # sources of 4cf0ba8 (wt/rp-t13: the integrator's build with the stack cuts P1 and P2) and to the
-# pinned C baseline; offsets in C functions hold for every image checked. The version of this
-# file at 04e06cd matched the images before the cuts (4b01874, 79e2207, edbd37a, 3da093a). When
+# pinned C baseline, except where an entry names 58405c5 (the T13 pin with P3-P6, on which the
+# console's deferred dispatch left Port::service for Console::dispatch); offsets in C functions
+# hold for every image checked. The version of this file at 83476de matches 4cf0ba8; the version
+# at 04e06cd matched the images before the cuts (4b01874, 79e2207, edbd37a, 3da093a). When
 # bound.py stops on a stale key, a changed call count, stale callers or an unknown function,
 # re-establish that entry from the new image and its sources; do not widen it to make the run pass.
 roots = ["Reset_Handler", "_port_switch_from_isr", "NMI_Handler", "_unhandled_exception",
@@ -155,8 +157,8 @@ calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
 except = ["vna_core::console::handlers::touchcal", "vna_core::console::handlers::touchtest", "vna_core::console::handlers::msg", "vna_core::console::handlers::capture", "vna_core::console::handlers::transform"]
 except_rows = [16, 17, 20, 28, 41]
-callers = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "<vna_core::console::Console>::poll"]
-why = "console::run (console/mod.rs:219-235) calls the handler of its command (CommandSpec::run inlined, dispatch.rs:131-137); every CommandSpec is a COMMANDS row (dispatch.rs:33, lookup at :102-106). Its callers: Console::dispatch (mod.rs:128, inlined into service) and Console::admit (mod.rs:178, inlined into Console::poll). except: CommandSpec::run calls the handler only when backend.supports_command(command) (dispatch.rs:132); console::run calls Device's supports_command directly (bl at 0x800fb78) and writes `err: unavailable` instead when it returns 0 (0x800fb8e). Device's supports_command (vna-app commands.rs:31-40; 0x800a8e0) returns 0 exactly for commands 16, 17, 20, 28 and 41 (mask 0x01ffefec over command - 16, all others 1). In the image's COMMANDS (47 rows, command = row index) those rows are touchcal, touchtest, msg, capture and transform, and no other row has those five handlers. The [pin] below stops the tool when supports_command changes, and except_rows when the rows of the five handlers move: re-establish this list then"
+callers = ["<vna_core::console::Console>::dispatch", "<vna_core::console::Console>::poll"]
+why = "At 58405c5: console::run (console/mod.rs:221-239) calls the handler of its command (CommandSpec::run inlined, dispatch.rs:131-137; blx r5 at 0x800fa46); every CommandSpec is a COMMANDS row (dispatch.rs:33, lookup at :102-106). Its callers: Console::dispatch (mod.rs:130; #[inline(never)], called by Port::service) and Console::admit (mod.rs:180, inlined into Console::poll). except: CommandSpec::run calls the handler only when backend.supports_command(command) (dispatch.rs:132); console::run calls Device's supports_command directly (bl at 0x800fa34) and writes `err: unavailable` instead when it returns 0 (0x800fa4a..0x800fa50). Device's supports_command (vna-app commands.rs:31-40; 0x800abac) returns 0 exactly for commands 16, 17, 20, 28 and 41 (mask 0x01ffefec over command - 16, all others 1). In the image's COMMANDS (47 rows, command = row index) those rows are touchcal, touchtest, msg, capture and transform, and no other row has those five handlers. The [pin] below stops the tool when supports_command changes, and except_rows when the rows of the five handlers move: re-establish this list then"
 
 [pin."<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::DispatchControl>::supports_command"]
 sha256 = "acfdfacdcbb412b845b68b4244a1f9331a83cc18ff66f67d77390d060e09acda"
@@ -198,13 +200,13 @@ nest = 36
 # ---- context rules (bound.py: while `inside` is on the stack above the caller, the calls are not taken)
 [[context]]
 inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize> as vna_core::sweep::Instrument<101: usize>>::poll_console"
-exclude_calls = [["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "vna_core::console::run"]]
-why = "poll_console calls service(app, false) (vna-app sweep_port.rs:106-107); service runs Console::dispatch, whose run call (console/mod.rs:128) is service's call of console::run, only when deferred (commands.rs:477-481)"
+exclude_calls = [["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "<vna_core::console::Console>::dispatch"]]
+why = "poll_console calls service(app, false) (vna-app sweep_port.rs:106-107 at 58405c5); service calls Console::dispatch only when deferred, Console::poll otherwise (commands.rs:477-481)"
 
 [[context]]
 inside = "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::ui::Host<101: usize>>::wait"
-exclude_calls = [["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "vna_core::console::run"]]
-why = "Host::wait calls service(state, false) (vna-app user_interface.rs:54-55); the dispatch arm runs only when deferred (commands.rs:477-481)"
+exclude_calls = [["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "<vna_core::console::Console>::dispatch"]]
+why = "Host::wait calls service(state, false) (vna-app user_interface.rs:50-51 at 58405c5); service calls Console::dispatch only when deferred (commands.rs:477-481)"
 
 [[context]]
 inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"

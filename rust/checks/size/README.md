@@ -363,8 +363,8 @@ thread switch, two recursions (`send_cmd`'s CMD55 and FatFs's
 image, interrupt masking, NVIC priorities, and context rules such as "a
 nested service returns at once" or "a menu button that is drawn is
 labelled, not run". Every entry cites its evidence; addresses and lines cite
-4cf0ba8. The offsets in C functions held in every image checked; a C change
-that moves them stops the tool.
+4cf0ba8, or 58405c5 where an entry says so. The offsets in C functions held in
+every image checked; a C change that moves them stops the tool.
 Entries name functions, not addresses: `FUNCTION+0xOFFSET` for the pinned C
 and ChibiOS, and `FUNCTION` with its number of register calls for Rust
 functions that change from build to build. When the code changes, a stale
@@ -404,6 +404,25 @@ outside a verified view. Two traits of called functions have no vtable:
 `ScreenRead` (Device's `capture` returns only `Err`) and the `gfx::text`
 cell callback (inlined and called directly); both are `[dead_trait]`
 entries.
+
+At 58405c5 (the T13 pin, with the cuts P3 to P6) the console's deferred
+dispatch moved from `Port::service` into `Console::dispatch`, and the tool
+stopped on the entries that named the old edge; the two deferred-dispatch
+rules and the callers of `console::run` were established again (`h.toml` at
+83476de still matches 4cf0ba8). The image does not fit the 96 KiB code region
+(flash0 overflows by 2,832 B), so, as for 4cf0ba8, the scratch build with full
+DWARF was linked with a longer region; code generation does not depend on it.
+Every one of the 152 register calls resolved and all 22 jump tables were
+read; the 16 vtables of its DWARF give 30 views. The process stack bound is
+1,716 B of 1,792 B: the deepest chain is a console `trace` command that
+`Console::poll` runs while a menu calibration sweeps, down to a thread switch
+with the lock held (no allowance); the deepest interruptible chain is 1,624 B
+plus 68 B. The main stack bound is 388 B. The deepest chains through sd_list,
+sd_read, sd_delete and pattern_match (5 deep) are 1,612 B, 1,580 B, 1,556 B
+and 1,196 B. The frames of the functions agent-3611 listed for this pin are
+the same here (vna_rust_main 336 B, boot 152 B, draw 232 B, service 40 B,
+Console::poll 120 B, Console::dispatch 112 B, console::run 40 B, the SD list,
+read and remove 296 B, 264 B and 184 B, FatFs::mount 64 B).
 
 The self-test covers:
 - frames over the control flow graph, including a shrink-wrapped return and
