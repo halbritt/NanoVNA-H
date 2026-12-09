@@ -28,6 +28,7 @@
 //!   start a sweep; C has the same rule through `SWEEP_UI_BUSY` (main.c:3482).
 
 mod acquire;
+mod process;
 
 pub use acquire::{Accumulator, Acquisition};
 
@@ -224,8 +225,9 @@ pub mod scan {
 /// after the current point when an operation is requested and keeps the point
 /// for the next call.
 ///
-/// Electrical delay and the S21 offset (the `APPLY_EDELAY_*` and
-/// `APPLY_S21_OFFSET` bits) are not applied yet: they need `vna_core::math`.
+/// Each stored value is the calibrated sample with the electrical delay of its
+/// channel and, for S21, the offset, as the `APPLY_EDELAY_*` and
+/// `APPLY_S21_OFFSET` bits of `mask` say.
 pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
     app: &mut AppState<POINTS>,
     port: &mut P,
@@ -249,6 +251,9 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
     terms[2][0] = 1.0;
     terms[3][0] = 1.0;
     let calibrate = mask & sweep_mask::APPLY_CALIBRATION != 0;
+    // Computed once (main.c:1297): an offset that a command changes during the
+    // sweep takes effect at the next one. The delays are read at each point.
+    let offset = process::offset_factor(app.props.transmission_offset);
     port.scanning(true);
     // The first acquisition waits longer, for stable power.
     let mut start_delay = P::SWEEP_START_DELAY;
@@ -324,6 +329,15 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
             if mask & (sweep_mask::CH0_MEASURE << channel) != 0
                 && let Some(slot) = app.measured[channel].get_mut(index)
             {
+                // After both channels: the enhanced-response correction of S21
+                // takes S11 without its delay (main.c:1344–1359).
+                if mask & (sweep_mask::APPLY_EDELAY_S11 << channel) != 0 {
+                    let turns = app.props.electrical_delay[channel] * frequency as f32;
+                    process::delay(turns, &mut data[channel]);
+                }
+                if channel == 1 && mask & sweep_mask::APPLY_S21_OFFSET != 0 {
+                    data[1] = [data[1][0] * offset, data[1][1] * offset];
+                }
                 *slot = data[channel];
             }
         }
@@ -488,9 +502,9 @@ pub trait Frontend<const POINTS: usize>: Instrument<POINTS> {
 /// interrupt.
 ///
 /// A single sweep is `sweep_mode::ONCE`: it runs while the sweep is paused and
-/// the bit is cleared after one call. Smoothing and the time-domain transform
-/// of a completed sweep (main.c:316–323) are not here yet: they need
-/// `vna_core::math`.
+/// the bit is cleared after one call. A completed sweep is smoothed with the
+/// smooth factor before the plot is redrawn (main.c:314–321); the time-domain
+/// transform that follows in C (main.c:322) is not here yet.
 pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
     app: &mut AppState<POINTS>,
     port: &mut P,
@@ -510,6 +524,7 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
     app.clear_sweep_mode(sweep_mode::UI_MODE | sweep_mode::REMOTE_MODAL);
     if app.capture_flags() & capture::PENDING_DISPLAY != 0 {
         app.set_capture_flags(app.capture_flags() & !capture::PENDING_DISPLAY);
+        process::smooth(app, mask);
         app.request_to_redraw(redraw::PLOT);
     }
     port.request_battery_redraw(app);
