@@ -209,6 +209,30 @@ fn matches_the_c_firmware() {
     let steps = replay(VECTORS, &data_sets(VECTORS));
     let events: usize = steps.iter().map(|s| s.expected.len()).sum();
     assert!(events > 800, "only {events} events in the vector file");
+    for mode in 1..=7u8 {
+        let tag = format!("op mode {mode}");
+        let mut h4_cases = 0usize;
+        let mut lines = VECTORS.lines();
+        while let Some(case) = lines.next() {
+            if !case.starts_with("case ") || !case.contains(" h4=1 ") {
+                continue;
+            }
+            let mut has_mode = false;
+            for l in &mut lines {
+                if l == "end" {
+                    break;
+                }
+                if l == tag {
+                    has_mode = true;
+                }
+            }
+            if has_mode {
+                h4_cases += 1;
+            }
+        }
+        let min_h4 = if mode == 7 { 2 } else { 3 };
+        assert!(h4_cases >= min_h4, "mode {mode}: only {h4_cases} H4 cases");
+    }
     let wrong: Vec<_> = steps.iter().filter(|s| s.actual != s.expected).collect();
     for step in wrong.iter().skip(1) {
         eprintln!("also differs: {}", step.at);
