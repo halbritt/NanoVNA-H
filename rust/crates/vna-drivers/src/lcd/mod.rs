@@ -32,6 +32,7 @@ pub enum Rotation {
 pub use vna_core::gfx::Rect as CellRect;
 
 /// Horizontal pixel run descriptor matching C `lcd_line` SPI windowing.
+#[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HLineSpan {
     pub x: u16,
