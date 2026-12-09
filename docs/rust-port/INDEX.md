@@ -6,9 +6,9 @@ Cairn campaign: `nanovna-rust-port`. Lead: `role/nanovna-rust-port/root`.
 Assignments, blockers and decisions are tracked in the Cairn campaign ledger (`cairn ledger get --campaign nanovna-rust-port`).
 This file is the status record of the campaign. The documentarian keeps it current on `master`. It is not a reviewed scope.
 
-Snapshot: 2026-12-08 16:48 PST, covers `master` up to `a74915c`.
+Snapshot: 2026-12-08 16:59 PST, covers `master` up to `9c1b704`.
 
-- Owner decision pending: how to fit the NanoVNA-H. The full image does not fit as it stands (R15b). See the next section.
+- Owner decision pending: how to fit the NanoVNA-H. Without a new storage layout, the full image does not fit. The figures of 16:49 below are newer than page 5.
 - Architecture: [DECISION.md](DECISION.md) revision 5 is approved (R09b) and on `master` as `3aadba7`: one thread, blocking calls, no executor.
 - Process: a different model reviews a change at a pinned commit before it lands. Commits that landed earlier are reviewed on `master` and fixed forward.
 - Baseline C source: `cb6427c9c20002ebe26efd55808e50daee837bce`, pinned (`baseline-rule`). `master` has thirteen newer C commits that are not ported (see C changes after the baseline).
@@ -16,21 +16,18 @@ Snapshot: 2026-12-08 16:48 PST, covers `master` up to `a74915c`.
 
 ## Owner decision: how to fit the NanoVNA-H (F072)
 
-The full Rust firmware does not fit the NanoVNA-H as it stands. The reviewer of the size figures calls this conclusion robust (R15b). The limit is 97,304 B: the 96 KiB program space less 1,000 B. These figures are corrected. The first ones were about 2,300 to 2,800 B too low.
+Without a new storage layout (A24), the full Rust firmware does not fit the NanoVNA-H. With A24, it fits only in some cases. The limit is 97,304 B, and A24 raises it to 103,782 B. These figures are from the size tool's author (16:49). They replace page 5 and are not reviewed yet.
 
-| Case | Projected image | Over the limit |
-|---|---|---|
-| Stable compiler | 117,801 to 118,291 B | about 20,500 to 21,000 B |
-| Best build settings, with a pinned nightly compiler | 112,705 to about 113,100 B | about 15,400 to 15,800 B |
-| Best build settings and storage layout A24 | 112,705 to about 113,100 B | about 9,000 to 9,300 B |
-| Every module the size of its C, with A24 | 103,632 to 103,967 B | 150 B under to 185 B over |
+| Case | Projected image | Without A24 | With A24 |
+|---|---|---|---|
+| Stable compiler | 106,261 to 112,920 B | 8,957 to 15,616 B over | 2,479 to 9,138 B over |
+| Best build settings, pinned nightly compiler | 101,930 to 107,699 B | 4,626 to 10,395 B over | 1,852 B under to 3,917 B over |
+| Every ported module the size of its C, stable | 103,124 to 103,764 B | 5,820 to 6,460 B over | 18 to 658 B under |
+| Every ported module the size of its C, nightly | 100,486 to 101,074 B | 3,182 to 3,770 B over | 2,708 to 3,296 B under |
 
-- Without storage layout A24 (6,478 B more space), the full image does not fit. With A24, it fits only if the Rust code is about the size of the C.
-- Reviewer's bounds: 97,600 to 99,000 B if every lever works and nothing is larger than its C. At the ratios of today: 113,200 to 118,400 B.
 - A24 moves the storage address and changes the slots. Calibrations must be exported before the upgrade.
-- A review confirmed the 6,478 B figure and the power-cut claim. It asks for changes before adoption (R24).
-- RAM is a second blocker: with the plot linked, 28 B are free. The user interface, measurement and files are still to come.
-- Largest parts of the excess (lead): board layer and file-system seam about 5,700 B, file formats about 5,600 B, console about 2,400 B.
+- A review confirmed the 6,478 B that A24 gains and its power-cut claim. It asks for changes before adoption (R24).
+- RAM is a second blocker: 28 B of static RAM are free. A smaller plot cache saves 506 B. The stack peak is not measured yet.
 
 Options:
 
@@ -43,9 +40,9 @@ The lead recommends option 1, with A24 approved now and an agreed order of fallb
 
 Limits of these figures:
 
-- No full linked image exists. The largest partial one has sweep, console and formatter, and is 55,284 B.
-- That link shows a console much larger than the projection counted. The projection can still be too low.
-- Each range goes from the figure of the size tool's author to the figure of its reviewer.
+- No full linked image exists. The largest partial one, with a first user interface, is 74,552 B.
+- The linked console shows that the projection can still be too low (lead).
+- The corrected table is not committed or reviewed yet.
 ## Model pool
 
 | Requested | Runner | Resolved identifier | Note |
@@ -100,14 +97,14 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | BASELINE-PIN | One pinned copy of the C sources for all tests | none | agent-3617 | landed | On `master`, with a command for the ChibiOS copy (`ba3feb3`). |
 | T01 | Workspace, hardware boundary, board glue, size and RAM experiments | none | agent-3611 | changes required | R21 asks for fixes. Closing check R21b. |
 | A10 | One-thread hardware boundary | R09b | agent-3611 | approved, not landed | Signatures approved (R11c). The audio wait gets a 1 ms bound. |
-| T02 | Verification plan and C reference oracle | none | agent-3609 | landed | On `master`. Newer test rows are in check R25. |
-| T03 | Feature inventory, compatibility list, C baseline, test matrix | none | agent-3610 | landed | A docs update is in check R29. |
+| T02 | Verification plan and C reference oracle | none | agent-3609 | landed | On `master`, with newer test rows (`9c1b704`). |
+| T03 | Feature inventory, compatibility list, C baseline, test matrix | none | agent-3610 | landed | A further docs update is approved (R29) and waits to land. |
 | T04 | Math and signal processing | T01 workspace | agent-3614 | approved, not landed | Fully approved (R06b). Waits to land. |
 | T05 | First storage and calibration port | T01 workspace | agent-3615 | landed | Landed before review (`c981549`, `5a64e72`, `238eeb0`). T05b replaced it. |
 | T05b | Storage and calibration at the size of C | T05 | agent-3615 | landed | On `master` (`50ca6c3`). |
-| T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | landed | On `master` (`5382d83`, `a74915c`). |
+| T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | landed | On `master` (`5382d83`, `a74915c`, `b0a1fb7`). |
 | T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | in review | Formatter on `master` (`654b83f`). Console in its first review (R28). |
-| T08a | Display driver, text and drawing | T01 boundary | agent-3620 | changes required | R17 asks for fixes. Closing check R17c. |
+| T08a | Display driver, text and drawing | T01 boundary | agent-3620 | changes required | R17 is closed. Closing check R17c is open. |
 | T08b | Plot | T04, T07 formatter, T08a | agent-3618 | approved, not landed | Fixes approved (R19c). Newer commits are in check R19d. |
 | T08c | User interface and menus | T06, T08a, T08b | agent-3627 | in progress |  |
 | T08d | Measurement functions | T04, T08b | agent-3614 | in review | Closing check R16b (`9e9d765`). |
@@ -117,12 +114,12 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | T11 | Host instrument simulator | T01 boundary, T02 | agent-3629 | in progress | Plan accepted (lead). |
 | T12 | Target code under a CPU emulator | T02, T04 | agent-3629 | changes required | R20 asks for fixes. |
 | T12a | Whole-application C oracle | T02 | agent-3626 | changes required | R26 asks for three limits. |
-| T13 | NanoVNA-H image integration | T01, E1, E5 | agent-3611 | in progress | Third link step: 55,284 B. Not complete. |
-| T13a | Size tool and whole-image size projection | T01 | agent-3622 | changes required | R15b asks for changes before the tool lands. |
+| T13 | NanoVNA-H image integration | T01, E1, E5 | agent-3611 | in progress | A link with a first user interface: 74,552 B (`ae3fb0b`). |
+| T13a | Size tool and whole-image size projection | T01 | agent-3622 | in progress | Fixes for R15b are in progress. |
 | E8 | Experiment: storage layout on the NanoVNA-H | none | agent-3615 | changes required | R24 confirms the figure. Changes come before adoption. Part of the owner decision. |
 | E9 | Experiment: smaller plot cache | none | agent-3618 | done | Saves 506 B of RAM for 92 B of flash. Optional commit. |
 | E10-SD | Size pass on the SD code | T09a | agent-3619 | in progress | From 1,608 B to 1,516 B (lead). |
-| E10-LCD | Size pass on display text and cell drawing | T08a | agent-3620 | in progress | Reductions in work. |
+| E10-LCD | Size pass on display text and cell drawing | T08a | agent-3620 | in review | In review R32 (`86a4873`). |
 | T14 | NanoVNA-H4 image integration | T13 | agent-3611 (after T13) | planned | After T13. |
 | T15 | Whole-microcontroller emulation | T13 or T14 image | not assigned | planned | Only if a test needs it. |
 | T16 | Hardware qualification | T13, T14 | agent-3619 | in review | A draft handoff for the owner's bench is in review R30. |
@@ -168,7 +165,7 @@ One row per review. Approval is bound to the commit shown.
 | R14 | Sweep engine | `2df07ca` | Claude Fable 5.2 | Gemini 4 Neon | Approve with required changes | With R14b |
 | R14b | Sweep engine fix | `f9356f1` | Claude Fable 5.2 | Gemini 4 Neon | Approve | `5382d83` |
 | R14c | 1 ms bound for the audio wait | `54b9601` | Claude Fable 5.2 | Gemini 4 Neon | Approve | `a74915c` |
-| R14d | Sweep contract comments | `f4b2c37` | Claude Fable 5.2 | Gemini 4 Neon | In review | No |
+| R14d | Sweep contract comments | `f4b2c37` | Claude Fable 5.2 | Gemini 4 Neon | Approve | `b0a1fb7` |
 | R15 | Shared size tool | `1206193` | Claude Opus 5.5 | Claude Fable 5.2 | Changes required | No |
 | R15b | Size tool fixes and the whole-image projection | `359ff29` | Claude Opus 5.5 | Gemini 4 Neon | Changes required. Size conclusion judged robust | No |
 | R16 | Measurement functions | `f794f9a` | Claude Sonnet 5.5 | Claude Fable 5.2 | Approve with required changes | With R16b |
@@ -188,16 +185,17 @@ One row per review. Approval is bound to the commit shown.
 | R22 | Synthesizer and codec drivers | `f296ea8` | Gemini 4 Hydrogen | Claude Opus 5.5 | In review | No |
 | R23 | File formats and file layer | `990a8c1` | GPT-6.2 Sol | Claude Opus 5.5 | In review | No |
 | R24 | Experiment: storage layouts A24 and B24 | `1f304db` | GPT-6.2 Sol | Claude Fable 5.2 | Approve with required changes | No |
-| R25 | Newer test rows and the pinned C copy | `d6e3617, f98347f` | Claude Opus 5.5 | Claude Fable 5.2 | In review | No |
+| R25 | Newer test rows and the pinned C copy | `d6e3617, f98347f` | Claude Opus 5.5 | Claude Fable 5.2 | Approve | `9c1b704` |
 | R26 | Whole-application C oracle | `e9d0a08` | Claude Opus 5.5 | Gemini 4 Neon | Changes required | No |
 | R27 | Compiler flags for the storage oracle | `3dda21c` | GPT-6.2 Sol | Gemini 4 Neon | Approve | Not yet |
 | R28 | Console, first code review | `29ddefe` | GPT-6.2 Sol | Gemini 4 Neon | In review | No |
-| R29 | Measurement notes and a baseline fix | `06a9788` | GPT-6.2 Sol | Gemini 4 Neon | In review | No |
+| R29 | Measurement notes and a baseline fix | `06a9788` | GPT-6.2 Sol | Gemini 4 Neon | Approve | Not yet |
 | R30 | Hardware handoff draft | `d3c4889` | Gemini 4 Hydrogen | Claude Opus 5.5 | In review | No |
+| R32 | Display size reductions | `86a4873` | Gemini 4 Hydrogen | Claude Fable 5.2 | In review | No |
 
 Main findings:
 
-- R15b: The full image does not fit the NanoVNA-H. The reviewer calls this conclusion robust.
+- R15b: Without a new storage layout, the full image does not fit the NanoVNA-H.
 - R26: The whole-application C oracle needs three limits. Its records match the unmodified firmware.
 - R21: The board layer needs fixes to a stack frame, the I2C working speed and DMA checks.
 
@@ -250,18 +248,18 @@ F072 (thumbv6m) bytes, Rust against the C it replaces. The C firmware uses 96,40
 | Storage | ≈ 642 | 1,058 | ≈ +416 | `b6e9a4a` | R07 reviewer | Yes (R07, R13) |
 | Calibration | 2,328 | 2,402 | +74 | `b6e9a4a` | R07 reviewer | Yes (R07, R13) |
 | Console and number formatter | 12,233 | ≈ 18,800 | ≈ +6,567 | `2ff7809` | Lead, third link step, rounded: code 13,200 B, data 3,500 B, board adapters 2,100 B | Formatter only (R10c) |
-| File code | 6,967 | 8,706 | +1,739 | `UNKNOWN` | Lead's earlier figures | No |
+| File code | 6,967 | 8,706 | +1,739 | `UNKNOWN` | Author's module figure (via the lead). Not confirmed by review | No (R23 pending) |
 | Display driver | ≈ 1,300 | 1,434 | ≈ +134 | `3e42c24` | Rust: author. C: R09 reviewer | R17 asks for changes |
 | Display text and drawing | 870 | 1,936 | +1,066 | `cf197d7` | Author (via the lead). C: R09 reviewer | R17 asks for changes |
 | Measurement functions | 6,418 | 7,021 | +603 | `945fc9f` | Author | No (R16b pending) |
 | Plot | 11,004 | 9,324 | −1,680 | `da113e7` | Author | Fixes approved (R19c) |
 
-In total, these thirteen parts are about 8,700 B larger in Rust than in C. This is a simple sum, not a projection. A newer note puts the file formats much higher, so the real total can be larger.
+In total, these thirteen parts are about 8,700 B larger in Rust than in C. This is a simple sum, not a projection. The file figure is not confirmed by review.
 
 - Correction: pages 3 and 4 listed console and formatter separately and counted the C formatter twice.
-- The lead's newest note puts the file formats about 5,600 B over their C. The file row in the table is an earlier figure.
-- The same note puts the board layer and file-system seam about 5,700 B over the C that they wrap. Formatted-text drawing adds an estimated 1,500 to 2,000 B.
-- The size tool (changes asked in R15b) measured ten earlier test builds: 21,720 B of Rust against 18,302 B of C.
+- File code: an earlier note put the file formats about 5,600 B over their C. The lead cannot confirm either figure. R23 measures its own.
+- Before the 16:49 table, the lead put the board layer and file-system seam about 5,700 B over the C that they wrap.
+- The size tool is being fixed after R15b. The table here does not use it.
 - A size pass takes the SD code from 1,608 B to 1,516 B (lead). The lead does not state its scope.
 - User interface: the first menu tables are 2,855 B against about 4,600 B of C tables and labels (T08c, author, partial).
 
@@ -280,7 +278,7 @@ The first projection used the older figure, so it was too low. The first partial
 
 Kept in [MATRIX.md](MATRIX.md). States: PASS, FAIL, UNIMPLEMENTED, BLOCKED, NOT APPLICABLE.
 
-At `a74915c`: 133 feature rows and 16 retained-C rows, 8 evidence cells each. 1,044 cells UNIMPLEMENTED, 148 NOT APPLICABLE, none PASS, FAIL or BLOCKED. Host C oracles need `-fshort-enums -funsigned-char` to match the target compiler (agent-3626). Hardware availability is below.
+At `9c1b704`: 133 feature rows and 16 retained-C rows, 8 evidence cells each. 1,044 cells UNIMPLEMENTED, 148 NOT APPLICABLE, none PASS, FAIL or BLOCKED. Host C oracles need `-fshort-enums -funsigned-char` to match the target compiler (agent-3626). Hardware availability is below.
 
 ## Hardware availability and qualification
 
@@ -292,8 +290,8 @@ At `a74915c`: 133 feature rows and 16 retained-C rows, 8 evidence cells each. 1,
 
 | Ledger key | Item | Owner |
 |---|---|---|
-| `f072-flash-fit` | The full image does not fit (R15b and addendum): about 113,100 B at best against 97,304 B. Fixed code is 28,170 B against a 24,000 B gate. | lead |
-| `f072-ram` | 28 B of static RAM are free with the plot linked (`d99f541`). The user interface, measurement, files and the stack peak are still to come. | lead |
+| `f072-flash-fit` | The full image does not fit without A24 (figures of 16:49). Fixed code is 28,170 B against a 24,000 B gate. | lead |
+| `f072-ram` | 28 B of static RAM are free with the first user interface linked (lead, `ae3fb0b`). A smaller plot cache saves 506 B, and measurement adds 88 B. The stack peak is not measured yet. | lead |
 | `hw-h4-absent` | No NanoVNA-H4 (F303) board. Every F303 hardware check is BLOCKED. A handoff is required. | lead |
 | `hw-rust-write-auth` | The approval covers only one C candidate window on the F072 unit. A Rust image needs a new approval. | owner |
 | `codex-3-login` | The `codex-3` subscription asks for an interactive sign-in. | owner |
@@ -346,10 +344,9 @@ From git, 2026-12-08. These commits come from C work outside the campaign. The p
 
 ## Where sources disagree
 
-- Every module the size of its C, with A24: the lead's note says that this fits by about 150 B. That holds for 103,632 B. With the reviewer's 103,967 B it is 185 B over.
-- Console: the corrected projection counts about 2,400 B of excess. The third link shows about 18,800 B against 12,233 B for console and formatter.
-- File formats: the lead's newest note puts them about 5,600 B over their C. The table has the earlier 8,706 B against 6,967 B.
-- Review states: R08c and R17 are still open in the ledger, although the lead reports their verdicts.
+- Ledger `f072-flash-fit` still has the figures that the 16:49 table replaced. `f072-scope` has the new ones.
+- File formats: 8,706 B against 6,967 B (author, not reviewed). An earlier note put them about 5,600 B over C. The lead cannot confirm either.
+- Review states: the lead says that R17 is closed. The ledger still shows it as dispatched.
 - SD code: the lead gives 1,684 B against 1,078 B. The size tool gives 1,544 B against 982 B, and the R08 reviewer 1,472 B against 1,070 B. A size pass goes from 1,608 B to 1,516 B.
 - Display text and drawing: the author's probe gives 1,936 B against 870 B of C. The size tool gives 4,399 B against 3,777 B. The E10-LCD item gives 1,602 B against 980 B. The scopes differ.
-- `COMPAT.md` on `master` still describes a cooperative executor for filesystem calls. `DECISION.md` revision 5 has no executor. The lead gave the fix to agent-3610.
+- `COMPAT.md` on `master` still describes a cooperative executor. The approved docs commit `06a9788` (R29) rewrites that passage and waits to land.
