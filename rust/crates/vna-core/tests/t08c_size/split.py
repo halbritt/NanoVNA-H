@@ -2,9 +2,11 @@
 """Flash and static RAM of ui.o in the C baseline images, one row per symbol.
 
 Each row is marked UI (task T08c), T09b (file formats, file flows and directory
-reading) or shared (one C function holds code of both). The sizes are the input
-sections of ui.o in the linker maps, so the rows add up to the object's share
-of the image. Usage: split.py [H.map H4.map]; prints a Markdown table.
+reading) or shared (one C function holds code of both). A UI row that the port
+does not replace before milestone M2 or M3 is marked "UI later". The sizes are
+the input sections of ui.o in the linker maps, so the rows add up to the
+object's share of the image. Usage: split.py [H.map H4.map]; prints a Markdown
+table.
 """
 import collections
 import os
@@ -17,8 +19,18 @@ BUILD = CACHE + "/build/nanovna-rust-port/t03-cb6427c"
 T09B = set("""s1_file_header s2_file_header s1_file_param s2_file_param sd_write_full
 sd_read_full save_snp snp_scaled_integer snp_parse_line snp_stream_file partial_import
 load_snp bmp_header_v4 save_bmp load_bmp tif_header save_tiff load_tiff save_cal
-cal_crc_warning load_cal save_bin load_cmd file_opt sd_close_file sd_findnext""".split())
+cal_crc_warning load_cal save_bin load_cmd file_opt sd_close_file sd_findnext
+units""".split())
 SHARED = {"ui_save_file", "browser_key_press", "browser_draw_page"}
+# What milestones M2 (normal mode, touch calibration and test, version, DFU and
+# brightness screens, start-up) and M3 (file browser, save notice) replace.
+LATER = set("""ui_normal_lever ui_normal_touch step_round ui_touch_cal_exec ui_touch_draw_test
+getTouchPoint touch_bitmap menu_config_cb ui_enter_dfu menu_dfu_cb menu_brightness_acb
+lcd_setBrightness ui_init browser_btn browser_draw_button browser_draw_buttons
+browser_get_button_pos browser_get_max browser_mode current_page file_count page_count
+ui_browser_lever ui_browser_touch ui_mode_browser save_retry_notice""".split())
+# The text of the save notice in `ui_process` comes with M3; its code is ported.
+LATER_KEYS = {("ui_process", "strings")}
 KIND = {"text": "code", "rodata": "rodata", "data": "data", "bss": "bss"}
 
 
@@ -50,11 +62,17 @@ def owner(symbol):
     return "T09b" if symbol in T09B else "shared" if symbol in SHARED else "UI"
 
 
+def label(key):
+    later = key[0] in LATER or key in LATER_KEYS
+    return "UI later" if owner(key[0]) == "UI" and later else owner(key[0])
+
+
 def main():
     maps = sys.argv[1:3] if len(sys.argv) == 3 else [BUILD + "/f072/H.map", BUILD + "/f303/H4.map"]
     h, h4 = sections(maps[0]), sections(maps[1])
     keys = list(h) + [key for key in h4 if key not in h]
     flash = collections.defaultdict(lambda: [0, 0])
+    later = [0, 0]
     ram = [0, 0]
     print("| Symbol | Kind | H | H4 | Owner |")
     print("|---|---|---:|---:|---|")
@@ -66,12 +84,16 @@ def main():
                 ram[board] += sizes[board]
             else:
                 flash[owner(symbol)][board] += sizes[board]
+                if label(key) == "UI later":
+                    later[board] += sizes[board]
                 if kind == "data":
                     ram[board] += sizes[board]
-        print(f"| `{symbol}` | {kind} | {sizes[0]} | {sizes[1]} | {owner(symbol)} |")
+        print(f"| `{symbol}` | {kind} | {sizes[0]} | {sizes[1]} | {label(key)} |")
     print()
     print("| Owner | H flash | H4 flash |")
     print("|---|---:|---:|")
+    print(f"| UI, replaced through M1 | {flash['UI'][0] - later[0]} | {flash['UI'][1] - later[1]} |")
+    print(f"| UI, later milestones | {later[0]} | {later[1]} |")
     for name in ("UI", "shared", "T09b"):
         print(f"| {name} | {flash[name][0]} | {flash[name][1]} |")
     print(f"| ui.o | {sum(v[0] for v in flash.values())} | {sum(v[1] for v in flash.values())} |")

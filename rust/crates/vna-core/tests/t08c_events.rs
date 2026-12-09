@@ -1109,6 +1109,109 @@ fn every_menu_item_matches_c() {
     }
 }
 
+/// The menus whose items depend on the type, the channel or the Smith format
+/// of the current trace.
+const TYPE_MENUS: [&str; 10] = [
+    "menu_display",
+    "menu_scale",
+    "menu_formatS11",
+    "menu_formatS21",
+    "menu_format2",
+    "menu_format3",
+    "menu_format4",
+    "menu_marker_s11smith",
+    "menu_marker_s21smith",
+    "menu_marker_ops",
+];
+
+/// Each trace type on each channel, and the Smith chart with each of its
+/// marker formats: every button of the menus of `TYPE_MENUS`, drawn and
+/// clicked with that trace as the current one.
+#[test]
+fn every_trace_type_matches_c() {
+    let _one = one_at_a_time();
+    for (target, _, _) in BOARDS {
+        let bench = Bench::new(target);
+        let menus = menu_buttons(&bench);
+        let mut reached = BTreeSet::new();
+        let types = bench.tables.has_value.len();
+        let smith_formats = bench.tables.smith_names.len();
+        assert_eq!((types, smith_formats), (30, 13), "{target}");
+        let mut found_menus = 0;
+        for kind in 0..types {
+            // `TRC_SMITH` is type 3 (nanovna.h); the oracle prints its names.
+            let formats = if kind == 3 { smith_formats } else { 1 };
+            for channel in 0..2 {
+                for smith in 0..formats {
+                    let setup = format!(
+                        "fill\ntrace 0 type {kind}\ntrace 0 channel {channel}\ntrace 0 smith {smith}\n\
+                         poke current_trace 0\nmarker 1 enabled 1\npoke previous_marker 1\n"
+                    );
+                    let mut script = String::new();
+                    found_menus = 0;
+                    for (name, buttons) in &menus {
+                        if !TYPE_MENUS.contains(&name.as_str()) {
+                            continue;
+                        }
+                        found_menus += 1;
+                        for position in 0..buttons.len() {
+                            script += &format!(
+                                "{setup}mode_normal\nset {name}\nmode_menu\npoke selection {position}\n"
+                            );
+                            lever(&mut script, 2);
+                        }
+                    }
+                    bench.check(
+                        &format!("{target} type {kind} channel {channel} smith {smith}"),
+                        &script,
+                        &mut reached,
+                    );
+                }
+            }
+        }
+        assert_eq!(found_menus, TYPE_MENUS.len(), "{target}");
+        assert_reached(target, &reached, &["group_delay", "value", "text", "icon"]);
+    }
+}
+
+/// Each measurement mode and each band mode: every button of the menus that
+/// hold an item which depends on one of them.
+#[test]
+fn every_measure_and_band_mode_matches_c() {
+    let _one = one_at_a_time();
+    const CALLBACKS: [&str; 3] = ["menu_measure_cb", "menu_measure_acb", "menu_band_sel_acb"];
+    for (target, _, _) in BOARDS {
+        let bench = Bench::new(target);
+        let menus = menu_buttons(&bench);
+        let mut reached = BTreeSet::new();
+        let mut scripts = 0;
+        // `MEASURE_END` is 8 (the rows of `menu_measure_list`, ui.c); the
+        // band modes are the three names of `menu_band_sel_acb`.
+        for measure in 0..8 {
+            let setup = format!("fill\npoke measure {measure}\npoke band_mode {}\n", measure % 3);
+            for (name, buttons) in &menus {
+                if !buttons.iter().any(|(callback, _)| CALLBACKS.contains(&callback.as_str())) {
+                    continue;
+                }
+                let mut script = String::new();
+                for (position, (callback, data)) in buttons.iter().enumerate() {
+                    if later_milestone(name, (callback, *data)) {
+                        continue;
+                    }
+                    script += &format!(
+                        "{setup}mode_normal\nset {name}\nmode_menu\npoke selection {position}\n"
+                    );
+                    lever(&mut script, 2);
+                }
+                bench.check(&format!("{target} measure {measure} {name}"), &script, &mut reached);
+                scripts += 1;
+            }
+        }
+        assert!(scripts >= 8 * 7, "{target}: {scripts} scripts");
+        assert_reached(target, &reached, &["band_mode", "measure_mode"]);
+    }
+}
+
 /// The lever in a menu: steps, held repeat, leaving past either end, a long
 /// push, and the swap of the two directions under a flipped display.
 #[test]

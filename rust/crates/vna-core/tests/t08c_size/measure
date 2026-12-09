@@ -1,32 +1,22 @@
 #!/usr/bin/env bash
-# Thumb code and read-only data of the T08c probe for each board, next to the C
-# functions and tables it replaces in the baseline images.
+# Thumb code and read-only data of the T08c probe for each board, next to the
+# share of ui.o in the C baseline images that the port replaces so far.
 # Usage: measure [--symbols]
+#
+# The probe links the setters of vna_core::app, vna_core::cal and
+# vna_core::storage that the menu callbacks call. Their C counterparts are in
+# main.o and data_storage.o, so their sections are counted apart. Code of
+# theirs that the compiler puts inline in a UI function stays with the UI.
+#
+# Run it under the campaign's host rule:
+#   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- ./measure
 set -euo pipefail
 
 cd "$(dirname "$0")"
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$cache/t08c-size}
-c_h=${C_ELF_H:-$cache/t03-cb6427c/f072/H.elf}
-c_h4=${C_ELF_H4:-$cache/t03-cb6427c/f303/H4.elf}
-
-# The code of ui.c at the C baseline that the probe replaces (milestone M0):
-# lever, touch, the menu engine, the mode switches and the dispatch.
-c_code='get_buttons btn_check btn_wait_release touch_prepare_sense remote_touch_set
-touch_start_watchdog touch_stop_watchdog touch_check touch_wait_release touch_position
-current_menu_get_count ensure_selection menu_move_back menu_push_submenu menu_invoke
-ui_mode_menu.part.18 ui_mode_menu.part.29 ui_menu_lever ui_menu_touch ui_mode_normal ui_process
-handle_button_interrupt handle_touch_interrupt'
-# The menu tables (`menuitem_t`, 10 bytes an item) and the stack of five pointers.
-c_tables='menu_back menu_sdcard_browse menu_sdcard menu_calop menu_save menu_recall menu_power
-menu_cal menu_trace menu_format4 menu_formatS21 menu_format3 menu_format2 menu_formatS11
-menu_scale menu_transform menu_bandwidth menu_smooth_count menu_display menu_sweep_points
-menu_stimulus menu_marker_sel menu_marker_s21smith menu_marker_s11smith menu_marker_ops
-menu_marker menu_dfu menu_serial_speed menu_connection menu_device1 menu_offset
-menu_rtc menu_device menu_measure_lc menu_measure_s21 menu_measure_cable
-menu_measure_resonance menu_measure_filter menu_measure menu_config menu_clear menu_top
-menu_stack'
+export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
 
 probe() { # board target [feature]
     cargo build --locked --release --target "$2" ${3:+--features "$3"} >&2
@@ -34,16 +24,25 @@ probe() { # board target [feature]
     work=$(mktemp -d "$CARGO_TARGET_DIR/probe.XXXXXXXX")
     object=$("$arm_bin/arm-none-eabi-ar" t "$archive" | grep '^t08c_size')
     (cd "$work" && "$arm_bin/arm-none-eabi-ar" x "$archive" "$object")
-    "$arm_bin/arm-none-eabi-size" -A "$work/$object" | awk -v board="$1" '
-        $1 ~ /^\.text/ { text += $2 } $1 ~ /^\.rodata/ { rodata += $2 }
+    # A section carries the mangled path of its function or table: the module
+    # after "8vna_core" says whose it is.
+    "$arm_bin/arm-none-eabi-size" -A "$work/$object" | awk -v board="$1" -v show="${symbols:-}" '
+        $1 ~ /^\.(text|rodata)/ {
+            kind = $1 ~ /^\.text/ ? "text" : "rodata"
+            other = $1 ~ /8vna_core(3app|3cal|7storage|4math|3dsp|7runtime)/ && $1 !~ /8vna_core2ui/
+            size[kind, other] += $2
+            if (show) printf "  %5d %s %s\n", $2, other ? "base" : "ui  ", $1
+        }
         $1 ~ /^\.(data|bss)/ { ram += $2 }
-        END { printf "%s Rust probe: text %d, rodata %d, total %d, static RAM %d\n", board, text, rodata, text + rodata, ram }'
-    if [ "${symbols:-}" ]; then
-        "$arm_bin/arm-none-eabi-nm" --size-sort --print-size -C "$work/$object" |
-            awk '{ printf "  %5d %s %s\n", strtonum("0x" $2), $3, $4 }'
-    fi
+        END {
+            printf "%s Rust probe, UI: text %d, rodata %d, total %d; static RAM %d\n", board,
+                size["text", 0], size["rodata", 0], size["text", 0] + size["rodata", 0], ram
+            printf "%s Rust probe, setters of the base modules (not UI): text %d, rodata %d\n", board,
+                size["text", 1], size["rodata", 1]
+        }'
     # No panic may be linked: a panic path carries the core formatter.
-    if "$arm_bin/arm-none-eabi-nm" -C "$work/$object" | grep -E 'core::panicking|core::fmt' >&2; then
+    if "$arm_bin/arm-none-eabi-nm" -C "$work/$object" |
+        grep -E 'core::panicking|core::fmt|4core9panicking|4core3fmt' >&2; then
         echo "$1: the probe links a panic or formatter path" >&2
         exit 1
     fi
@@ -52,19 +51,8 @@ probe() { # board target [feature]
     rm -r "$work"
 }
 
-baseline() { # board elf label symbols
-    "$arm_bin/arm-none-eabi-nm" --print-size "$2" | awk -v board="$1" -v label="$3" -v wanted="$4" -v show="${symbols:-}" '
-        BEGIN { count = split(wanted, names, /[ \n]+/); for (i = 1; i <= count; i++) want[names[i]] = 1 }
-        NF == 4 && ($4 in want) { size = strtonum("0x" $2); total += size; found++; delete want[$4]
-            if (show) printf "  %5d %s\n", size, $4 }
-        END { for (name in want) missing = missing " " name
-            printf "%s C %s: total %d in %d symbols%s\n", board, label, total, found, missing ? "; not in image:" missing : "" }'
-}
-
 [ "${1:-}" = --symbols ] && symbols=1
 probe H thumbv6m-none-eabi
-baseline H "$c_h" code "$c_code"
-baseline H "$c_h" "menu tables and stack" "$c_tables"
 probe H4 thumbv7em-none-eabihf h4
-baseline H4 "$c_h4" code "$c_code"
-baseline H4 "$c_h4" "menu tables and stack" "$c_tables"
+# The C side: the input sections of ui.o in the linker maps of the baseline.
+python3 split.py | tail -n 10
