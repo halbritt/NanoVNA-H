@@ -280,38 +280,75 @@ fn matches_the_c_firmware() {
 
 #[test]
 fn h4_coverage_guard_rejects_dummy_and_short_cases() {
-    let valid_block = |name: &str, ds: &str| {
+    let valid_block = |name: &str, ds: &str, mode: u8| {
         format!(
             "case {name} {ds} h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
-             op mode 1\nop prepare\n  accepted 1\n  memory 1 00000000\nend\n"
+             op mode {mode}\nop prepare\n  accepted 1\n  memory {mode} 00000000\nend\n"
         )
     };
-    // Three dummy H4 cases lacking op prepare / memory 1 must fail.
-    let mut dummy = String::from("data d401 401\n");
-    for i in 0..4 {
-        dummy.push_str(&format!(
-            "case d{i} d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
-             op mode 1\n  accepted 1\nend\n"
-        ));
-    }
-    assert!(check_h4_coverage(&dummy).is_err());
+    let build_with_mode1 = |mode1_blocks: &str| {
+        let mut text = String::from("data d401 401\ndata d101 101\n");
+        text.push_str(mode1_blocks);
+        for mode in 2..=7u8 {
+            for i in 0..3 {
+                text.push_str(&valid_block(&format!("m{mode}_{i}"), "d401", mode));
+            }
+        }
+        text
+    };
 
-    // Cases on a 101-point data set (not 401) must fail even with prepare + memory.
-    let mut short = String::from("data d101 101\n");
-    for i in 0..4 {
-        short.push_str(&valid_block(&format!("s{i}"), "d101"));
-    }
-    assert!(check_h4_coverage(&short).is_err());
+    // Valid baseline for every mode 1..=7 (3 blocks per mode at the guard floor) must pass.
+    let valid_m1: String = (0..3).map(|i| valid_block(&format!("m1_{i}"), "d401", 1)).collect();
+    check_h4_coverage(&build_with_mode1(&valid_m1))
+        .unwrap_or_else(|e| panic!("valid baseline all modes failed: {e}"));
 
-    // Cases with op mode + op prepare on 401 points but no `memory N ` event must fail.
-    let mut no_mem = String::from("data d401 401\n");
-    for i in 0..4 {
-        no_mem.push_str(&format!(
-            "case n{i} d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
-             op mode 1\nop prepare\n  accepted 1\nend\n"
-        ));
+    // One defect at a time in mode 1 only while modes 2..=7 stay valid; error must name mode 1.
+    let no_prep_no_mem: String = (0..3)
+        .map(|i| {
+            format!(
+                "case d{i} d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+                 op mode 1\n  accepted 1\nend\n"
+            )
+        })
+        .collect();
+    let short_101: String = (0..3).map(|i| valid_block(&format!("s{i}"), "d101", 1)).collect();
+    let prep_no_mem: String = (0..3)
+        .map(|i| {
+            format!(
+                "case n{i} d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+                 op mode 1\nop prepare\n  accepted 1\nend\n"
+            )
+        })
+        .collect();
+    let wrong_mode_mem: String = (0..3)
+        .map(|i| {
+            format!(
+                "case w{i} d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+                 op mode 1\nop prepare\n  accepted 1\n  memory 2 00000000\nend\n"
+            )
+        })
+        .collect();
+    let mem_before_prep: String = (0..3)
+        .map(|i| {
+            format!(
+                "case b{i} d401 h4=1 f0=1 f1=2 time=0 active=0 vf=70 r=42480000 length=0 markers=0:1\n\
+                 op mode 1\n  memory 1 00000000\nop prepare\n  accepted 1\nend\n"
+            )
+        })
+        .collect();
+
+    for (label, blocks) in [
+        ("no prepare, no memory", no_prep_no_mem),
+        ("101-point data", short_101),
+        ("prepare, no memory", prep_no_mem),
+        ("wrong mode memory", wrong_mode_mem),
+        ("memory before prepare", mem_before_prep),
+    ] {
+        let text = build_with_mode1(&blocks);
+        let err = check_h4_coverage(&text)
+            .expect_err(&format!("{label}: expected check_h4_coverage to fail"));
+        assert!(err.contains("mode 1:"), "{label}: expected mode 1 error, got {err}");
     }
-    assert!(check_h4_coverage(&no_mem).is_err());
 }
 
 /// Negative control: data one ulp away must not match, in every module.
