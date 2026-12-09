@@ -1,7 +1,7 @@
 //! Author differential tests comparing `vna_drivers::lcd` against `lcd.c`
 //! compiled on the host with an SPI byte-trace and framebuffer oracle.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,6 +47,10 @@ struct DisplayModel {
     trace: Vec<TraceByte>,
     dc_high: bool,
     rst_log: Vec<bool>,
+    clock_ticks: u32,
+    rst_edges: Vec<(bool, u32)>,
+    first_select_tick: Option<u32>,
+    raw_rx_override: Vec<u8>,
     modes: Vec<SpiMode>,
     in_flight: bool,
     fault_latched: bool,
@@ -78,6 +82,10 @@ impl DisplayModel {
             trace: Vec::new(),
             dc_high: false,
             rst_log: Vec::new(),
+            clock_ticks: 0,
+            rst_edges: Vec::new(),
+            first_select_tick: None,
+            raw_rx_override: Vec::new(),
             modes: Vec::new(),
             in_flight: false,
             fault_latched: false,
@@ -105,6 +113,9 @@ impl DisplayModel {
                 self.cy = self.row_start;
                 self.rx_queue.clear();
                 self.rx_queue.push(0x00); // dummy 8-bit clock
+                if !self.raw_rx_override.is_empty() {
+                    self.rx_queue.extend_from_slice(&self.raw_rx_override);
+                }
             }
             return;
         }
@@ -326,7 +337,11 @@ impl SpiBus for MockSpi<'_> {
         Self: 'a;
 
     fn select(&mut self, mode: SpiMode) -> Self::Selected<'_> {
-        self.model.borrow_mut().modes.push(mode);
+        let mut m = self.model.borrow_mut();
+        if m.first_select_tick.is_none() {
+            m.first_select_tick = Some(m.clock_ticks);
+        }
+        m.modes.push(mode);
         MockTx {
             model: self.model,
             defer_start_write: self.defer_start_write,
@@ -348,21 +363,25 @@ struct RstPin<'a>(&'a RefCell<DisplayModel>);
 impl GpioPin for RstPin<'_> {
     fn configure(&mut self, _mode: PinMode) {}
     fn set_high(&mut self, high: bool) {
-        self.0.borrow_mut().rst_log.push(high);
+        let mut m = self.0.borrow_mut();
+        m.rst_log.push(high);
+        let tick = m.clock_ticks;
+        m.rst_edges.push((high, tick));
     }
     fn is_high(&self) -> bool {
         *self.0.borrow().rst_log.last().unwrap_or(&true)
     }
 }
 
-struct MockClock(Cell<u32>);
+struct MockClock<'a>(&'a RefCell<DisplayModel>);
 
-impl Monotonic for MockClock {
+impl Monotonic for MockClock<'_> {
     fn now(&self) -> Ticks {
-        Ticks(self.0.get())
+        Ticks(self.0.borrow().clock_ticks)
     }
     fn delay(&self, duration: Ticks) {
-        self.0.set(self.0.get().wrapping_add(duration.0));
+        let mut m = self.0.borrow_mut();
+        m.clock_ticks = m.clock_ticks.wrapping_add(duration.0);
     }
 }
 
@@ -784,8 +803,9 @@ int main(int argc, char **argv) {
   uint16_t readback[72 * 2];
   lcd_read_memory(10, 0, 12, 6, readback);
 
-  // 6. Rotations & flip
+  // 6. Rotations & flip (covering Deg90, Deg270, Deg180/flip)
   lcd_set_rotation(DISPLAY_ROTATION_90);
+  lcd_set_rotation(DISPLAY_ROTATION_270);
   lcd_set_flip(true);
   background_color = 0xFFFF;
   lcd_fill(2, 3, 10, 4);
@@ -894,7 +914,6 @@ fn verify_controller_with<Panel: PanelFamily>(
     target: &str,
     rddid: u32,
     expected_ctrl: DisplayController,
-    corrupt_trace_for_neg_control: bool,
     make_lcd: impl for<'a> FnOnce(RstPin<'a>) -> Lcd<RstPin<'a>, Panel>,
 ) {
     let (c_trace, c_gram, c_readback) = run_c_oracle(target, rddid);
@@ -909,16 +928,18 @@ fn verify_controller_with<Panel: PanelFamily>(
         model: &model,
         defer_start_write: true,
     };
-    let clock = MockClock(Cell::new(0));
+    let clock = MockClock(&model);
     let mut lcd = make_lcd(RstPin(&model));
 
     let detected = lcd.init(&mut spi, &clock).unwrap();
     assert_eq!(detected, expected_ctrl);
     model.borrow_mut().controller = detected;
 
-    // Verify reset pulse (low then high) and 5ms+5ms+per-cmd 2ms delays (in 10 us ticks)
+    // Verify reset pulse timing: 5ms low + 5ms high BEFORE first SPI transaction,
+    // plus 2ms delay per init command (in 10 us ticks).
     assert_eq!(model.borrow().rst_log, vec![false, true]);
-    assert!(clock.0.get() > 1_000);
+    assert_eq!(model.borrow().rst_edges, vec![(false, 0), (true, Ticks::from_ms(5).0)]);
+    assert_eq!(model.borrow().first_select_tick, Some(Ticks::from_ms(10).0));
 
     lcd.fill(&mut spi, 10, 20, 40, 30, 0xE007);
     lcd.fill(&mut spi, 0, 0, caps.lcd_size.0, caps.lcd_size.1, 0x00F8);
@@ -966,16 +987,12 @@ fn verify_controller_with<Panel: PanelFamily>(
     lcd.read_memory(&mut spi, 10, 0, 12, 6, scratch_buf.display(), &mut readback).unwrap();
 
     lcd.set_rotation(&mut spi, Rotation::Deg90);
+    lcd.set_rotation(&mut spi, Rotation::Deg270);
     lcd.set_flip(&mut spi, true);
     lcd.fill(&mut spi, 2, 3, 10, 4, 0xFFFF);
     lcd.set_flip(&mut spi, false);
 
-    let mut r_trace = model.borrow().trace.clone();
-    if corrupt_trace_for_neg_control {
-        r_trace[10].byte ^= 0x01;
-        assert_ne!(r_trace, c_trace, "negative control must detect SPI byte mismatch");
-        return;
-    }
+    let r_trace = model.borrow().trace.clone();
 
     assert_eq!(r_trace.len(), c_trace.len(), "SPI trace length mismatch for {expected_ctrl:?}");
     assert_eq!(r_trace, c_trace, "SPI command/data trace mismatch for {expected_ctrl:?}");
@@ -993,26 +1010,67 @@ fn verify_controller_with<Panel: PanelFamily>(
 
 #[test]
 fn ili9341_matches_c_oracle() {
-    verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, false, |rst| Lcd::for_board(&board::H, rst));
-    verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, false, |rst| Lcd::for_h(rst));
+    verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, |rst| Lcd::for_board(&board::H, rst));
+    verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, |rst| Lcd::for_h(rst));
 }
 
 #[test]
 fn st7789v_and_p3_match_c_oracle() {
-    verify_controller_with(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, false, |rst| Lcd::for_board(&board::H, rst));
-    verify_controller_with(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, false, |rst| Lcd::for_h(rst));
-    verify_controller_with(&board::H, "F072", 0x8181B3 << 7, DisplayController::St7789, false, |rst| Lcd::for_h(rst));
+    verify_controller_with(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, |rst| Lcd::for_board(&board::H, rst));
+    verify_controller_with(&board::H, "F072", 0x858552 << 7, DisplayController::St7789, |rst| Lcd::for_h(rst));
+    verify_controller_with(&board::H, "F072", 0x8181B3 << 7, DisplayController::St7789, |rst| Lcd::for_h(rst));
 }
 
 #[test]
 fn st7796s_matches_c_oracle() {
-    verify_controller_with(&board::H4, "F303", 0, DisplayController::St7796s, false, |rst| Lcd::for_board(&board::H4, rst));
-    verify_controller_with(&board::H4, "F303", 0, DisplayController::St7796s, false, |rst| Lcd::for_h4(rst));
+    verify_controller_with(&board::H4, "F303", 0, DisplayController::St7796s, |rst| Lcd::for_board(&board::H4, rst));
+    verify_controller_with(&board::H4, "F303", 0, DisplayController::St7796s, |rst| Lcd::for_h4(rst));
 }
 
 #[test]
-fn negative_control_detects_corrupted_spi_byte() {
-    verify_controller_with(&board::H, "F072", 0, DisplayController::Ili9341, true, |rst| Lcd::for_h(rst));
+fn negative_control_detects_mismatched_controller_and_rotation() {
+    let (ili_trace, _, _) = run_c_oracle("F072", 0);
+    // Running ST7789 driver config against ILI9341 oracle must fail trace comparison cleanly.
+    let model = RefCell::new(DisplayModel::new(DisplayController::Ili9341, 320, 240, 0x858552 << 7));
+    let mut spi = MockSpi { model: &model, defer_start_write: false };
+    let clock = MockClock(&model);
+    let mut lcd = Lcd::for_h(RstPin(&model));
+    assert_eq!(lcd.init(&mut spi, &clock).unwrap(), DisplayController::St7789);
+    assert_ne!(model.borrow().trace, ili_trace);
+
+    // Explicitly check Rotation::Deg270 distinct MADCTL codes for every panel family.
+    lcd.set_rotation(&mut spi, Rotation::Deg270);
+    assert_eq!(model.borrow().madctl, ST7789_ROTATIONS[3]);
+    let mut lcd_ili = Lcd::for_h(RstPin(&model));
+    lcd_ili.set_rotation(&mut spi, Rotation::Deg270);
+    assert_eq!(model.borrow().madctl, BGR_ROTATIONS[3]);
+    assert_ne!(ST7789_ROTATIONS[3], ST7789_ROTATIONS[1]);
+    assert_ne!(BGR_ROTATIONS[3], BGR_ROTATIONS[1]);
+}
+
+#[test]
+fn read_memory_rgb888_packing_exercises_every_mask_and_shift() {
+    let model = RefCell::new(DisplayModel::new(DisplayController::Ili9341, 320, 240, 0));
+    model.borrow_mut().raw_rx_override = vec![
+        // (r & 0xf8) isolation
+        0xF8, 0x00, 0x00, // red -> 0x00F8
+        0x07, 0x00, 0x00, // low red bits masked -> 0x0000
+        // (g & 0x1c) << 11 and (g & 0xe0) >> 5 isolation
+        0x00, 0xE0, 0x00, // g top 3 bits -> 0x0007
+        0x00, 0x1C, 0x00, // g mid 3 bits -> 0xE000
+        0x00, 0x03, 0x00, // g low 2 bits masked -> 0x0000
+        // (b & 0xf8) << 5 isolation
+        0x00, 0x00, 0xF8, // blue -> 0x1F00
+        0x00, 0x00, 0x07, // low blue bits masked -> 0x0000
+        // non-symmetric mixed pattern (0xA8, 0x6C, 0x90) -> 0x72AB
+        0xA8, 0x6C, 0x90,
+    ];
+    let mut spi = MockSpi { model: &model, defer_start_write: false };
+    let mut lcd = Lcd::for_h(RstPin(&model));
+    let mut scratch = [0u8; 64];
+    let mut out = [0u16; 8];
+    lcd.read_memory(&mut spi, 0, 0, 8, 1, &mut scratch, &mut out).unwrap();
+    assert_eq!(out, [0x00F8, 0x0000, 0x0007, 0xE000, 0x0000, 0x1F00, 0x0000, 0x72AB]);
 }
 
 #[test]
@@ -1327,7 +1385,7 @@ fn gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote(
 fn latched_fault_contract_across_all_public_calls() {
     let model = RefCell::new(DisplayModel::new(DisplayController::Ili9341, 320, 240, 0));
     let mut spi = MockSpi { model: &model, defer_start_write: false };
-    let clock = MockClock(Cell::new(0));
+    let clock = MockClock(&model);
     let mut lcd = Lcd::for_h(RstPin(&model));
     let mut ws = HWorkspace::new();
     let mut scratch = [0u8; 64];

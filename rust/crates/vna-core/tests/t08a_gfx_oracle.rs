@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::gfx::{
     BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR, CTRL_FG_COLOR,
-    CellPos, CellSurface, ColorId, ColorState, DEFAULT_PALETTE, DisplayTarget, DrawCtx, FONT_5X7,
+    CellPos, CellSurface, ColorId, ColorState, DisplayTarget, DrawCtx, FONT_5X7,
     FONT_6X10, FONT_7X11B, FontKind, FontSet, Gfx, MarkerSet, Pixel, REFERENCE_BITMAP,
     REFERENCE_HEIGHT, REFERENCE_WIDTH, Rect, Screen, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W,
     TextSink, VectorSegment, button_icon,
@@ -601,7 +601,6 @@ fn run_rust_primitives(
     fonts: &'static FontSet,
     board_name: &[u8],
     marker_set: MarkerSet,
-    corrupt_pixel: bool,
 ) -> (Vec<TraceByte>, Vec<u16>, Vec<u8>) {
     let mut target = FramebufferTarget::new(caps.lcd_size.0, caps.lcd_size.1, false);
     let mut gfx = Gfx::new(ColorState::default(), fonts);
@@ -713,10 +712,6 @@ fn run_rust_primitives(
         cell.draw_text_shadow(CellPos::new(18, 2), b"S!");
     }
 
-    if corrupt_pixel {
-        target.gram[0] ^= 0x0001;
-    }
-
     (target.trace, target.gram, cell_buf.to_vec())
 }
 
@@ -724,7 +719,7 @@ fn run_rust_primitives(
 fn h_gfx_primitives_and_cells_match_c_oracle() {
     let c = run_c_gfx_oracle("F072");
     let (r_trace, r_gram, r_cell) =
-        run_rust_primitives(&board::H, &FontSet::H, b"NanoVNA-H", MarkerSet::H, false);
+        run_rust_primitives(&board::H, &FontSet::H, b"NanoVNA-H", MarkerSet::H);
     assert_eq!(r_trace.len(), c.trace.len(), "H SPI trace length mismatch");
     assert_eq!(r_trace, c.trace, "H SPI byte trace mismatch");
     assert_eq!(r_gram, c.gram, "H framebuffer mismatch");
@@ -735,7 +730,7 @@ fn h_gfx_primitives_and_cells_match_c_oracle() {
 fn h4_gfx_primitives_and_cells_match_c_oracle() {
     let c = run_c_gfx_oracle("F303");
     let (r_trace, r_gram, r_cell) =
-        run_rust_primitives(&board::H4, &FontSet::H4, b"NanoVNA-H 4", MarkerSet::H4, false);
+        run_rust_primitives(&board::H4, &FontSet::H4, b"NanoVNA-H 4", MarkerSet::H4);
     assert_eq!(r_trace.len(), c.trace.len(), "H4 SPI trace length mismatch");
     assert_eq!(r_trace, c.trace, "H4 SPI byte trace mismatch");
     assert_eq!(r_gram, c.gram, "H4 framebuffer mismatch");
@@ -743,23 +738,51 @@ fn h4_gfx_primitives_and_cells_match_c_oracle() {
 }
 
 #[test]
-fn negative_control_detects_framebuffer_and_glyph_mutations() {
+fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
     let c = run_c_gfx_oracle("F072");
-    let (_, r_gram, _) =
-        run_rust_primitives(&board::H, &FontSet::H, b"NanoVNA-H", MarkerSet::H, true);
-    assert_ne!(r_gram, c.gram, "negative control must fail on pixel corruption");
+    // Real negative control: mismatched board configuration must diverge from F072 C oracle.
+    let (wrong_trace, wrong_gram, wrong_cell) =
+        run_rust_primitives(&board::H, &FontSet::H4, b"NanoVNA-H", MarkerSet::H4);
+    assert_ne!(wrong_trace, c.trace, "wrong fonts/markers must change SPI trace");
+    assert_ne!(wrong_gram, c.gram, "wrong fonts/markers must change framebuffer");
+    assert_ne!(wrong_cell, c.cell, "wrong fonts/markers must change cell buffer");
 
     // Verify out-of-range glyphs return 0 cleanly without emitting SPI bytes and BoundedText truncates cleanly.
     let mut target = FramebufferTarget::new(320, 240, false);
-    let gfx = Gfx::new(ColorState::default(), &FontSet::H);
+    let mut gfx = Gfx::new(ColorState::default(), &FontSet::H);
     let mut scratch = [0u8; 256];
-    let mut ctx = DrawCtx {
-        target: &mut target,
-        scratch: &mut scratch,
-    };
-    assert_eq!(gfx.draw_char(&mut ctx, 0x05, 0, 0), 0);
-    assert_eq!(gfx.draw_char(&mut ctx, 0x7f, 0, 0), 0);
-    assert!(target.trace.is_empty());
+    {
+        let mut ctx = DrawCtx {
+            target: &mut target,
+            scratch: &mut scratch,
+        };
+        assert_eq!(gfx.draw_char(&mut ctx, 0x05, 0, 0), 0);
+        assert_eq!(gfx.draw_char(&mut ctx, 0x7f, 0, 0), 0);
+        assert!(ctx.target.trace.is_empty());
+
+        // Control-code boundary at 0x09 (text.rs: ch < 0x09):
+        // 0x08 MUST consume 'X', whereas 0x09 MUST NOT consume 'Z'.
+        gfx.draw_printf(&mut ctx, 0, 0, &mut |s| s.push_bytes(b"\x08X\x09Z"));
+        assert!(
+            !ctx.target.trace.is_empty(),
+            "0x09 must not swallow the following printable glyph 'Z'"
+        );
+        let z_trace_len = {
+            let mut ref_target = FramebufferTarget::new(320, 240, false);
+            let mut ref_scratch = [0u8; 256];
+            let mut ref_ctx = DrawCtx {
+                target: &mut ref_target,
+                scratch: &mut ref_scratch,
+            };
+            gfx.draw_char(&mut ref_ctx, b'Z', 0, 0);
+            ref_target.trace
+        };
+        assert_eq!(
+            ctx.target.trace, z_trace_len,
+            "0x08 must consume 'X' and 0x09 must leave only 'Z' rendered at (0, 0)"
+        );
+    }
+
     let mut sink = BoundedText::<4>::new();
     sink.push_bytes(b"ABCDEF");
     assert_eq!(sink.as_bytes(), b"ABCD");
@@ -809,8 +832,10 @@ fn generated_tables_match_c_and_color_macros_match() {
     assert_eq!(FONT_6X10.glyph(b'A').unwrap().width, 6);
     assert_eq!(FONT_7X11B.glyph(b'A').unwrap().width, 7);
 
-    let px = Pixel::from_rgb(0x1f << 3, 0x2a << 2, 0x15 << 3);
-    assert_eq!(px.0, DEFAULT_PALETTE[14].to_le().max(0).min(u16::MAX) ^ DEFAULT_PALETTE[14] ^ px.0);
+    assert_eq!(Pixel::from_rgb(0x1f << 3, 0x2a << 2, 0x15 << 3), Pixel(0x55FD));
+    assert_eq!(Pixel::from_rgb(255, 0, 0), Pixel(0x00F8));
+    assert_eq!(Pixel::from_rgb(0, 255, 0), Pixel(0xE007));
+    assert_eq!(Pixel::from_rgb(0, 0, 255), Pixel(0x1F00));
     assert_eq!(Pixel::from_hex(0xff0000), Pixel::from_rgb(255, 0, 0));
     assert_eq!(Pixel::from_hex(0x00ff00), Pixel::from_rgb(0, 255, 0));
     assert_eq!(Pixel::from_hex(0x0000ff), Pixel::from_rgb(0, 0, 255));
@@ -862,6 +887,74 @@ fn blit_bitmap_and_shadow_clip_negative_y_without_panic() {
     assert_eq!(cell.get_pixel(5, 1), Some(shadow));
     assert_eq!(cell.get_pixel(6, 1), Some(shadow));
     assert_eq!(cell.get_pixel(7, 1), Some(shadow));
+
+    // L2: blit_bitmap_shadow with w=30 at x=-32 (x1==0 -> no-op without 32-bit shift panic)
+    // and x=-31 (x1==1 -> bmp_off=31 renders rightmost shadow col at x=0 without overflow).
+    let w30_row = [0x00, 0x00, 0x00, 0x04]; // bit 29 set (0x8000_0000 >> 29 = 0x0000_0004)
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap_shadow(-32, 4, 30, 1, &w30_row);
+    assert_eq!(cell.as_bytes(), empty_before.as_slice());
+
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap_shadow(-31, 4, 30, 1, &w30_row);
+    for dy in 0..3 {
+        assert_eq!(cell.get_pixel(0, 4 + dy), Some(shadow), "L2 x=0 y={}", 4 + dy);
+        assert_eq!(cell.get_pixel(1, 4 + dy), Some(Pixel::BLACK));
+    }
+
+    // Cell top/bottom/left/right edge clipping (kills clipping mutants without wrapping).
+    // Multi-byte top clip (w=10, row_bytes=2, y=-1): skips row 0, writes rows 1..2 at y=0..1.
+    let multi_row_bmp = [0xFF, 0xC0, 0x80, 0x40, 0x40, 0x80];
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap(2, -1, 10, 3, &multi_row_bmp);
+    assert_eq!(cell.get_pixel(2, 0), Some(fg));
+    assert_eq!(cell.get_pixel(11, 0), Some(fg));
+    assert_eq!(cell.get_pixel(3, 1), Some(fg));
+    assert_eq!(cell.get_pixel(10, 1), Some(fg));
+    assert_eq!(cell.get_pixel(2, 2), Some(Pixel::BLACK));
+
+    // Left clip (x=-2, w=4, bmp=0b1010_0000): must clip cols -2,-1 without wrapping to 30,31.
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap(-2, 5, 4, 1, &[0b1010_0000]);
+    assert_eq!(cell.get_pixel(0, 5), Some(fg));
+    assert_eq!(cell.get_pixel(1, 5), Some(Pixel::BLACK));
+    assert_eq!(cell.get_pixel(30, 5), Some(Pixel::BLACK));
+    assert_eq!(cell.get_pixel(31, 5), Some(Pixel::BLACK));
+
+    // Right clip (x=30, w=4, bmp=0b1011_0000): must clip cols 32,33 without wrapping to 0,1.
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap(30, 6, 4, 1, &[0b1011_0000]);
+    assert_eq!(cell.get_pixel(30, 6), Some(fg));
+    assert_eq!(cell.get_pixel(31, 6), Some(Pixel::BLACK));
+    assert_eq!(cell.get_pixel(0, 6), Some(Pixel::BLACK));
+    assert_eq!(cell.get_pixel(1, 6), Some(Pixel::BLACK));
+    cell.blit_bitmap(32, 6, 2, 1, &[0xC0]);
+    assert_eq!(cell.get_pixel(0, 6), Some(Pixel::BLACK));
+
+    // Bottom clip (y=30, w=2, h=4): rows 2..3 must clip without wrapping to y=0..1.
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap(4, 30, 2, 4, &[0xC0, 0xC0, 0xC0, 0xC0]);
+    assert_eq!(cell.get_pixel(4, 30), Some(fg));
+    assert_eq!(cell.get_pixel(4, 31), Some(fg));
+    assert_eq!(cell.get_pixel(4, 0), Some(Pixel::BLACK));
+    assert_eq!(cell.get_pixel(4, 1), Some(Pixel::BLACK));
+
+    // Shadowed left/right/bottom/off-right clipping without wrapping.
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap_shadow(30, 10, 2, 1, &[0xC0]);
+    assert_eq!(cell.get_pixel(30, 10), Some(shadow));
+    assert_eq!(cell.get_pixel(31, 10), Some(shadow));
+    assert_eq!(cell.get_pixel(0, 10), Some(Pixel::BLACK));
+    assert_eq!(cell.get_pixel(31, 11), Some(fg));
+    assert_eq!(cell.get_pixel(0, 11), Some(Pixel::BLACK));
+
+    cell.clear(Pixel::BLACK);
+    cell.blit_bitmap_shadow(4, 30, 1, 2, &[0x80, 0x80]);
+    assert_eq!(cell.get_pixel(5, 30), Some(shadow));
+    assert_eq!(cell.get_pixel(5, 31), Some(fg));
+    assert_eq!(cell.get_pixel(5, 0), Some(Pixel::BLACK));
+    cell.blit_bitmap_shadow(32, 0, 2, 1, &[0xC0]);
+    assert_eq!(cell.get_pixel(0, 0), Some(Pixel::BLACK));
 }
 
 #[test]
@@ -884,6 +977,21 @@ fn cell_drawline_matches_c_linear_index_stop_for_far_endpoints() {
             assert_eq!(cell.get_pixel(x, y), Some(expected), "pixel ({x}, {y})");
         }
     }
+
+    // R17 M5 reviewer case: (-43, 9) -> (58, 6) hits y0 * 32 + x0 == 250 while x0 = -6 < 0
+    // and terminates before reaching column 0 (C draws 0 pixels; coord equality draws into cell).
+    cell.clear(Pixel::BLACK);
+    cell.draw_line(CellPos::new(-43, 9), CellPos::new(58, 6), fg);
+    for y in 0..CELL_HEIGHT {
+        for x in 0..CELL_WIDTH {
+            assert_eq!(cell.get_pixel(x, y), Some(Pixel::BLACK), "pixel ({x}, {y})");
+        }
+    }
+    let mut legacy = [0u8; CELL_BYTES];
+    let mut legacy_cell = CellSurface::new(&mut legacy).unwrap();
+    legacy_cell.clear(Pixel::BLACK);
+    legacy_cell.draw_line_coord_end_for_test(CellPos::new(-43, 9), CellPos::new(58, 6), fg);
+    assert_ne!(legacy, [0u8; CELL_BYTES], "coord-end negative control must overdraw");
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -905,8 +1013,9 @@ fn hash_cell_bytes(bytes: &[u8]) -> u64 {
 }
 
 fn generate_far_and_random_lines(count: usize) -> Vec<(i16, i16, i16, i16)> {
-    let mut lines = Vec::with_capacity(4 + count);
+    let mut lines = Vec::with_capacity(5 + count);
     lines.push((31, 1, -2, 2));
+    lines.push((-43, 9, 58, 6));
     lines.push((-40, 6, 70, 5));
     lines.push((64, -1, 0, 3));
     lines.push((-100, 15, 120, 17));
