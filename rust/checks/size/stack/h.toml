@@ -1,0 +1,197 @@
+# Assumptions of bound.py for the H instrument image (package nanovna-h, --features instrument,
+# thumbv6m-none-eabi, release): the roots, the targets of the register calls that the tool cannot
+# resolve by itself, bounded recursion, interrupt masking, context rules and the two stacks.
+# Every entry states its evidence. Addresses and source lines in `why` refer to the image and the
+# sources of 4b01874 (wt/rp-t13, the integrator's build) and to the pinned C baseline; the file
+# also matches the images of 79e2207, edbd37a and 3da093a. When bound.py stops on a stale key, a
+# changed call count or an unknown function, re-establish that entry from the new image and its
+# sources; do not widen it to make the run pass.
+roots = ["Reset_Handler", "_port_switch_from_isr", "NMI_Handler", "_unhandled_exception",
+         "Vector54", "Vector58", "Vector6C", "Vector70", "Vector7C", "VectorAC", "VectorBC", "_idle_thread"]
+
+[recursion]
+# send_cmd sends CMD55 ahead of an ACMD by calling itself once (vna_drivers sd/wire.rs).
+"vna_drivers::sd::wire::send_cmd::<nanovna_h::spi::Selection, nanovna_h::BoardClock, false: bool>" = 2
+
+# ---- crt0 and ChibiOS
+[site."Reset_Handler+0x6e"]
+targets = ["nanovna_h::plain::load_config"]
+why = "crt0 init_array loop; the 4 B xtors section holds LOAD_CONFIG = load_config only"
+[site."Reset_Handler+0x82"]
+targets = []
+why = "crt0 fini_array loop; the image has no fini_array entry (xtors is the one init entry)"
+[site."Reset_Handler+0x8a"]
+targets = ["__default_exit"]
+why = "crt0 jumps to __default_exit after main returns (literal 0x8000188)"
+[site."_port_thread_start+0x4"]
+targets = ["_idle_thread"]
+why = "the only created thread: chSysInit calls chThdCreate(idle_descriptor) at 0x8010300; main runs on the reset context"
+[site."chSysTimerHandlerI+0x42"]
+targets = ["wakeup"]
+why = "virtual timer callbacks: chVTDoSetI has one caller, chSchGoSleepTimeoutS, passing wakeup (literal 0x8010200)"
+[site."__early_init+0x58"]
+targets = []
+why = "__early_init jumps to the ROM DFU bootloader after msr MSP; it never returns and uses the bootloader's stack"
+
+# ---- serial driver queues (USART1)
+[site."iqGetTimeout+0x28"]
+targets = []
+why = "input queue notify is NULL: sd_lld_init passes 0 as inotify to sdObjectInit (0x80120b8)"
+[site."iqReadTimeout+0x8e"]
+targets = []
+why = "input queue notify is NULL (as 0x8011e34)"
+[site."oqPutTimeout+0x2e"]
+targets = ["notify1"]
+why = "output queue notify: sd_lld_init passes notify1 (literal 0x80120d8)"
+[site."oqWriteTimeout+0x90"]
+targets = ["notify1"]
+why = "output queue notify: notify1 (as 0x8011f26)"
+
+# ---- USB (hal_usb, STM32 USBv1); config fields: event_cb +0, get_descriptor_cb +4, requests_hook_cb +8, sof_cb +12
+[site."vna_usb_event+0x22"]
+targets = ["usb_event"]
+why = "board_glue.c:60 usbcfg.event_cb; usbcfg+0 = usb_event (literal 0x801508c)"
+[site."ibqReleaseEmptyBufferS+0x26"]
+targets = ["ibnotify"]
+why = "sduObjectInit: bqObjectInit(.., ibnotify) (literal 0x8010f9c)"
+[site."obqPostFullBufferS+0x14"]
+targets = ["obnotify"]
+why = "sduObjectInit: bqObjectInit(.., obnotify) (literal 0x8010fa0)"
+[site."_usb_ep0_error+0x1e"]
+targets = ["vna_usb_event", "usb_event"]
+why = "config event_cb (+0): board glue's vna_usb_event, or usbcfg's usb_event"
+[site."set_address+0x1c"]
+targets = ["vna_usb_event", "usb_event"]
+why = "config event_cb (+0)"
+[site."_usb_reset+0x32"]
+targets = ["vna_usb_event", "usb_event"]
+why = "config event_cb (+0)"
+[site."_usb_suspend+0x10"]
+targets = ["vna_usb_event", "usb_event"]
+why = "config event_cb (+0)"
+[site."_usb_wakeup+0x10"]
+targets = ["vna_usb_event", "usb_event"]
+why = "config event_cb (+0)"
+[site."_usb_ep0setup+0xe2"]
+targets = ["vna_usb_event", "usb_event"]
+why = "config event_cb (+0)"
+[site."_usb_ep0setup+0x2a"]
+targets = ["sduRequestsHook"]
+why = "config requests_hook_cb (+8): usbcfg+8 = sduRequestsHook"
+[site."_usb_ep0setup+0xa8"]
+targets = ["get_descriptor"]
+why = "config get_descriptor_cb (+4): usbcfg+4 = get_descriptor"
+[site."_usb_ep0in+0x5e"]
+targets = ["set_address"]
+why = "usbp->ep0endcb (+112): hal_usb sets it to set_address only"
+[site."_usb_ep0out+0x44"]
+targets = ["set_address"]
+why = "usbp->ep0endcb (+112)"
+[site."VectorBC+0x68"]
+targets = ["sof_handler"]
+why = "config sof_cb (+12): usbcfg+12 = sof_handler"
+[site."VectorBC+0xe2"]
+targets = ["_usb_ep0in", "sduDataTransmitted", "sduInterruptTransmitted"]
+why = "endpoint in_cb (+8) of ep0config, ep1config, ep2config"
+[site."VectorBC+0x100"]
+targets = ["_usb_ep0setup"]
+why = "endpoint setup_cb (+4): ep0config only"
+[site."VectorBC+0x1a2"]
+targets = ["_usb_ep0out", "sduDataReceived"]
+why = "endpoint out_cb (+12) of ep0config, ep1config"
+
+# ---- jump tables of the C library and ChibiOS: bound.py reads `entries` addresses from the table
+# the code loads (offsets relative to the function; the guard or the index computation shows N)
+[jump."__aeabi_fdiv+0x62"]
+entries = 16
+why = "index r9 | r1 (+0x52..+0x56) with r1 = 0 (+0x4c); fdiv sets r9 only to 0, 4, 8 or 12 (+0x28, +0xc0, +0xd0, +0xdc, +0xf8; +0x9c is the epilogue's restore), so the index is at most 12; 16 words lie before the table of +0x84"
+[jump."__aeabi_fdiv+0x84"]
+entries = 13
+why = "guard cmp r3, #12; bhi (+0x7a, +0x7c)"
+[jump."__aeabi_fdiv+0xb8"]
+entries = 14
+why = "index r9 | 1 (+0xa6..+0xae), r9 in {0, 4, 8, 12} as at +0x62: at most 13"
+[jump."__aeabi_fmul+0x68"]
+entries = 16
+why = "guard cmp r2, #15; bls (+0x5c, +0x5e)"
+[jump."_usb_ep0setup+0x56"]
+entries = 10
+why = "guard cmp r0, #9; bls (+0x4a, +0x4c)"
+[jump."_usb_ep0in+0x12"]
+entries = 7
+why = "guard cmp r3, #6; bhi (+0x08, +0x0a)"
+
+# ---- Rust
+[site."i2s_lld_serve_rx_interrupt+0x52"]
+targets = ["nanovna_h::plain::audio::audio"]
+why = "AUDIO_SINK (0x20003880): the one store is vna_rust_main 0x80086ae of audio (literal 0x8008930)"
+[site."<vna_core::measure::cell::Cell<vna_app::measurement::Text>>::print"]
+calls = 1
+trait = "vna_core::plot::seam::CellText"
+why = "Cell::print takes text: &mut dyn CellText (measure/cell.rs)"
+
+# ---- console command handlers
+[site."<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
+calls = 1
+tables = ["vna_core::console::dispatch::COMMANDS"]
+why = "CommandSpec::run (console/dispatch.rs:131-133) calls the handler of a COMMANDS row; every CommandSpec is a COMMANDS row (dispatch.rs:33, lookup at :102-106)"
+[site."vna_core::console::run"]
+calls = 1
+tables = ["vna_core::console::dispatch::COMMANDS"]
+except = ["vna_core::console::handlers::scan_command", "vna_core::console::handlers::data", "vna_core::console::handlers::sd_list", "vna_core::console::handlers::sd_read", "vna_core::console::handlers::sd_delete", "vna_core::console::handlers::dump", "vna_core::console::handlers::touchcal", "vna_core::console::handlers::touchtest", "vna_core::console::handlers::msg", "vna_core::console::handlers::cal", "vna_core::console::handlers::capture", "vna_core::console::handlers::reset", "vna_core::console::handlers::config"]
+why = "console::run (mod.rs:208-224, CommandSpec::run inlined, dispatch.rs:132) has one caller, Console::poll at 0x800d2c4 (admit inlined, mod.rs:167): the Direct arm. A command with WAIT and without UI is never Direct (CommandSpec::admission, dispatch.rs:136-151: wait = WAIT && !bypass, bypass needs UI), so the handlers whose every row is WAIT without UI are excluded (dispatch.rs:61-108)"
+
+[interrupts]
+# Functions entered with interrupts disabled: no exception frame is pushed while they or their
+# callees run. ChibiOS S-class and I-class functions of the kernel and the HAL (the suffix rule;
+# their callers hold chSysLock / chSysLockFromISR / osalSysLock, cpsid i on ARMv6-M; the debug
+# build checks it with chDbgCheckClassS/I and osalDbgCheckClassS/I, e.g. hal_queues.c:348), the
+# static q_GetI / q_PutI helpers they call (hal_queues.c:69, 78), and the port's switch code.
+# 36 C functions carry an S/I suffix in the image; initI2S is not a class function and is left out.
+locked = ['^(ch|bq|ibq|obq|sdu|usb|q|q_)[A-Z][A-Za-z]*[SI]$', '^_port_switch$', '^_port_switch_from_isr$', '^chSchDoReschedule$']
+
+[stacks.psp]
+# The main thread runs on the process stack from Reset_Handler (crt0 switches to PSP before main).
+size = 1792
+roots = ["Reset_Handler"]
+# An interrupt taken in thread mode pushes its frame on PSP (32 B, 36 B with the alignment word),
+# and _port_irq_epilogue pushes a fake 32 B frame there before the exception return; after it,
+# _port_exit_from_isr raises NMI, whose frame (32 B) replaces the fake one. The switch path
+# (_port_switch_from_isr) never runs on this stack: main and idle are the only threads
+# (chThdCreate has one caller, chSysInit, for idle) and idle has the lowest priority, so
+# chSchIsPreemptionRequired() is false while main runs.
+interrupt = 68
+
+[stacks.msp]
+# Handlers run on MSP. NVIC priorities at 4b01874 (NANOVNA_STM32_F072/mcuconf.h, included by
+# mcuconf.h:20 for the F072): 3 = EXTI0_1 (Vector54), EXTI2_3 (Vector58) [exti_v1.c:117,120],
+# SPI2 RX DMA (Vector6C) [i2s.c:46], ADC1_COMP (Vector70) [adc_v1.c:40, EXTI21_22 priority],
+# USB (VectorBC) [STM32_USB_USB1_LP_IRQ_PRIORITY]; 2 = TIM2 system tick (Vector7C)
+# [STM32_ST_IRQ_PRIORITY], USART1 (VectorAC) [STM32_SERIAL_USART1_PRIORITY]. No vector has
+# priority 0 or 1. A priority-2 handler can preempt a priority-3 handler: one nesting level,
+# with a 36 B frame (32 B plus the alignment word) on MSP. NMI is raised only from thread mode.
+size = 640
+levels = [["Vector54", "Vector58", "Vector6C", "Vector70", "VectorBC"], ["Vector7C", "VectorAC"]]
+nest = 36
+
+# ---- context rules (bound.py: while `inside` is on the stack above the caller, the calls are not taken)
+[[context]]
+inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize> as vna_core::sweep::Instrument<101: usize>>::poll_console"
+exclude_sites = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
+why = "poll_console calls service(app, false) (vna-app sweep_port.rs:111-114); 0x8005d8a is the handler call of Console::dispatch (addr2line: dispatch.rs:132 < mod.rs:216 < mod.rs:117 < commands.rs:454), which service runs only when deferred (commands.rs:452-456)"
+
+[[context]]
+inside = "<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"
+exclude_from = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
+why = "a nested service call returns at once: the outer call holds the console (commands.rs:445-447 take; put back at :465), so only the nested frame is pushed"
+
+[[context]]
+inside = "<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::ui::Host<101: usize>>::wait"
+exclude_sites = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service"]
+why = "Host::wait calls service(state, false) (vna-app user_interface.rs:35-39); the dispatch handler call 0x8005d8a runs only when deferred (commands.rs:452-456). The deferred call is vna_rust_main's at 0x8008c0e (r2 = [sp,#172] = 1, stored at 0x8008680)"
+
+[[context]]
+inside = "<vna_core::plot::text::Painter<vna_app::display::Platform<101: usize>>>::print"
+exclude = ["<vna_core::console::wire::FormatWriter as vna_core::fmt::Sink>::write",
+           "<vna_core::fmt::Buffer as vna_core::fmt::Sink>::write"]
+why = "Painter::print formats into its own Cursor (plot/text.rs:51-62, the Cursor built at :56-60); fmt::format's only dynamic call is sink.write (fmt/mod.rs:341-346 takes the sink), so under Painter::print the Sink slot resolves to Cursor::write; FormatWriter is the console's (console/wire.rs:280) and Buffer is format_buf's (fmt/mod.rs:506)"
