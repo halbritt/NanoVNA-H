@@ -84,28 +84,21 @@ fn send_cmd_with_tx<T: SpiTransaction>(tx: &mut T, cmd: u8, data: &[u8]) {
 }
 
 fn write_window_cmd<T: SpiTransaction>(tx: &mut T, x: u16, y: u16, w: u16, h: u16, cmd: u8) {
-    let x_end = x.saturating_add(w - 1);
-    let y_end = y.saturating_add(h - 1);
-    let buf = [
-        (x >> 8) as u8,
-        x as u8,
-        (x_end >> 8) as u8,
-        x_end as u8,
-        (y >> 8) as u8,
-        y as u8,
-        (y_end >> 8) as u8,
-        y_end as u8,
-    ];
-    let mut i = 0u8;
-    while i < 3 {
-        let (c, data): (u8, &[u8]) = match i {
-            0 => (CASET, &buf[..4]),
-            1 => (RASET, &buf[4..]),
-            _ => (cmd, &[]),
-        };
-        send_cmd_with_tx(tx, c, data);
-        i += 1;
+    let mut reg = CASET;
+    let mut start = x;
+    let mut len = w;
+    loop {
+        let end = start.saturating_add(len.wrapping_sub(1));
+        let word = ((u32::from(start) << 16) | u32::from(end)).to_be_bytes();
+        send_cmd_with_tx(tx, reg, &word);
+        if reg == RASET {
+            break;
+        }
+        reg = RASET;
+        start = y;
+        len = h;
     }
+    send_cmd_with_tx(tx, cmd, &[]);
 }
 
 fn fill_window_with_tx<T: SpiTransaction>(
