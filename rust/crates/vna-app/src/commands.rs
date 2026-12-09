@@ -343,7 +343,9 @@ impl<H: Hal<N>, const N: usize> UiControl for Device<'_, '_, H, N> {
         self.state.request_to_redraw(redraw::ALL);
     }
     fn touch_calibration(&mut self) -> [i16; 4] {
-        vna_core::ui::touch_calibration(self)
+        let corners = vna_core::ui::touch_calibration(self);
+        self.state.request_to_redraw(redraw::ALL);
+        corners
     }
     fn touch_test(&mut self) {
         vna_core::ui::touch_test(self);

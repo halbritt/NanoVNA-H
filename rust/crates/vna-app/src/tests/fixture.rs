@@ -56,6 +56,7 @@ pub struct Signals {
     pub output_at_clear: Cell<usize>,
     pub buttons: Cell<u8>,
     pub touch_events: RefCell<Vec<TouchEvent>>,
+    pub touch_samples: RefCell<VecDeque<u16>>,
     pub card: RefCell<Option<super::image_spi::ImageSpiCard<Vec<u8>>>>,
     pub lcd_commands: RefCell<Vec<u8>>,
     pub input: RefCell<VecDeque<u8>>,
@@ -88,6 +89,7 @@ impl Model {
                 output_at_clear: Cell::new(0),
                 buttons: Cell::new(0),
                 touch_events: RefCell::default(),
+                touch_samples: RefCell::default(),
                 card: RefCell::new(None),
                 lcd_commands: RefCell::default(),
                 input: RefCell::default(),
@@ -254,7 +256,7 @@ impl GpioPin for Model {
 impl Adc for Model {
     type Channel = u8;
     fn sample(&mut self, _: u8) -> u16 {
-        0
+        self.0.touch_samples.borrow_mut().pop_front().unwrap_or(0)
     }
     fn vbat(&mut self) -> Option<i16> {
         Some(self.0.battery.get())
