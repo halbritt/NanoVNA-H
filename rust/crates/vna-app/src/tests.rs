@@ -51,7 +51,7 @@ fn boot_restores_rtc_settings_with_the_selected_slot_or_slot_zero() {
             11_000_000,
             13_000_000,
             250_000,
-            1 << vna_mode::FLIP_DISPLAY,
+            1 << vna_mode::FLIP_DISPLAY | 1 << vna_mode::USB_UID,
         ];
         for (saved_config, enabled, valid_slot, has_backup) in [
             (true, true, true, true),
@@ -121,6 +121,7 @@ fn boot_restores_rtc_settings_with_the_selected_slot_or_slot_zero() {
                         }
                     );
                     assert_eq!(port.panel.is_flipped(), use_rtc);
+                    assert_eq!(app.vna_mode(vna_mode::USB_UID), use_rtc);
                     if use_rtc {
                         assert_eq!(app.config.lever_mode, 2);
                     }

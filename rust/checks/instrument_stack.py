@@ -8,7 +8,7 @@ from pathlib import Path
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 from unicorn import arm_const as reg
 
-from boot import FLASH, TIMER, elapse_sleep, run
+from boot import FLASH, RTC, TIMER, elapse_sleep, run
 from boundary import I2c
 from instrument_modal import ModalConsole
 from instrument_display import DisplayRecords
@@ -150,6 +150,9 @@ def experiment(
         config = bytearray(uc.mem_read(symbols["config"], 116))
         struct.pack_into("<I", config, 0, 0x434F4E56)
         struct.pack_into("<I", config, 96, saved_baud)
+        if scenario == "version":
+            config[20] |= 1 << 6  # VNA_MODE_BACKUP
+            config[29] = 18  # Flash brightness, distinct from the RTC value.
         if modal and modal.serial:
             config[20] |= 4  # Config.mode, VNA_MODE_CONNECTION
         checksum = 0
@@ -158,6 +161,12 @@ def experiment(
         struct.pack_into("<I", config, 112, checksum)
         uc, symbols = run(path, h4, stop_at_instrument=True, saved_config=bytes(config))
         assert int.from_bytes(uc.mem_read(symbols["config"] + 96, 4), "little") == saved_baud
+        if scenario == "version":
+            # The constructor restored flash. The instrument must apply backup
+            # registers before handing control to the retained console startup.
+            assert uc.mem_read(symbols["config"] + 29, 1)[0] == 18
+            mode = struct.unpack_from("<H", config, 20)[0]
+            uc.mem_write(RTC + 0x50, struct.pack("<5I", 37 << 25, 0, 0, 0, mode))
 
     check_audio_wait_entry(uc, symbols, h4)
     if scenario == "version":
@@ -296,6 +305,8 @@ def experiment(
         "chSysHalt",
     ]
     ports = {symbols[n]: n for n in names}
+    if scenario == "version":
+        ports[symbols["vna_start_console"]] = "console start"
     if modal:
         modal.observe_dialog(uc, symbols)
         ports[symbols["oqWriteTimeout" if modal.serial else "obqWriteTimeout"]] = "output queue"
@@ -335,7 +346,11 @@ def experiment(
             "queue wait",
         ):
             return
-        if name == "sd_lld_setbaudrate":
+        if name == "console start":
+            brightness = uc.mem_read(symbols["config"] + 29, 1)[0]
+            assert brightness == 37, f"RTC brightness at console start: {brightness}"
+            startup.append(name)
+        elif name == "sd_lld_setbaudrate":
             if saved_baud is not None:
                 assert machine.reg_read(reg.UC_ARM_REG_R1) == saved_baud
                 seen_bauds.append(saved_baud)
@@ -558,7 +573,10 @@ def experiment(
         clock_hz = uc.reg_read(reg.UC_ARM_REG_R0)
         uc.context_restore(state)
         assert word(0x4001380c) == clock_hz // saved_baud
-    assert startup == ["sduStart", 10000, "usbStart", 20000, "initI2S"], startup
+    expected_startup = ["sduStart", 10000, "usbStart", 20000, "initI2S"]
+    if scenario == "version":
+        expected_startup.insert(0, "console start")
+    assert startup == expected_startup, startup
     if h4:
         for index, (base, top) in enumerate(((pbase, ptop), (mbase, mtop))):
             paint = 0xA5 if diagnostic and index == 0 else 0x55
