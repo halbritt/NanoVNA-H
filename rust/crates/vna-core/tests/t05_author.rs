@@ -366,7 +366,12 @@ fn failures_invalidate_only_the_selected_slot_being_written() {
 
 #[test]
 fn solve_apply_and_interpolate_match_c() {
-    let c = compile_oracle("cal", "F072", |repo, output_dir| {
+    solve_apply_and_interpolate_for::<H_POINTS>("F072", 21);
+    solve_apply_and_interpolate_for::<H4_POINTS>("F303", H4_POINTS as u16);
+}
+
+fn solve_apply_and_interpolate_for<const POINTS: usize>(target: &str, points: u16) {
+    let c = compile_oracle("cal", target, |repo, output_dir| {
         let main = fs::read_to_string(repo.join("main.c")).unwrap();
         // Select definitions rather than the declarations or calls in main.c.
         let definitions = [
@@ -417,16 +422,16 @@ fn solve_apply_and_interpolate_match_c() {
     let grid = Grid {
         start: 10_000,
         stop: 30_657,
-        points: 21,
+        points,
     };
     let frequencies = [0, 10_000, 11_033, 20_050, 20_201, 21_100, 30_657, 40_000];
     let mut c = c.as_slice();
     for scenario in 0..34 {
-        let mut cal = Properties::<H_POINTS>::default();
+        let mut cal = Properties::<POINTS>::default();
         cal.set_calibration_grid(grid);
         cal.calibration_power = 0x55;
         let mut input = core::array::from_fn::<_, TERM_COUNT, _>(|term| {
-            core::array::from_fn::<_, H_POINTS, _>(|i| {
+            core::array::from_fn::<_, POINTS, _>(|i| {
                 [
                     (term as i32 * 17 - 24 + i as i32 * 2) as f32 / 128.0,
                     (term as i32 * 9 + 19 - i as i32 * 3) as f32 / 256.0,
@@ -481,16 +486,35 @@ fn solve_apply_and_interpolate_match_c() {
             let s11 = correct_reflection([0.25, -0.375], &terms);
             let enhanced = (cal.calibration_status & ENHANCED_RESPONSE != 0).then_some(s11);
             let s21 = correct_transmission([0.625, 0.125], &terms, enhanced);
-            if scenario == 31 && frequency == 20_201 {
-                let mut expected = c;
-                let expected = f32::from_bits(word(&mut expected));
-                assert!(!matches_host_c(s11[0] + 0.03125, expected));
+            if target == "F072" {
+                if scenario == 31 && frequency == 20_201 {
+                    let mut expected = c;
+                    let expected = f32::from_bits(word(&mut expected));
+                    assert!(!matches_host_c(s11[0] + 0.03125, expected));
+                }
+                samples_match(s11, &mut c, scenario);
+                samples_match(s21, &mut c, scenario);
+            } else {
+                // F303 applied S11/S21 values are covered by the T02 exact-rational
+                // bounds in `cal_golden.rs` (`cal_f303_matches_oracle_fixture`), per
+                // COMPAT.md row 112 ("F303 reciprocal in calibration division").
+                skip_samples(s11, &mut c, scenario);
+                skip_samples(s21, &mut c, scenario);
             }
-            samples_match(s11, &mut c, scenario);
-            samples_match(s21, &mut c, scenario);
         }
     }
     assert!(c.is_empty());
+}
+
+fn skip_samples(actual: Sample, c: &mut &[u8], scenario: u16) {
+    for value in actual {
+        let expected = f32::from_bits(word(c));
+        assert_eq!(
+            value.is_nan(),
+            expected.is_nan(),
+            "scenario {scenario}: NaN mismatch ({value} vs {expected})"
+        );
+    }
 }
 
 fn samples_match(actual: Sample, c: &mut &[u8], scenario: u16) {

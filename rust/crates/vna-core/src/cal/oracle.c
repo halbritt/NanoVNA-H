@@ -57,7 +57,11 @@ int main(void) {
   const uint32_t frequencies[] = { 0, 10000, 11033, 20050, 20201, 21100, 30657, 40000 };
   cal_frequency0 = 10000;
   cal_frequency1 = 30657;
+#ifdef NANOVNA_F303
+  cal_sweep_points = SWEEP_POINTS_MAX;
+#else
   cal_sweep_points = 21;
+#endif
   frequency0 = cal_frequency0;
   frequency1 = cal_frequency1;
   sweep_points = cal_sweep_points;
