@@ -266,6 +266,11 @@ int main(void) {
     } else if (!strcmp(name, "once")) {
       sweep_mode |= SWEEP_ONCE;
       measured_operation = false;
+    } else if (!strcmp(name, "arith")) {
+      /* The mean of the smoothing, main.c:223. */
+      if (a) config._vna_mode |= 1 << VNA_MODE_SMOOTH;
+      else config._vna_mode &= ~(1 << VNA_MODE_SMOOTH);
+      measured_operation = false;
     } else if (!strcmp(name, "domain")) {
       props_mode = (uint16_t)((props_mode & ~DOMAIN_MODE) | (a ? DOMAIN_TIME : DOMAIN_FREQ));
       measured_operation = false;

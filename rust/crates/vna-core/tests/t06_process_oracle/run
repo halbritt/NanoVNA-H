@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Golden vectors of the electrical delay, the S21 offset and the smoothing
+# (../t06_process.rs), from the unchanged firmware images under Unicorn.
+#
+#   run vectors            rewrite ../t06_process_vectors.txt
+#   run vectors --check    fail unless the file equals a regeneration
+#
+# Builds F072 and F303 from the pinned copies of the C baseline and its ChibiOS
+# (rust/checks/c-baseline): the F072 image as shipped, the F303 image with
+# -ffp-contract=off, and the F303 image as shipped to report where its fused
+# arithmetic differs. Output goes under ~/.cache. At most three build jobs
+# (JOBS); on a shared host also bound the memory, e.g.
+#   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- .../run vectors
+set -euo pipefail
+jobs=${JOBS:-3}
+
+here=$(cd "$(dirname "$0")" && pwd)
+rust=$(cd "$here/../../../.." && pwd)
+checkout=$(basename "$(git -C "$here" rev-parse --show-toplevel)")  # c-source-guard: allow (the name of the checkout)
+out=${ORACLE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/t06-process-$checkout}
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+export PATH="$arm_bin:$PATH"
+# The compiler of docs/rust-port/BASELINE.md.
+gcc_release='8.2.1 20181213 (release) [gcc-8-branch revision 267074]'
+
+[[ ${1:-} == vectors ]] || { sed -n '2,/^set /{/^set /!p}' "$0" >&2; exit 2; }
+shift
+arm-none-eabi-gcc --version | grep -qF "$gcc_release" || {
+    echo "need the compiler of docs/rust-port/BASELINE.md: $gcc_release" >&2
+    exit 2
+}
+
+baseline=$("$rust/checks/c-baseline")
+chibios=$("$rust/checks/c-baseline" chibios)
+mkdir -p "$out"
+for build in F072:F072: F303:F303-unfused:-ffp-contract=off F303:F303:; do
+    IFS=: read -r chip name copt <<<"$build"
+    # From nothing: make would take an object of another source tree as current.
+    rm -rf "${out:?}/$name"
+    make -C "$baseline" -j"$jobs" TARGET="$chip" CHIBIOS="$chibios" BUILDDIR="$out/$name" VERSION=oracle \
+        USE_COPT="$copt" >"$out/$name.log" 2>&1 || { tail -30 "$out/$name.log" >&2; exit 1; }
+done
+
+python="$out/venv/bin/python"
+[[ -x $python ]] || {
+    uv venv --quiet --python 3.12 "$out/venv"
+    uv pip install --quiet --python "$python" unicorn==2.1.4
+}
+ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" READELF="$arm_bin/arm-none-eabi-readelf" \
+    OBJDUMP="$arm_bin/arm-none-eabi-objdump" BASELINE_COMMIT=$(basename "$baseline") \
+    "$python" -B "$here/vectors.py" "$here/../t06_process_vectors.txt" "$@"

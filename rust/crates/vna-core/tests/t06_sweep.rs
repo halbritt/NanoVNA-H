@@ -15,8 +15,14 @@
 //! ends after 1 ms without one; `stopped_audio_keeps_the_console` covers that
 //! with written expectations, because the model of C has one thread.
 //!
-//! Electrical delay, the S21 offset, smoothing and the time-domain transform
-//! are not in the Rust sweep yet, so the script leaves them off.
+//! The host program gets the C math (`vna_math.c`) for the electrical delay,
+//! the S21 offset and smoothing. It follows the source order of the float
+//! operations and the firmware does not, so those samples are compared within
+//! `TOLERANCE`; `t06_process.rs` holds the same behaviour bit for bit against
+//! the firmware. The geometric mean of the smoothing is compared here on
+//! uncalibrated samples only: it magnifies a last-bit difference of its inputs
+//! without bound near a zero. The time-domain transform is not in the Rust loop
+//! yet, so the script leaves the time domain off except around `touch`.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -24,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use vna_core::app::{AppState, H_DEFAULT_CONFIG, H4_DEFAULT_CONFIG, PlotHooks, Stimulus};
-use vna_core::app::{props_mode, sweep_mode};
+use vna_core::app::{props_mode, sweep_mode, vna_mode};
 use vna_core::cal::{Grid, Sample, Standard};
 use vna_core::storage::{Config, H_POINTS, H4_POINTS, Trace};
 use vna_core::sweep::{self, Accumulator, Acquisition, Frontend, Instrument};
@@ -78,6 +84,12 @@ enum Fault {
     /// An input that arrives while the audio clock is stopped is seen one
     /// wait later.
     StoppedAudioInputLate,
+    /// A measurement runs with both electrical delays 0.1 % longer.
+    DelayValue,
+    /// A measurement runs with an S21 offset 0.1 % larger.
+    OffsetValue,
+    /// A measurement smooths with the other mean.
+    SmoothMean,
 }
 
 /// The DSP of the oracle: sums over the accumulated blocks.
@@ -617,6 +629,26 @@ fn targeted() -> Vec<Op> {
     ops
 }
 
+/// Smoothing with the geometric mean on samples that are equal on both sides:
+/// no calibration, delay or offset.
+fn geometric() -> Vec<Op> {
+    let mut ops: Vec<Op> = vec![
+        ("boot", 0, 0, 0),
+        ("nomarkers", 0, 0, 0),
+        ("points", 21, 0, 0),
+        ("arith", 0, 0, 0),
+    ];
+    for (time, factor) in [1, 2, 3, 8, 0].into_iter().enumerate() {
+        ops.extend_from_slice(&[
+            ("smooth", factor, 0, 0),
+            ("resume", 0, 0, 0),
+            ("loop", 0, 0, 0),
+            ("settime", 20_000 * time as u32 + 1, 0, 0),
+        ]);
+    }
+    ops
+}
+
 fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
     let mut rng = Rng(seed);
     let grids = [
@@ -629,13 +661,14 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
         ("boot", 0, 0, 0),
         ("nomarkers", 0, 0, 0),
         ("points", 31, 0, 0),
+        ("arith", 1, 0, 0),
     ];
     // A command can wait for the loop since an earlier operation.
     let mut stored = false;
     for _ in 0..rounds {
         // Setup.
         for _ in 0..rng.below(3) {
-            let op: Op = match rng.below(16) {
+            let op: Op = match rng.below(20) {
                 0..=2 => (
                     "points",
                     rng.pick(&[21, 22, 31, 51, 101, points]).min(points),
@@ -680,7 +713,16 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
                 12 => ("update", 0, 0, 0),
                 13 => (rng.pick(&["pause", "resume", "once", "once"]), 0, 0, 0),
                 14 => ("power", rng.pick(&[0, 1, 3, 255]), 0, 0),
-                _ => (rng.pick(&["invalidate", "import", "restore"]), 0, 0, 0),
+                15 => (rng.pick(&["invalidate", "import", "restore"]), 0, 0, 0),
+                16 => {
+                    let delay = rng.pick(&[0.0_f32, 0.0, 2.5e-10, -1.0e-9, 4.7e-8]);
+                    ("edelay", rng.below(2), delay.to_bits(), 0)
+                }
+                17 => {
+                    let offset = rng.pick(&[0.0_f32, 0.0, -20.0, -1.0, 6.0, 30.0]);
+                    ("s21", offset.to_bits(), 0, 0)
+                }
+                _ => ("smooth", rng.pick(&[0, 0, 1, 2, 3, 8]), 0, 0),
             };
             ops.push(op);
         }
@@ -728,7 +770,9 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
             8..=9 => (
                 "sweep",
                 rng.below(2),
-                rng.pick(&[0, 1, 2, 3, 3, 0x21, 0x22, 0x23, 0x63, 0x61, 0x62]),
+                rng.pick(&[
+                    0, 1, 2, 3, 3, 0x21, 0x22, 0x23, 0x63, 0x61, 0x62, 0x07, 0x1b, 0x1f, 0x3d, 0x7e,
+                ]),
                 0,
             ),
             10 => ("reacq", 0, 0, 0),
@@ -753,18 +797,7 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
                 }
             }
             17..=18 => ("calc", rng.below(5), 0, 0),
-            _ => {
-                // The mask with an electrical delay or an S21 offset. They are
-                // cleared again because the Rust sweep does not apply them yet.
-                let values = [0.0_f32, 0.0, 2.5e-10, -1.0];
-                ops.push(("edelay", 0, rng.pick(&values).to_bits(), 0));
-                ops.push(("edelay", 1, rng.pick(&values).to_bits(), 0));
-                ops.push(("s21", rng.pick(&values).to_bits(), 0, 0));
-                ops.push(("mask", 0, 0, 0));
-                ops.push(("edelay", 0, 0, 0));
-                ops.push(("edelay", 1, 0, 0));
-                ("s21", 0, 0, 0)
-            }
+            _ => ("mask", 0, 0, 0),
         };
         ops.push(op);
         if choice < 8 {
@@ -835,6 +868,21 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         port.served_after_bound = 0;
         let mut result = 0;
         let mut measurement = true;
+        let settings = (
+            app.props.electrical_delay,
+            app.props.transmission_offset,
+            app.config.mode,
+        );
+        if matches!(name, "sweep" | "loop" | "reacq" | "touch" | "scan3" | "scan4") {
+            match port.fault {
+                Fault::DelayValue => {
+                    app.props.electrical_delay = settings.0.map(|delay| delay * 1.001);
+                }
+                Fault::OffsetValue => app.props.transmission_offset *= 1.001,
+                Fault::SmoothMean => app.config.mode ^= 1 << vna_mode::SMOOTH,
+                _ => {}
+            }
+        }
         match name {
             "sweep" => result = i64::from(sweep::sweep(&mut **app, port, a != 0, b as u16)),
             "loop" => sweep::loop_step(&mut **app, port),
@@ -869,6 +917,11 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             }
             _ => measurement = false,
         }
+        (
+            app.props.electrical_delay,
+            app.props.transmission_offset,
+            app.config.mode,
+        ) = settings;
         if measurement {
             port.injected.clear();
             // Each console command that arrived was read at a service point
@@ -929,6 +982,18 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             "points" => app.set_sweep_points(port, a as u16),
             "edelay" => app.set_electrical_delay(a as usize, f32::from_bits(b)),
             "s21" => app.set_s21_offset(f32::from_bits(a)),
+            "smooth" => {
+                app.set_smooth_factor(a as u8);
+                result = i64::from(app.smooth_factor());
+            }
+            "arith" => {
+                let bit = 1 << vna_mode::SMOOTH;
+                app.config.mode = if a != 0 {
+                    app.config.mode | bit
+                } else {
+                    app.config.mode & !bit
+                };
+            }
             "power" => port.set_power(app, a as u8),
             "pause" => app.pause_sweep(),
             "resume" => app.resume_sweep(port),
@@ -1068,6 +1133,10 @@ struct Coverage {
     /// Sweeps that stopped at a point whose last block came with a console
     /// command that asks for the break.
     final_block_breaks: usize,
+    /// Completed sweeps with a delay or an offset set, and completed loop
+    /// steps that smoothed.
+    delayed: usize,
+    smoothed: usize,
     /// Values that had to equal C bit for bit, and values compared with the tolerance.
     exact: u64,
     near: u64,
@@ -1181,14 +1250,19 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
     let mut s21 = Shadow::new(2 * POINTS);
     let mut terms = Shadow::new(10 * POINTS);
     for (step, (op, expected)) in ops.iter().zip(lines).enumerate() {
-        // Whether this operation can write a corrected sample.
+        // Whether this operation can write a sample that went through float
+        // arithmetic: calibration, a delay, an offset or smoothing.
         let apply = bench.app.props.calibration_status & CALSTAT_APPLY as u16 != 0;
+        let delayed = bench.app.sweep_mask() & 0x1c != 0;
+        let smoothing = bench.app.smooth_factor() != 0;
         let corrected = match op.0 {
-            "sweep" => op.2 & 0x20 != 0,
+            "sweep" => op.2 & 0x3c != 0,
             "calc" => false,
-            // `SCAN_MASK_NO_CALIBRATION`, main.c:1579 and 1622.
-            "scan4" => apply && (op.3 >> 16) & 8 == 0,
-            _ => apply,
+            // `SCAN_MASK_NO_CALIBRATION`, main.c:1579 and 1622. Delay and
+            // offset can still apply.
+            "scan4" => (apply && (op.3 >> 16) & 8 == 0) || delayed,
+            "loop" => apply || delayed || smoothing,
+            _ => apply || delayed,
         };
         // The C state before the operation says whether the loop makes a
         // paused pass (main.c:289) and whether a request (position 12) or a
@@ -1275,6 +1349,8 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
         if (op.0 == "loop" || op.0 == "sweep") && state.contains(" l0 ") {
             if field(&state, 1) & 3 != 0 {
                 coverage.completed += 1;
+                coverage.delayed += usize::from(delayed);
+                coverage.smoothed += usize::from(op.0 == "loop" && smoothing);
             } else {
                 coverage.interrupted += 1;
                 coverage.final_block_breaks += usize::from(bench.port.final_block_break);
@@ -1303,6 +1379,8 @@ fn check_board<
 ) {
     let mut ops = targeted();
     let cases = ops.len();
+    ops.extend(geometric());
+    let smoothed = ops.len();
     ops.extend(script(POINTS as u32, seed, 1_000));
     let expected = run_oracle(target, &ops);
     let run = |fault, ops: &[Op]| {
@@ -1331,7 +1409,12 @@ fn check_board<
         coverage.completed_in_poll,
         coverage.final_block_breaks
     );
+    println!(
+        "{target}: {} completed sweeps with a delay or an offset set, {} smoothed",
+        coverage.delayed, coverage.smoothed
+    );
     assert!(coverage.completed > 100 && coverage.interrupted > 100 && coverage.progress > 100);
+    assert!(coverage.delayed > 40 && coverage.smoothed > 20);
     assert!(coverage.near > 100_000 && coverage.exact > 1_000_000);
     assert!(coverage.paused > 100 && coverage.paused_waiting > 30 && coverage.idle_inputs > 30);
     assert!(coverage.completed_in_poll > 10 && coverage.final_block_breaks > 8);
@@ -1341,10 +1424,23 @@ fn check_board<
         unreachable!()
     };
     assert!(alone.paused == 10 && alone.paused_waiting == 2 && alone.idle_inputs == 7);
+    // Four loop steps of the geometric cases smoothed.
+    let Ok(geometric) = run(Fault::None, &ops[..smoothed]) else {
+        unreachable!()
+    };
+    assert_eq!(geometric.smoothed, 4);
+    assert!(run(Fault::SmoothMean, &ops[..smoothed]).is_err());
     assert!(alone.completed_in_poll >= 1 && alone.final_block_breaks == 3);
 
     // Negative controls: each seeded fault must be reported as a difference.
-    for fault in [Fault::LostBlock, Fault::LateRequest, Fault::Harmonic] {
+    for fault in [
+        Fault::LostBlock,
+        Fault::LateRequest,
+        Fault::Harmonic,
+        Fault::DelayValue,
+        Fault::OffsetValue,
+        Fault::SmoothMean,
+    ] {
         assert!(
             run(fault, &ops).is_err(),
             "{target}: a seeded fault passed the comparison"

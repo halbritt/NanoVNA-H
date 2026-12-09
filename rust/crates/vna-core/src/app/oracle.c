@@ -217,6 +217,10 @@ void fetch_amplitude_ref(float *gamma) { calculate_gamma(gamma); }
 void set_bandwidth_config(uint16_t bw) { (void)bw; }
 int flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; return 0; }
 int flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size) { memcpy(dst, data, size); return 0; }
+#ifdef ORACLE_SWEEP
+/* The sweep applies electrical delay, the S21 offset and smoothing: the C math. */
+#include "vna_math.c"
+#else
 void vna_fft(float *data, int len, int dir) { (void)data; (void)len; (void)dir; }
 void vna_sincosf(float angle, float *s, float *c) { (void)angle; *s = 0.0f; *c = 1.0f; }
 float vna_expf(float x) { return expf(x); }
@@ -225,6 +229,7 @@ float vna_atan2f(float y, float x) { return atan2f(y, x); }
 float vna_modff(float x, float *iptr) { return modff(x, iptr); }
 float vna_cbrtf(float x) { return cbrtf(x); }
 void fft(float array[][2], const uint8_t dir) { (void)array; (void)dir; }
+#endif
 uint16_t plot_get_measure_channels(void) { return 0; }
 void shell_restore_console(void) {}
 #ifndef ORACLE_SWEEP
