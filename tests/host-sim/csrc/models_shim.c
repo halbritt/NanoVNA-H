@@ -92,7 +92,7 @@ void shim_tone_dut_fill(double refl_mag, double trans_mag, int16_t *dst, unsigne
   tone_dut_fill(&d, dst, frames, input, f_rf_hz, f_if_hz, fs_hz, first);
 }
 
-/* ---- Flash (tests/sim-models 9a54b7e API: no trace, no tick, no free) ---- */
+/* ---- Flash (tests/sim-models 658fa92 API: half-word programs count, no trace/tick/free) ---- */
 flash_model *shim_flash_new(uint8_t *mem, uint32_t base, uint32_t size, uint32_t pagesize) {
   flash_model *f = (flash_model *)calloc(1u, sizeof *f);
   if (f) flash_model_init(f, mem, base, size, pagesize);

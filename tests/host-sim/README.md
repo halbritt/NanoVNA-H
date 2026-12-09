@@ -30,17 +30,18 @@ Built and verified before `rust/crates/vna-app` lands from T13:
   and `delay`). `rust/crates/vna-sim` keeps `#![forbid(unsafe_code)]`; all FFI
   stays in `tests/host-sim/` with `// SAFETY:` comments and dynamic frame sizing.
 - `scenarios/S0_m1.scn` + `expected/S0_m1.SHA256SUMS`: verified C-side record
-  from T12a (`9a54b7e` on pinned baseline `cb6427c`), deterministic across
-  `O2` twice, `O0`, and ASan/UBSan (`data 0` 101 rows, max dev `3.536e-05`).
+  from T12a (`658fa92` on pinned baseline `cb6427c`), deterministic across
+  `O2` twice, `O0`, and ASan/UBSan (`data 0` 101 rows, max dev `3.536e-05`,
+  32 KiB erased `flash.bin`).
 - `py/compare.py` + `py/check_mutants.py`: mechanical three-tier comparator
   requiring `--scenario` (fails if missing or if its SHA-256 disagrees with
   either manifest's `scenario.sha256` / `scenario_sha256`), strict C fixed-point
   float syntax (no leading `+`, no leading zero before another digit),
-  `events.log` `FAIL` and `-> FAIL` rejection, mandatory `flash.bin` whenever
-  `flash_erases > 0` or `flash_programs > 0` on either side, 57 isolated
-  negative controls (`--self-check`), and an AST reporting-site + regex/logic
-  mutation audit executed inside `tests/host-sim/run check` (and standalone via
-  `tests/host-sim/run mutants`).
+  `events.log` `FAIL` and `-> FAIL` rejection, `expect-reply` exact checks,
+  mandatory `flash.bin` whenever `flash_erases > 0` or `flash_programs > 0` on
+  either side, 58 isolated negative controls (`--self-check`), and an
+  allow-list AST reporting-site + regex/logic mutation audit executed inside
+  `tests/host-sim/run check` (and standalone via `tests/host-sim/run mutants`).
 
 ## Usage (host rule: 6 GiB memory cap, max 3 jobs)
 
@@ -50,7 +51,7 @@ systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
 ```
 
 By default `run` builds strictly against pinned commits (`HOST_SIM_HAL_PIN=80f18a9`,
-`HOST_SIM_T12A_PIN=9a54b7edc358705d785622bccba15eaa39f822ef`) and never silently swaps in working-tree files.
+`HOST_SIM_T12A_PIN=658fa92d58efebf2d3ca5ee81cb79ee78e4e5fe1`) and never silently swaps in working-tree files.
 Pass `--use-tree` (or `HOST_SIM_USE_TREE=1`) to explicitly build against the
 working tree; full 40-char provenance is always logged and written to
 `$HOST_SIM_OUT/provenance.json`. Because `rust/Cargo.toml` sets `panic = "abort"`,
@@ -79,11 +80,11 @@ with frozen time or converting trace caps into bus faults:
   two-thread scheduler counters are not compared). Agreed Option B with T12a:
   `tests/sim-models/flash.c` counts programmed halfwords (`f->programs += done`,
   matching RM0091 16-bit flash writes regardless of call chunking) so
-  `flash_programs` stays in `FLASH_KEYS`. Slice 1 omits `flash.bin` on both
-  sides; both harnesses emit 32 KiB `flash.bin` (`0x08018000..0x08020000` on
-  F072) in the first slice that writes flash, and `compare.py` demands
-  byte-exact `flash.bin` whenever `flash_erases > 0` or `flash_programs > 0` on
-  either side (plus tick-stripped `flash.trace` if present).
+  `flash_programs` stays in `FLASH_KEYS`. Starting at `e46b490`/`658fa92`, both
+  harnesses emit 32 KiB `flash.bin` (`0x08018000..0x08020000` on F072) in every
+  run, and `compare.py` demands byte-exact `flash.bin` whenever
+  `flash_erases > 0` or `flash_programs > 0` on either side (plus tick-stripped
+  `flash.trace` if present).
 - **DUT audio feed (F4)**: T11 drives `tone_dut` from `si5351_decode` at the
   physical 26 MHz crystal, emitting exact silence (all zeros) when outputs are
   disabled/unlocked, `IF == 0`, `|IF| < 1 Hz`, or `|IF| >= fs/2`, and

@@ -25,6 +25,9 @@ pub enum Directive {
     ExpectCapture { line: usize },
     ExpectMagnitudeScan { line: usize, s11: Option<f64>, s21: Option<f64>, tol: f64 },
     ExpectMagnitudeData { line: usize, mag: f64, points: usize, tol: f64 },
+    ExpectReply { line: usize, bytes: Vec<u8> },
+    ExpectFlashRecord { line: usize, at: u32, size: u32, magic: u32 },
+    ExpectFlashErased { line: usize, at: u32, size: u32 },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -168,6 +171,22 @@ fn parse_kv_f64(tok: &str, key: &str, lineno: usize) -> Result<f64, String> {
     Ok(f)
 }
 
+fn parse_kv_u32(tok: &str, key: &str, lineno: usize) -> Result<u32, String> {
+    let val = tok
+        .strip_prefix(key)
+        .and_then(|s| s.strip_prefix('='))
+        .ok_or_else(|| format!("line {lineno}: expected {key}=N, got {tok}"))?;
+    let parsed = if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
+        if hex.is_empty() {
+            return Err(format!("line {lineno}: bad {tok}"));
+        }
+        u32::from_str_radix(hex, 16)
+    } else {
+        val.parse::<u32>()
+    };
+    parsed.map_err(|_| format!("line {lineno}: bad u32 {tok}"))
+}
+
 pub fn parse_scenario(text: &str) -> Result<Scenario, String> {
     let mut header_step = 0u8;
     let mut name = String::new();
@@ -294,6 +313,30 @@ pub fn parse_scenario(text: &str) -> Result<Scenario, String> {
                         points: points.ok_or_else(|| format!("line {lineno}: missing points="))?,
                         tol: tol.ok_or_else(|| format!("line {lineno}: missing tol="))?,
                     });
+                }
+                Some("expect-reply") if toks.len() == 2 => match &toks[1] {
+                    Token::Quoted(raw) => {
+                        let bytes = unescape(raw, lineno)?;
+                        directives.push(Directive::ExpectReply { line: lineno, bytes });
+                    }
+                    _ => return Err(format!("line {lineno}: expected 'expect-reply \"BYTES\"'")),
+                },
+                Some("expect-flash") if w(1) == Some("record") && toks.len() == 5 => {
+                    let at = parse_kv_u32(w(2).ok_or_else(|| format!("line {lineno}: expected at="))?, "at", lineno)?;
+                    let size = parse_kv_u32(w(3).ok_or_else(|| format!("line {lineno}: expected size="))?, "size", lineno)?;
+                    let magic = parse_kv_u32(w(4).ok_or_else(|| format!("line {lineno}: expected magic="))?, "magic", lineno)?;
+                    if !at.is_multiple_of(4) || !size.is_multiple_of(4) || size < 8 {
+                        return Err(format!("line {lineno}: record needs word-aligned at=/size= and size >= 8"));
+                    }
+                    directives.push(Directive::ExpectFlashRecord { line: lineno, at, size, magic });
+                }
+                Some("expect-flash") if w(1) == Some("erased") && toks.len() == 4 => {
+                    let at = parse_kv_u32(w(2).ok_or_else(|| format!("line {lineno}: expected at="))?, "at", lineno)?;
+                    let size = parse_kv_u32(w(3).ok_or_else(|| format!("line {lineno}: expected size="))?, "size", lineno)?;
+                    if size == 0 {
+                        return Err(format!("line {lineno}: size=0 checks nothing"));
+                    }
+                    directives.push(Directive::ExpectFlashErased { line: lineno, at, size });
                 }
                 _ => return Err(format!("line {lineno}: unknown or invalid directive '{}'", raw_line.trim())),
             },
