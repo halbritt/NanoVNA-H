@@ -4,8 +4,11 @@
 //!
 //! The float operations are in the order that the F072 firmware compiles, and
 //! the F303 build without fused multiply-add has the same order. The shipped
-//! F303 code fuses the products of the delay rotation, so its delayed values
-//! can differ from these in the last place.
+//! F303 code fuses products in the delay rotation and in `sincosf`, so its
+//! delayed values differ from these. In the test vectors 79 of 1,568 sweep
+//! words differ: 65 by one unit in the last place and 14 by 2 to 36 units; the
+//! largest relative difference is 3.6e-6. The smoothed words do not differ
+//! (0 of 2,256). `t06_process_oracle/run vectors` prints these counts.
 
 use crate::app::{AppState, sweep_mask, vna_mode};
 use crate::cal::Sample;
@@ -31,10 +34,15 @@ pub(super) fn delay(turns: f32, sample: &mut Sample) {
 /// `measurementDataSmooth`, main.c:219: `1 << (factor - 1)` passes of a mean of
 /// three points over each channel of `mask`. The mean is arithmetic when
 /// [`vna_mode::SMOOTH`] is set and geometric when it is not. A factor of 0
-/// changes nothing (main.c:318).
+/// changes nothing (main.c:318), nor do fewer than three points.
+///
+/// Not inlined: its locals would otherwise join the stack frame of the loop
+/// that calls it, which the firmware's main thread holds under every path.
+#[inline(never)]
 pub(super) fn smooth<const POINTS: usize>(app: &mut AppState<POINTS>, mask: u16) {
     let factor = app.smooth_factor();
-    if factor == 0 {
+    let points = usize::from(app.props.sweep_points);
+    if factor == 0 || points < 3 || points > POINTS {
         return;
     }
     let mean: fn(f32, f32, f32) -> f32 = if app.vna_mode(vna_mode::SMOOTH) {
@@ -42,7 +50,6 @@ pub(super) fn smooth<const POINTS: usize>(app: &mut AppState<POINTS>, mask: u16)
     } else {
         geometric_mean
     };
-    let points = usize::from(app.props.sweep_points);
     for (channel, data) in app.measured.iter_mut().enumerate() {
         if mask & (sweep_mask::CH0_MEASURE << channel) != 0
             && let Some(data) = data.get_mut(..points)

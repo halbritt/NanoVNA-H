@@ -248,7 +248,10 @@ def smooth_cases(rng):
 
 def generated(seed, count):
     """The input of a transform case: the words of both arrays, S11 first.
-    Every value is a multiple of 2**-23 in [-1, 1)."""
+    Every value is a multiple of 2**-23 in [-1, 1). The seed z stands for -0.0 in
+    every word."""
+    if seed == "z":
+        return [0x80000000] * count
     state, words = seed, []
     for _ in range(count):
         state = (state * 6364136223846793005 + 1442695040888963407) % 2 ** 64
@@ -278,8 +281,41 @@ def transform_cases(longest, counts):
         yield points, 1, 3
 
 
+def repeat_cases(longest):
+    """Every response with every window twice in a row, the second time for one
+    channel: the second call finds the scale of the window in the cache of the
+    firmware (td_cache), the first does not."""
+    for func in range(3):  # bandpass, lowpass impulse, lowpass step
+        for window in range(3):  # normal, minimum, maximum
+            mode = 1 | func << 1 | window << 3
+            yield longest, mode, 3
+            yield longest, mode, 1 + (func + window) % 2
+
+
+def negative_zero_cases(counts):
+    """The lowpass responses of input that is -0.0 in every word (seed z). Output
+    0 is a sum, which is -0.0 only when no +0.0 of the padding is in it. On the
+    H4 from 257 points the mirror fills the whole array, so output 0 and with it
+    step index 0 is -0.0; at 256 points and on the H it is +0.0. Input with any
+    other imaginary part gives +0.0: a negative one turns -0.0 - (-0.0) into +0.0."""
+    for points in counts:
+        for func in (1, 2):
+            yield points, 1 | func << 1, 3
+
+
 def same(a, b):
     return all(x == y or (is_nan(x) and is_nan(y)) for x, y in zip(a, b))
+
+
+def distance(a, b):
+    """How far two different words are apart: the number of floats between them
+    plus one, and the difference relative to the larger. None for a word that
+    is not a finite number."""
+    if a & 0x7F800000 == 0x7F800000 or b & 0x7F800000 == 0x7F800000:
+        return None
+    key = lambda word: -(word & 0x7FFFFFFF) if word >> 31 else word
+    x, y = (struct.unpack("<f", struct.pack("<I", word))[0] for word in (a, b))
+    return abs(key(a) - key(b)), abs(x - y) / max(abs(x), abs(y))
 
 
 def main():
@@ -305,6 +341,7 @@ def main():
         lines.append("# %s code sha256 %s (%s)" % (firmware.name, hashlib.sha256(code).hexdigest(), " ".join(RUN)))
     rng = random.Random(0x7061636B)
     differing = {"sweep": 0, "smooth": 0}
+    apart = {"sweep": [], "smooth": []}
     total = {"sweep": 0, "smooth": 0}
     for kind, cases in (("sweep", sweep_cases(rng)), ("smooth", smooth_cases(rng))):
         for head, samples in cases:
@@ -312,39 +349,71 @@ def main():
             unfused = getattr(f303, kind)(*head, samples)
             assert same(results, unfused), (kind, head, "F072 and F303 without fused multiply-add differ")
             total[kind] += len(results)
-            differing[kind] += sum(not same([a], [b]) for a, b in zip(results, getattr(fused, kind)(*head, samples)))
+            for a, b in zip(results, getattr(fused, kind)(*head, samples)):
+                if not same([a], [b]):
+                    differing[kind] += 1
+                    apart[kind].append(distance(a, b))
             # The parameters in decimal, floats and samples in hexadecimal.
             floats = (3, 4, 5) if kind == "sweep" else ()
             text = [("%08x" % v) if i in floats else str(v) for i, v in enumerate(head)]
             lines.append(" ".join([kind] + text + ["%08x" % v for v in samples] + ["|"]
                                   + ["%08x" % v for v in results]))
     print("F072 and F303 without fused multiply-add give the same words.")
-    transforms = (("H", corrected, 101, (21, 51, 64, 100)),
-                  ("H4", f303, 401, (21, 101, 201, 255, 256, 257, 301, 400)))
+    # (board, image, longest sweep, point counts, point counts with -0.0 real parts)
+    transforms = (("H", corrected, 101, (21, 51, 64, 100), (101,)),
+                  ("H4", f303, 401, (21, 101, 201, 255, 256, 257, 301, 400), (401, 257, 256)))
     seed = 0
-    for board, firmware, longest, counts in transforms:
-        ran = defective = fused_words = fused_total = 0
-        for points, mode, mask in transform_cases(longest, counts):
-            seed += 1
-            s11, s21 = firmware.transform(points, mode, mask, seed)
-            ran += 1
+    fused_words = fused_total = 0
+
+    def transform_lines(board, firmware, cases, what):
+        nonlocal seed, fused_words, fused_total
+        ran = defective = 0
+        for points, mode, mask, negative_zero in cases:
+            if not negative_zero:
+                seed += 1
+            name = "z" if negative_zero else seed
+            s11, s21 = firmware.transform(points, mode, mask, name)
             if board == "H":
-                defective += f072.transform(points, mode, mask, seed) != (s11, s21)
+                unchanged = f072.transform(points, mode, mask, name) != (s11, s21)
+                if negative_zero:
+                    # All entries are equal: the wrong order of the table cannot show.
+                    assert not unchanged, (points, mode, mask)
+                else:
+                    ran += 1
+                    defective += unchanged
             else:
-                other = fused.transform(points, mode, mask, seed)
+                other = fused.transform(points, mode, mask, name)
                 fused_total += len(s11) + len(s21)
                 fused_words += sum(a != b for a, b in zip(s11 + s21, other[0] + other[1]))
-            lines.append("transform %s %d %d %d %d | %016x %016x" % (board, points, mode, mask, seed,
+            lines.append("transform %s %d %d %d %s | %016x %016x" % (board, points, mode, mask, name,
                                                                    fnv(s11), fnv(s21)))
         if board == "H":
             assert defective == ran, (defective, ran)
-            lines.append("# H: the unchanged F072 image differs in all %d transform cases" % ran)
-            print("H: the unchanged F072 image differs in %d of %d transform cases" % (defective, ran))
-        else:
-            print("shipped F303, transform: %d of %d result words differ" % (fused_words, fused_total))
+            lines.append("# H: the unchanged F072 image differs in all %d %s" % (ran, what))
+            print("H: the unchanged F072 image differs in %d of %d %s" % (defective, ran, what))
+
+    for board, firmware, longest, counts, zeros in transforms:
+        transform_lines(board, firmware, [(*case, False) for case in transform_cases(longest, counts)],
+                        "transform cases")
+    # After the first cases, so that their lines and seeds stay as they were.
+    for board, firmware, longest, counts, zeros in transforms:
+        transform_lines(board, firmware,
+                        [(*case, False) for case in repeat_cases(longest)]
+                        + [(*case, True) for case in negative_zero_cases(zeros)],
+                        "further transform cases")
+    print("shipped F303, transform: %d of %d result words differ" % (fused_words, fused_total))
     text = "\n".join(lines) + "\n"
     for kind in total:
-        print("shipped F303, %s: %d of %d result words differ" % (kind, differing[kind], total[kind]))
+        words = [d for d in apart[kind] if d]
+        detail = ""
+        if words:
+            far = [d for d in words if d[0] > 1]
+            detail = ": %d by one unit in the last place, %d by %s" % (
+                len(words) - len(far), len(far),
+                "none" if not far else "%d to %d units" % (min(d[0] for d in far), max(d[0] for d in far)))
+            detail += ", %d not finite; largest relative difference %.1e" % (
+                differing[kind] - len(words), max(d[1] for d in words))
+        print("shipped F303, %s: %d of %d result words differ%s" % (kind, differing[kind], total[kind], detail))
     if check:
         assert target.read_text() == text, "%s is not what the images give" % target
         print("%s is up to date" % target.name)

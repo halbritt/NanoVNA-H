@@ -3,6 +3,12 @@
 # functions it replaces in the baseline images. Usage: measure [--symbols]
 #
 # Three groups. The state group is the setters and getters of vna_core::app.
+# The totals "Rust code and constants" count every section once: the sweep group
+# takes the vna_core::sweep sections and every vna_core::math section (in this
+# probe the FFT, the Kaiser window with its Bessel function, which the transform
+# calls, and the float to integer conversion, which the acquisition calls; only
+# sweep functions reach them); the settings group takes the storage code; the
+# state group is what is left.
 # The sweep group and the settings group are printed row by row: C symbols,
 # then the Rust sections that do their work.
 # The Rust side is counted by section (one per function or constant), so that
@@ -54,7 +60,7 @@ load_properties;^load_properties$;[.]t06_load_properties$|15load_properties
 restore_after_cal_read_error;^restore_after_cal_read_error$;[.]t06_restore_after_cal_read_error$|28restore_after_cal_read_error
 config_recall caldata_recall get_properties;^(config_recall|caldata_recall|get_properties)$;11recall_slot|13recall_config|23apply_loaded_properties|8vna_core7storage'
 settings_rust='[.]t06_(load_settings|load_properties|restore_after_cal_read_error|update_backup)$|8settings|8vna_core7storage'
-sweep_rust='[.]t06_(audio_block|sweep|sweep_mask|reacquire_sweep|prepare_touchstone_export|scan|cal_collect|loop_step|dump_start|restore_domain_mode|remeasure_import_grid)$|8vna_core5sweep'
+sweep_rust='[.]t06_(audio_block|sweep|sweep_mask|reacquire_sweep|prepare_touchstone_export|scan|cal_collect|loop_step|dump_start|restore_domain_mode|remeasure_import_grid)$|8vna_core5sweep|8vna_core4math'
 
 probe() { # board target [feature]
     cargo build --locked --release --target "$2" ${3:+--features "$3"} >&2

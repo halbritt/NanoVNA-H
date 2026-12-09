@@ -147,7 +147,10 @@ static void queued_command(int argc, char *argv[]) {
  * (bandwidth, pause, power; main.c:3168-3230) or queues one that has it.
  * VNAShell_executeLine requests OP_CONSOLE for CMD_BREAK_SWEEP (main.c:3486).
  * Code 7 is a direct command that takes time, as one with much output does.
- * Code 8 is a queued command without CMD_BREAK_SWEEP (data, offset, gain). */
+ * Code 8 is a queued command without CMD_BREAK_SWEEP (data, offset, gain).
+ * Codes 9 to 11 are `s21offset` and `edelay`, which are direct too: they have
+ * no CMD_WAIT_MUTEX (main.c:3225-3226). They set the S21 offset and the S11 and
+ * S21 delays while the sweep thread sleeps in an audio wait. */
 static void run_injected(uint32_t code, uint32_t argument) {
   switch (code) {
     case 0: operation_requested |= (uint8_t)argument; break;
@@ -157,6 +160,9 @@ static void run_injected(uint32_t code, uint32_t argument) {
     case 6: operation_requested |= OP_CONSOLE; shell_nargs = 1; shell_function = queued_command; break;
     case 7: advance(argument); break;
     case 8: shell_nargs = 1; shell_function = queued_command; break;
+    case 9: set_s21_offset(real(argument)); break;
+    case 10: set_electrical_delay(0, real(argument)); break;
+    case 11: set_electrical_delay(1, real(argument)); break;
     default: exit(3);
   }
 }

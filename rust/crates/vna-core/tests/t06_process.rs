@@ -8,7 +8,10 @@
 //! The H's transform cases come from the F072 image with the bit-reversal table
 //! of its `fft` corrected (docs/rust-port/COMPAT.md, "F072 time-domain FFT");
 //! the H4's from the F303 image without fused multiply-add. `fft` itself is
-//! checked against a DFT in `math_golden.rs`.
+//! checked against a DFT in `math_golden.rs`. The firmware keeps the scale of
+//! the window between calls; some cases repeat a setting and so use the kept
+//! value. Some are -0.0 throughout, which gives -0.0 at step index 0 on the H4
+//! from 257 points.
 
 use vna_core::app::{AppState, H_DEFAULT_CONFIG, props_mode, sweep_mode, vna_mode};
 use vna_core::cal::Sample;
@@ -238,10 +241,16 @@ fn smoothing_matches_the_firmware() {
 }
 
 /// The input of a transform case, as `generated` of the vector script: all
-/// entries of both arrays, each part a multiple of 2^-23 in [-1, 1).
-fn generate<const POINTS: usize>(seed: u32, measured: &mut [[Sample; POINTS]; 2]) {
-    let mut state = u64::from(seed);
-    for part in measured.as_flattened_mut().as_flattened_mut() {
+/// entries of both arrays, each part a multiple of 2^-23 in [-1, 1). The seed
+/// `z` stands for -0.0 in every part.
+fn generate<const POINTS: usize>(seed: &str, measured: &mut [[Sample; POINTS]; 2]) {
+    let parts = measured.as_flattened_mut().as_flattened_mut();
+    if seed == "z" {
+        parts.fill(-0.0);
+        return;
+    }
+    let mut state: u64 = seed.parse().unwrap();
+    for part in parts {
         state = state
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
@@ -265,7 +274,7 @@ fn transform<const POINTS: usize, const FFT: usize>(
     points: u16,
     mode: u16,
     mask: u16,
-    seed: u32,
+    seed: &str,
 ) -> [u64; 2] {
     let mut app = Box::new(AppState::<POINTS>::zeroed());
     app.init(&H_DEFAULT_CONFIG);
@@ -290,7 +299,7 @@ fn transform_differences(fault: u16) -> (usize, usize) {
             number(2) as u16,
             number(3) as u16,
             number(4) as u16,
-            number(5),
+            words[5],
         );
         let got = match words[1] {
             "H" => transform::<H_POINTS, 256>(points, mode ^ fault, mask, seed),
@@ -317,10 +326,11 @@ fn transform_differences(fault: u16) -> (usize, usize) {
 
 #[test]
 fn transform_matches_the_firmware() {
-    assert_eq!(transform_differences(0), (82, 0));
-    // The cases tell another window apart.
+    assert_eq!(transform_differences(0), (126, 0));
+    // The cases tell another window apart, except the 8 of -0.0 throughout:
+    // their output is zeros whatever the window.
     assert_eq!(
         transform_differences(props_mode::TD_WINDOW_MINIMUM),
-        (82, 82)
+        (126, 118)
     );
 }
