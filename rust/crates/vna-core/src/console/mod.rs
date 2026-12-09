@@ -263,7 +263,9 @@ impl Console {
         wire.begin_reply_in_session();
         let mut words = Tokens::default();
         let line = self.line.borrow();
-        let result = match parse(line.bytes(), &mut words, wire) {
+        let command = parse(line.bytes(), &mut words, wire)
+            .map(|command| command.map(|spec| spec.for_board(board)));
+        let result = match command {
             Ok(Some(command)) => match if NESTED {
                 command.nested_admission(backend.activity())
             } else {

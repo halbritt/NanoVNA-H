@@ -68,8 +68,15 @@ class RfBus(I2c):
 
 
 class RfRecovery:
-    def __init__(self, bus):
+    def __init__(self, bus, symbols, card):
         self.bus = bus
+        self.config = symbols["config"]
+        self.app = symbols["T13_APP"]
+        self.card = card
+        self.save_notices = 0
+        # AppState places the aligned H4 Properties record immediately before Config.
+        self.properties = self.config - 16252
+        self.calibration = None
         fixture = (
             Path(__file__).resolve().parents[2]  # c-source-guard: allow (checked-in RF/DMA JSON fixture only)
             / "tests/reference-c-h4-4837afc/fixtures/h4-4837afc-rf-dma-recovery.json"
@@ -130,6 +137,53 @@ class RfRecovery:
         assert abs(actual - frequency) < 100 and drive == power, (actual, drive, frequency, power)
         print(f"H4 CLK1 register decode: {actual:.0f} Hz, drive bits {drive}", flush=True)
 
+    def calibration_snapshot(self):
+        image = self.bus.uc.mem_read(self.properties, 16252)
+        return (
+            bytes(image[12:20]), bytes(image[32:33]), bytes(image[34:38]),
+            bytes(image[208:-4]), bytes(self.bus.uc.mem_read(self.config + 26, 2)),
+        )
+
+    def seed_calibration(self):
+        # Seal a valid slot at the native H4 address. The actual recall command
+        # must install it, including all five 401-point coefficient arrays.
+        image = bytearray(self.bus.uc.mem_read(self.properties, 16252))
+        struct.pack_into("<5I", image, 0, 0x434f4e54, 10_000_000, 12_000_000, 9_000_000, 13_000_000)
+        struct.pack_into("<H", image, 26, 21)
+        image[32] = 2
+        struct.pack_into("<HH", image, 34, 401, 0x01e1)
+        for term in range(5):
+            for point in range(401):
+                phase = (point + 1) / 4096
+                real, imag = (1 + phase, -phase) if term in (2, 3) else (phase, -(term + 1) / 64)
+                struct.pack_into("<ff", image, 208 + (term * 401 + point) * 8, real, imag)
+        checksum = 0
+        for word, in struct.iter_unpack("<I", image[:-4]):
+            checksum = (((checksum << 1) | (checksum >> 31)) + word) & 0xffffffff
+        struct.pack_into("<I", image, len(image) - 4, checksum)
+        self.bus.uc.mem_write(0x08023800, bytes(image))
+        return bytes(image[208:-4])
+
+    def seed_paused_frequency_capture(self):
+        uc = self.bus.uc
+        # The C fixture starts with only CH0 valid and the RF fault latched.
+        # Seed that capture and its grid before the instrument retries RF setup.
+        assert uc.mem_read(self.app + 5, 1) == b"\x01"  # DisplayGrid from the calibration failure.
+        uc.mem_write(self.app + 1, b"\x01")  # CH0 is the only captured channel.
+        uc.mem_write(self.app + 5, b"\x00")  # Idle before the RF retry enters Verify.
+        uc.mem_write(self.config + 116, struct.pack("<ff", 0.25, -0.125) * 21)
+        mode, = struct.unpack("<H", uc.mem_read(self.config + 20, 2))
+        uc.mem_write(self.config + 20, struct.pack("<H", mode | 1))  # Automatic file names.
+        self.set_time_domain(False)
+
+    def set_time_domain(self, enabled):
+        address = self.properties + 24
+        mode, = struct.unpack("<H", self.bus.uc.mem_read(address, 2))
+        self.bus.uc.mem_write(address, struct.pack("<H", (mode & ~1) | int(enabled)))
+
+    def sd_activity(self):
+        return len(self.card.commands), self.card.reads, self.card.writes, self.card.idle_bytes
+
     def before_audio_interrupt(self):
         if self.pass_number == 14 and self.bus.transfers:
             assert not self.bus.transfers[-1][4], "acquisition continued after codec select NACK"
@@ -139,6 +193,9 @@ class RfRecovery:
             return None
         self.pass_number = passes
         bus = self.bus
+
+        def tap(x, y):
+            usb.extend(f"touch {x} {y}\rrelease\r".encode())
 
         def reply(command, result=b""):
             expected = command + b"\r\n" + result + b"ch> "
@@ -248,6 +305,73 @@ class RfRecovery:
             for row in rows:
                 tuple(map(float, row.split()))
             print("H4 second-channel NACK withheld binary output; DMA restored the two-point grid",
+                  flush=True)
+            self.seed_terms = self.seed_calibration()
+            usb.extend(b"recall 0\r")
+        elif passes == 19:
+            self.calibration = self.calibration_snapshot()
+            grid, power, points_and_status, terms, _ = self.calibration
+            assert grid == struct.pack("<II", 9_000_000, 13_000_000)
+            assert power == b"\x02" and terms == self.seed_terms
+            points, status = struct.unpack("<HH", points_and_status)
+            assert points == 401 and status & 0x01e1 == 0x01e1
+            self.previous_wakeups = wakeups
+            bus.selects_before_fault = 0
+            bus.reset_trace()
+            usb.extend(b"cal open\r")
+        elif passes == 20:
+            reply(b"cal open", b"Trace unavailable\r\n")
+            assert wakeups == self.previous_wakeups
+            assert bus.transfers[-1][:2] == (CODEC, 5) and bus.transfers[-1][4]
+            assert self.calibration_snapshot() == self.calibration
+            print("H4 calibration NACK preserved 16,040 term bytes, grid, power, status and bandwidth",
+                  flush=True)
+            bus.selects_before_fault = None
+            bus.reset_trace()
+            usb.extend(b"resume\r")
+        elif passes == 21:
+            reply(b"resume")
+            assert not bus.transfers
+            assert bus.uc.mem_read(self.properties + 31, 1)[0] == 3
+            usb.extend(b"power 2\r")
+        elif passes == 22:
+            reply(b"power 2")
+            assert not bus.transfers, "power did not dispatch before RF recovery"
+            assert wakeups == self.previous_wakeups
+            assert bus.uc.mem_read(self.properties + 31, 1)[0] == 2
+            print("H4 queued power dispatched ahead of RF recovery with zero DMA wakes", flush=True)
+            usb.extend(b"pause\r")
+        elif passes == 23:
+            reply(b"pause")
+            self.seed_paused_frequency_capture()
+            self.sd_before = self.sd_activity()
+            self.media_before = bytes(self.card.media)
+        elif passes in (24, 28, 32):
+            assert bus.uc.mem_read(self.app + 5, 1) == b"\x03"  # Verify
+            tap(140, 80)
+        elif passes == 25:
+            tap(450, 6 * 33 + 16)  # SD CARD, retained when the menu reopens.
+        elif passes in (26, 30, 34):
+            save_item = 2 if passes == 26 else 1
+            tap(450, save_item * 38 + 19)  # SAVE S2P or SAVE S1P
+        elif passes in (27, 31):
+            assert self.save_notices == (1 if passes == 27 else 2), (passes, self.save_notices, usb, output[-500:])
+            assert self.sd_activity() == self.sd_before
+            assert self.card.media == self.media_before
+            assert wakeups == self.previous_wakeups
+            self.set_time_domain(passes == 27)
+        elif passes == 35:
+            assert self.save_notices == 3
+            assert self.card.writes > self.sd_before[2]
+            header = b"!File created by NanoVNA\r\n# Hz S RI R 50\r\n"
+            _, match, data = bytes(self.card.media).partition(header)
+            assert match
+            rows = data.split(b"\r\n", 21)[:21]
+            assert len(rows) == 21
+            for index, row in enumerate(rows):
+                assert tuple(map(float, row.split())) == (10_000_000 + index * 100_000, 0.25, -0.125)
+            assert wakeups == self.previous_wakeups
+            print("H4 UI saved existing CH0 and rejected missing CH1/time-domain exports before SD traffic or DMA",
                   flush=True)
             return "done"
         return None

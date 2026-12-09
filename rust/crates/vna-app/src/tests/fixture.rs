@@ -44,6 +44,7 @@ pub struct Signals {
     pub dma_wait_ticks: Cell<u32>,
     pub dma_waits: Cell<u32>,
     pub bus_down: Cell<bool>,
+    pub codec_select_nack: Cell<bool>,
     bus_error: Cell<Option<I2cError>>,
     pub idles: Cell<u32>,
     pub synth_writes: Cell<usize>,
@@ -116,6 +117,7 @@ impl Model {
                 dma_wait_ticks: Cell::new(0),
                 dma_waits: Cell::new(0),
                 bus_down: Cell::new(false),
+                codec_select_nack: Cell::new(false),
                 bus_error: Cell::new(None),
                 idles: Cell::new(0),
                 synth_writes: Cell::new(0),
@@ -179,11 +181,12 @@ impl I2c for Model {
         if address.get() == 0x60 {
             self.0.synth_writes.set(self.0.synth_writes.get() + 1);
         }
-        if address.get() == 0x18 && bytes.first() == Some(&0x37) && bytes.len() == 5 {
+        let codec_select = address.get() == 0x18 && bytes.first() == Some(&0x37) && bytes.len() == 5;
+        if codec_select {
             self.0.codec_selections.borrow_mut().push(bytes[1]);
         }
         self.0.i2c_started.set(true);
-        if self.0.bus_down.get() {
+        if self.0.bus_down.get() || (codec_select && self.0.codec_select_nack.get()) {
             self.0.bus_error.set(Some(I2cError::Nack));
         }
     }

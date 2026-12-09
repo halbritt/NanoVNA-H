@@ -272,7 +272,7 @@ def experiment(
     records = DisplayRecords(uc, symbols, spi) if modal and modal.display else None
     spi.submissions = deque(maxlen=256)
     bus = RfBus(uc) if rf_test else I2c(uc, 0, addresses=(0x18, 0x60))
-    rf = RfRecovery(bus) if rf_test else None
+    rf = RfRecovery(bus, symbols, card) if rf_test else None
 
     def stack_write(machine, access, addr, size, value, arg):
         nonlocal scheduling
@@ -332,6 +332,9 @@ def experiment(
         "chSysHalt",
     ]
     ports = {symbols[n]: n for n in names}
+    if rf:
+        notice, = (addr for name, addr in symbols.items() if "saved_notice" in name)
+        ports[notice] = "rf save notice"
     if scenario == "version":
         ports[symbols["vna_start_console"]] = "console start"
     if modal:
@@ -364,6 +367,9 @@ def experiment(
         nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
         nonlocal button_pass, dma_phase, late_wait_ticks, dump_start_waits, freq_start_writes
         name = ports[pc]
+        if name == "rf save notice":
+            rf.save_notices += 1
+            return
         if name == "output queue":
             modal.queue = machine.reg_read(reg.UC_ARM_REG_R0)
             return
@@ -520,8 +526,8 @@ def experiment(
                 return
             passes = word(symbols["BOOT_HEARTBEAT"])
             if rf:
-                scheduling = rf.next_pass(passes, wakeups, usb_input, output)
-                if scheduling:
+                if passes > rf.pass_number:
+                    scheduling = rf.next_pass(passes, wakeups, usb_input, output) or "rf next pass"
                     machine.emu_stop()
                 return
             if dma_test:
@@ -624,6 +630,8 @@ def experiment(
                 modal.wake_writer(uc, symbols)
             finally:
                 irq = False
+            continue
+        if scheduling == "rf next pass":
             continue
         if scheduling == "overflow":
             break
