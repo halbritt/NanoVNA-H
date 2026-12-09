@@ -16,7 +16,8 @@ Comparison tiers (per accepted T11 M0 plan, lead Decision 6, R33 F1/F2, R53/b/c)
        the recognized `nanovna-reference-app-manifest 1` shape.
      - events.log: numeric tick prefix on every line, zero FAIL or "-> FAIL"
        lines on either side, ordered `expect-flash` `-> pass` sequence matching
-       the scenario's `expect-flash` directives, and equal bus-level flash
+       the scenario's `expect-flash` directives (with C-vs-Rust equality on
+       retained `expect-flash record` checksums), and equal bus-level flash
        counts (flash_erases, flash_programs, flash_errors).
      - lcd.trace: candidate wire invariants only (numeric tick prefixes,
        non-zero RAMWR 2C, non-zero MADCTL 36, all MADCTL values 28).
@@ -31,9 +32,11 @@ Comparison tiers (per accepted T11 M0 plan, lead Decision 6, R33 F1/F2, R53/b/c)
        pass); exact non-float replies (`--allow-build-time-diff` normalizes only
        the `Build Time:` line in place on `info`).
      - flash.bin (required whenever flash_erases/flash_programs > 0, and
-       compared whenever present on either side): byte-exact; flash.trace (if
+       compared whenever present on either side): exact board save-area extent
+       (32768 B for F072, 116736 B for F303) and byte-exact; flash.trace (if
        present on either side): numeric-tick-stripped exact.
-     - i2c.trace: strict numeric-tick-stripped payload sequence exact.
+     - i2c.trace: validated `i2c_bus` write/codec-annotation grammar on both
+       sides and strict numeric-tick-stripped payload sequence exact.
   3. Stated-rule comparison:
      - Host float command replies (data, scan): exact `\r\n` line endings,
        exact single-space delimiters, exact finite fixed-point tokens matching
@@ -66,6 +69,11 @@ PROMPT = b"ch> "
 FIXED_FLOAT_RE = re.compile(rb"^-?(?:0|[1-9]\d*)\.\d+$")
 DECIMAL_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
 INT_TOK_RE = re.compile(rb"^\d+$")
+I2C_EVENT_RE = re.compile(
+    r"^W (?P<addr>[0-7][0-9A-F])(?P<bytes>(?: [0-9A-F]{2})+)"
+    r"(?P<ann>(?: \| (?:page=(?:[0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])"
+    r"|p1r37=[0-9A-F]{2} input=(?:-1|0|1)))*)$"
+)
 SCENARIO_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
 FRAME_NAME_RE = re.compile(r"^[a-z0-9_]{1,63}$")
 MAX_WAIT_LIMIT_TICKS = 60_000_000
@@ -81,6 +89,21 @@ _PPM_G_LO_MASK = bytes(b & 0x1C for b in range(256))
 
 def _board_frame_dims(board: str) -> tuple[int, int]:
     return (480, 320) if board == "F303" else (320, 240)
+
+
+def _board_flash_bytes(board: str) -> int:
+    # Matches save-area extent in hardware.h / vna-hal::board::{H, H4}:
+    # F072: 0x08018000..0x08020000 (32768 B); F303: 0x08023800..0x08040000 (116736 B).
+    return 116_736 if board == "F303" else 32_768
+
+
+def _valid_i2c_event(ev: str) -> bool:
+    m = I2C_EVENT_RE.fullmatch(ev)
+    if m is None:
+        return False
+    if m.group("ann") and m.group("addr") != "18":
+        return False
+    return True
 
 
 def _rgb565_matches_ppm(rgb565: bytes, ppm: bytes, width: int, height: int) -> bool:
@@ -443,45 +466,48 @@ def _format_flash_receipt(kind: str, at: int, size: int, magic: int | None = Non
     return f"record@0x{at:08x}+{size}:0x{magic:08x}"
 
 
-def _parse_flash_pass_receipt(rest: str) -> tuple[str | None, str | None]:
-    """Validate an events.log `expect-flash ... -> pass ...` receipt's range & length."""
+def _parse_flash_pass_receipt(rest: str) -> tuple[str | None, str | None, str | None]:
+    """Validate an events.log `expect-flash ... -> pass ...` receipt's range, length & checksum."""
     left, right = rest.split(" -> pass ", 1)
     left = left.split("#", 1)[0].strip()
     ltoks = left.split()
     rtext = right.strip()
     if not ltoks:
-        return None, f"malformed expect-flash receipt {rest!r}"
+        return None, None, f"malformed expect-flash receipt {rest!r}"
     if ltoks[0] == "erased":
         if len(ltoks) != 3:
-            return None, f"malformed expect-flash erased receipt {rest!r}"
+            return None, None, f"malformed expect-flash erased receipt {rest!r}"
         at, e1 = _parse_kv_u32(ltoks[1], "at", 0)
         sz, e2 = _parse_kv_u32(ltoks[2], "size", 0)
         m = re.fullmatch(r"(\d+) bytes erased", rtext)
         if e1 or e2 or at is None or sz is None or sz == 0 or not m:
-            return None, f"malformed expect-flash erased receipt {rest!r}"
+            return None, None, f"malformed expect-flash erased receipt {rest!r}"
         passed_n = _parse_strict_uint(m.group(1), min_val=1, max_val=0xFFFFFFFF)
         if passed_n != sz:
-            return None, f"malformed expect-flash erased receipt {rest!r} (erased length {passed_n} != size {sz})"
-        return _format_flash_receipt("erased", at, sz), None
+            return None, None, f"malformed expect-flash erased receipt {rest!r} (erased length {passed_n} != size {sz})"
+        return _format_flash_receipt("erased", at, sz), None, None
     if ltoks[0] == "record":
         if len(ltoks) != 4:
-            return None, f"malformed expect-flash record receipt {rest!r}"
+            return None, None, f"malformed expect-flash record receipt {rest!r}"
         at, e1 = _parse_kv_u32(ltoks[1], "at", 0)
         sz, e2 = _parse_kv_u32(ltoks[2], "size", 0)
         mg, e3 = _parse_kv_u32(ltoks[3], "magic", 0)
         m = re.fullmatch(r"magic, checksum 0x([0-9a-fA-F]{8})", rtext)
         if e1 or e2 or e3 or at is None or sz is None or mg is None or (at % 4 != 0) or (sz % 4 != 0) or sz < 8 or not m:
-            return None, f"malformed expect-flash record receipt {rest!r}"
-        return _format_flash_receipt("record", at, sz, mg), None
-    return None, f"malformed expect-flash receipt {rest!r}"
+            return None, None, f"malformed expect-flash record receipt {rest!r}"
+        return _format_flash_receipt("record", at, sz, mg), f"0x{m.group(1).lower()}", None
+    return None, None, f"malformed expect-flash receipt {rest!r}"
 
 
-def _parse_events_log(path: Path, label: str, errors: list[str]) -> tuple[dict[str, int] | None, list[str]]:
+def _parse_events_log(
+    path: Path, label: str, errors: list[str]
+) -> tuple[dict[str, int] | None, list[str], list[str | None]]:
     if not path.is_file():
         errors.append(f"{label}: missing events.log")
-        return None, []
+        return None, [], []
     counts: dict[str, int] | None = None
     flash_passes: list[str] = []
+    flash_checksums: list[str | None] = []
     for lineno, line in enumerate(path.read_text("utf-8").splitlines(), 1):
         s = line.strip()
         if not s:
@@ -495,11 +521,12 @@ def _parse_events_log(path: Path, label: str, errors: list[str]) -> tuple[dict[s
         elif " -> FAIL" in line:
             errors.append(f"{label}: events.log contains directive FAIL: {line.strip()}")
         if len(parts) >= 3 and parts[1] == "expect-flash" and " -> pass " in parts[2]:
-            receipt, rerr = _parse_flash_pass_receipt(parts[2])
+            receipt, csum, rerr = _parse_flash_pass_receipt(parts[2])
             if rerr is not None:
                 errors.append(f"{label}: events.log:{lineno}: {rerr}")
             elif receipt is not None:
                 flash_passes.append(receipt)
+                flash_checksums.append(csum)
         if len(parts) >= 3 and parts[1] == "summary":
             kv = {}
             for tok in parts[2].split():
@@ -513,8 +540,8 @@ def _parse_events_log(path: Path, label: str, errors: list[str]) -> tuple[dict[s
             counts = kv
     if counts is None or any(k not in counts for k in FLASH_KEYS):
         errors.append(f"{label}: events.log missing summary flash counts ({FLASH_KEYS})")
-        return None, flash_passes
-    return counts, flash_passes
+        return None, flash_passes, flash_checksums
+    return counts, flash_passes, flash_checksums
 
 
 def compare_events_log(
@@ -524,8 +551,8 @@ def compare_events_log(
     errors: list[str],
     summary: dict,
 ) -> tuple[dict[str, int] | None, dict[str, int] | None]:
-    cc, c_passes = _parse_events_log(c_dir / "events.log", "C", errors)
-    rc, r_passes = _parse_events_log(r_dir / "events.log", "Rust", errors)
+    cc, c_passes, c_checksums = _parse_events_log(c_dir / "events.log", "C", errors)
+    rc, r_passes, r_checksums = _parse_events_log(r_dir / "events.log", "Rust", errors)
     if cc is not None and rc is not None and cc != rc:
         errors.append(f"events.log flash counts differ: C={cc} Rust={rc}")
     if expected_flash_ops is not None:
@@ -534,6 +561,10 @@ def compare_events_log(
                 errors.append(
                     f"{label}: events.log expect-flash pass sequence {passes} != scenario {expected_flash_ops}"
                 )
+    if cc is not None and rc is not None and c_passes == r_passes and c_checksums != r_checksums:
+        errors.append(
+            f"events.log expect-flash record checksums differ: C={c_checksums} Rust={r_checksums}"
+        )
     summary["events_flash"] = {"c": cc, "rust": rc}
     return cc, rc
 
@@ -1604,6 +1635,11 @@ def compare_i2c_trace(c_dir: Path, r_dir: Path, errors: list[str], summary: dict
     rl = strip_tick_lines(rp, "Rust", errors)
     if not cl or not rl:
         errors.append(f"i2c.trace has zero events (C={len(cl)} Rust={len(rl)})")
+    for label, events in (("C", cl), ("Rust", rl)):
+        for idx, ev in enumerate(events):
+            if not _valid_i2c_event(ev):
+                errors.append(f"{label}: i2c.trace event #{idx}: malformed I2C event {ev!r}")
+                break
     if len(cl) != len(rl):
         errors.append(f"i2c.trace event count differs: C={len(cl)} Rust={len(rl)}")
     for idx, (a, b) in enumerate(zip(cl, rl)):
@@ -1645,11 +1681,13 @@ def compare_flash(
     r_dir: Path,
     c_counts: dict[str, int] | None,
     r_counts: dict[str, int] | None,
+    board: str,
     errors: list[str],
     summary: dict,
 ) -> None:
     cf = c_dir / "flash.bin"
     rf = r_dir / "flash.bin"
+    want_flash_bytes = _board_flash_bytes(board)
     flash_written = any(
         (counts or {}).get("flash_erases", 0) > 0 or (counts or {}).get("flash_programs", 0) > 0
         for counts in (c_counts, r_counts)
@@ -1665,11 +1703,17 @@ def compare_flash(
         else:
             cb = cf.read_bytes()
             rb = rf.read_bytes()
-            if not cb or not rb:
-                errors.append(f"flash.bin is empty (C={len(cb)}B Rust={len(rb)}B)")
+            if len(cb) != want_flash_bytes or len(rb) != want_flash_bytes:
+                errors.append(
+                    f"flash.bin size invalid for {board} "
+                    f"(got C={len(cb)}B Rust={len(rb)}B want {want_flash_bytes}B)"
+                )
             elif cb != rb:
                 errors.append(f"flash.bin differs (C={len(cb)}B Rust={len(rb)}B)")
-            summary["flash_bin"] = {"status": "exact" if (cb and cb == rb) else "mismatch", "bytes": len(cb)}
+            summary["flash_bin"] = {
+                "status": "exact" if (len(cb) == want_flash_bytes and cb == rb) else "mismatch",
+                "bytes": len(cb),
+            }
     ct = c_dir / "flash.trace"
     rt = r_dir / "flash.trace"
     if ct.is_file() or rt.is_file():
@@ -1721,7 +1765,7 @@ def compare_records(
         errors.append("missing console.bin in C or Rust record")
     compare_i2c_trace(c_dir, r_dir, errors, summary)
     compare_lcd_trace(c_dir, r_dir, errors, summary)
-    compare_flash(c_dir, r_dir, c_flash_counts, r_flash_counts, errors, summary)
+    compare_flash(c_dir, r_dir, c_flash_counts, r_flash_counts, board, errors, summary)
     return (len(errors) == 0), errors, summary
 
 
@@ -1892,8 +1936,8 @@ def build_self_check_cases(
     # 6. flash.bin and flash.trace comparisons (when both records contain them).
     f_ref = _make_copy(c_dir, work_dir / "ctrl-flash-ref")
     f_cand = _make_copy(c_dir, work_dir / "ctrl-flash-cand")
-    (f_ref / "flash.bin").write_bytes(b"\xff" * 64)
-    (f_cand / "flash.bin").write_bytes(b"\xff" * 63 + b"\x00")
+    (f_ref / "flash.bin").write_bytes(b"\xff" * 32768)
+    (f_cand / "flash.bin").write_bytes(b"\xff" * 32767 + b"\x00")
     _resign_sums(f_ref)
     check_neg("flash-bin-differs", f_cand, "flash.bin differs", ref_dir=f_ref)
 
@@ -2958,7 +3002,7 @@ def build_self_check_cases(
     for d in (eflash_ref, eflash_cand):
         (d / "flash.bin").write_bytes(b"")
     _resign_sums(eflash_ref)
-    check_neg("flash-bin-empty-both", eflash_cand, "flash.bin is empty", ref_dir=eflash_ref)
+    check_neg("flash-bin-empty-both", eflash_cand, "flash.bin size invalid for F072 (got C=0B Rust=0B want 32768B)", ref_dir=eflash_ref)
 
     # 28. R53d MEDIUM-3 INTAKE CONTROLS: flash receipt validation & unasserted data/capture shape.
     scn_ef_rng = work_dir / "ctrl-ef-range.scn"
@@ -3143,6 +3187,64 @@ def build_self_check_cases(
         "manifest.json spi_timing mismatch (Rust): got None want 'timed'",
         expected_spi_timing="timed",
         allow_c_candidate=False,
+    )
+
+    # 31. R53e IMPORTED-RECORD INTAKE CONTROLS (symmetric corruption on both sides + record receipt checksum):
+    for tag, bad_i2c, want_i2c_err in (
+        ("invalid-grammar", b"0 not-an-i2c-event\n", "C: i2c.trace event #0: malformed I2C event 'not-an-i2c-event'"),
+        ("addr-over-7bit", b"0 W 80 00\n", "C: i2c.trace event #0: malformed I2C event 'W 80 00'"),
+        ("no-data-bytes", b"0 W 60\n", "C: i2c.trace event #0: malformed I2C event 'W 60'"),
+        ("codec-ann-on-synth", b"0 W 60 00 01 | page=0\n", "C: i2c.trace event #0: malformed I2C event 'W 60 00 01 | page=0'"),
+    ):
+        bi_ref = _make_copy(c_dir, work_dir / f"ctrl-r53e-i2c-{tag}-ref")
+        bi_cand = _make_copy(c_dir, work_dir / f"ctrl-r53e-i2c-{tag}-cand")
+        for d in (bi_ref, bi_cand):
+            (d / "i2c.trace").write_bytes(bad_i2c)
+        _resign_sums(bi_ref)
+        check_neg(f"i2c-trace-{tag}-both", bi_cand, want_i2c_err, ref_dir=bi_ref)
+
+    sf_ref = _make_copy(c_dir, work_dir / "ctrl-r53e-one-byte-flash-ref")
+    sf_cand = _make_copy(c_dir, work_dir / "ctrl-r53e-one-byte-flash-cand")
+    for d in (sf_ref, sf_cand):
+        (d / "flash.bin").write_bytes(b"\xff")
+    _resign_sums(sf_ref)
+    check_neg(
+        "flash-bin-short-extent-both",
+        sf_cand,
+        "flash.bin size invalid for F072 (got C=1B Rust=1B want 32768B)",
+        ref_dir=sf_ref,
+    )
+
+    scn_ef_csum = work_dir / "ctrl-r53e-ef-csum.scn"
+    scn_ef_csum.write_text(
+        scn_no_mag.read_text("utf-8").replace(
+            "\nend",
+            "\nexpect-flash record at=0x0801f800 size=116 magic=0x434f4e56\nend",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    efc_ref = _make_copy(c_dir, work_dir / "ctrl-r53e-ef-csum-ref")
+    efc_cand = _make_copy(c_dir, work_dir / "ctrl-r53e-ef-csum-cand")
+    (efc_ref / "events.log").write_text(
+        (efc_ref / "events.log").read_text("utf-8")
+        + "134825 expect-flash record at=0x0801f800 size=116 magic=0x434f4e56 -> pass magic, checksum 0x3954ad68\n",
+        encoding="utf-8",
+    )
+    (efc_cand / "events.log").write_text(
+        (efc_cand / "events.log").read_text("utf-8")
+        + "134825 expect-flash record at=0x0801f800 size=116 magic=0x434f4e56 -> pass magic, checksum 0x00000000\n",
+        encoding="utf-8",
+    )
+    for d in (efc_ref, efc_cand):
+        _bind_manifest_scenario(d, scn_ef_csum)
+    _resign_sums(efc_ref)
+    check_neg(
+        "events-log-flash-record-checksum-differs",
+        efc_cand,
+        "events.log expect-flash record checksums differ: C=['0x3954ad68'] Rust=['0x00000000']",
+        ref_dir=efc_ref,
+        scn=scn_ef_csum,
     )
 
     return pos_cases, neg_cases

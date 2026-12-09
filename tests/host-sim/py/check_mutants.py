@@ -295,6 +295,32 @@ def main(argv: list[str]) -> int:
             "if not (allow_c_candidate and _is_c_oracle_manifest(data)):",
             "if not _is_c_oracle_manifest(data):",
         ),
+        # R53e imported-record intake logic mutants:
+        (
+            "i2c.trace event grammar validation bypassed (R53e-2)",
+            "if not _valid_i2c_event(ev):",
+            "if False:",
+        ),
+        (
+            "i2c.trace event grammar checks Rust only (R53e-2)",
+            'for label, events in (("C", cl), ("Rust", rl)):',
+            'for label, events in (("Rust", rl),):',
+        ),
+        (
+            "i2c.trace codec annotation address check bypassed (R53e-2)",
+            'if m.group("ann") and m.group("addr") != "18":',
+            "if False:",
+        ),
+        (
+            "flash.bin board extent check weakened to non-empty only (R53e-2)",
+            "if len(cb) != want_flash_bytes or len(rb) != want_flash_bytes:",
+            "if not cb or not rb:",
+        ),
+        (
+            "events.log expect-flash record checksum parity bypassed (R53e-2)",
+            "if cc is not None and rc is not None and c_passes == r_passes and c_checksums != r_checksums:",
+            "if False:",
+        ),
     ]
     extra_killed = 0
     for label, pat, repl in extra_checks:
