@@ -345,28 +345,39 @@ model_tests() {
   "$models/check.sh" "$B/sim-models" || die "model tests failed"
 }
 
+# One scenario: O2 twice, O0 and the sanitizer build. The four give the same
+# outputs, the two O2 manifests are equal, and the outputs equal
+# expected/NAME.SHA256SUMS.
+check_scenario() { # check_scenario RUNS NAME
+  local r=$1 n=$2 fail=0 run
+  for run in O2:a O2:b O0:a san:a; do
+    local v=${run%%:*} k=${run##*:} rc=0
+    run_one "$B/$v/refapp" "$here/scenarios/$n.scn" "$r/$n-$v-$k" "$v" || rc=$?
+    say "$n $v ($k): exit $rc; $(grep -c ' -> pass' "$r/$n-$v-$k/events.log" || true) checks passed, $(grep -c ' -> FAIL' "$r/$n-$v-$k/events.log" || true) failed"
+    [ $rc -eq 0 ] || { tail -5 "$r/$n-$v-$k.stderr" >&2; fail=1; }
+  done
+  compare_sums "$r/$n-O2-a/SHA256SUMS" "$r/$n-O2-b/SHA256SUMS" "$n O2 run twice" || { say "FAIL: $n O2 runs differ"; fail=1; }
+  cmp -s "$r/$n-O2-a/manifest.json" "$r/$n-O2-b/manifest.json" && say "same manifest: $n O2 run twice" || { say "FAIL: the manifests of two $n O2 runs differ"; fail=1; }
+  compare_sums "$r/$n-O2-a/SHA256SUMS" "$r/$n-O0-a/SHA256SUMS" "$n O0 and O2" || { say "FAIL: $n O0 and O2 differ"; fail=1; }
+  compare_sums "$r/$n-O2-a/SHA256SUMS" "$r/$n-san-a/SHA256SUMS" "$n san and O2" || { say "FAIL: the $n sanitizer run differs from O2"; fail=1; }
+  "${PY[@]}" ubsan "$here/patches/ubsan-triaged.txt" "$r/$n-san-a.stderr" || fail=1
+  if [ -f "$here/expected/$n.SHA256SUMS" ]; then
+    compare_sums "$here/expected/$n.SHA256SUMS" "$r/$n-O2-a/SHA256SUMS" "expected/$n.SHA256SUMS" || { say "FAIL: $n differs from expected/$n.SHA256SUMS"; fail=1; }
+  else
+    say "FAIL: expected/$n.SHA256SUMS is missing"; fail=1
+  fi
+  return $fail
+}
+
 cmd_check() {
   cmd_build
-  local r=$B/runs fail=0 scn=$here/scenarios/S1.scn
+  local r=$B/runs fail=0 scn
   rm -rf "$r"; mkdir -p "$r"
   scope_check
   model_tests
-  for run in O2:a O2:b O0:a san:a; do
-    local v=${run%%:*} k=${run##*:} rc=0
-    run_one "$B/$v/refapp" "$scn" "$r/S1-$v-$k" "$v" || rc=$?
-    say "S1 $v ($k): exit $rc; $(grep -c ' -> pass' "$r/S1-$v-$k/events.log" || true) checks passed, $(grep -c ' -> FAIL' "$r/S1-$v-$k/events.log" || true) failed"
-    [ $rc -eq 0 ] || { tail -5 "$r/S1-$v-$k.stderr" >&2; fail=1; }
+  for scn in "$here"/scenarios/*.scn; do
+    check_scenario "$r" "$(basename "$scn" .scn)" || fail=1
   done
-  compare_sums "$r/S1-O2-a/SHA256SUMS" "$r/S1-O2-b/SHA256SUMS" "O2 run twice" || { say "FAIL: O2 runs differ"; fail=1; }
-  cmp -s "$r/S1-O2-a/manifest.json" "$r/S1-O2-b/manifest.json" && say "same manifest: O2 run twice" || { say "FAIL: the manifests of two O2 runs differ"; fail=1; }
-  compare_sums "$r/S1-O2-a/SHA256SUMS" "$r/S1-O0-a/SHA256SUMS" "O0 and O2" || { say "FAIL: O0 and O2 differ"; fail=1; }
-  compare_sums "$r/S1-O2-a/SHA256SUMS" "$r/S1-san-a/SHA256SUMS" "san and O2" || { say "FAIL: the sanitizer run differs from O2"; fail=1; }
-  "${PY[@]}" ubsan "$here/patches/ubsan-triaged.txt" "$r/S1-san-a.stderr" || fail=1
-  if [ -f "$here/expected/S1.SHA256SUMS" ]; then
-    compare_sums "$here/expected/S1.SHA256SUMS" "$r/S1-O2-a/SHA256SUMS" "expected/S1.SHA256SUMS" || { say "FAIL: S1 differs from expected/S1.SHA256SUMS"; fail=1; }
-  else
-    say "FAIL: expected/S1.SHA256SUMS is missing"; fail=1
-  fi
   scenario_controls "$r" || fail=1
   limit_controls "$r" || fail=1
   controls "$r" || fail=1
@@ -401,6 +412,16 @@ scenario_controls() {
     "directives-at-limit|0|${head}$(printf 'run for 10us\n%.0s' $(seq 4095))"$'\nend\n'
     "too-many-directives|2|${head}$(printf 'run for 10us\n%.0s' $(seq 4096))"$'\nend\n'
     "too-large|2|${head}$(printf '#%01000d\n' $(seq 1050))"$'\nend\n'
+    "reply-no-send|1|${head}"$'run until console-wait\nexpect-reply ""\nend\n'
+    "reply-differs|1|${head}"$'run until console-wait\nsend "version\\r"\nrun until console-wait\nexpect-reply "1.2.49\\r\\n"\nend\n'
+    "reply-unquoted|2|${head}"$'expect-reply Config\nend\n'
+    "flash-record-erased|1|${head}"$'run until console-wait\nexpect-flash record at=0x08018000 size=4252 magic=0x434f4e54\nend\n'
+    "flash-wrong-magic|1|${head}"$'run until console-wait\nsend "save 0\\r"\nrun until console-wait\nexpect-flash record at=0x08018000 size=4252 magic=0x434f4e56\nend\n'
+    "flash-erased-written|1|${head}"$'run until console-wait\nsend "save 0\\r"\nrun until console-wait\nexpect-flash erased at=0x08018000 size=32768\nend\n'
+    "flash-outside|1|${head}"$'run until console-wait\nexpect-flash erased at=0x08000000 size=2048\nend\n'
+    "flash-bad-number|2|${head}"$'expect-flash erased at=0x0801800g size=2048\nend\n'
+    "flash-part-word|2|${head}"$'expect-flash record at=0x08018002 size=4252 magic=0x434f4e54\nend\n'
+    "flash-over-32-bits|2|${head}"$'expect-flash erased at=0x108018000 size=2048\nend\n'
   )
   mkdir -p "$r/neg"
   for c in "${cases[@]}"; do
@@ -469,17 +490,23 @@ controls() {
     name=$(basename "$c" .patch)
     must=$(sed -n 's/^# must-change: //p' "$c")
     [ -n "$must" ] || die "control $name names no output (# must-change:)"
+    # Optional: "# scenario: NAME" (default S1) and "# must-exit: N".
+    local n want rc=0
+    n=$(sed -n 's/^# scenario: //p' "$c"); n=${n:-S1}
+    want=$(sed -n 's/^# must-exit: //p' "$c")
+    [ -f "$here/scenarios/$n.scn" ] || die "control $name names no scenario $n"
     make_farm "$B/ctl-$name/farm" "${patches[@]}" "$c"
     compile_variant O2 "$B/ctl-$name/farm" "$B/ctl-$name/O2"
-    run_one "$B/ctl-$name/O2/refapp" "$here/scenarios/S1.scn" "$r/S1-ctl-$name" "O2" || true
-    for got in $(comm -23 <(awk '{print $2, $1}' "$r/S1-O2-a/SHA256SUMS" | sort) \
-                          <(awk '{print $2, $1}' "$r/S1-ctl-$name/SHA256SUMS" | sort) | cut -d' ' -f1); do
+    run_one "$B/ctl-$name/O2/refapp" "$here/scenarios/$n.scn" "$r/$n-ctl-$name" "O2" || rc=$?
+    for got in $(comm -23 <(awk '{print $2, $1}' "$r/$n-O2-a/SHA256SUMS" | sort) \
+                          <(awk '{print $2, $1}' "$r/$n-ctl-$name/SHA256SUMS" | sort) | cut -d' ' -f1); do
       changed+="$got "
     done
     local m missing=""
     for m in $must; do case " $changed " in *" $m "*) ;; *) missing+="$m " ;; esac; done
     if [ -n "$missing" ]; then say "FAIL: control $name did not change: $missing(changed: ${changed:-nothing})"; fail=1
-    else say "control $name flagged: changed ${changed}(required: $must)"; fi
+    elif [ -n "$want" ] && [ "$rc" != "$want" ]; then say "FAIL: control $name exited $rc, expected $want"; fail=1
+    else say "control $name flagged on $n: changed ${changed}(required: $must)${want:+; exit $rc}"; fi
   done
   return $fail
 }

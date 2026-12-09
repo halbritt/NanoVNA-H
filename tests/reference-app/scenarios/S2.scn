@@ -1,0 +1,56 @@
+nanovna-scenario 1
+# S2: the flash through the console (slice 2). From an erased flash: a recall
+# of an empty slot, a sweep saved to slot 1 and recalled, saveconfig, a wrong
+# and the right clearconfig key, then a save after the erase.
+# Addresses, sizes and magics: docs/rust-port/INVENTORY.md P-SLOTS, P-PROPS,
+# P-CONFIG; expect-flash record checks the P-CHECKSUM rule. Replies: main.c
+# cmd_recall, cmd_save, cmd_sweep, cmd_saveconfig, cmd_clearconfig.
+# Format: README.md, "Scenario format".
+scenario S2
+board F072
+dut tone refl=0.5 trans=0.8
+
+run until console-wait            # boot with the flash erased: no config, slot 0 invalid
+run for 1s                        # Thread1: UI init and sweeps
+expect-flash erased at=0x08018000 size=32768
+send "recall 1\r"                 # slot 1 is erased
+run until console-wait
+expect-reply "Err, default load\r\n"
+send "sweep 2000000 20000000 21\r"
+run until console-wait
+expect-reply ""
+send "save 1\r"                   # silent when it succeeds
+run until console-wait
+expect-reply ""
+expect-flash record at=0x08019800 size=4252 magic=0x434f4e54
+send "sweep 50000 900000000 101\r"
+run until console-wait
+expect-reply ""
+send "recall 1\r"
+run until console-wait
+expect-reply ""
+send "sweep\r"
+run until console-wait
+expect-reply "2000000 20000000 21\r\n"
+send "saveconfig\r"
+run until console-wait
+expect-reply "Config saved\r\n"
+expect-flash record at=0x0801f800 size=116 magic=0x434f4e56
+send "clearconfig 4321\r"
+run until console-wait
+expect-reply "Key unmatched.\r\n"
+send "clearconfig 1234\r"
+run until console-wait
+expect-reply "Config and all cal data cleared.\r\nDo reset manually to take effect. Then do touch cal and save.\r\n"
+expect-flash erased at=0x08018000 size=32768
+send "recall 1\r"                 # erased again
+run until console-wait
+expect-reply "Err, default load\r\n"
+send "save 0\r"                   # the sweep recalled from slot 1 is still current
+run until console-wait
+expect-reply ""
+expect-flash record at=0x08018000 size=4252 magic=0x434f4e54
+expect-flash erased at=0x08019800 size=26624   # slots 1 to 4 and the config page
+run for 1s
+frame saved
+end

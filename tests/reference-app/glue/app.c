@@ -349,6 +349,7 @@ static void main_thread(void *arg) {
 
 void app_start(void) {
   bus_flash_map(FLASH_START_ADDRESS, FLASH_TOTAL_SIZE, FLASH_PAGESIZE);
+  bus_flash_save_area(SAVE_PROP_CONFIG_ADDR, SAVE_FULL_AREA_SIZE); /* flash.bin */
   /* Output pins as board.h initializes them before main() */
   GPIOA->ODR = VAL_GPIOA_ODR;
   GPIOB->ODR = VAL_GPIOB_ODR;

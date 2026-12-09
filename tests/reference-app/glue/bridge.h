@@ -44,6 +44,7 @@ void bus_audio_fill(int16_t *dst, uint32_t frames, int32_t input, uint32_t f_rf_
 void bus_flash_map(uint32_t base, uint32_t size, uint32_t pagesize); /* maps it erased */
 int32_t bus_flash_erase_page(uint32_t addr);
 int32_t bus_flash_program(uint32_t addr, const uint16_t *src, uint32_t count);
+void bus_flash_save_area(uint32_t base, uint32_t size); /* the window flash.bin holds */
 
 /* ---- glue/app.c: firmware side, called by os.c and runner.c ---- */
 void app_start(void);                  /* creates the main thread */
