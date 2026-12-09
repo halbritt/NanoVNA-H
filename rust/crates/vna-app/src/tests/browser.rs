@@ -69,7 +69,7 @@ fn exercise<B: Profile<P>, const P: usize>() {
                     .map(|n| (n, std::format!("F{:02}.CMD", npage + n).into_bytes()))
                     .collect::<Vec<_>>()
             );
-            dev.port.service(dev.state, false); // Begin the interactive shell before the modal script.
+            dev.port.service_nested(dev.state); // Begin the interactive shell before the modal script.
             let output = io.output.borrow().len();
             let draws = io.lcd_commands.borrow().len();
             dev.state.set_sweep_mode(sweep_mode::UI_BUSY);

@@ -511,11 +511,11 @@ pub fn shell<B: Profile<N>, const N: usize>(
     io: &Signals,
     line: &[u8],
 ) -> Vec<u8> {
-    port.service(app, false);
+    port.service_nested(app);
     io.output.borrow_mut().clear();
     io.input.borrow_mut().extend(line);
     io.input.borrow_mut().push_back(b'\r');
-    port.service(app, false);
-    port.service(app, true);
+    port.service_nested(app);
+    port.service_top(app);
     core::mem::take(&mut *io.output.borrow_mut())
 }

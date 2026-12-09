@@ -144,10 +144,6 @@ impl<'a> Wire<'a> {
         }
     }
 
-    pub(super) fn begin_reply(&self) {
-        self.begin_reply_for(self.usb.borrow().generation());
-    }
-
     pub(super) fn begin_reply_for(&self, generation: u32) {
         if self.generation.get() != generation {
             self.generation.set(generation);
