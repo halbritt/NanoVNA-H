@@ -29,9 +29,13 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
     #[inline(never)]
     pub(crate) fn process_input(&mut self, state: &mut AppState<N>) {
         self.latch_inputs();
-        ui::process(&mut Device::new(state, self));
+        let handled_input = ui::process(&mut Device::new(state, self));
         // The THRESHOLD keypad writes the shared configuration during this pass.
         self.sync_threshold(state.config.harmonic_threshold);
+        if !handled_input && state.sweep_mode() & app::sweep_mode::UI_MODE != 0 {
+            // No front-panel handler owns the workspace at this service point.
+            self.service_nested(state);
+        }
     }
 }
 
@@ -61,6 +65,13 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     fn clear_requests(&mut self) {
         self.port.input_bits = 0;
         self.port.command_break = false;
+    }
+    fn begin_input(&mut self) {
+        if let Some((console, wire)) = self.port.idle_console()
+            && console.cancel_pending_workspace(self, wire).is_err()
+        {
+            self.port.command_break = true;
+        }
     }
     fn ui_claim(&mut self, flag: u8) {
         self.state.set_sweep_mode(flag);

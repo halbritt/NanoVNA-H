@@ -207,6 +207,8 @@ pub trait Host<const POINTS: usize> {
     fn requests(&self) -> u8;
     /// `operation_requested = OP_NONE`, ui.c:4076.
     fn clear_requests(&mut self);
+    /// A recognized lever event or pressed touch can hold the panel until release.
+    fn begin_input(&mut self) {}
     /// `shell_ui_claim`, main.c:257: set `flag` in `sweep_mode` and cancel a
     /// stored console command, which then answers `err: busy`.
     fn ui_claim(&mut self, flag: u8);
@@ -509,6 +511,8 @@ pub struct Ui {
     pub(crate) page_drawn: u8,
     /// Active untimed waits that can advance on remote touch or release.
     pub(crate) input_wait_depth: u8,
+    /// A recognized input started in the current UI pass.
+    handling_input: bool,
     /// `file_count`, vna_browser.c:20: the files of the format on the card,
     /// zero until the first page is drawn. `page_count` follows from it.
     pub(crate) file_count: u16,
@@ -543,6 +547,7 @@ impl Ui {
             file_flags: 0,
             page_drawn: 0,
             input_wait_depth: 0,
+            handling_input: false,
             file_count: 0,
             page: 0,
         }
@@ -586,6 +591,10 @@ impl Ui {
     /// A remote finger must be able to reach the UI during an untimed input wait.
     pub fn waiting_for_input(&self) -> bool {
         self.input_wait_depth != 0
+    }
+
+    pub fn handling_input(&self) -> bool {
+        self.handling_input
     }
 
     /// The last touch: x, y, the remote state of [`input::remote`], whether
@@ -645,12 +654,14 @@ pub fn mode_normal<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     host.ui().mode = mode::NORMAL;
 }
 
-/// `ui_process`, ui.c:4058.
-pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
+/// `ui_process`, ui.c:4058. Returns whether this pass handled input.
+pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> bool {
     browser::retry_notices(host);
     if host.requests() & op::LEVER != 0 {
         let status = input::btn_check(host);
         if status != 0 {
+            host.ui().handling_input = true;
+            host.begin_input();
             let mode = host.ui().mode;
             match mode {
                 mode::NORMAL => normal::lever(host, status),
@@ -664,6 +675,8 @@ pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     if host.requests() & op::TOUCH != 0 {
         let status = input::touch_check(host);
         if status == input::touch::PRESSED || status == input::touch::DOWN {
+            host.ui().handling_input = true;
+            host.begin_input();
             let (x, y) = input::touch_position(host);
             let mode = host.ui().mode;
             match mode {
@@ -676,6 +689,7 @@ pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     }
     input::touch_start_watchdog(host);
     host.clear_requests();
+    core::mem::take(&mut host.ui().handling_input)
 }
 
 /// The console command `touchcal` (main.c:2583): `ui_touch_cal_exec`, then
