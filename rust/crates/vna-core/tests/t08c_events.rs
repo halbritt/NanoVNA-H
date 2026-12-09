@@ -2002,8 +2002,8 @@ fn screens_match_c() {
             script += &format!("brightness {percent}\n");
         }
         // The brightness item of the H4 menu: steps in both directions, a
-        // held lever to each end, a click together with a direction, which
-        // is a step, and the click that ends it.
+        // held lever to each end, both directions at once, and the click
+        // that ends it.
         let item = find_button(&bench, "menu_brightness_acb", 0);
         assert_eq!(item.is_some(), board.h4, "{target}");
         if let Some((menu, position)) = &item {
@@ -2016,8 +2016,7 @@ fn screens_match_c() {
                 (
                     10,
                     "at 300 buttons 4\nat 2200 buttons 0\nat 2600 buttons 1\nat 6000 buttons 0\n\
-                      at 6400 buttons 3\nat 6460 buttons 0\nat 6800 buttons 6\nat 6860 buttons 0\n\
-                      at 7200 buttons 5\nat 7260 buttons 0\nat 7600 buttons 2\nat 7700 buttons 0\n",
+                      at 6400 buttons 5\nat 6460 buttons 0\nat 6800 buttons 2\nat 6900 buttons 0\n",
                 ),
                 (0, "at 300 buttons 2\nat 400 buttons 0\n"),
             ] {
@@ -2039,10 +2038,109 @@ fn screens_match_c() {
             let wait = rust.iter().position(|line| line == "sleep 1").unwrap();
             rust.remove(wait);
             assert_eq!(first_difference(&c, &rust), Some(wait), "{target}");
+            brightness_click_ends_the_steps(&bench, target, item.as_ref().unwrap());
         } else {
             assert!(!reached.contains("backlight"), "{target}");
         }
     }
+}
+
+/// The one place where the port leaves ui.c on purpose (lead, 2026-12-08):
+/// the step loop of the brightness item ends on the click event of
+/// `btn_wait_release` too, and the item closes with the value last shown.
+///
+/// In C the loop ends only when `btn_wait_release` gives zero. That function
+/// gives the click event when the push differs from the stored lever state
+/// and stores nothing then (ui.c:298-301). After a lever sample with the push
+/// and a direction both new, its result is the click event at every sample
+/// after the release of the push, so C repeats the pass until a reset.
+///
+/// A case runs C and the port up to the sample where they part, with a way
+/// out for C where C has none, and then the port alone.
+fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, usize)) {
+    let (menu, position) = item;
+    let script = |inputs: &str| {
+        let mut script = format!(
+            "poke brightness 50\nmode_normal\nset {menu}\nmode_menu\npoke selection {position}\n\
+             at 200 buttons 0\n{inputs}"
+        );
+        lever(&mut script, 2);
+        script
+    };
+    let both = |inputs: &str| {
+        let script = script(inputs);
+        (
+            bench.c_record(&script),
+            bench.rust_record(&script, Fault::None),
+        )
+    };
+    // The port alone: without a way out these scripts have no end in C.
+    let port = |inputs: &str| bench.rust_record(&script(inputs), Fault::None);
+    let shown = |record: &[String]| {
+        let steps = record.iter().filter(|line| line.starts_with("backlight "));
+        steps.count()
+    };
+    // The item is closed (normal mode) and the stored value is `value`.
+    let closed = |record: &[String], value: u8| {
+        let last = record.last().unwrap();
+        assert!(last.starts_with("state mode=0 "), "{target}: {last}");
+        assert!(last.contains(&format!(" br={value} ")), "{target}: {last}");
+    };
+    // Where the two records part: directly after the first sample of
+    // `btn_wait_release` that follows a step (the 200 ms wait of the step
+    // and the 10 ms wait of the sample). C shows the same value again there,
+    // which is one more pass of the step loop; the port shows nothing more.
+    let parts = |c: &[String], rust: &[String]| {
+        let leave = first_difference(c, rust).expect("the port leaves C in this script");
+        assert_eq!(
+            [c[leave - 2].as_str(), c[leave - 1].as_str()],
+            ["sleep 200", "sleep 10"],
+            "{target}"
+        );
+        let step = leave - 3;
+        assert!(c[step].starts_with("backlight "), "{target}: {}", c[step]);
+        assert!(c[leave].starts_with("text "), "{target}: {}", c[leave]);
+        assert_eq!(c[leave + 1], c[step], "{target}");
+        assert!(
+            !rust[leave].starts_with("text "),
+            "{target}: {}",
+            rust[leave]
+        );
+        c[step].clone()
+    };
+
+    // Push and down in one sample, both released 60 ms later. C enters the
+    // state without an end at the sample 210 ms after the lever sample; the
+    // port closes the item there. So that the C script ends, it gets a way
+    // out that the port does not need: at its second sample the push is down
+    // again with the other direction, which is a change without the push,
+    // and `btn_wait_release` gives zero. A click then ends the item in C.
+    let inputs = "at 300 buttons 3\nat 360 buttons 0\n";
+    let way_out = "at 700 buttons 6\nat 760 buttons 0\nat 1100 buttons 2\nat 1200 buttons 0\n";
+    let (c, rust) = both(&format!("{inputs}{way_out}"));
+    let step = parts(&c, &rust);
+    let rust = port(inputs);
+    assert_eq!(shown(&rust), 1, "{target}");
+    assert!(rust.contains(&step), "{target}: the step to 45");
+    closed(&rust, 45);
+
+    // Push and up stay down for more than 500 ms. The long-push event is no
+    // click and no step. At the release of the push C gives the click event
+    // for ever; the port closes the item. This script is not run in C,
+    // because it has no end there.
+    let rust = port("at 300 buttons 6\nat 1500 buttons 0\n");
+    assert!(shown(&rust) > 1, "{target}: passes while the push is down");
+    closed(&rust, 55);
+
+    // The same rule changes one path that has an end in C: a push that comes
+    // while a direction is held. C takes no click from it and stays in the
+    // item; the port closes the item.
+    let inputs = "at 300 buttons 1\nat 400 buttons 3\nat 600 buttons 0\n";
+    let (c, rust) = both(&format!("{inputs}at 1100 buttons 2\nat 1200 buttons 0\n"));
+    parts(&c, &rust);
+    let rust = port(inputs);
+    assert_eq!(shown(&rust), 1, "{target}");
+    closed(&rust, 45);
 }
 
 /// The lever in a menu: steps, held repeat, leaving past either end, a long

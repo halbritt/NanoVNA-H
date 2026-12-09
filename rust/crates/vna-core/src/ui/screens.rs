@@ -234,6 +234,12 @@ fn print_brightness<const POINTS: usize, H: Host<POINTS>>(host: &mut H, value: i
 
 /// The action of `menu_brightness_acb`, ui.c:1437 (H4): the lever changes
 /// the backlight in steps of five percent until a click.
+///
+/// One change against C (lead, 2026-12-08, README "Decisions of M2"): the
+/// step loop ends on the click event of `btn_wait_release` too, and the item
+/// then closes with the value last shown. In C the loop ends only on zero.
+/// After a lever sample with the push and a direction both new, C can stay
+/// in the loop until a reset.
 pub(crate) fn brightness<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     let board = H::BOARD;
     let centre = board.lcd_width as i32 / 2;
@@ -268,7 +274,8 @@ pub(crate) fn brightness<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
                 set_brightness(host, value as u8);
                 host.wait(200 * TICKS_PER_MS);
                 status = input::btn_wait_release(host);
-                if status == 0 {
+                // C: `while ((status = btn_wait_release()) != 0)`.
+                if status == 0 || status == event::CLICK {
                     break;
                 }
             }
