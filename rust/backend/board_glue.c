@@ -125,7 +125,7 @@ bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
 /* ChibiOS restarts its timeout when obtaining the next byte or USB buffer.
    Drain what is available immediately, then wait for one byte using only the
    remaining budget. Queue reset or timeout can return an accepted prefix. */
-static size_t queue_once(bool uart, bool send, uint8_t *buf, size_t len, systime_t wait) {
+static inline __attribute__((always_inline)) size_t queue_once(bool uart, bool send, uint8_t *buf, size_t len, systime_t wait) {
   if (uart) {
     if (send) return oqWriteTimeout(&SD1.oqueue, buf, len, wait);
     return iqReadTimeout(&SD1.iqueue, buf, len, wait);
@@ -133,7 +133,7 @@ static size_t queue_once(bool uart, bool send, uint8_t *buf, size_t len, systime
   if (send) return obqWriteTimeout(&SDU1.obqueue, buf, len, wait);
   return ibqReadTimeout(&SDU1.ibqueue, buf, len, wait);
 }
-static size_t queue_transfer(bool uart, bool send,
+static inline __attribute__((always_inline)) size_t queue_transfer(bool uart, bool send,
                              uint8_t *buf, size_t len, systime_t timeout) {
   size_t done = 0;
   size_t request = len;
@@ -166,9 +166,17 @@ size_t vna_stream_read(bool uart, uint8_t *dst, size_t len, uint32_t ticks) {
 }
 size_t vna_stream_write(bool uart, const uint8_t *src, size_t len, uint32_t ticks) {
   vna_require_unlocked();
-  if (!uart && !vna_cdc_connected()) return 0;
-  /* The send path passes the buffer only to const-qualified queue writes. */
-  return queue_transfer(uart, true, (uint8_t *)src, len, ticks);
+  /* Select the concrete queue before a full buffer can put the thread to
+     sleep. Both outputs use the same timeout and partial-transfer policy. */
+  if (uart) return queue_transfer(true, true, (uint8_t *)src, len, ticks);
+  if (!vna_cdc_connected()) return 0;
+  return queue_transfer(false, true, (uint8_t *)src, len, ticks);
+}
+/* The selected USART shell sends the entire LCD record with a blocking
+   queue write, as streamWrite(SD1) does in the C instrument. */
+size_t vna_uart_display_write(const uint8_t *src, size_t len) {
+  vna_require_unlocked();
+  return oqWriteTimeout(&SD1.oqueue, src, len, TIME_INFINITE);
 }
 uint32_t vna_uart_clock(void) { return SD1.clock; }
 void vna_uart_baud(uint32_t baud) {

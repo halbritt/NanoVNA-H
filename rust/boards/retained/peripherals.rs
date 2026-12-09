@@ -16,10 +16,12 @@ unsafe extern "C" {
     fn vna_usb_reset(enabled: bool);
     fn vna_uart_reset();
     fn adc_vbat_read() -> i16;
-    fn vna_cdc_connected() -> bool;
-    fn vna_usb_generation() -> u32;
+    pub(super) fn vna_cdc_connected() -> bool;
+    pub(super) fn vna_usb_generation() -> u32;
     fn vna_stream_read(uart: bool, dst: *mut u8, len: usize, timeout_ticks: u32) -> usize;
-    fn vna_stream_write(uart: bool, src: *const u8, len: usize, timeout_ticks: u32) -> usize;
+    pub(super) fn vna_stream_write(uart: bool, src: *const u8, len: usize, timeout_ticks: u32) -> usize;
+    #[cfg(feature = "instrument")]
+    pub(super) fn vna_uart_display_write(src: *const u8, len: usize) -> usize;
     fn vna_uart_baud(baud: u32);
     fn vna_uart_clock() -> u32;
     fn flash_erase_pages(address: u32, count: u32) -> i32;

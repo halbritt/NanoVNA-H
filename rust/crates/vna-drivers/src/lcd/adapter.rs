@@ -6,27 +6,7 @@ use vna_hal::{GpioPin, SpiBus};
 
 use super::{HLineSpan, Lcd, PanelFamily, Rotation};
 
-/// Encoded header length (`6`-byte opcode/CRLF + four LE `i16` values) matching `remote_region_t` (`nanovna.h:400-411`).
-pub const REMOTE_HEADER_LEN: usize = 14;
-
-/// Encode a `UI-REMOTE` header (`"fill\r\n"` or `"bulk\r\n"` + `x, y, w, h` in LE `i16`).
-#[inline]
-pub const fn encode_remote_header(
-    opcode: [u8; 6],
-    x: u16,
-    y: u16,
-    w: u16,
-    h: u16,
-) -> [u8; REMOTE_HEADER_LEN] {
-    let xb = x.to_le_bytes();
-    let yb = y.to_le_bytes();
-    let wb = w.to_le_bytes();
-    let hb = h.to_le_bytes();
-    [
-        opcode[0], opcode[1], opcode[2], opcode[3], opcode[4], opcode[5],
-        xb[0], xb[1], yb[0], yb[1], wb[0], wb[1], hb[0], hb[1],
-    ]
-}
+pub use vna_core::console::backend::{REMOTE_HEADER_LEN, encode_remote_header};
 
 /// Optional USB remote-desktop mirror hook (`UI-REMOTE`: `lcd.c:668-719`).
 pub trait RemoteMirror {

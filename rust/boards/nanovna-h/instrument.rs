@@ -10,6 +10,26 @@ use vna_core::{plot::H as Geometry, storage::H_POINTS as POINTS};
 use vna_core::{plot::H4 as Geometry, storage::H4_POINTS as POINTS};
 
 struct TargetHal;
+// Both the shell and the display are on the instrument thread. A blocked
+// queue write can switch threads but cannot run another shell callback.
+impl vna_core::console::wire::DisplayOutput for TargetHal {
+    fn connected(&self) -> bool {
+        unsafe { peripherals::vna_cdc_connected() }
+    }
+    fn generation(&self) -> u32 {
+        unsafe { peripherals::vna_usb_generation() }
+    }
+    fn now(&self) -> vna_hal::Ticks {
+        vna_hal::Monotonic::now(&crate::BoardClock)
+    }
+    fn transmit(&self, src: &[u8], timeout: vna_hal::Ticks) -> usize {
+        unsafe { peripherals::vna_stream_write(false, src.as_ptr(), src.len(), timeout.0) }
+    }
+    fn transmit_serial(&self, src: &[u8]) -> usize {
+        unsafe { peripherals::vna_uart_display_write(src.as_ptr(), src.len()) }
+    }
+}
+
 impl vna_app::Hal<POINTS> for TargetHal {
     type Board = Geometry;
     type Pin = peripherals::Pin;
@@ -49,6 +69,16 @@ impl vna_app::Hal<POINTS> for TargetHal {
     }
     type Clock = crate::BoardClock;
     type Audio = audio::BoardAudio;
+    #[inline(always)]
+    fn mirror_region(
+        console: &vna_core::console::Console,
+        wire: &vna_core::console::wire::Wire<'_>,
+        header: &[u8; 14],
+        pixels: &[u8],
+    ) -> bool {
+        console.send_display_record(wire, &TargetHal, header, pixels).is_ok()
+            && unsafe { peripherals::vna_cdc_connected() }
+    }
     fn working_i2c(i2c: &mut Self::I2c) {
         i2c.use_working_timing();
     }

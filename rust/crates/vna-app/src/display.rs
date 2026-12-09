@@ -2,12 +2,12 @@
 use crate::{Hal, Port, Profile};
 use vna_core::{
     app::{AppState, PlotHooks, sweep_mode},
-    console::{Console, backend::Region, wire::Wire},
+    console::{Console, wire::Wire},
     fmt,
     gfx::{self, CellPos, CellSurface, FontSet, Pixel},
     math, plot,
 };
-use vna_drivers::lcd::{LcdDisplay, LcdPort, RemoteMirror};
+use vna_drivers::lcd::{encode_remote_header, LcdDisplay, LcdPort, RemoteMirror};
 use vna_hal::RtcControl;
 
 /// The directory page keeps names in the second cell after the file closes.
@@ -18,12 +18,10 @@ pub(crate) enum DrawScratch<'a> {
 }
 
 pub(crate) enum UiDraw<'a> {
-    Text(&'a [u8]),
     Bitmap(u8, u8, &'a [u8]),
     Digit(u8),
     Character(u8, u8),
     ScaledText(&'a [u8], u8),
-    Print(&'a [u8], &'a [fmt::Arg<'a>], fmt::Decimal),
     Line(i16, i16),
 }
 
@@ -116,60 +114,57 @@ fn rect(r: plot::Rect) -> gfx::Rect {
         h: r.h,
     }
 }
-struct Desktop<'io> {
+struct Desktop<'io, H, const N: usize> {
+    hal: core::marker::PhantomData<H>,
     console: Option<&'io (Console, Wire<'io>)>,
     stop: bool,
 }
 
-impl<'io> Desktop<'io> {
-    fn new<const N: usize>(app: &AppState<N>, console: Option<&'io (Console, Wire<'io>)>) -> Self {
+impl<'io, H: Hal<N>, const N: usize> Desktop<'io, H, N> {
+    fn new(app: &AppState<N>, console: Option<&'io (Console, Wire<'io>)>) -> Self {
         Self {
             console: console.filter(|_| app.sweep_mode() & sweep_mode::REMOTE != 0),
             stop: false,
+            hal: core::marker::PhantomData,
         }
     }
 
-    fn send(&mut self, region: Region<'_>) {
+    #[inline(always)]
+    fn send(&mut self, header: &[u8; 14], pixels: &[u8]) {
         if let Some((console, wire)) = self.console
-            && (console.send_region(wire, region).is_err() || !wire.usb_connected())
+            && !H::mirror_region(console, wire, header, pixels)
         {
             self.console = None;
             self.stop = true;
         }
     }
 
-    fn finish<const N: usize>(self, app: &mut AppState<N>) {
+    fn finish(self, app: &mut AppState<N>) {
         if self.stop {
             app.clear_sweep_mode(sweep_mode::REMOTE);
         }
     }
 }
 
-impl RemoteMirror for Desktop<'_> {
+impl<H: Hal<N>, const N: usize> RemoteMirror for Desktop<'_, H, N> {
     fn on_fill(&mut self, x: u16, y: u16, w: u16, h: u16, color: u16) {
-        self.send(Region {
-            x: x as i16,
-            y: y as i16,
-            width: w as i16,
-            height: h as i16,
-            fill: true,
-            pixels: &color.to_le_bytes(),
-        });
+        self.send(&encode_remote_header(*b"fill\r\n", x, y, w, h), &color.to_le_bytes());
     }
     fn on_bulk(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) {
-        self.send(Region {
-            x: x as i16,
-            y: y as i16,
-            width: w as i16,
-            height: h as i16,
-            fill: false,
-            pixels,
-        });
+        self.send(&encode_remote_header(*b"bulk\r\n", x, y, w, h), pixels);
     }
 }
 
+type UiTarget<'a, 'io, H, const N: usize> = LcdPort<
+    'a,
+    <H as Hal<N>>::Pin,
+    <<H as Hal<N>>::Board as Profile<N>>::Panel,
+    <H as Hal<N>>::Spi,
+    Desktop<'io, H, N>,
+>;
+
 struct Output<'a, 'io, H: Hal<N>, const N: usize> {
-    display: LcdDisplay<'a, H::Pin, <H::Board as Profile<N>>::Panel, H::Spi, Desktop<'io>>,
+    display: LcdDisplay<'a, H::Pin, <H::Board as Profile<N>>::Panel, H::Spi, Desktop<'io, H, N>>,
     rtc: &'a mut H::Rtc,
     slot: u16,
     battery: i16,
@@ -225,7 +220,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         h: u16,
         pixel: Pixel,
     ) {
-        let mut desktop = Desktop::new(app, self.console);
+        let mut desktop = Desktop::<H, N>::new(app, self.console);
         let mut target = LcdPort {
             lcd: &mut self.panel,
             spi: &mut self.spi,
@@ -250,7 +245,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         if self.spi.take_fault() {
             return Err(Error::Display);
         }
-        let mut desktop = Desktop::new(app, self.console);
+        let mut desktop = Desktop::<H, N>::new(app, self.console);
         desktop.on_bulk(0, y, w, 1, &pixels[..usize::from(w) * 2]);
         desktop.finish(app);
         Ok(())
@@ -280,20 +275,21 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         );
     }
 
-    pub(crate) fn draw_ui(
+    // The caller selects its drawing operation at compile time. In particular
+    // a plain message cannot enter the printf formatter on the ARM stack.
+    #[inline(always)]
+    fn with_ui_display(
         &mut self,
         scratch: &mut DrawScratch<'_>,
         app: &mut AppState<N>,
-        x: i16,
-        y: i16,
-        item: UiDraw<'_>,
+        draw: impl FnOnce(&mut gfx::Gfx<'_>, &mut gfx::DrawCtx<'_, UiTarget<'_, '_, H, N>>),
     ) {
         let fonts = Platform::<N>::FONTS;
         let mut colors = gfx::ColorState::new(&app.config.palette);
         colors.foreground = self.ui_fg;
         colors.background = self.ui_bg;
         let mut gfx = gfx::Gfx::new(colors, fonts);
-        let mut mirror = Desktop::new(app, self.console);
+        let mut mirror = Desktop::<H, N>::new(app, self.console);
         let scratch = match scratch {
             DrawScratch::File(first_half) => &mut first_half[..],
             DrawScratch::FirstCell => match self.workspace.as_deref_mut() {
@@ -314,39 +310,72 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
             target: &mut target,
             scratch,
         };
+        draw(&mut gfx, &mut ctx);
+        // A control byte can set the colors for the next draw.
+        self.ui_fg = gfx.colors.foreground;
+        self.ui_bg = gfx.colors.background;
+        mirror.finish(app);
+    }
+
+    pub(crate) fn draw_text(
+        &mut self,
+        scratch: &mut DrawScratch<'_>,
+        app: &mut AppState<N>,
+        x: i16,
+        y: i16,
+        bytes: &[u8],
+    ) {
+        let font = self.ui_font;
+        self.with_ui_display(scratch, app, |gfx, ctx| {
+            gfx.set_font(font);
+            gfx.draw_text_bytes(ctx, x as u16, y as u16, bytes);
+        });
+    }
+
+    pub(crate) fn draw_print(
+        &mut self,
+        scratch: &mut DrawScratch<'_>,
+        app: &mut AppState<N>,
+        x: i16,
+        y: i16,
+        pattern: &[u8],
+        args: &[fmt::Arg<'_>],
+        decimal: fmt::Decimal,
+    ) {
+        let font = self.ui_font;
+        self.with_ui_display(scratch, app, |gfx, ctx| {
+            gfx.set_font(font);
+            gfx.decimal = decimal;
+            gfx.draw_printf(ctx, x as u16, y as u16, pattern, args);
+        });
+    }
+
+    pub(crate) fn draw_ui(
+        &mut self,
+        scratch: &mut DrawScratch<'_>,
+        app: &mut AppState<N>,
+        x: i16,
+        y: i16,
+        item: UiDraw<'_>,
+    ) {
         let (x, y) = (x as u16, y as u16);
-        match item {
-            UiDraw::Text(bytes) => {
-                gfx.set_font(self.ui_font);
-                gfx.draw_text_bytes(&mut ctx, x, y, bytes);
-                // A color control byte in one string affects the next draw.
-                self.ui_fg = gfx.colors.foreground;
-                self.ui_bg = gfx.colors.background;
-            }
-            UiDraw::Print(pattern, args, decimal) => {
-                gfx.set_font(self.ui_font);
-                gfx.decimal = decimal;
-                gfx.draw_printf(&mut ctx, x, y, pattern, args);
-                self.ui_fg = gfx.colors.foreground;
-                self.ui_bg = gfx.colors.background;
-            }
+        self.with_ui_display(scratch, app, |gfx, ctx| match item {
             UiDraw::Line(x1, y1) => gfx.draw_line(
-                &mut ctx,
+                ctx,
                 i32::from(x as i16),
                 i32::from(y as i16),
                 x1.into(),
                 y1.into(),
             ),
             UiDraw::Bitmap(width, height, bits) => {
-                gfx.blit_bitmap(&mut ctx, x, y, width.into(), height.into(), bits)
+                gfx.blit_bitmap(ctx, x, y, width.into(), height.into(), bits)
             }
-            UiDraw::Digit(glyph) => gfx.draw_num_font(&mut ctx, glyph, x, y),
+            UiDraw::Digit(glyph) => gfx.draw_num_font(ctx, glyph, x, y),
             UiDraw::Character(ch, size) => {
-                gfx.draw_char_size(&mut ctx, ch, x, y, size);
+                gfx.draw_char_size(ctx, ch, x, y, size);
             }
-            UiDraw::ScaledText(bytes, size) => gfx.draw_string_size(&mut ctx, bytes, x, y, size),
-        }
-        mirror.finish(app);
+            UiDraw::ScaledText(bytes, size) => gfx.draw_string_size(ctx, bytes, x, y, size),
+        });
     }
 
     /// Draw the pending plot requests on the instrument thread.
@@ -358,7 +387,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         let Some(workspace) = self.workspace.as_deref_mut() else {
             return;
         };
-        let mut mirror = Desktop::new(app, self.console);
+        let mut mirror = Desktop::<H, N>::new(app, self.console);
         let display = LcdDisplay::new(
             &mut self.panel,
             &mut self.spi,

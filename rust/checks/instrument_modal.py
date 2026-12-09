@@ -1,14 +1,19 @@
 """Drive the real UI and read its console reply from the linked ChibiOS output queue."""
 
 import struct
-from unicorn import UC_HOOK_CODE, arm_const as reg
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE, arm_const as reg
 from boot import FLASH
 from stack import disk_image
 
 
 class ModalConsole:
     def __init__(self, h4, scenario):
-        self.script = scenario == "script-busy"
+        self.script = scenario.startswith("script-")
+        self.display = scenario.startswith("script-display")
+        self.serial = scenario.endswith("-uart")
+        self.h4 = h4
+        self.expect_record = bytearray()
+        self.record_parts = 0
         width, height, menu_height = (480, 320, 305) if h4 else (320, 240, 233)
 
         def tap(x, y):
@@ -19,6 +24,8 @@ class ModalConsole:
             return tap(width - 30, row * index + row // 2)
 
         self.steps = [b"pause\r", b"sweep 1000000 2000000 3\r", b"pause\r", tap(140, 80)]
+        if self.display:
+            self.steps.insert(3, b"refresh on\r")
         if self.script:
             # CONFIG, MORE, COMMAND, LOAD, first file.
             self.steps.extend((menu(9, 7), menu(9 if h4 else 8, 2), menu(9, 7),
@@ -96,17 +103,35 @@ class ModalConsole:
             assert not self.in_dialog, "version executed within the message box"
             self.checked_reply = True
 
+    def transfer_record(self, data, records):
+        if not records.observe(data):
+            return False
+        # The title/background fill arrives first. Exercise one complete
+        # glyph, including its longer borrowed pixel slice, under backpressure.
+        if (self.in_dialog and self.stage == len(self.steps) and not self.expect_record
+                and len(data) == 14 and data.startswith(b"bulk\r\n")):
+            self.record_parts = 3
+        if self.record_parts:
+            self.expect_record.extend(data)
+            self.record_parts -= 1
+            return True
+        return False
+
     def on_enqueue(self, uc):
         # Snapshot before the queue links the thread. Execute the actual sleep
         # and register save to check both the kernel guard and the stack tail.
         wait = uc.reg_read(reg.UC_ARM_REG_R1)
-        if wait and self.injected:
-            assert self.sleep is None and 0 < wait <= 10000 and self.queue
+        if wait and (self.injected or self.expect_record):
+            assert self.sleep is None and self.queue
+            assert wait == 0xffffffff if self.serial else 0 < wait <= 10000
             self.sleep = uc.context_save(), bytes(uc.mem_read(0x20000000, self.ram_size))
 
     def drain(self, uc, symbols):
         # Stand in for the host consuming endpoint buffers. Their lengths and
         # payloads come from the firmware's actual ChibiOS buffer queue.
+        if self.serial:
+            self.drain_uart(uc, symbols)
+            return
         context = uc.context_save()
         scratch = 0x21004000
         uc.mem_map(scratch, 8192)
@@ -135,6 +160,41 @@ class ModalConsole:
             uc.context_restore(context)
             uc.mem_unmap(scratch, 8192)
 
+    def drain_uart(self, uc, symbols):
+        # Each hardware TX-empty interrupt moves one queued byte into TDR.
+        # Model the shift register emptying, and read the actual TDR write.
+        saved = uc.context_save()
+        irq = 37 if self.h4 else 27
+        usart = 0x40013800
+        read = lambda address: int.from_bytes(uc.mem_read(address, 4), "little")
+        vector = read(FLASH + (16 + irq) * 4)
+        def sent(machine, access, addr, size, value, arg):
+            self.received.append(value & 255)
+            machine.mem_write(usart + 0x1c, bytes(4))
+        def epilogue(machine, pc, size, arg):
+            machine.reg_write(reg.UC_ARM_REG_R0, 0xfffffff1)
+        tdr = uc.hook_add(UC_HOOK_MEM_WRITE, sent, begin=usart + 0x28, end=usart + 0x28)
+        exit_pc = symbols["_port_irq_epilogue"]
+        exit_hook = uc.hook_add(UC_HOOK_CODE, epilogue, begin=exit_pc, end=exit_pc)
+        try:
+            for _ in range(66):
+                if not (read(usart) & 0x80):
+                    return
+                uc.context_restore(saved)
+                uc.reg_write(reg.UC_ARM_REG_PRIMASK, 0)
+                uc.reg_write(reg.UC_ARM_REG_CONTROL, 0)
+                uc.reg_write(reg.UC_ARM_REG_XPSR, (1 << 24) | (irq + 16))
+                uc.reg_write(reg.UC_ARM_REG_MSP, symbols["__main_stack_end__"])
+                uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+                uc.mem_write(usart + 0x1c, (0x80).to_bytes(4, "little"))
+                uc.emu_start(vector | 1, FLASH, count=150000)
+                assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+            raise AssertionError("USART TX queue did not drain")
+        finally:
+            uc.hook_del(tdr)
+            uc.hook_del(exit_hook)
+            uc.context_restore(saved)
+
     def wake_writer(self, uc, symbols):
         # Model the USB completion before the timeout. Resume *inside* the
         # original write after its wait; it must copy and queue the bytes.
@@ -147,7 +207,8 @@ class ModalConsole:
         uc.reg_write(reg.UC_ARM_REG_PC, uc.reg_read(reg.UC_ARM_REG_LR))
 
     def verify(self, uc, symbols, card):
-        assert self.injected and self.recovery and self.checked_reply and self.switch_depth and card.reads
+        assert self.injected and self.recovery and self.switch_depth and card.reads
+        assert self.checked_reply or self.display
         if not self.script:
             assert card.writes
         self.drain(uc, symbols)
@@ -157,9 +218,13 @@ class ModalConsole:
         version = b"version\r\n1.2.50\r\nch> "
         expected = (b"trace\r\nerr: busy\r\nch> touch 180 70\r\nch> release\r\nch> "
                     if self.script else version) + version
+        if self.display:
+            assert self.expect_record and self.record_parts == 0
+            expected = bytes(self.expect_record)
         assert received == expected, (received, expected)
         total = self.switch_depth + self.allowance
         assert total <= 1744, (self.switch_depth, self.allowance)
         assert bytes(uc.mem_read(symbols["__process_stack_base__"], 4)) == b"\x55" * 4
-        print(f"Nested CDC: {len(received)} exact bytes, context switch PSP "
+        transport = "USART" if self.serial else "CDC"
+        print(f"Nested {transport}: {len(received)} exact bytes, context switch PSP "
               f"{self.switch_depth} + {self.allowance} = {total}/1744 B")

@@ -2,7 +2,7 @@
 use crate::{
     Hal, Port, Profile, Settings,
     commands::Device,
-    display::{DrawScratch, UiDraw},
+    display::DrawScratch,
 };
 use core::cell::RefCell;
 use vna_core::{
@@ -106,6 +106,32 @@ fn panel<const N: usize>() -> &'static image::Panel {
         &image::Panel::H
     }
 }
+// The directory entry is scratch for the selection only. Borrow the caller's
+// filename while an open file draws a picture or runs an interactive script.
+#[inline(never)]
+fn select_browser_name<'a>(
+    fs: &mut dyn FileSystem,
+    kind: Kind,
+    ordinal: u16,
+    delete: bool,
+    name: &'a mut [u8; ui::FILE_NAME_BYTES],
+) -> Result<&'a [u8], ui::BrowserFile> {
+    let mut entry = files::Entry::empty();
+    files::browser::select(fs, kind, ordinal.into(), &mut entry)
+        .map_err(|_| ui::BrowserFile::None)?;
+    let selected = entry.name();
+    if delete {
+        let _ = fs.unlink(selected);
+        return Err(ui::BrowserFile::None);
+    }
+    if kind == Kind::Bin {
+        return Err(ui::BrowserFile::None);
+    }
+    let out = &mut name[..selected.len()];
+    out.copy_from_slice(selected);
+    Ok(out)
+}
+
 impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
     /// Release the whole workspace only after FatFs drops its registered objects.
     fn with_ui_files<T>(
@@ -207,24 +233,12 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
             if fs.mount().is_err() {
                 return Err(ui::BrowserFile::MountFailed);
             }
-            let mut entry = files::Entry::empty();
-            if files::browser::select(fs, kind, ordinal.into(), &mut entry).is_err() {
-                return Err(ui::BrowserFile::None);
-            }
-            if delete {
-                let _ = fs.unlink(entry.name());
-                return Err(ui::BrowserFile::None);
-            }
-            if kind == Kind::Bin {
-                return Err(ui::BrowserFile::None);
-            }
+            let selected = select_browser_name(fs, kind, ordinal, delete, name)?;
             {
                 let mut p = device.port.borrow_mut();
                 p.ui_fg = Pixel(device.state.config.palette[ColorId::Fg as usize]);
                 p.ui_bg = Pixel(device.state.config.palette[ColorId::Bg as usize]);
             }
-            let selected = entry.name();
-            name[..selected.len()].copy_from_slice(selected);
             let mut stale = false;
             let closed = fs
                 .with_file(selected, Open::Read, &mut |file, size| match kind {
@@ -240,12 +254,12 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
                         image::load(file, selected, kind, panel::<N>(), scratch, device)?;
                         let y =
                             H::Board::UI.lcd_height as i16 - 3 * ui::draw::FONT_STR_HEIGHT as i16;
-                        device.port.borrow_mut().draw_ui(
+                        device.port.borrow_mut().draw_text(
                             &mut DrawScratch::File(scratch),
                             device.state,
                             0,
                             y,
-                            UiDraw::Text(selected),
+                            selected,
                         );
                         Ok(())
                     }

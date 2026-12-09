@@ -1782,3 +1782,30 @@ fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
     }
     assert!(non_black_shadow_observed, "shadow color 0x5678 must be rendered and compared in 30k oracle");
 }
+
+#[test]
+fn printf_chunks_preserve_long_fields_colors_and_error_prefixes() {
+    let mut message = vec![b'M'; 31];
+    message.extend_from_slice(b"\x02\x04 next line\n");
+    message.extend_from_slice(&[b'P'; 65]);
+    for (fonts, w, h) in [(&FontSet::H, 320, 240), (&FontSet::H4, 480, 320)] {
+        for error in [false, true] {
+            let mut expected_bytes = message.clone();
+            expected_bytes.extend_from_slice(b" -17");
+            let mut reference = FramebufferTarget::new(w, h, w == 480);
+            let mut target = FramebufferTarget::new(w, h, w == 480);
+            Gfx::new(ColorState::default(), fonts).draw_text_bytes(
+                &mut DrawCtx { target: &mut reference, scratch: &mut [0; 512] },
+                2, 3, &expected_bytes,
+            );
+            let mut gfx = Gfx::new(ColorState::default(), fonts);
+            let count = gfx.draw_printf(
+                &mut DrawCtx { target: &mut target, scratch: &mut [0; 512] },
+                2, 3, if error { b"%s %d%d" } else { b"%s %d" },
+                &[Arg::Str(&message), Arg::Signed(-17)],
+            );
+            assert_eq!(count, if error { 0 } else { expected_bytes.len() });
+            assert_eq!(target.trace, reference.trace);
+        }
+    }
+}
