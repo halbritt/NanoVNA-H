@@ -359,3 +359,155 @@ def exact_and_tol(err):
     the binary64 rounding of the exact value and is rounded up."""
     x = float(err.v)
     return x, f64_up(err.e + abs(err.v - Fraction(x)))
+
+
+# -- fft: fast dyadic-rational Err evaluator for radix-2 butterflies --------
+
+_F32_OVERFLOW_INT = (1 << 128) - (1 << 103)
+
+
+class DyErr:
+    """Exact dyadic-rational equivalent of Err for +, - and * trees."""
+    __slots__ = ("vn", "ve", "en", "ee")
+
+    def __init__(self, vn, ve=0, en=0, ee=0):
+        self.vn, self.ve, self.en, self.ee = vn, ve, en, ee
+
+    @staticmethod
+    def exact(x):
+        if x != x or x in (math.inf, -math.inf):
+            raise Unbounded("not finite")
+        q = Fraction(x)
+        if q == 0:
+            return DyErr(0, 0, 0, 0)
+        return DyErr(q.numerator, -(q.denominator.bit_length() - 1), 0, 0)
+
+    def to_err(self):
+        v = Fraction(self.vn << self.ve) if self.ve >= 0 else Fraction(self.vn, 1 << -self.ve)
+        e = Fraction(self.en << self.ee) if self.ee >= 0 else Fraction(self.en, 1 << -self.ee)
+        return Err(v, e)
+
+    @staticmethod
+    def _add(an, ae, bn, be):
+        if an == 0:
+            return bn, be
+        if bn == 0:
+            return an, ae
+        n, e = ((an << (ae - be)) + bn, be) if ae >= be else (an + (bn << (be - ae)), ae)
+        if n == 0:
+            return 0, 0
+        tz = (n & -n).bit_length() - 1
+        return n >> tz, e + tz
+
+    @staticmethod
+    def _cmp_pos(an, ae, bn, be):
+        if an == 0:
+            return -1 if bn > 0 else 0
+        if bn == 0:
+            return 1
+        la, lb = an.bit_length() + ae, bn.bit_length() + be
+        if la != lb:
+            return 1 if la > lb else -1
+        diff = ((an << (ae - be)) - bn) if ae >= be else (an - (bn << (be - ae)))
+        return (diff > 0) - (diff < 0)
+
+    @staticmethod
+    def _up(n, e):
+        if n <= 0:
+            return 0, 0
+        shift = n.bit_length() + e - 65
+        if e >= shift:
+            tz = (n & -n).bit_length() - 1
+            return n >> tz, e + tz
+        r = -((-n) >> (shift - e))
+        tz = (r & -r).bit_length() - 1
+        return r >> tz, shift + tz
+
+    @staticmethod
+    def _make(vn, ve, pn, pe, tiny):
+        sn, se = DyErr._add(abs(vn), ve, pn, pe)
+        if sn > 0 and (sn << se if se >= 0 else sn >> (-se)) >= _F32_OVERFLOW_INT:
+            raise Unbounded("may overflow")
+        en, ee = DyErr._add(pn, pe, sn, se - 24)
+        if tiny:
+            en, ee = DyErr._add(en, ee, 1, -150)
+        en, ee = DyErr._up(en, ee)
+        return DyErr(vn, ve, en, ee)
+
+    def __add__(self, o):
+        vn, ve = DyErr._add(self.vn, self.ve, o.vn, o.ve)
+        pn, pe = DyErr._add(self.en, self.ee, o.en, o.ee)
+        return DyErr._make(vn, ve, pn, pe, False)
+
+    def __sub__(self, o):
+        vn, ve = DyErr._add(self.vn, self.ve, -o.vn, o.ve)
+        pn, pe = DyErr._add(self.en, self.ee, o.en, o.ee)
+        return DyErr._make(vn, ve, pn, pe, False)
+
+    def __neg__(self):
+        return DyErr(-self.vn, self.ve, self.en, self.ee)
+
+    def __mul__(self, o):
+        vn, ve = self.vn * o.vn, self.ve + o.ve
+        if vn:
+            tz = (vn & -vn).bit_length() - 1
+            vn >>= tz
+            ve += tz
+        pn, pe = DyErr._add(abs(self.vn) * o.en, self.ve + o.ee, abs(o.vn) * self.en, o.ve + self.ee)
+        pn, pe = DyErr._add(pn, pe, self.en * o.en, self.ee + o.ee)
+        return DyErr._make(vn, ve, pn, pe, True)
+
+
+def fft_err(in_bits, dir_val, sin_table, size_n, cls=DyErr):
+    """Exact DFT (with SIN_TABLE binary32 twiddles) and per-output derived
+    Err bound over the radix-2 DIT butterflies.  For real parts, takes the
+    max error bound of written order (kr +- (p1 - p2)) and GCC -ffast-math
+    reassociated order ((kr + p2) - p1, (kr + p1) - p2), covering unfused
+    written order, H.elf unfused reassociated, and H4.elf fused orders."""
+    import struct
+    def f32v(b):
+        return struct.unpack("<f", struct.pack("<I", b & 0xFFFFFFFF))[0]
+    fft_n = size_n.bit_length() - 1
+    arr = [[cls.exact(f32v(in_bits[2 * i])), cls.exact(f32v(in_bits[2 * i + 1]))] for i in range(size_n)]
+    for i in range(size_n):
+        j, x = 0, i
+        for _ in range(fft_n):
+            j = (j << 1) | (x & 1)
+            x >>= 1
+        if j > i:
+            arr[i], arr[j] = arr[j], arr[i]
+    st = [cls.exact(v) for v in sin_table]
+    size, tablestep = 1, 256
+    while size < size_n:
+        for i in range(size):
+            tidx = i * tablestep
+            sidx, sector = tidx & 127, tidx >> 7
+            sv, cv = st[sidx], st[128 - sidx]
+            s = cv if (sector & 1) else sv
+            c = -sv if (sector & 1) else cv
+            if not dir_val:
+                s = -s
+            k = i
+            while k < size_n:
+                l = k + size
+                lr, li = arr[l]
+                kr, ki = arr[k]
+                p1, p2, p3, p4 = lr * c, li * s, lr * s, li * c
+                tpim = p3 + p4
+                lw, kw = kr - (p1 - p2), kr + (p1 - p2)
+                lr2, kr2 = (p2 + kr) - p1, (p1 + kr) - p2
+                if cls is DyErr:
+                    el = lw if DyErr._cmp_pos(lw.en, lw.ee, lr2.en, lr2.ee) >= 0 else lr2
+                    ek = kw if DyErr._cmp_pos(kw.en, kw.ee, kr2.en, kr2.ee) >= 0 else kr2
+                    arr[l][0] = DyErr(lr2.vn, lr2.ve, el.en, el.ee)
+                    arr[k][0] = DyErr(kr2.vn, kr2.ve, ek.en, ek.ee)
+                else:
+                    arr[l][0] = Err(lr2.v, max(lw.e, lr2.e))
+                    arr[k][0] = Err(kr2.v, max(kw.e, kr2.e))
+                arr[l][1] = ki - tpim
+                arr[k][1] = ki + tpim
+                k = l + size
+        tablestep >>= 1
+        size <<= 1
+    out = [x for pair in arr for x in pair]
+    return [x.to_err() for x in out] if cls is DyErr else out

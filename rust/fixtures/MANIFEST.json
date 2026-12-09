@@ -5,6 +5,11 @@
    "tiny": "2^-150",
    "unbounded": "a possible overflow, or a denominator whose bound reaches its value: rule exact or nan_any"
   },
+  "fft": {
+   "form": "running error bound over the radix-2 DIT butterfly tree (refmath.DyErr/Err) with exact SIN_TABLE binary32 twiddles: each real output bounds max of written order and F072 reassociated order (covering H.elf unfused and H4.elf fused); tol = e + |exact - binary64(exact)|, rounded up",
+   "tiny": "2^-150",
+   "unbounded": "non-finite input or intermediate reaching binary32 overflow: rule exact or nan_any"
+  },
   "gamma_F072": {
    "B": 6.001,
    "domain": "integer-valued, |acc| <= 2^60"
@@ -460,6 +465,76 @@
    "target": "F303"
   },
   {
+   "bytes": 1186685,
+   "crosscheck": {
+    "bound_values": 15872,
+    "class_counts": {
+     "bin_tone": 4,
+     "constant": 3,
+     "impulse": 4,
+     "impulse_abcd": 6,
+     "impulse_inv": 2,
+     "large": 3,
+     "nonfinite": 4,
+     "random": 4,
+     "roundtrip_fwd": 1,
+     "roundtrip_inv": 1,
+     "subnormal": 3
+    },
+    "full_bytes": 11439640,
+    "full_rows": 290,
+    "full_sha256": "706377d729e35faea11e890e4ea2e655a1a2ea7d4e55e20adf39ca6456a68eb1",
+    "max_err": 4.65018e+28,
+    "max_tol": 5.62818e+29,
+    "model_equal": 35,
+    "rows": 35,
+    "shipped_image_differs_rows": 24,
+    "unbounded_values": 2048,
+    "worst_bound_ratio": 0.118828
+   },
+   "oracle": "test-c+order",
+   "path": "math/fft-F072.vec",
+   "rows": 35,
+   "seed": "0x14a74f30f6795a19",
+   "sha256": "f81d3070076ee537244fa6704304a3f38323384ff9e8147c27daf491d340c1cb",
+   "subject": "math.fft",
+   "target": "F072"
+  },
+  {
+   "bytes": 2371485,
+   "crosscheck": {
+    "bound_values": 31744,
+    "class_counts": {
+     "bin_tone": 4,
+     "constant": 3,
+     "impulse": 4,
+     "impulse_abcd": 6,
+     "impulse_inv": 2,
+     "large": 3,
+     "nonfinite": 4,
+     "random": 4,
+     "roundtrip_fwd": 1,
+     "roundtrip_inv": 1,
+     "subnormal": 3
+    },
+    "full_bytes": 36912763,
+    "full_rows": 546,
+    "full_sha256": "df36bdab2bf722225a7477d5afaad215eb6d1dfcbc7832d6f5eea513d0c4e460",
+    "max_err": 4.07072e+28,
+    "max_tol": 6.30229e+29,
+    "rows": 35,
+    "unbounded_values": 4096,
+    "worst_bound_ratio": 0.174476
+   },
+   "oracle": "exact",
+   "path": "math/fft-F303.vec",
+   "rows": 35,
+   "seed": "0xb32e2b6f50b722e1",
+   "sha256": "5de95630b105f8dd7b893e7c7df289aeb7fe05578e1a6900e6a37880d3055465",
+   "subject": "math.fft",
+   "target": "F303"
+  },
+  {
    "bytes": 70472,
    "crosscheck": {
     "contract_rows": 0,
@@ -597,11 +672,35 @@
   }
  ],
  "format": "nanovna-fixture 1",
+ "full_sets": {
+  "math.fft": {
+   "F072": {
+    "bytes": 11439640,
+    "command": "tests/reference-c/run.sh fft-full",
+    "max_err": 4.65018e+28,
+    "max_tol": 5.62818e+29,
+    "path": "math/fft-F072.vec",
+    "rows": 290,
+    "sha256": "706377d729e35faea11e890e4ea2e655a1a2ea7d4e55e20adf39ca6456a68eb1",
+    "worst_bound_ratio": 0.179142
+   },
+   "F303": {
+    "bytes": 36912763,
+    "command": "tests/reference-c/run.sh fft-full",
+    "max_err": 4.07072e+28,
+    "max_tol": 6.30229e+29,
+    "path": "math/fft-F303.vec",
+    "rows": 546,
+    "sha256": "df36bdab2bf722225a7477d5afaad215eb6d1dfcbc7832d6f5eea513d0c4e460",
+    "worst_bound_ratio": 0.178974
+   }
+  }
+ },
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=53a6c91d868984506a33faadd1dd95c21f03e561 -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=8bdf35b07df8efc05b0dc93ada2c1e2e76cfd492 -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "53a6c91d868984506a33faadd1dd95c21f03e561"
+  "tree": "8bdf35b07df8efc05b0dc93ada2c1e2e76cfd492"
  },
  "images": {
   "F072": {
@@ -621,7 +720,33 @@
   "arm-image+order": "the expected values follow the F072 compiled order (lead ruling b154e823); the target image is recorded beside them",
   "device": "bytes and console replies read from a real device; provenance in tests/reference-c/evidence",
   "exact": "exact rational arithmetic (py/refmath.py); governs F303 float subjects through the bounds in VERIFICATION.md",
-  "host-c": "the C baseline compiled for x86-64 (tests/reference-c/host); governs portable integer subjects"
+  "host-c": "the C baseline compiled for x86-64 (tests/reference-c/host); governs portable integer subjects",
+  "test-c+order": "test-only ARM F072 C build of pinned vna_math.c with rev_nibble corrected, executed under Unicorn; cross-checked against its compiled-order model and exact rational radix-2 DFT"
+ },
+ "rust_citation": {
+  "math.fft": {
+   "F072": {
+    "fixture": "math/fft-F072.vec",
+    "format": "nanovna-fixture 1",
+    "per_value_rule": "rule exact (bit-exact against corrected-table compiled F072 order in out; exact and tol informational); rule nan_any for NaN outputs; informational image column omitted from committed subset (full 290-row set with image reproducible via tests/reference-c/run.sh fft-full)"
+   },
+   "F303": {
+    "fixture": "math/fft-F303.vec",
+    "format": "nanovna-fixture 1",
+    "per_value_rule": "rule bound (finite and |out[k] - exact[k]| <= tol[k]); rule nan_any for NaN outputs; rule exact on non-NaN non-finite outputs (full 546-row set reproducible via tests/reference-c/run.sh fft-full)"
+   }
+  },
+  "simulation_notice": "Simulation results under Unicorn (H.elf, H4.elf, and test-only H-fft.elf) are not hardware observations."
+ },
+ "test_builds": {
+  "fft_F072": {
+   "bin_file": "fft-F072/H-fft.bin (under ~/.cache build root; differs from H.bin only at those 4 contiguous rev_nibble bytes)",
+   "bin_sha256": "fb0c10eb55c40a7c58807b581220660cbc60e2b952226f509a0603ace6396910",
+   "note": "Executed under Unicorn ARM Cortex-M0 simulator; simulation results are not hardware observations.",
+   "patch": "vna_math.c:211 rev_nibble[10..13] 0x3,0xB,0x5,0xD -> 0x5,0xD,0x3,0xB",
+   "purpose": "test-only ARM F072 C build of vna_math.c with rev_nibble corrected (VERIFICATION.md section 8, ruling compat-fft); production tree and H.bin untouched",
+   "vna_math_copy_sha256": "1dd4846cab4a7f8e07694905fcb94dadc9984661bafff20ef86591bcd732e8f0"
+  }
  },
  "tools": {
   "arm_gcc": "arm-none-eabi-gcc (GNU Tools for Arm Embedded Processors 8-2018-q4-major) 8.2.1 20181213 (release) [gcc-8-branch revision 267074]",
