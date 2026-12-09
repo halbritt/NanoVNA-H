@@ -55,7 +55,7 @@ pub enum LimitExceeded {
     LoopSteps { count: u64, cap: u64 },
     Interrupts { count: u64, cap: u64 },
     VirtualTicks { ticks: u64, cap: u64 },
-    ConsoleBytes { bytes: usize, cap: usize },
+    ConsoleBytes { bytes: usize, attempted: usize, cap: usize },
     TraceBytes { kind: &'static str, bytes: usize, cap: usize },
     ModelError { model: &'static str, detail: String },
 }
@@ -96,8 +96,11 @@ impl fmt::Display for LimitExceeded {
             Self::VirtualTicks { ticks, cap } => {
                 write!(f, "virtual time limit exceeded: {ticks} > {cap} ticks")
             }
-            Self::ConsoleBytes { bytes, cap } => {
-                write!(f, "console buffer limit exceeded: {bytes} bytes reached cap {cap} bytes")
+            Self::ConsoleBytes { bytes, attempted, cap } => {
+                write!(
+                    f,
+                    "console buffer limit exceeded: {bytes} + {attempted} bytes exceeds cap {cap} bytes"
+                )
             }
             Self::TraceBytes { kind, bytes, cap } => {
                 write!(f, "{kind} trace limit exceeded: {bytes} bytes reached cap {cap} bytes")

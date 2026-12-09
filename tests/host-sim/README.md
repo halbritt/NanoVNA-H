@@ -32,8 +32,12 @@ Built and verified before `rust/crates/vna-app` lands from T13:
 - `scenarios/S0_m1.scn` + `expected/S0_m1.SHA256SUMS`: verified C-side record
   from T12a (`9a54b7e` on pinned baseline `cb6427c`), deterministic across
   `O2` twice, `O0`, and ASan/UBSan (`data 0` 101 rows, max dev `3.536e-05`).
-- `py/compare.py`: mechanical three-tier comparator with 30 isolated per-rule
-  negative controls (`--self-check`), each asserting its own distinct message.
+- `py/compare.py` + `py/check_mutants.py`: mechanical three-tier comparator
+  requiring `--scenario` (fails if missing), strict C fixed-point float syntax
+  (no leading `+`, no leading zero before another digit), `events.log` `FAIL`
+  and `-> FAIL` rejection, mandatory `flash.bin` whenever `flash_erases > 0`
+  or `flash_programs > 0`, 46 isolated negative controls (`--self-check`), and
+  a runnable AST reporting-site mutation audit (`tests/host-sim/run mutants`).
 
 ## Usage (host rule: 6 GiB memory cap, max 3 jobs)
 
@@ -65,20 +69,29 @@ with frozen time or converting trace caps into bus faults:
 
 ## Agreed T11/T12a interface contract
 
-- **Record & flash comparison (F1)**: `compare.py` enforces identical file sets
-  in `SHA256SUMS` (no unhashed files), `manifest.json` `exit_status == 0`,
-  `events.log` zero `FAIL` lines and matching bus-level flash counts
-  (`flash_erases`, `flash_programs`, `flash_errors`; C two-thread scheduler
-  counters are not compared). Slice 1 omits `flash.bin` on both sides; both
-  harnesses emit 32 KiB `flash.bin` (`0x08018000..0x08020000` on F072) in the
-  first slice that writes flash, and `compare.py` enforces exact `flash.bin`
-  (and tick-stripped `flash.trace`) whenever present on either side.
-- **DUT audio feed (F4)**: Both T11 and T12a drive `tone_dut` from
-  `si5351_decode` at the physical 26 MHz crystal with exact signed rational IF
-  (`if_num`/`if_den`, switching to `tone_dut_fill_exact` once T12a's follow-up
-  lands). Invalid/disabled synth outputs, `IF == 0`, `|IF| < 1 Hz`, or
-  `|IF| >= fs/2` emit exact silence (all zeros); negative IF (`LO < RF`)
-  preserves phase conjugation.
+- **Record & flash comparison (F1, R33b C)**: `compare.py` enforces identical
+  file sets in `SHA256SUMS` (no unhashed files), `manifest.json`
+  `exit_status == 0`, `events.log` zero `FAIL` / `-> FAIL` lines, and matching
+  bus-level flash counts (`flash_erases`, `flash_programs`, `flash_errors`; C
+  two-thread scheduler counters are not compared). Agreed Option B with T12a:
+  `tests/sim-models/flash.c` counts programmed halfwords (`f->programs += done`,
+  matching RM0091 16-bit flash writes regardless of call chunking) so
+  `flash_programs` stays in `FLASH_KEYS`. Slice 1 omits `flash.bin` on both
+  sides; both harnesses emit 32 KiB `flash.bin` (`0x08018000..0x08020000` on
+  F072) in the first slice that writes flash, and `compare.py` demands
+  byte-exact `flash.bin` whenever `flash_erases > 0` or `flash_programs > 0` on
+  either side (plus tick-stripped `flash.trace` if present).
+- **DUT audio feed (F4)**: T11 drives `tone_dut` from `si5351_decode` at the
+  physical 26 MHz crystal, emitting exact silence (all zeros) when outputs are
+  disabled/unlocked, `IF == 0`, `|IF| < 1 Hz`, or `|IF| >= fs/2`, and
+  preserving negative-IF phase conjugation (`LO < RF`). The landed T12a oracle
+  (`9a54b7e`) still feeds `si5351_get_frequency()` and `config._IF_freq`
+  (`glue/app.c:268`) and will switch to `si5351_decode` + `tone_dut_fill_exact`
+  in its follow-up (`i2c.trace` equality already catches synthesizer register
+  differences meanwhile).
+- **M2 runner guard**: a loop that only reads `Monotonic::now()` advances no
+  virtual time; the M2 runner that binds `vna-app` will enforce an outer
+  wall-clock timeout in addition to the virtual-time and interrupt caps.
 
 ## Hardware vs. model acceptance limits
 

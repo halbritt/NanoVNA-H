@@ -42,7 +42,7 @@ import sys
 from pathlib import Path
 
 PROMPT = b"ch> "
-FIXED_FLOAT_RE = re.compile(rb"^[+-]?\d+\.\d+$")
+FIXED_FLOAT_RE = re.compile(rb"^-?(?:0|[1-9]\d*)\.\d+$")
 INT_TOK_RE = re.compile(rb"^\d+$")
 FLASH_KEYS = ("flash_erases", "flash_programs", "flash_errors")
 
@@ -116,6 +116,8 @@ def _parse_events_log(path: Path, label: str, errors: list[str]) -> dict[str, in
         parts = line.strip().split(None, 2)
         if len(parts) >= 2 and parts[1] == "FAIL":
             errors.append(f"{label}: events.log contains FAIL: {line.strip()}")
+        elif " -> FAIL" in line:
+            errors.append(f"{label}: events.log contains directive FAIL: {line.strip()}")
         if len(parts) >= 3 and parts[1] == "summary":
             kv = {}
             for tok in parts[2].split():
@@ -133,12 +135,15 @@ def _parse_events_log(path: Path, label: str, errors: list[str]) -> dict[str, in
     return counts
 
 
-def compare_events_log(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
+def compare_events_log(
+    c_dir: Path, r_dir: Path, errors: list[str], summary: dict
+) -> tuple[dict[str, int] | None, dict[str, int] | None]:
     cc = _parse_events_log(c_dir / "events.log", "C", errors)
     rc = _parse_events_log(r_dir / "events.log", "Rust", errors)
     if cc is not None and rc is not None and cc != rc:
         errors.append(f"events.log flash counts differ: C={cc} Rust={rc}")
     summary["events_flash"] = {"c": cc, "rust": rc}
+    return cc, rc
 
 
 def compare_framebuffers(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
@@ -243,9 +248,10 @@ def _unescape_send(quoted: str) -> bytes:
     return bytes(out)
 
 
-def parse_scenario_expectations(scenario_path: Path | None) -> list[dict]:
+def parse_scenario_expectations(scenario_path: Path | None, errors: list[str]) -> list[dict]:
     """Parse scenario expectations and bind each to its exact preceding `send` command index."""
     if scenario_path is None or not scenario_path.is_file():
+        errors.append(f"missing scenario file: {scenario_path}")
         return []
     exps: list[dict] = []
     cmd_count = 0
@@ -646,10 +652,26 @@ def compare_lcd_trace(r_dir: Path, errors: list[str], summary: dict) -> None:
     summary["lcd_trace"] = {"ramwr_commands": ramwr, "madctl_writes": madctls}
 
 
-def compare_flash(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
+def compare_flash(
+    c_dir: Path,
+    r_dir: Path,
+    c_counts: dict[str, int] | None,
+    r_counts: dict[str, int] | None,
+    errors: list[str],
+    summary: dict,
+) -> None:
     cf = c_dir / "flash.bin"
     rf = r_dir / "flash.bin"
-    if cf.is_file() or rf.is_file():
+    flash_written = any(
+        (counts or {}).get("flash_erases", 0) > 0 or (counts or {}).get("flash_programs", 0) > 0
+        for counts in (c_counts, r_counts)
+    )
+    if flash_written and (not cf.is_file() or not rf.is_file()):
+        errors.append(
+            f"flash.bin required when flash_erases/flash_programs > 0 "
+            f"(C={cf.is_file()} Rust={rf.is_file()})"
+        )
+    elif cf.is_file() or rf.is_file():
         if not cf.is_file() or not rf.is_file():
             errors.append(f"flash.bin presence differs (C={cf.is_file()} Rust={rf.is_file()})")
         else:
@@ -673,7 +695,7 @@ def compare_flash(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) ->
 def compare_records(
     c_dir: Path,
     r_dir: Path,
-    scenario: Path | None = None,
+    scenario: Path,
     data_tol: float = 1e-5,
     allow_build_time_diff: bool = False,
 ) -> tuple[bool, list[str], dict]:
@@ -683,16 +705,16 @@ def compare_records(
     r_files = verify_sha256sums(r_dir, "Rust", errors)
     compare_file_sets(c_files, r_files, errors)
     compare_manifest(c_dir, r_dir, errors, summary)
-    compare_events_log(c_dir, r_dir, errors, summary)
+    c_flash_counts, r_flash_counts = compare_events_log(c_dir, r_dir, errors, summary)
     compare_framebuffers(c_dir, r_dir, errors, summary)
-    expectations = parse_scenario_expectations(scenario)
+    expectations = parse_scenario_expectations(scenario, errors)
     if (c_dir / "console.bin").is_file() and (r_dir / "console.bin").is_file():
         compare_console(c_dir, r_dir, data_tol, allow_build_time_diff, expectations, errors, summary)
     else:
         errors.append("missing console.bin in C or Rust record")
     compare_i2c_trace(c_dir, r_dir, errors, summary)
     compare_lcd_trace(r_dir, errors, summary)
-    compare_flash(c_dir, r_dir, errors, summary)
+    compare_flash(c_dir, r_dir, c_flash_counts, r_flash_counts, errors, summary)
     return (len(errors) == 0), errors, summary
 
 
@@ -765,10 +787,14 @@ def run_self_check(
         if not matched:
             all_ok = False
 
-    # 1. SHA256SUMS integrity (tampered file without re-signing).
+    # 1. SHA256SUMS integrity (tampered file + unhashed extra file; R33b B:77).
     c_sha = _make_copy(c_dir, work_dir / "ctrl-sha256")
     (c_sha / "i2c.trace").write_bytes((c_sha / "i2c.trace").read_bytes() + b" ")
     check_neg("sha256sums-tampered", c_sha, "SHA256SUMS mismatch for i2c.trace", resign=False)
+
+    c_unh = _make_copy(c_dir, work_dir / "ctrl-unhashed")
+    (c_unh / "unhashed.bin").write_bytes(b"stray")
+    check_neg("sha256sums-unhashed-file", c_unh, "unhashed file(s) absent from SHA256SUMS", resign=False)
 
     # 2. File set equality (extra file in candidate, e.g. unexpected flash.bin).
     c_fset = _make_copy(c_dir, work_dir / "ctrl-fileset")
@@ -792,12 +818,20 @@ def run_self_check(
     (c_evf / "events.log").write_text(ev_txt, encoding="utf-8")
     check_neg("events-log-flash-counts-differ", c_evf, "events.log flash counts differ:")
 
-    # 5. events.log contains a FAIL line.
+    # 5. events.log contains a FAIL line or a "-> FAIL" directive line (R33b E).
     c_fail = _make_copy(c_dir, work_dir / "ctrl-events-fail")
     (c_fail / "events.log").write_text(
         (c_fail / "events.log").read_text("utf-8") + "134825 FAIL synthetic failure\n", encoding="utf-8"
     )
     check_neg("events-log-fail-line", c_fail, "events.log contains FAIL:")
+
+    c_dfail = _make_copy(c_dir, work_dir / "ctrl-events-directive-fail")
+    (c_dfail / "events.log").write_text(
+        (c_dfail / "events.log").read_text("utf-8")
+        + "134825 expect-magnitude data s=0.5 points=101 tol=1e-4 -> FAIL 101 rows, largest deviation 1.000e-01\n",
+        encoding="utf-8",
+    )
+    check_neg("events-log-directive-fail", c_dfail, "events.log contains directive FAIL:")
 
     # 6. flash.bin and flash.trace comparisons (when both records contain them).
     f_ref = _make_copy(c_dir, work_dir / "ctrl-flash-ref")
@@ -813,6 +847,20 @@ def run_self_check(
     (ft_cand / "flash.trace").write_text("200 E 0801f000\n", encoding="utf-8")
     _resign_sums(ft_ref)
     check_neg("flash-trace-differs", ft_cand, "flash.trace differs", ref_dir=ft_ref)
+
+    # R33b C: equal non-zero flash_erases/flash_programs with no flash.bin on either side MUST fail.
+    fn_ref = _make_copy(c_dir, work_dir / "ctrl-flash-missing-ref")
+    fn_cand = _make_copy(c_dir, work_dir / "ctrl-flash-missing-cand")
+    for d in (fn_ref, fn_cand):
+        ev_w = (d / "events.log").read_text("utf-8").replace("flash_erases=0 flash_programs=0", "flash_erases=1 flash_programs=58")
+        (d / "events.log").write_text(ev_w, encoding="utf-8")
+    _resign_sums(fn_ref)
+    check_neg(
+        "flash-written-without-flash-bin",
+        fn_cand,
+        "flash.bin required when flash_erases/flash_programs > 0",
+        ref_dir=fn_ref,
+    )
 
     # 7. Console greeting differs.
     c_greet = _make_copy(c_dir, work_dir / "ctrl-greeting")
@@ -835,13 +883,19 @@ def run_self_check(
     (c_prm / "console.bin").write_bytes(raw_p[: -len(PROMPT)])
     check_neg("console-trailing-prompt-missing", c_prm, "trailing prompt differs")
 
-    # 10. Non-float console reply byte flip (`sweep`).
+    # 10. Non-float console reply byte flip (`sweep`) and command count mismatch (R33b B:525).
     c_swp = _make_copy(c_dir, work_dir / "ctrl-console-sweep")
     raw_s = bytearray((c_swp / "console.bin").read_bytes())
     spos = raw_s.index(b"ch> sweep\r\n") + len(b"ch> sweep\r\n")
     raw_s[spos] ^= 0x01
     (c_swp / "console.bin").write_bytes(bytes(raw_s))
     check_neg("console-nonfloat-byte-flipped", c_swp, "(sweep): reply differs")
+
+    c_ccnt = _make_copy(c_dir, work_dir / "ctrl-cmd-count")
+    raw_cc = (c_ccnt / "console.bin").read_bytes()
+    cut = raw_cc.index(b"ch> data 0\r\n") + len(PROMPT)
+    (c_ccnt / "console.bin").write_bytes(raw_cc[:cut])
+    check_neg("console-cmd-count-differs", c_ccnt, "console command count differs:")
 
 
     # 11. Data row count differs (drop last row of `data 0`).
@@ -879,6 +933,35 @@ def run_self_check(
     c_lf = _make_copy(c_dir, work_dir / "ctrl-data-lf")
     (c_lf / "console.bin").write_bytes(raw_sc[:sceol] + b"\n" + raw_sc[sceol + 2 :])
     check_neg("data-bare-lf", c_lf, "line-ending syntax differs")
+
+    # R33b F: reject leading '+' and leading zero before another digit.
+    c_plus = _make_copy(c_dir, work_dir / "ctrl-data-plus")
+    plus_row = f"+{sa:.9f} {sb:.9f}".encode("ascii")
+    (c_plus / "console.bin").write_bytes(raw_sc[:scpos] + plus_row + raw_sc[sceol:])
+    check_neg("data-leading-plus", c_plus, "not fixed-point")
+
+    c_lzero = _make_copy(c_dir, work_dir / "ctrl-data-lzero")
+    lz_row = f"0{sa:.9f} {sb:.9f}".encode("ascii")
+    (c_lzero / "console.bin").write_bytes(raw_sc[:scpos] + lz_row + raw_sc[sceol:])
+    check_neg("data-leading-zero", c_lzero, "not fixed-point")
+
+    # R33b B:390 (missing trailing CRLF on data reply) and B:405 (extra 3rd column on data row).
+    c_tcrlf = _make_copy(c_dir, work_dir / "ctrl-data-no-trailing-crlf")
+    dend_sc = raw_sc.index(PROMPT, scpos)
+    (c_tcrlf / "console.bin").write_bytes(raw_sc[: dend_sc - 2] + raw_sc[dend_sc:])
+    check_neg("data-missing-trailing-crlf", c_tcrlf, "trailing CRLF")
+
+    c_col3 = _make_copy(c_dir, work_dir / "ctrl-data-col3")
+    (c_col3 / "console.bin").write_bytes(raw_sc[:sceol] + b" 0.000000000" + raw_sc[sceol:])
+    check_neg("data-extra-column", c_col3, "col count C=2 Rust=3")
+
+    # R33b B:381 (different error/non-float text where C prints one on data).
+    nf_ref = _make_copy(c_dir, work_dir / "ctrl-data-nonfloat-ref")
+    nf_cand = _make_copy(c_dir, work_dir / "ctrl-data-nonfloat-cand")
+    (nf_ref / "console.bin").write_bytes((nf_ref / "console.bin").read_bytes() + b"data 99\r\nusage: data [array]\r\n" + PROMPT)
+    (nf_cand / "console.bin").write_bytes((nf_cand / "console.bin").read_bytes() + b"data 99\r\nusage: data [WRONG]\r\n" + PROMPT)
+    _resign_sums(nf_ref)
+    check_neg("data-nonfloat-error-differs", nf_cand, "(data): non-float reply differs", ref_dir=nf_ref)
 
     # 14. Data vs C-oracle tolerance ONLY (rotate row 0 phase by 0.002 rad so |mag| == 0.5
     #     passes DUT expectation while |Rust-C| ~= 1e-3 > 1e-5 fails oracle tolerance; R33 F2).
@@ -923,10 +1006,6 @@ def run_self_check(
     )
     check_neg("dut-expect-scan-only", scan_cand, "|s11-0.9|=", ref_dir=scan_ref, scn=scn_bad_scan)
 
-    scan_otol = _make_copy(scan_ref, work_dir / "ctrl-scan-oracle-tol")
-    rot_s11 = f"{0.5 * math.cos(0.002):.9f} {0.5 * math.sin(0.002):.9f}".encode("ascii")
-    raw_so = (scan_otol / "console.bin").read_bytes().replace(b"0.500000000 0.000000000", rot_s11, 1)
-    (scan_otol / "console.bin").write_bytes(raw_so)
     scn_ok_scan = work_dir / "ctrl-ok-scan.scn"
     scn_ok_scan.write_text(
         scenario.read_text("utf-8").replace(
@@ -935,6 +1014,45 @@ def run_self_check(
         ),
         encoding="utf-8",
     )
+
+    # R33b B:503 (scenario s21 expectation violated on scan).
+    scn_bad_s21 = work_dir / "ctrl-bad-s21.scn"
+    scn_bad_s21.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 7\\r"\nrun until console-wait\nexpect-magnitude scan s11=0.5 s21=0.9 tol=1e-4\nend',
+        ),
+        encoding="utf-8",
+    )
+    check_neg("dut-expect-scan-s21-only", scan_cand, "|s21-0.9|=", ref_dir=scan_ref, scn=scn_bad_s21)
+
+    # R33b B:412 (wrong scan frequency in col 0) and trailing-space mismatch on scan.
+    scan_freq = _make_copy(scan_ref, work_dir / "ctrl-scan-freq")
+    (scan_freq / "console.bin").write_bytes(
+        (scan_freq / "console.bin").read_bytes().replace(b"\r\n1000000 0.500000000", b"\r\n1000001 0.500000000", 1)
+    )
+    check_neg("scan-freq-differs", scan_freq, "(scan) row 0 col 0: frequency differs", ref_dir=scan_ref, scn=scn_ok_scan)
+
+    scan_nots = _make_copy(scan_ref, work_dir / "ctrl-scan-no-trailing-space")
+    (scan_nots / "console.bin").write_bytes(
+        (scan_nots / "console.bin").read_bytes().replace(b"0.800000000 0.000000000 \r\n", b"0.800000000 0.000000000\r\n", 1)
+    )
+    check_neg("scan-missing-trailing-space", scan_nots, "trailing space C=True Rust=False", ref_dir=scan_ref, scn=scn_ok_scan)
+
+    # R33b B:364 (different binary scan bytes, outmask 135 = 0x80 | 7).
+    sbin_ref = _make_copy(c_dir, work_dir / "ctrl-scan-bin-ref")
+    sbin_cand = _make_copy(c_dir, work_dir / "ctrl-scan-bin-cand")
+    bin_ok = b"scan 1000000 2000000 2 135\r\n\x87\x00\x02\x00\x11\x22\x33\x44\x55\x66\x77\x88" + PROMPT
+    bin_bad = b"scan 1000000 2000000 2 135\r\n\x87\x00\x02\x00\x11\x22\x33\x44\x55\x66\x77\x89" + PROMPT
+    (sbin_ref / "console.bin").write_bytes((sbin_ref / "console.bin").read_bytes() + bin_ok)
+    (sbin_cand / "console.bin").write_bytes((sbin_cand / "console.bin").read_bytes() + bin_bad)
+    _resign_sums(sbin_ref)
+    check_neg("scan-binary-differs", sbin_cand, "(scan): non-text reply differs", ref_dir=sbin_ref)
+
+    scan_otol = _make_copy(scan_ref, work_dir / "ctrl-scan-oracle-tol")
+    rot_s11 = f"{0.5 * math.cos(0.002):.9f} {0.5 * math.sin(0.002):.9f}".encode("ascii")
+    raw_so = (scan_otol / "console.bin").read_bytes().replace(b"0.500000000 0.000000000", rot_s11, 1)
+    (scan_otol / "console.bin").write_bytes(raw_so)
     check_neg("scan-oracle-tol-only", scan_otol, "(scan) row 0 cols 1:2: |Rust-C|=", ref_dir=scan_ref, scn=scn_ok_scan)
 
     # expect-capture mismatch (identical C/Rust capture bytes, but mismatched against main.rgb565).
@@ -968,10 +1086,18 @@ def run_self_check(
     c_un = _make_copy(c_dir, work_dir / "ctrl-unused-exp")
     check_neg("unused-scenario-expectation", c_un, "unevaluated scenario expectation:", scn=scn_unused)
 
-    # 18. Framebuffer set differs (drop boot.rgb565).
+    # R33b D: missing scenario file fails explicitly (never silently returns zero expectations).
+    c_mscn = _make_copy(c_dir, work_dir / "ctrl-missing-scn")
+    check_neg("missing-scenario-file", c_mscn, "missing scenario file:", scn=work_dir / "no-such.scn")
+
+    # 18. Framebuffer set differs (drop boot.rgb565) and frame size short (R33b B:161).
     c_fset2 = _make_copy(c_dir, work_dir / "ctrl-frame-set")
     (c_fset2 / "boot.rgb565").unlink()
     check_neg("framebuffer-set-differs", c_fset2, "framebuffer set differs:")
+
+    c_fsz = _make_copy(c_dir, work_dir / "ctrl-frame-size")
+    (c_fsz / "main.rgb565").write_bytes((c_fsz / "main.rgb565").read_bytes()[:-2])
+    check_neg("frame-size-short", c_fsz, "frame main.rgb565: size differs")
 
     # 19. Framebuffer 1-pixel flip in main.rgb565.
     c_px = _make_copy(c_dir, work_dir / "ctrl-frame-pixel")
@@ -989,6 +1115,12 @@ def run_self_check(
             break
     (c_i2c / "i2c.trace").write_text("\n".join(lines4) + "\n", encoding="utf-8")
     check_neg("i2c-bus-perturbed", c_i2c, "i2c.trace event #")
+
+    # R33b B:616 (i2c.trace truncated 100 events early; prefix matches).
+    c_i2c_short = _make_copy(c_dir, work_dir / "ctrl-i2c-short")
+    lines_i2c = (c_i2c_short / "i2c.trace").read_text("utf-8").splitlines()
+    (c_i2c_short / "i2c.trace").write_text("\n".join(lines_i2c[:-100]) + "\n", encoding="utf-8")
+    check_neg("i2c-event-count-short", c_i2c_short, "i2c.trace event count differs:")
 
     # 21. lcd.trace bad MADCTL and zero RAMWR checks.
     c_lcd1 = _make_copy(c_dir, work_dir / "ctrl-lcd-madctl")
@@ -1038,7 +1170,7 @@ def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description="Compare T11 host-sim record against T12a C oracle record.")
     ap.add_argument("--c-dir", type=Path, required=True, help="C oracle output directory")
     ap.add_argument("--rust-dir", type=Path, help="Rust host-sim output directory")
-    ap.add_argument("--scenario", type=Path, help="Scenario file (.scn) for inline magnitude expectations")
+    ap.add_argument("--scenario", type=Path, required=True, help="Scenario file (.scn) for inline expectations (required)")
     ap.add_argument("--data-tol", type=float, default=1e-5, help="Max normwise float diff vs C oracle")
     ap.add_argument("--allow-build-time-diff", action="store_true", help="Allow info Build Time line to differ")
     ap.add_argument("--json-out", type=Path, help="Optional JSON summary output path")

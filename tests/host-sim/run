@@ -6,7 +6,9 @@
 #                                             and all runnable negative controls
 #   tests/host-sim/run test                   compile & run C + Rust unit tests only
 #   tests/host-sim/run c-oracle SCN OUTDIR    run T12a C oracle on SCN into OUTDIR
-#   tests/host-sim/run compare C_DIR R_DIR    compare C and Rust records
+#   tests/host-sim/run compare --c-dir C_DIR --rust-dir R_DIR --scenario SCN
+#                                             compare C and Rust records
+#   tests/host-sim/run mutants                run compare.py reporting-site mutant check
 #
 # Always invoke under the host rule:
 #   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
@@ -228,6 +230,17 @@ case "${1:-}" in
         shift
         exec python3 -I -B "$here/py/compare.py" "$@"
         ;;
+    mutants)
+        record_provenance
+        [ -d "$OUT/c-S0_m1-O2-1" ] || run_c_oracle_s0_m1
+        [ -f "$OUT/host-sim-bin.path" ] || build_and_test_rust
+        bin=$(cat "$OUT/host-sim-bin.path")
+        exec python3 -I -B "$here/py/check_mutants.py" \
+            --c-dir "$OUT/c-S0_m1-O2-1" \
+            --scenario "$here/scenarios/S0_m1.scn" \
+            --work-dir "$OUT/mutant-check" \
+            --host-sim-bin "$bin"
+        ;;
     check)
         record_provenance
         run_si5351_tests
@@ -244,6 +257,6 @@ case "${1:-}" in
         say "ALL M1 GROUNDWORK CHECKS PASSED"
         ;;
     *)
-        die "usage: $0 [--use-tree] {check|test|c-oracle SCENARIO OUTDIR|compare ...}"
+        die "usage: $0 [--use-tree] {check|test|mutants|c-oracle SCENARIO OUTDIR|compare ...}"
         ;;
 esac
