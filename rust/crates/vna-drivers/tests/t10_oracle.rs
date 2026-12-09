@@ -786,3 +786,71 @@ fn target_delays_ticks_clamping_and_static_sizes() {
     assert_eq!(clamp_harmonic_threshold(280_000_000), 280_000_000);
     assert_eq!(clamp_harmonic_threshold(u32::MAX), HARMONIC_THRESHOLD_MAX);
 }
+
+#[test]
+fn boundary_frequencies_offset_cache_reset_and_u64_base_pll_match_c() {
+    // R2: continued-fraction boundaries (q2 >= 2^20 - 1 / denom >= 2^20 - 1) for pll_n=32 (mode 0)
+    // and pll_n=40 (mode 2), plus an IF-offset change followed immediately by the same frequency.
+    let mode0_ops = [
+        Op::SiInit(BandMode::Si5351 as u16),
+        Op::SiSetIfOffset(0),
+        Op::SiSetFreq(1_048_574, 0xFF),
+        Op::SiSetFreq(1_048_575, 0xFF),
+        Op::SiSetFreq(1_048_576, 0xFF),
+        Op::SiSetFreq(4_030_469, 0xFF),
+        Op::SiSetFreq(9_992_118, 0xFF),
+        Op::SiSetIfOffset(12_000),
+        Op::SiSetFreq(4_030_469, 0xFF),
+        Op::SiSetFreq(9_992_118, 0xFF),
+        Op::SiSetIfOffset(15_000),
+        Op::SiSetFreq(9_992_118, 0xFF), // offset change followed by the exact same frequency
+    ];
+    let mode2_ops = [
+        Op::SiInit(BandMode::Zeetk as u16),
+        Op::SiSetIfOffset(0),
+        Op::SiSetFreq(1_048_574, 0xFF),
+        Op::SiSetFreq(1_048_575, 0xFF),
+        Op::SiSetFreq(1_048_576, 0xFF),
+        Op::SiSetFreq(11_915_883, 0xFF),
+        Op::SiSetFreq(33_715_322, 0xFF),
+        Op::SiSetIfOffset(12_000),
+        Op::SiSetFreq(11_915_883, 0xFF),
+        Op::SiSetFreq(33_715_322, 0xFF),
+        Op::SiSetIfOffset(-12_000),
+        Op::SiSetFreq(33_715_322, 0xFF), // offset change followed by the exact same frequency
+    ];
+    for (target_name, target) in [("F072", Target::H), ("F303", Target::H4)] {
+        let _ = assert_matches_c(target_name, target, &mode0_ops);
+        let _ = assert_matches_c(target_name, target, &mode2_ops);
+    }
+
+    // R4: `omul * xtal * pll_n` must promote before multiplying so `xtal * pll_n >= 2^32`
+    // does not wrap in `u32` (matches `(uint64_t)omul * xtal * pll_n` in si5351.c:608-609).
+    for (mode, xtal, pll_n) in [
+        (BandMode::Si5351, 134_217_728u32, 32u64), // u32 product wraps to 0
+        (BandMode::Zeetk, 107_374_183u32, 40u64),  // u32 product wraps to 24
+    ] {
+        let trace = Rc::new(RefCell::new(Vec::new()));
+        let mut bus = RecordingBus::new(trace.clone());
+        let clock = RecordingClock::new(trace.clone());
+        let mut si = Si5351::new(mode, xtal, 300_000_110, 12_000);
+        si.set_frequency(&mut bus, &clock, 10_000_000, DriveStrength::Auto)
+            .unwrap();
+
+        let expected_int = (((xtal as u64) * pll_n) << 7) / 10_000_000;
+        let expected_p1 = (expected_int as u32) - 512;
+        let ms1_bytes = trace
+            .borrow()
+            .windows(12)
+            .find(|w| w[0] == 0x01 && w[1] == 0x60 && w[2] == 9 && w[3] == 50)
+            .expect("MS1 write present")
+            .to_vec();
+        let got_p1 = ((u32::from(ms1_bytes[6]) & 0x03) << 16)
+            | (u32::from(ms1_bytes[7]) << 8)
+            | u32::from(ms1_bytes[8]);
+        assert_eq!(
+            got_p1, expected_p1,
+            "R4 u64 base_pll mismatch for xtal={xtal}"
+        );
+    }
+}

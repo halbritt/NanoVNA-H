@@ -141,9 +141,10 @@ rustc --edition 2024 --target "$target" \
     --extern vna_drivers="$CARGO_TARGET_DIR/$target/release/libvna_drivers.rlib" \
     "$probe_dir/probe.rs" -o "$elf"
 
+rodata_bytes=$("$arm_bin/arm-none-eabi-objdump" -h "$elf" | awk '$2 == ".rodata" { print strtonum("0x" $3); exit }')
 syms=$("$arm_bin/arm-none-eabi-nm" -S --size-sort "$elf")
 "$arm_bin/arm-none-eabi-size" "$elf"
-echo "$syms" | awk '
+echo "$syms" | awk -v rodata="$rodata_bytes" '
 /vna_drivers.*tlv320aic3204/ {
     sz = strtonum("0x" $2);
     t = $3;
@@ -180,9 +181,13 @@ echo "$syms" | awk '
     next;
 }
 END {
-    printf("Named driver .text: si5351=%d B, tlv320aic3204=%d B (subtotal %d B; entry+inlined wrappers=%d B, stubs=%d B, runtime=%d B, static RAM=%d B)\n",
-        si_txt, codec_txt, si_txt + codec_txt, probe_txt, stub_txt, rt, ram);
-    printf("BASELINE.md F072 C: si5351.o=2102 B, tlv320aic3204.o=188 B, Combined=2290 B\n");
+    driver_txt = si_txt + codec_txt;
+    rust_total = driver_txt + probe_txt + rodata;
+    c_total = 2290;
+    printf("Named driver .text: si5351=%d B, tlv320aic3204=%d B (subtotal %d B; entry+inlined wrappers=%d B, .rodata=%d B, stubs=%d B, runtime=%d B, static RAM=%d B)\n",
+        si_txt, codec_txt, driver_txt, probe_txt, rodata, stub_txt, rt, ram);
+    printf("Like-for-like Flash total (driver+entry+.rodata vs BASELINE.md F072 C si5351.o=2102+tlv320aic3204.o=188): Rust=%d B vs C=%d B (%+d B)\n",
+        rust_total, c_total, rust_total - c_total);
 }
 '
 "$arm_bin/arm-none-eabi-objdump" -h "$elf" | awk '

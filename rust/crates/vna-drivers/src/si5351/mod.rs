@@ -615,7 +615,7 @@ impl Si5351 {
         let delay = match next.mode() {
             MODE_FIXED_PLL => {
                 let pll_n = next.div_or_pll_n() as u32;
-                let base_pll = self.xtal_freq.wrapping_mul(pll_n) as u64;
+                let base_pll = (self.xtal_freq as u64) * (pll_n as u64);
                 if band_changed {
                     setup_pll(i2c, REG_PLL_A, pll_n << 7, 0, 1);
                     setup_pll(i2c, REG_PLL_B, PLL_N_2 << 7, 0, 1);
