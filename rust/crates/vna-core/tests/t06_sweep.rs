@@ -1,6 +1,6 @@
 //! Author differential check of the sweep against main.c, compiled for the host
-//! from the pinned sources (`src/sweep/oracle.c`). Expected values come from
-//! the C program. Both sides run the same script under the same model of time,
+//! (`src/sweep/oracle.c`) from the pinned copy of the C baseline that
+//! `rust/checks/c-baseline` prints. Expected values come from the C program. Both sides run the same script under the same model of time,
 //! audio blocks and driver calls; the model is described in the oracle.
 //!
 //! Electrical delay, the S21 offset, smoothing and the time-domain transform
@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use vna_core::app::{AppState, H_DEFAULT_CONFIG, H4_DEFAULT_CONFIG, PlotHooks, Stimulus};
@@ -633,9 +633,21 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
     }
 }
 
+/// The directory of the C baseline. The helper verifies it on every call.
+fn c_baseline() -> PathBuf {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Command::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
+}
+
 fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../../..");
+    let baseline = c_baseline();
     let test_binary = std::env::current_exe().unwrap();
     let executable = test_binary
         .parent()
@@ -643,7 +655,7 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
         .join(format!("t06-sweep-oracle-{target}-{}", std::process::id()));
     let mut compiler = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
     compiler
-        .current_dir(&repo)
+        .current_dir(&baseline)
         .args([
             "-std=c11",
             "-O2",
@@ -651,6 +663,9 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
             "-ffunction-sections",
             "-Wl,--gc-sections",
             "-Wno-int-to-pointer-cast",
+            // The ABI of the firmware compiler: 1-byte enums and unsigned plain char.
+            "-fshort-enums",
+            "-funsigned-char",
             "-Itests/host/stubs",
             "-I.",
         ])
