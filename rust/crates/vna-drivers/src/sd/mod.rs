@@ -166,23 +166,20 @@ impl<const CRC: bool> SdCard<CRC> {
                         let _ = send_cmd::<_, _, CRC>(&mut tx, clock, CMD59, 1);
                     }
                 } else if !tx.faulted() {
-                    let cmd = if send_cmd::<_, _, CRC>(&mut tx, clock, ACMD41, 0) <= 1 {
-                        ACMD41
+                    let is_sd1 = send_cmd::<_, _, CRC>(&mut tx, clock, ACMD41, 0) <= 1;
+                    let (cmd, ty) = if is_sd1 {
+                        (ACMD41, CT_SD1)
                     } else {
-                        CMD1
+                        (CMD1, CT_MMC)
                     };
-                    if wait_ready_cmd::<_, _, CRC>(&mut tx, clock, cmd, 0)
-                        && send_cmd::<_, _, CRC>(&mut tx, clock, CMD16, SECTOR_SIZE as u32) == 0
-                    {
-                        card_type = if cmd == ACMD41 { CT_SD1 } else { CT_MMC };
+                    if Self::wait_ready_cmd16(&mut tx, clock, cmd) {
+                        card_type = ty;
                     }
                 }
             }
         }
-        bus.idle_clocks(1, SD_INIT_MAX_HZ);
-        if bus.take_fault() {
-            return Err(BusFault);
-        }
+        Self::finish_transfer_at(bus, SD_INIT_MAX_HZ, true, DiskResult::NotReady)
+            .map_err(|_| BusFault)?;
 
         if card_type != 0 {
             self.status = CT_POWER_ON | card_type;
@@ -350,8 +347,24 @@ impl<const CRC: bool> SdCard<CRC> {
         Ok(())
     }
 
+    #[inline(never)]
+    fn wait_ready_cmd16<T: SpiTransaction, C: Monotonic>(tx: &mut T, clock: &C, cmd: u8) -> bool {
+        wait_ready_cmd::<T, C, CRC>(tx, clock, cmd, 0)
+            && send_cmd::<T, C, CRC>(tx, clock, CMD16, SECTOR_SIZE as u32) == 0
+    }
+
     fn finish_transfer<B: SpiBus>(bus: &mut B, ok: bool, err: DiskResult) -> Result<(), SdError> {
-        bus.idle_clocks(1, SD_WORK_MAX_HZ);
+        Self::finish_transfer_at(bus, SD_WORK_MAX_HZ, ok, err)
+    }
+
+    #[inline(never)]
+    fn finish_transfer_at<B: SpiBus>(
+        bus: &mut B,
+        max_hz: u32,
+        ok: bool,
+        err: DiskResult,
+    ) -> Result<(), SdError> {
+        bus.idle_clocks(1, max_hz);
         if bus.take_fault() {
             Err(SdError::Bus)
         } else if ok {
