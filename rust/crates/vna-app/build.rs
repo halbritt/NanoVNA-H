@@ -1,25 +1,18 @@
 use std::{env, process::Command};
 
-const DEFAULT_VERSION: &str = "1.2.50-h1";
+#[path = "src/version_spec.rs"]
+mod version_spec;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/version_spec.rs");
     println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
     println!("cargo:rerun-if-env-changed=VERSION");
     let version = match env::var("VERSION") {
-        Ok(value) => {
-            let trimmed = value.trim();
-            assert!(
-                !trimmed.contains(['\r', '\n', '\0']),
-                "VERSION must be a single line without NUL or line breaks"
-            );
-            if trimmed.is_empty() {
-                DEFAULT_VERSION.to_owned()
-            } else {
-                trimmed.to_owned()
-            }
-        }
-        Err(env::VarError::NotPresent) => DEFAULT_VERSION.to_owned(),
+        Ok(value) => version_spec::normalize_version(Some(&value))
+            .unwrap_or_else(|msg| panic!("{msg}"))
+            .to_owned(),
+        Err(env::VarError::NotPresent) => version_spec::DEFAULT_VERSION.to_owned(),
         Err(env::VarError::NotUnicode(_)) => panic!("VERSION must be valid UTF-8"),
     };
     println!("cargo:rustc-env=VNA_VERSION={version}");

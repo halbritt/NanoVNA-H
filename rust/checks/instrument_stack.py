@@ -2,7 +2,6 @@
 
 import argparse
 from collections import deque
-import os
 import struct
 from pathlib import Path
 

@@ -30,6 +30,8 @@ pub use measurement::Measurements;
 mod sweep_port;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod version_spec;
 mod user_interface;
 pub use sweep_port::Port;
 
