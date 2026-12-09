@@ -14,6 +14,17 @@ use vna_hal::{Adc, Calendar, Rtc, RtcControl, SystemControl};
 pub(super) struct Device<'a, 'io, H: Hal<N>, const N: usize> {
     pub state: &'a mut AppState<N>,
     pub port: &'a mut Port<'io, H, N>,
+    pub draw: crate::display::DrawScratch<'a>,
+}
+
+impl<'a, 'io, H: Hal<N>, const N: usize> Device<'a, 'io, H, N> {
+    pub fn new(state: &'a mut AppState<N>, port: &'a mut Port<'io, H, N>) -> Self {
+        Self {
+            state,
+            port,
+            draw: crate::display::DrawScratch::Full,
+        }
+    }
 }
 
 pub(super) fn connection<const N: usize>(state: &AppState<N>) -> Connection {
@@ -139,7 +150,7 @@ impl<H: Hal<N>, const N: usize> SweepControl for Device<'_, '_, H, N> {
     fn dump(&mut self, lane: Option<bool>) -> Option<&[[u8; 2]; 192]> {
         use sweep::Instrument;
         self.port.select_channel(0);
-        let (scratch, _) = self.port.workspace.cells();
+        let (scratch, _) = self.port.workspace.as_deref_mut()?.cells();
         let (pairs, _) = scratch.as_chunks_mut::<2>();
         let samples = pairs.first_chunk_mut::<192>()?;
         samples.fill([0; 2]);
@@ -477,7 +488,12 @@ impl<H: Hal<N>, const N: usize> ScreenRead for Device<'_, '_, H, N> {
         if y >= h {
             return Err(FrameError);
         }
-        let (pixels, work) = self.port.workspace.cells();
+        let (pixels, work) = self
+            .port
+            .workspace
+            .as_deref_mut()
+            .ok_or(FrameError)?
+            .cells();
         let row = pixels.get_mut(..usize::from(w) * 2).ok_or(FrameError)?;
         // The first workspace cell starts on a four-byte boundary. u16 accepts
         // every bit pattern, and the display transfer borrows this cell exclusively.
@@ -521,7 +537,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
             self.command_break = false;
         }
         self.last_battery = self.adc.vbat().unwrap_or(-1);
-        let mut dev = Device { state, port: self };
+        let mut dev = Device::new(state, self);
         let result = if deferred {
             console.dispatch(&mut dev, wire, H::Board::CAPS)
         } else {

@@ -15,7 +15,7 @@ use vna_hal::{InputEdges, Monotonic, SystemControl};
 pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) measurements: &'io mut crate::Measurements,
     pub(crate) graph: &'io mut crate::Graph<H::Board, N>,
-    pub(crate) workspace: &'io mut vna_hal::workspace::HWorkspace,
+    pub(crate) workspace: Option<&'io mut vna_hal::workspace::HWorkspace>,
     pub(crate) ui: vna_core::ui::Ui,
     pub(crate) ui_font: vna_core::gfx::FontKind,
     pub(crate) ui_fg: vna_core::gfx::Pixel,
@@ -124,7 +124,9 @@ impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
         self.service(app, true);
     }
     fn transform_domain(&mut self, app: &mut AppState<N>, mask: u16) {
-        H::Board::transform(app, mask, self.workspace);
+        if let Some(work) = self.workspace.as_deref_mut() {
+            H::Board::transform(app, mask, work);
+        }
     }
     fn ui_process(&mut self, app: &mut AppState<N>) {
         self.process_input(app);
@@ -140,13 +142,7 @@ impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
         self.flip_redraw_pending = false;
         self.draw(app);
         if flip && self.ui.mode() == ui::mode::MENU {
-            ui::menu::draw(
-                &mut Device {
-                    state: app,
-                    port: self,
-                },
-                u32::MAX,
-            );
+            ui::menu::draw(&mut Device::new(app, self), u32::MAX);
         }
     }
 }

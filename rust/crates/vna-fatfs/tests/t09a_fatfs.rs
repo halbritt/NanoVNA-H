@@ -665,113 +665,12 @@ fn failure_modes_full_disk_power_cut_card_removed_and_negatives() {
     );
 }
 
-struct ImageSpiCard<'a> {
-    sectors: &'a mut [u8],
-    present: bool,
-    rx_queue: Vec<u8>,
-    rx_pos: usize,
-    cmd_buf: [u8; 6],
-    cmd_idx: usize,
-    pending_write: Option<PendingWrite>,
-}
+#[path = "support/image_spi.rs"]
+mod image_spi;
+use image_spi::ImageSpiCard;
 
-struct PendingWrite {
-    sector: usize,
-    buf: Vec<u8>,
-}
-
-impl<'a> ImageSpiCard<'a> {
-    fn new(sectors: &'a mut [u8]) -> Self {
-        Self {
-            sectors,
-            present: true,
-            rx_queue: Vec::new(),
-            rx_pos: 0,
-            cmd_buf: [0; 6],
-            cmd_idx: 0,
-            pending_write: None,
-        }
-    }
-
-    fn xfer(&mut self, tx: u8) -> u8 {
-        if !self.present {
-            self.rx_queue.clear();
-            self.rx_pos = 0;
-            self.cmd_idx = 0;
-            self.pending_write = None;
-            return 0xFF;
-        }
-        if self.rx_pos < self.rx_queue.len() {
-            let b = self.rx_queue[self.rx_pos];
-            self.rx_pos += 1;
-            return b;
-        }
-        if let Some(pw) = &mut self.pending_write {
-            pw.buf.push(tx);
-            // Expect start token (1) + 512 bytes data + 2 bytes CRC
-            if pw.buf.len() == 1 + 512 + 2 && pw.buf[0] == 0xFE {
-                let start = pw.sector * 512;
-                self.sectors[start..start + 512].copy_from_slice(&pw.buf[1..513]);
-                self.pending_write = None;
-                self.rx_queue.clear();
-                self.rx_pos = 0;
-                self.rx_queue.push(0x05); // DATA_ACCEPTED
-            }
-            return 0xFF;
-        }
-        if self.cmd_idx > 0 || (tx & 0xC0) == 0x40 {
-            self.cmd_buf[self.cmd_idx] = tx;
-            self.cmd_idx += 1;
-            if self.cmd_idx == 6 {
-                self.cmd_idx = 0;
-                self.handle_cmd();
-            }
-            return 0xFF;
-        }
-        0xFF
-    }
-
-    fn handle_cmd(&mut self) {
-        let cmd = self.cmd_buf[0] & 0x3F;
-        let arg = u32::from_be_bytes([
-            self.cmd_buf[1],
-            self.cmd_buf[2],
-            self.cmd_buf[3],
-            self.cmd_buf[4],
-        ]);
-        self.rx_queue.clear();
-        self.rx_pos = 0;
-        match cmd {
-            0 | 55 => self.rx_queue.push(0x01),
-            8 => self
-                .rx_queue
-                .extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0xAA]),
-            41 => self.rx_queue.push(0x00),
-            58 => self
-                .rx_queue
-                .extend_from_slice(&[0x00, 0x40, 0xFF, 0x80, 0x00]),
-            17 => {
-                self.rx_queue.push(0x00);
-                self.rx_queue.push(0xFE);
-                let start = (arg as usize) * 512;
-                self.rx_queue
-                    .extend_from_slice(&self.sectors[start..start + 512]);
-                self.rx_queue.extend_from_slice(&[0xFF, 0xFF]);
-            }
-            24 => {
-                self.rx_queue.push(0x00);
-                self.pending_write = Some(PendingWrite {
-                    sector: arg as usize,
-                    buf: Vec::with_capacity(515),
-                });
-            }
-            _ => self.rx_queue.push(0x05),
-        }
-    }
-}
-
-struct SpiImgBus<'a, 'b>(&'a RefCell<ImageSpiCard<'b>>);
-struct SpiImgTx<'a, 'b>(&'a RefCell<ImageSpiCard<'b>>);
+struct SpiImgBus<'a, 'b>(&'a RefCell<ImageSpiCard<&'b mut [u8]>>);
+struct SpiImgTx<'a, 'b>(&'a RefCell<ImageSpiCard<&'b mut [u8]>>);
 
 impl SpiTransaction for SpiImgTx<'_, '_> {
     fn faulted(&self) -> bool {
@@ -831,7 +730,7 @@ impl Monotonic for ImgClock {
 fn end_to_end_fatfs_hooks_through_sd_spi_driver() {
     let (img_path, mut sectors) = create_mkfs_image("spi_e2e", 2, "fat12");
     {
-        let card_model = RefCell::new(ImageSpiCard::new(&mut sectors));
+        let card_model = RefCell::new(ImageSpiCard::new(sectors.as_mut_slice()));
         let mut bus = SpiImgBus(&card_model);
         let clock = ImgClock(Cell::new(0));
         let mut sd = SdCard::c_compat();

@@ -81,7 +81,7 @@ fn pinned_firmware_and_live_adapters_agree() {
             app.props.calibration_points = 11;
             app.props.markers[1].frequency = 10_000_000;
             app.props.markers[1].index = 3;
-            let mut dev = Device { state: app, port };
+            let mut dev = Device::new(app, port);
             assert!(dev.save_slot(1));
             dev.state.props.sweep_start = 1_000_000;
             dev.state.set_sweep_mode(sweep_mode::SCAN_GRID);

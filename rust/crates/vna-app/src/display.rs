@@ -6,8 +6,15 @@ use vna_core::{
     gfx::{self, CellPos, CellSurface, FontSet, Pixel},
     math, plot,
 };
-use vna_drivers::lcd::{LcdDisplay, NoRemote};
+use vna_drivers::lcd::{LcdDisplay, LcdPort, NoRemote};
 use vna_hal::RtcControl;
+
+/// The directory page keeps names in the second cell after the file closes.
+pub(crate) enum DrawScratch<'a> {
+    Full,
+    FirstCell,
+    File(&'a mut vna_core::files::Scratch),
+}
 
 pub(crate) enum UiDraw<'a> {
     Text(&'a [u8]),
@@ -177,27 +184,58 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         self.panel.fill(&mut self.spi, 0, 0, w, h, Pixel::BLACK.0);
         self.ui_bg = Pixel(palette[Bg as usize]);
         self.ui_fg = Pixel(palette[Trace2 as usize]);
-        self.draw_ui(palette, 5, 5, UiDraw::ScaledText(H::Board::NAME, 3));
+        self.draw_ui(
+            &mut DrawScratch::Full,
+            palette,
+            5,
+            5,
+            UiDraw::ScaledText(H::Board::NAME, 3),
+        );
         let y = i16::from(Platform::<N>::FONTS.small.height) * 4 + 10;
         self.ui_fg = Pixel(palette[Fg as usize]);
-        self.draw_ui(palette, 5, y, UiDraw::ScaledText(b"Starting...", 1));
+        self.draw_ui(
+            &mut DrawScratch::Full,
+            palette,
+            5,
+            y,
+            UiDraw::ScaledText(b"Starting...", 1),
+        );
     }
 
-    pub(crate) fn draw_ui(&mut self, palette: &[u16; 32], x: i16, y: i16, item: UiDraw<'_>) {
+    pub(crate) fn draw_ui(
+        &mut self,
+        scratch: &mut DrawScratch<'_>,
+        palette: &[u16; 32],
+        x: i16,
+        y: i16,
+        item: UiDraw<'_>,
+    ) {
         let fonts = Platform::<N>::FONTS;
         let mut colors = gfx::ColorState::new(palette);
         colors.foreground = self.ui_fg;
         colors.background = self.ui_bg;
         let mut gfx = gfx::Gfx::new(colors, fonts);
         let mut mirror = NoRemote;
-        let mut display = LcdDisplay::new(
-            &mut self.panel,
-            &mut self.spi,
-            self.workspace,
-            fonts,
-            &mut mirror,
-        );
-        let mut ctx = display.draw_ctx();
+        let scratch = match scratch {
+            DrawScratch::File(first_half) => &mut first_half[..],
+            DrawScratch::FirstCell => match self.workspace.as_deref_mut() {
+                Some(work) => &mut work.cells().0[..],
+                None => return,
+            },
+            DrawScratch::Full => match self.workspace.as_deref_mut() {
+                Some(work) => work.display(),
+                None => return,
+            },
+        };
+        let mut target = LcdPort {
+            lcd: &mut self.panel,
+            spi: &mut self.spi,
+            remote: &mut mirror,
+        };
+        let mut ctx = gfx::DrawCtx {
+            target: &mut target,
+            scratch,
+        };
         let (x, y) = (x as u16, y as u16);
         match item {
             UiDraw::Text(bytes) => {
@@ -238,11 +276,14 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         self.draw_plot(app, None);
     }
     pub(crate) fn draw_plot(&mut self, app: &mut AppState<N>, marker: Option<i8>) {
+        let Some(workspace) = self.workspace.as_deref_mut() else {
+            return;
+        };
         let mut mirror = NoRemote;
         let display = LcdDisplay::new(
             &mut self.panel,
             &mut self.spi,
-            self.workspace,
+            workspace,
             Platform::<N>::FONTS,
             &mut mirror,
         );

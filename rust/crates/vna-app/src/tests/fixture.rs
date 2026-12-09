@@ -45,6 +45,7 @@ pub struct Signals {
     pub fills: RefCell<Vec<(u16, usize)>>,
     pub output_at_clear: Cell<usize>,
     pub buttons: Cell<u8>,
+    pub card: RefCell<Option<super::image_spi::ImageSpiCard<Vec<u8>>>>,
     pub lcd_commands: RefCell<Vec<u8>>,
     pub input: RefCell<VecDeque<u8>>,
     pub output: RefCell<Vec<u8>>,
@@ -72,6 +73,7 @@ impl Model {
             fills: RefCell::default(),
             output_at_clear: Cell::new(0),
             buttons: Cell::new(0),
+            card: RefCell::new(None),
             lcd_commands: RefCell::default(),
             input: RefCell::default(),
             output: RefCell::default(),
@@ -126,7 +128,16 @@ impl SpiTransaction for Selected<'_> {
     }
     fn write(&mut self, bytes: &[u8]) {
         let io = &self.model.0;
-        if self.mode == SpiMode::DisplayWrite {
+        if matches!(
+            self.mode,
+            SpiMode::SdInit | SpiMode::SdRead | SpiMode::SdWrite
+        ) {
+            if let Some(card) = io.card.borrow_mut().as_mut() {
+                for &byte in bytes {
+                    card.xfer(byte);
+                }
+            }
+        } else if self.mode == SpiMode::DisplayWrite {
             if !self.data {
                 io.lcd_commands.borrow_mut().extend_from_slice(bytes);
             } else if !io.i2c_started.get() && io.lcd_commands.borrow().last() == Some(&0x2c) {
@@ -136,6 +147,16 @@ impl SpiTransaction for Selected<'_> {
     }
     fn read(&mut self, dst: &mut [u8]) {
         dst.fill(0xff);
+        if matches!(
+            self.mode,
+            SpiMode::SdInit | SpiMode::SdRead | SpiMode::SdWrite
+        ) {
+            if let Some(card) = self.model.0.card.borrow_mut().as_mut() {
+                for byte in dst {
+                    *byte = card.xfer(0xff);
+                }
+            }
+        }
     }
     fn fill(&mut self, color: u16, count: usize) {
         let io = &self.model.0;
@@ -345,6 +366,11 @@ impl Flash for Memory {
         Ok(())
     }
 }
+impl hal::ProgramFlash for Memory {
+    fn program_view(&self, address: u32, len: usize) -> Result<&[u8], ()> {
+        self.view(address, len)
+    }
+}
 pub struct TestHal<B>(PhantomData<B>);
 impl<B: Profile<N>, const N: usize> Hal<N> for TestHal<B> {
     type Board = B;
@@ -376,12 +402,8 @@ pub fn with_board<B: Profile<N>, const N: usize>(
 ) {
     let m = Model::new((B::LCD_WIDTH * B::LCD_HEIGHT) as usize);
     let mut flash = Memory {
-        start: B::LAYOUT.storage_start(),
-        bytes: vec![
-            0xff;
-            (B::LAYOUT.config_address() + storage::PAGE_SIZE - B::LAYOUT.storage_start())
-                as usize
-        ],
+        start: storage::FLASH_BASE,
+        bytes: vec![0xff; (B::CAPS.storage.flash_end - storage::FLASH_BASE) as usize],
     };
     let mut app = AppState::zeroed();
     load_config::<B, N>(&mut app, &flash);

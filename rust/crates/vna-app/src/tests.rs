@@ -1,6 +1,9 @@
 extern crate std;
 use super::*;
+mod browser;
 mod fixture;
+#[path = "../../vna-fatfs/tests/support/image_spi.rs"]
+mod image_spi;
 mod oracle;
 use crate::commands::Device;
 use fixture::*;
@@ -104,9 +107,9 @@ fn invalid_rtc_year_is_unavailable() {
         |_, _| {},
         |app, port, io| {
             io.year.set(1999);
-            assert_eq!(Device { state: app, port }.rtc_bcd(), (0, 0));
+            assert_eq!(Device::new(app, port).rtc_bcd(), (0, 0));
             io.year.set(2100);
-            assert_eq!(Device { state: app, port }.rtc_bcd(), (0, 0));
+            assert_eq!(Device::new(app, port).rtc_bcd(), (0, 0));
         },
     );
 }
@@ -248,7 +251,7 @@ fn recall_reapplies_the_saved_sweep_and_keeps_live_properties_on_bad_slot() {
             app.props.calibration_points = 11;
             app.props.markers[1].frequency = 10_000_000;
             app.props.markers[1].index = 3;
-            let mut dev = Device { state: app, port };
+            let mut dev = Device::new(app, port);
             assert!(dev.save_slot(1));
             dev.state.props.sweep_start = 1_000_000;
             dev.state.set_sweep_mode(sweep_mode::SCAN_GRID);
@@ -294,19 +297,22 @@ fn mode_commands_apply_grid_backup_and_transport_changes() {
 fn sweep_poll_reports_only_commands_still_stored_after_service() {
     use vna_core::sweep::{Frontend, Instrument};
 
-    with_board::<H, N>(|_, _| {}, |app, port, io| {
-        io.input.borrow_mut().extend(b"offset\r");
-        assert!(port.poll_console(app));
-        port.run_console_commands(app);
-        assert!(!port.poll_console(app));
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            io.input.borrow_mut().extend(b"offset\r");
+            assert!(port.poll_console(app));
+            port.run_console_commands(app);
+            assert!(!port.poll_console(app));
 
-        io.input.borrow_mut().extend(b"data 0\r");
-        assert!(port.poll_console(app));
-        app.set_sweep_mode(sweep_mode::UI_BUSY);
-        assert!(app.try_begin_measurement_io());
-        assert!(!port.poll_console(app));
-        assert!(io.output.borrow().ends_with(b"err: busy\r\nch> "));
-    });
+            io.input.borrow_mut().extend(b"data 0\r");
+            assert!(port.poll_console(app));
+            app.set_sweep_mode(sweep_mode::UI_BUSY);
+            assert!(app.try_begin_measurement_io());
+            assert!(!port.poll_console(app));
+            assert!(io.output.borrow().ends_with(b"err: busy\r\nch> "));
+        },
+    );
 }
 
 #[test]
@@ -340,7 +346,7 @@ fn a_script_flip_waits_for_its_workspace_and_does_not_block_a_later_draw() {
         |app, port, io| {
             let previous = io.full_screen_fills.get();
             let flipped = port.panel.is_flipped();
-            let mut dev = Device { state: app, port };
+            let mut dev = Device::new(app, port);
             dev.ui_claim(sweep_mode::UI_BUSY);
             assert!(console::execute_script(&mut dev, H::CAPS, b"config flip 2").is_ok());
             assert_ne!(dev.state.sweep_mode() & sweep_mode::UI_BUSY, 0);
@@ -368,7 +374,7 @@ fn assert_menu_painted_after_clear(
     assert_eq!(port.ui.mode(), mode::MENU);
     let painted = core::mem::take(&mut *io.fills.borrow_mut());
     let clear = painted.iter().rposition(|&(_, n)| n == 320 * 240).unwrap();
-    menu::draw(&mut Device { state: app, port }, u32::MAX);
+    menu::draw(&mut Device::new(app, port), u32::MAX);
     let menu = io.fills.borrow();
     assert!(!menu.is_empty());
     assert!(
@@ -391,7 +397,7 @@ fn menu_flip_leaves_the_expert_settings_menu_painted() {
         |_, _| {},
         |app, port, io| {
             let flipped = port.panel.is_flipped();
-            let mut dev = Device { state: app, port };
+            let mut dev = Device::new(app, port);
             menu::mode_menu(&mut dev);
             menu::set_submenu(&mut dev, menu_data::menu::DEVICE);
             io.fills.borrow_mut().clear();
@@ -458,7 +464,7 @@ fn cal_on_supplies_missing_terms_and_save_requests_status() {
         |app, port, _| {
             app.props.calibration_points = 21;
             app.props.calibration_status = cal::LOAD;
-            let mut dev = Device { state: app, port };
+            let mut dev = Device::new(app, port);
             dev.calibrate(6);
             assert_eq!(dev.state.props.calibration_data[3][0], [1., 0.]);
             assert_ne!(dev.state.props.calibration_status & cal::APPLY, 0);
@@ -536,7 +542,7 @@ fn console_info_matches_the_version_screen_and_transform_sets_the_live_mode() {
                 .unwrap()
                 .strip_suffix(b"ch> ")
                 .unwrap();
-            let mut device = Device { state: app, port };
+            let mut device = Device::new(app, port);
             let lines: std::vec::Vec<_> = info
                 .split(|&c| c == b'\n')
                 .filter_map(|s| s.strip_suffix(b"\r"))
