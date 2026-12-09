@@ -175,9 +175,9 @@ def run_mode(mode, cells=((0, 64),)):
     return [("mode", mode), ("prepare",)] + [("draw", x, y) for x, y in cells]
 
 
-def shape(name, model, f0, f1, modes, points=101, ops=(), **state):
+def shape(name, model, f0, f1, modes, points=101, ops=(), cells=((0, 64),), **state):
     data = (name, sampled(model, f0, f1, points))
-    steps = [op for mode in modes for op in run_mode(mode)]
+    steps = [op for mode in modes for op in run_mode(mode, cells)]
     return case(name, data, f0, f1, steps + list(ops), h4=points > 101, **state)
 
 
@@ -291,43 +291,38 @@ def golden():
     # Directed H4 (points=401) cases for modes 1..6: normal, near branch/clamp, degenerate.
     h4_cells = ((0, 64), (32, 128), (64, 160))
 
-    def shape_h4(name, model, f0, f1, modes, cells=h4_cells, **state):
-        data = (name, sampled(model, f0, f1, 401))
-        steps = [op for mode in modes for op in run_mode(mode, cells)]
-        return case(name, data, f0, f1, steps, h4=True, points=401, **state)
-
     # MEAS-LC (mode 1): 4-solution normal (lo+hi), 1-solution series branch, Q>=100 clamp, R<=0.5 clamp.
-    add(shape_h4("lc_h4_lo_hi", load(20, 80), mhz, 30 * mhz, [1], cells=LC_CELLS))
-    add(shape_h4("lc_h4_single_series", load(47.0, 20.0), mhz, 30 * mhz, [1], cells=LC_CELLS))
-    add(shape_h4("lc_h4_high_q_clamp", load(5.0, 600.0), mhz, 30 * mhz, [1], cells=LC_CELLS))
-    add(shape_h4("lc_h4_no_match", load(0.25, 15.0), mhz, 30 * mhz, [1], cells=LC_CELLS))
+    add(shape("lc_h4_lo_hi", load(20, 80), mhz, 30 * mhz, [1], points=401, cells=LC_CELLS))
+    add(shape("lc_h4_single_series", load(47.0, 20.0), mhz, 30 * mhz, [1], points=401, cells=LC_CELLS))
+    add(shape("lc_h4_high_q_clamp", load(5.0, 600.0), mhz, 30 * mhz, [1], points=401, cells=LC_CELLS))
+    add(shape("lc_h4_no_match", load(0.25, 15.0), mhz, 30 * mhz, [1], points=401, cells=LC_CELLS))
 
     # MEAS-SHUNT (mode 2): 50-ohm normal, 75-ohm branch, negative-R clamp (gain), off-band no crossing.
-    add(shape_h4("shunt_h4", shunt_lc(), 5 * mhz, 30 * mhz, [2]))
-    add(shape_h4("shunt_h4_75ohm", shunt_lc(r=12.0, l=2e-6, c=47e-12), 5 * mhz, 35 * mhz, [2], r=bits(75.0)))
-    add(shape_h4("shunt_h4_gain", constant(0j, 1.5 + 0.2j), mhz, 2 * mhz, [2]))
-    add(shape_h4("shunt_h4_off_band", shunt_lc(), 40 * mhz, 60 * mhz, [2]))
+    add(shape("shunt_h4", shunt_lc(), 5 * mhz, 30 * mhz, [2], points=401, cells=h4_cells))
+    add(shape("shunt_h4_75ohm", shunt_lc(r=12.0, l=2e-6, c=47e-12), 5 * mhz, 35 * mhz, [2], points=401, cells=h4_cells, r=bits(75.0)))
+    add(shape("shunt_h4_gain", constant(0j, 1.5 + 0.2j), mhz, 2 * mhz, [2], points=401, cells=h4_cells))
+    add(shape("shunt_h4_off_band", shunt_lc(), 40 * mhz, 60 * mhz, [2], points=401, cells=h4_cells))
 
     # MEAS-SERIES (mode 3): 50-ohm normal, 25-ohm fixture branch, sweep-end peak guard, off-band no crossing.
-    add(shape_h4("series_h4", series_lc(), 5 * mhz, 30 * mhz, [3]))
-    add(shape_h4("series_h4_25ohm", series_lc(r=3), 5 * mhz, 30 * mhz, [3], r=bits(25.0)))
-    add(shape_h4("series_h4_edge_peak", highpass(), 100_000, 40 * mhz, [3]))
-    add(shape_h4("series_h4_off_band", series_lc(), 40 * mhz, 60 * mhz, [3]))
+    add(shape("series_h4", series_lc(), 5 * mhz, 30 * mhz, [3], points=401, cells=h4_cells))
+    add(shape("series_h4_25ohm", series_lc(r=3), 5 * mhz, 30 * mhz, [3], points=401, cells=h4_cells, r=bits(25.0)))
+    add(shape("series_h4_edge_peak", highpass(), 100_000, 40 * mhz, [3], points=401, cells=h4_cells))
+    add(shape("series_h4_off_band", series_lc(), 40 * mhz, 60 * mhz, [3], points=401, cells=h4_cells))
 
     # MEAS-XTAL (mode 4): 50-ohm normal with full overlay, Fp-without-Fs branch, off-band Not found.
-    add(shape_h4("crystal_h4_50ohm", crystal(rm=15.0, lm=8e-3, cm=30e-15, cp=4e-12), 10_250_000, 10_330_000, [4]))
-    add(shape_h4("crystal_h4_fp_no_fs", crystal(), 10_010_000, 10_060_000, [4]))
-    add(shape_h4("crystal_h4_off_band", series_lc(), 40 * mhz, 60 * mhz, [4]))
+    add(shape("crystal_h4_50ohm", crystal(rm=15.0, lm=8e-3, cm=30e-15, cp=4e-12), 10_250_000, 10_330_000, [4], points=401, cells=h4_cells))
+    add(shape("crystal_h4_fp_no_fs", crystal(), 10_010_000, 10_060_000, [4], points=401, cells=h4_cells))
+    add(shape("crystal_h4_off_band", series_lc(), 40 * mhz, 60 * mhz, [4], points=401, cells=h4_cells))
 
     # MEAS-FILTER (mode 5): low-pass edge only, high-pass edge only, below -50 dB threshold.
-    add(shape_h4("filter_h4_lowpass", lowpass(), 100_000, 40 * mhz, [5]))
-    add(shape_h4("filter_h4_highpass", highpass(), 100_000, 40 * mhz, [5]))
-    add(shape_h4("filter_h4_no_filter", bandpass(gain=1e-4), 5 * mhz, 20 * mhz, [5]))
+    add(shape("filter_h4_lowpass", lowpass(), 100_000, 40 * mhz, [5], points=401, cells=h4_cells))
+    add(shape("filter_h4_highpass", highpass(), 100_000, 40 * mhz, [5], points=401, cells=h4_cells))
+    add(shape("filter_h4_no_filter", bandpass(gain=1e-4), 5 * mhz, 20 * mhz, [5], points=401, cells=h4_cells))
 
     # MEAS-CABLE (mode 6): entered length (VF solve), active=-1 marker skip, short sweep (f1==0).
-    add(shape_h4("cable_h4_entered_length", cable(length=2.5, vf=0.68, z0=75.0), start, stop, [6], length=bits(2.5)))
-    add(shape_h4("cable_h4_no_marker", cable(length=3.0, z0=50.0), start, stop, [6], active=-1))
-    add(shape_h4("cable_h4_short_no_zero", cable(length=0.05), start, 100 * mhz, [6]))
+    add(shape("cable_h4_entered_length", cable(length=2.5, vf=0.68, z0=75.0), start, stop, [6], points=401, cells=h4_cells, length=bits(2.5)))
+    add(shape("cable_h4_no_marker", cable(length=3.0, z0=50.0), start, stop, [6], points=401, cells=h4_cells, active=-1))
+    add(shape("cable_h4_short_no_zero", cable(length=0.05), start, 100 * mhz, [6], points=401, cells=h4_cells))
     return cases
 
 
