@@ -41,7 +41,13 @@ Comparison tiers (per accepted T11 M0 plan, lead Decision 6, R33 F1/F2, R53/b/c)
        numeric-tick-stripped exact.
      - i2c.trace: validated against the exact `i2c_bus.c` write and codec
        decode state machine on both sides (plus 7-bit address and >= 1 payload
-       byte) and strict numeric-tick-stripped payload sequence exact.
+       byte) and strict numeric-tick-stripped payload sequence exact, with one
+       narrow exception for COMPAT.md Group 1 initial boot console-wait 4 ms
+       sweep phasing (exact +400-tick pre-send boot window shift in events.log,
+       1..=16 extra free-running sweep-register writes / <= 4 codec input
+       selects strictly within (t_c_win, t_r_win], exact prefix and suffix
+       equality around t_c_win, and byte-exact continuation of every earlier
+       occurrence of the preceding sweep point inside C's free-running sweep).
   3. Stated-rule comparison:
      - Host float command replies (data, scan): exact `\r\n` line endings,
        exact single-space delimiters, exact finite fixed-point tokens matching
@@ -79,6 +85,22 @@ SCENARIO_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,63}$")
 FRAME_NAME_RE = re.compile(r"^[a-z0-9_]{1,63}$")
 MAX_WAIT_LIMIT_TICKS = 60_000_000
 FLASH_KEYS = ("flash_erases", "flash_programs", "flash_errors")
+GROUP1_BOOT_SHIFT_TICKS = 400
+GROUP1_MAX_EXTRA_EVENTS = 16
+GROUP1_MAX_EXTRA_CHANNEL_SELECTS = 4
+GROUP1_SWEEP_REGS: frozenset[tuple[str, str]] = frozenset({
+    ("18", "37"),
+    ("18", "3B"),
+    ("60", "10"),
+    ("60", "11"),
+    ("60", "12"),
+    ("60", "1A"),
+    ("60", "22"),
+    ("60", "2A"),
+    ("60", "32"),
+    ("60", "3A"),
+    ("60", "B1"),
+})
 
 _RGB_R_HI = bytes(b & 0xF8 for b in range(256))
 _RGB_B_LO = bytes((b << 3) & 0xF8 for b in range(256))
@@ -1682,11 +1704,11 @@ def compare_console(
     }
 
 
-def strip_tick_lines(path: Path, label: str, errors: list[str]) -> list[str]:
+def _parse_ticked_lines(path: Path, label: str, errors: list[str]) -> list[tuple[int, str]]:
     text = _read_utf8_text(path, label, errors)
     if text is None:
         return []
-    out = []
+    out: list[tuple[int, str]] = []
     for lineno, line in enumerate(text.splitlines(), 1):
         s = line.strip()
         if not s or s.startswith("#"):
@@ -1695,8 +1717,143 @@ def strip_tick_lines(path: Path, label: str, errors: list[str]) -> list[str]:
         if len(parts) != 2 or not INT_TOK_RE.match(parts[0].encode("ascii", "replace")):
             errors.append(f"{label}: {path.name}:{lineno}: malformed tick prefix {parts[0]!r}")
             continue
-        out.append(parts[1])
+        tick = int(parts[0]) if parts[0].isascii() and parts[0].isdigit() else -1
+        out.append((tick, parts[1]))
     return out
+
+
+def strip_tick_lines(path: Path, label: str, errors: list[str]) -> list[str]:
+    return [ev for _, ev in _parse_ticked_lines(path, label, errors)]
+
+
+def _parse_boot_sweep_window(events_path: Path) -> tuple[int, int] | None:
+    """Return (t_boot, t_win) for the pre-send free-running sweep window in events.log."""
+    if not events_path.is_file():
+        return None
+    try:
+        ev_text = events_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    t_boot: int | None = None
+    t_win: int | None = None
+    for line in ev_text.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        toks = s.split(None, 1)
+        if len(toks) != 2 or not INT_TOK_RE.match(toks[0].encode("ascii", "replace")):
+            return None
+        tick = int(toks[0])
+        rest = toks[1]
+        if rest.split(None, 1)[0] == "send":
+            break
+        if t_boot is None and rest.startswith("run until console-wait") and rest.endswith(" -> console-wait"):
+            t_boot = tick
+        elif t_boot is not None and rest.startswith("run for ") and rest.endswith(" -> ok"):
+            t_win = tick
+    if t_boot is None or t_win is None or t_win <= t_boot:
+        return None
+    return t_boot, t_win
+
+
+def _i2c_event_addr_reg(ev: str) -> tuple[str, str] | None:
+    toks = ev.split()
+    if len(toks) < 3 or toks[0] != "W":
+        return None
+    return toks[1], toks[2]
+
+
+def _extract_last_sweep_point_anchor(events: list[str]) -> list[str] | None:
+    """Return the final completed sweep point (synth tune writes + 1..2 codec selects)."""
+    i = len(events)
+    ch = 0
+    while i > 0 and _i2c_event_addr_reg(events[i - 1]) == ("18", "37") and ch < 2:
+        i -= 1
+        ch += 1
+    if ch == 0:
+        return None
+    synth = 0
+    while i > 0:
+        ar = _i2c_event_addr_reg(events[i - 1])
+        if ar is None or ar == ("18", "37") or ar not in GROUP1_SWEEP_REGS:
+            break
+        if ar[0] == "60":
+            synth += 1
+        i -= 1
+    if synth < 2:
+        return None
+    return events[i:]
+
+
+def _match_group1_boot_phasing(
+    c_dir: Path,
+    r_dir: Path,
+    c_ticked: list[tuple[int, str]],
+    r_ticked: list[tuple[int, str]],
+) -> int | None:
+    """Accept only COMPAT.md Group 1 initial boot console-wait 4 ms sweep phasing."""
+    extra = len(r_ticked) - len(c_ticked)
+    if extra < 1 or extra > GROUP1_MAX_EXTRA_EVENTS:
+        return None
+    c_win = _parse_boot_sweep_window(c_dir / "events.log")
+    r_win = _parse_boot_sweep_window(r_dir / "events.log")
+    if c_win is None or r_win is None:
+        return None
+    t_c_boot, t_c_win = c_win
+    t_r_boot, t_r_win = r_win
+    if t_r_boot - t_c_boot != GROUP1_BOOT_SHIFT_TICKS:
+        return None
+    if t_r_win - t_c_win != GROUP1_BOOT_SHIFT_TICKS:
+        return None
+
+    k = 0
+    while k < len(c_ticked) and c_ticked[k][0] <= t_c_win:
+        k += 1
+    if k == 0 or any(tick <= t_c_win for tick, _ in c_ticked[k:]):
+        return None
+
+    c_events = [ev for _, ev in c_ticked]
+    r_events = [ev for _, ev in r_ticked]
+    if c_events[:k] != r_events[:k]:
+        return None
+    if c_events[k:] != r_events[k + extra :]:
+        return None
+
+    r_extra = r_ticked[k : k + extra]
+    if any(tick <= t_c_win or tick > t_r_win for tick, _ in r_extra):
+        return None
+    if any(r_extra[i][0] > r_extra[i + 1][0] for i in range(extra - 1)):
+        return None
+    if any(tick < t_r_win for tick, _ in r_ticked[k + extra :]):
+        return None
+
+    chan_selects = 0
+    for _, ev in r_extra:
+        ar = _i2c_event_addr_reg(ev)
+        if ar not in GROUP1_SWEEP_REGS:
+            return None
+        if ar == ("18", "37"):
+            chan_selects += 1
+    if chan_selects > GROUP1_MAX_EXTRA_CHANNEL_SELECTS:
+        return None
+
+    anchor = _extract_last_sweep_point_anchor(c_events[:k])
+    if anchor is None:
+        return None
+    alen = len(anchor)
+    extra_events = r_events[k : k + extra]
+    earlier = [
+        m
+        for m in range(0, k - alen)
+        if c_ticked[m][0] >= t_c_boot
+        and c_events[m : m + alen] == anchor
+        and m + alen + extra <= k
+    ]
+    if not earlier:
+        return None
+    if any(c_events[m + alen : m + alen + extra] != extra_events for m in earlier):
+        return None
+    return extra
 
 
 def compare_i2c_trace(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
@@ -1705,8 +1862,11 @@ def compare_i2c_trace(c_dir: Path, r_dir: Path, errors: list[str], summary: dict
     if not cp.is_file() or not rp.is_file():
         errors.append("missing i2c.trace in C or Rust record")
         return
-    cl = strip_tick_lines(cp, "C", errors)
-    rl = strip_tick_lines(rp, "Rust", errors)
+    err_before = len(errors)
+    c_ticked = _parse_ticked_lines(cp, "C", errors)
+    r_ticked = _parse_ticked_lines(rp, "Rust", errors)
+    cl = [ev for _, ev in c_ticked]
+    rl = [ev for _, ev in r_ticked]
     if not cl or not rl:
         errors.append(f"i2c.trace has zero events (C={len(cl)} Rust={len(rl)})")
     for label, events in (("C", cl), ("Rust", rl)):
@@ -1714,13 +1874,22 @@ def compare_i2c_trace(c_dir: Path, r_dir: Path, errors: list[str], summary: dict
         if bad is not None:
             idx, ev = bad
             errors.append(f"{label}: i2c.trace event #{idx}: malformed I2C event {ev!r}")
-    if len(cl) != len(rl):
-        errors.append(f"i2c.trace event count differs: C={len(cl)} Rust={len(rl)}")
-    for idx, (a, b) in enumerate(zip(cl, rl)):
-        if a != b:
-            errors.append(f"i2c.trace event #{idx} differs: C={a!r} Rust={b!r}")
-            break
-    summary["i2c"] = {"c_events": len(cl), "rust_events": len(rl)}
+    group1_extra: int | None = None
+    if cl != rl:
+        if len(errors) == err_before:
+            group1_extra = _match_group1_boot_phasing(c_dir, r_dir, c_ticked, r_ticked)
+        if group1_extra is None:
+            if len(cl) != len(rl):
+                errors.append(f"i2c.trace event count differs: C={len(cl)} Rust={len(rl)}")
+            for idx, (a, b) in enumerate(zip(cl, rl)):
+                if a != b:
+                    errors.append(f"i2c.trace event #{idx} differs: C={a!r} Rust={b!r}")
+                    break
+    summary["i2c"] = {
+        "c_events": len(cl),
+        "rust_events": len(rl),
+        "group1_boot_phasing_extra": group1_extra or 0,
+    }
 
 
 def compare_lcd_trace(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
@@ -3573,6 +3742,192 @@ def build_self_check_cases(
     _resign_sums(utf_ref)
     check_neg("i2c-trace-invalid-utf8-both", utf_cand, "C: i2c.trace: invalid UTF-8", ref_dir=utf_ref)
 
+    # Group 1 (COMPAT.md initial boot console-wait 4 ms sweep phasing) positive & negative controls.
+    def _shift_events_from(ev_text: str, min_tick: int, delta: int) -> str:
+        out = []
+        for ln in ev_text.splitlines():
+            p = ln.split(None, 1)
+            if len(p) == 2 and p[0].isdigit() and int(p[0]) >= min_tick:
+                out.append(f"{int(p[0]) + delta} {p[1]}")
+            else:
+                out.append(ln)
+        return "\n".join(out) + "\n"
+
+    g1_c_raw = (c_dir / "i2c.trace").read_text("utf-8").splitlines()
+    g1_c_ev = [ln.split(None, 1)[1] for ln in g1_c_raw if ln.strip() and not ln.startswith("#")]
+    g1_c_win = _parse_boot_sweep_window(c_dir / "events.log")
+    assert g1_c_win is not None
+    g1_t_boot, g1_t_win = g1_c_win
+    g1_anchor = _extract_last_sweep_point_anchor(g1_c_ev)
+    assert g1_anchor is not None
+    g1_m0 = next(
+        m for m in range(0, len(g1_c_ev) - len(g1_anchor) - 15) if g1_c_ev[m : m + len(g1_anchor)] == g1_anchor
+    )
+    g1_next10 = g1_c_ev[g1_m0 + len(g1_anchor) : g1_m0 + len(g1_anchor) + 10]
+    g1_next15 = g1_c_ev[g1_m0 + len(g1_anchor) : g1_m0 + len(g1_anchor) + 15]
+    g1_extra_ticks = (134825, 134825, 134825, 134825, 134950, 135075, 135075, 135075, 135075, 135200)
+    g1_extra_lines = [f"{t} {ev}" for t, ev in zip(g1_extra_ticks, g1_next10)]
+    g1_base_ev = (c_dir / "events.log").read_text("utf-8")
+    g1_shifted_ev = _shift_events_from(g1_base_ev, g1_t_boot, GROUP1_BOOT_SHIFT_TICKS)
+
+    # Positive control 1: Group 1 (+10 extra sweep events in (t_c_win, t_r_win], empty suffix; turns RED if rule removed).
+    g1_pos = _make_copy(c_dir, work_dir / "ctrl-group1-pos")
+    (g1_pos / "events.log").write_text(g1_shifted_ev, encoding="utf-8")
+    (g1_pos / "i2c.trace").write_text("\n".join(g1_c_raw + g1_extra_lines) + "\n", encoding="utf-8")
+    _bind_manifest_scenario(g1_pos, scenario, rust_schema=True)
+    _resign_sums(g1_pos)
+    pos_cases.append(("Group 1 boot-phasing positive control (+10 sweep events)", c_dir, g1_pos, scenario, False, False))
+
+    # Positive control 2: Group 1 with non-empty post-window suffix (like S1/S2).
+    g1_suf_ref = _make_copy(c_dir, work_dir / "ctrl-group1-suffix-ref")
+    g1_suf_cand = _make_copy(g1_pos, work_dir / "ctrl-group1-suffix-cand")
+    g1_suf_ev = ("W 18 3B 00 00", "W 60 12 6C")
+    (g1_suf_ref / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + [f"{g1_t_win + 25} {e}" for e in g1_suf_ev]) + "\n", encoding="utf-8"
+    )
+    (g1_suf_cand / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + g1_extra_lines + [f"{g1_t_win + 525} {e}" for e in g1_suf_ev]) + "\n", encoding="utf-8"
+    )
+    _resign_sums(g1_suf_ref)
+    _resign_sums(g1_suf_cand)
+    pos_cases.append(("Group 1 boot-phasing positive control with post-window suffix", g1_suf_ref, g1_suf_cand, scenario, False, False))
+
+    # Group 1 negative controls: mutate exactly one guard at a time.
+    g1_bad_boot = _make_copy(g1_pos, work_dir / "ctrl-group1-bad-boot-shift")
+    (g1_bad_boot / "events.log").write_text(
+        g1_shifted_ev.replace(f"{g1_t_boot + 400} run until console-wait", f"{g1_t_boot} run until console-wait", 1),
+        encoding="utf-8",
+    )
+    check_neg("group1-wrong-boot-shift", g1_bad_boot, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    g1_bad_win = _make_copy(g1_pos, work_dir / "ctrl-group1-bad-win-shift")
+    (g1_bad_win / "events.log").write_text(
+        g1_shifted_ev.replace(f"{g1_t_win + 400} run for 1s", f"{g1_t_win + 500} run for 1s", 1),
+        encoding="utf-8",
+    )
+    check_neg("group1-wrong-win-shift", g1_bad_win, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    g1_ns_ref = _make_copy(c_dir, work_dir / "ctrl-group1-send-before-run-ref")
+    g1_ns_cand = _make_copy(g1_pos, work_dir / "ctrl-group1-send-before-run-cand")
+    for d, ev_src in ((g1_ns_ref, g1_base_ev), (g1_ns_cand, g1_shifted_ev)):
+        lns = ev_src.splitlines()
+        ri = next(i for i, l in enumerate(lns) if " run for 1s -> ok" in l)
+        si = next(i for i, l in enumerate(lns) if ' send "info\\r"' in l)
+        lns.insert(ri, lns.pop(si))
+        (d / "events.log").write_text("\n".join(lns) + "\n", encoding="utf-8")
+    _resign_sums(g1_ns_ref)
+    check_neg("group1-send-before-run-for", g1_ns_cand, "i2c.trace event count differs:", ref_dir=g1_ns_ref, allow_c_candidate=False)
+
+    g1_tlo = _make_copy(g1_pos, work_dir / "ctrl-group1-tick-at-c-win")
+    (g1_tlo / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + [f"{g1_t_win} {g1_next10[0]}"] + g1_extra_lines[1:]) + "\n", encoding="utf-8"
+    )
+    check_neg("group1-extra-tick-at-c-win", g1_tlo, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    g1_thi = _make_copy(g1_pos, work_dir / "ctrl-group1-tick-after-r-win")
+    (g1_thi / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + g1_extra_lines[:-1] + [f"{g1_t_win + 425} {g1_next10[-1]}"]) + "\n", encoding="utf-8"
+    )
+    check_neg("group1-extra-tick-after-r-win", g1_thi, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    g1_nonmono = _make_copy(g1_pos, work_dir / "ctrl-group1-tick-nonmonotonic")
+    nm_lines = list(g1_extra_lines)
+    nm_lines[4] = f"135075 {g1_next10[4]}"
+    nm_lines[5] = f"134950 {g1_next10[5]}"
+    (g1_nonmono / "i2c.trace").write_text("\n".join(g1_c_raw + nm_lines) + "\n", encoding="utf-8")
+    check_neg("group1-extra-tick-nonmonotonic", g1_nonmono, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    g1_s_tick = _make_copy(g1_suf_cand, work_dir / "ctrl-group1-suffix-tick-early")
+    (g1_s_tick / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + g1_extra_lines + [f"{g1_t_win + 350} {g1_suf_ev[0]}", f"{g1_t_win + 525} {g1_suf_ev[1]}"]) + "\n",
+        encoding="utf-8",
+    )
+    check_neg("group1-suffix-tick-before-r-win", g1_s_tick, "i2c.trace event count differs:", ref_dir=g1_suf_ref, allow_c_candidate=False)
+
+    g1_pref = _make_copy(g1_pos, work_dir / "ctrl-group1-prefix-differs")
+    pref_lines = list(g1_c_raw)
+    pi = next(i for i, l in enumerate(pref_lines) if " W 60 2A " in l)
+    pref_lines[pi] = pref_lines[pi][:-2] + ("00" if not pref_lines[pi].endswith("00") else "01")
+    (g1_pref / "i2c.trace").write_text("\n".join(pref_lines + g1_extra_lines) + "\n", encoding="utf-8")
+    check_neg("group1-prefix-differs", g1_pref, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    g1_sdiff = _make_copy(g1_suf_cand, work_dir / "ctrl-group1-suffix-differs")
+    (g1_sdiff / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + g1_extra_lines + [f"{g1_t_win + 525} {g1_suf_ev[0]}", f"{g1_t_win + 525} W 60 12 6D"]) + "\n",
+        encoding="utf-8",
+    )
+    check_neg("group1-suffix-differs", g1_sdiff, "i2c.trace event count differs:", ref_dir=g1_suf_ref, allow_c_candidate=False)
+
+    g1_sadd = _make_copy(g1_suf_cand, work_dir / "ctrl-group1-suffix-extra")
+    (g1_sadd / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + g1_extra_lines + [f"{g1_t_win + 525} {e}" for e in g1_suf_ev] + [f"{g1_t_win + 550} W 60 12 6C"]) + "\n",
+        encoding="utf-8",
+    )
+    check_neg("group1-suffix-extra-event", g1_sadd, "i2c.trace event count differs:", ref_dir=g1_suf_ref, allow_c_candidate=False)
+
+    g1_3pts = _make_copy(g1_pos, work_dir / "ctrl-group1-three-points")
+    g1_3pts_ticks = (134825, 134825, 134825, 134825, 134900, 134950, 134950, 134950, 134950, 135025, 135100, 135100, 135100, 135100, 135200)
+    (g1_3pts / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + [f"{t} {e}" for t, e in zip(g1_3pts_ticks, g1_next15)]) + "\n", encoding="utf-8"
+    )
+    check_neg("group1-three-sweep-points", g1_3pts, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    g1_alt = _make_copy(g1_pos, work_dir / "ctrl-group1-extra-payload-altered")
+    alt0 = g1_extra_lines[0][:-2] + ("00" if not g1_extra_lines[0].endswith("00") else "01")
+    (g1_alt / "i2c.trace").write_text("\n".join(g1_c_raw + [alt0] + g1_extra_lines[1:]) + "\n", encoding="utf-8")
+    check_neg("group1-extra-payload-altered", g1_alt, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    g1_pll = _make_copy(g1_pos, work_dir / "ctrl-group1-spurious-pll-reset")
+    (g1_pll / "i2c.trace").write_text(
+        "\n".join(g1_c_raw + [f"{g1_t_win + 25} W 60 B1 AC"] + g1_extra_lines[1:]) + "\n", encoding="utf-8"
+    )
+    check_neg("group1-spurious-pll-reset", g1_pll, "i2c.trace event count differs:", allow_c_candidate=False)
+
+    # Synthetic traces isolating >16 events cap, forbidden init reg, no prior cycle, and pre-boot-only anchor.
+    g1_init_hdr = [l for l in g1_c_raw[:46]]  # comment + 0..44 (ends with codec page=1 at tick 14800)
+    g1_syn_anc = [f"{g1_t_boot + 100} {e}" for e in g1_anchor]
+    g1_syn_anc2 = [f"{g1_t_win - 100} {e}" for e in g1_anchor]
+
+    g1_big_ref = _make_copy(c_dir, work_dir / "ctrl-group1-too-many-events-ref")
+    g1_big_cand = _make_copy(g1_pos, work_dir / "ctrl-group1-too-many-events-cand")
+    g1_17 = [f"W 60 1A 00 01 00 {i:02X} 00 00 00 00" for i in range(17)]
+    g1_big_base = g1_init_hdr + g1_syn_anc + [f"{g1_t_boot + 200} {e}" for e in g1_17] + [f"{g1_t_boot + 300} {g1_anchor[-1]}"] + g1_syn_anc2
+    (g1_big_ref / "i2c.trace").write_text("\n".join(g1_big_base) + "\n", encoding="utf-8")
+    (g1_big_cand / "i2c.trace").write_text(
+        "\n".join(g1_big_base + [f"{g1_t_win + 25} {e}" for e in g1_17]) + "\n",
+        encoding="utf-8",
+    )
+    _resign_sums(g1_big_ref)
+    check_neg("group1-too-many-events", g1_big_cand, "i2c.trace event count differs:", ref_dir=g1_big_ref, allow_c_candidate=False)
+
+    g1_reg_ref = _make_copy(c_dir, work_dir / "ctrl-group1-forbidden-reg-ref")
+    g1_reg_cand = _make_copy(g1_pos, work_dir / "ctrl-group1-forbidden-reg-cand")
+    (g1_reg_ref / "i2c.trace").write_text(
+        "\n".join(g1_init_hdr + g1_syn_anc + [f"{g1_t_boot + 200} W 60 03 FF"] + g1_syn_anc2) + "\n",
+        encoding="utf-8",
+    )
+    (g1_reg_cand / "i2c.trace").write_text(
+        "\n".join(g1_init_hdr + g1_syn_anc + [f"{g1_t_boot + 200} W 60 03 FF"] + g1_syn_anc2 + [f"{g1_t_win + 25} W 60 03 FF"]) + "\n",
+        encoding="utf-8",
+    )
+    _resign_sums(g1_reg_ref)
+    check_neg("group1-forbidden-init-reg", g1_reg_cand, "i2c.trace event count differs:", ref_dir=g1_reg_ref, allow_c_candidate=False)
+
+    g1_np_ref = _make_copy(c_dir, work_dir / "ctrl-group1-no-prior-cycle-ref")
+    g1_np_cand = _make_copy(g1_pos, work_dir / "ctrl-group1-no-prior-cycle-cand")
+    (g1_np_ref / "i2c.trace").write_text("\n".join(g1_init_hdr + g1_syn_anc2) + "\n", encoding="utf-8")
+    (g1_np_cand / "i2c.trace").write_text("\n".join(g1_init_hdr + g1_syn_anc2 + g1_extra_lines) + "\n", encoding="utf-8")
+    _resign_sums(g1_np_ref)
+    check_neg("group1-no-prior-sweep-cycle", g1_np_cand, "i2c.trace event count differs:", ref_dir=g1_np_ref, allow_c_candidate=False)
+
+    g1_pb_ref = _make_copy(c_dir, work_dir / "ctrl-group1-preboot-anchor-ref")
+    g1_pb_cand = _make_copy(g1_pos, work_dir / "ctrl-group1-preboot-anchor-cand")
+    g1_pb_pre = [f"20000 {e}" for e in list(g1_anchor) + list(g1_next10)]
+    (g1_pb_ref / "i2c.trace").write_text("\n".join(g1_init_hdr + g1_pb_pre + g1_syn_anc2) + "\n", encoding="utf-8")
+    (g1_pb_cand / "i2c.trace").write_text("\n".join(g1_init_hdr + g1_pb_pre + g1_syn_anc2 + g1_extra_lines) + "\n", encoding="utf-8")
+    _resign_sums(g1_pb_ref)
+    check_neg("group1-anchor-only-in-preboot", g1_pb_cand, "i2c.trace event count differs:", ref_dir=g1_pb_ref, allow_c_candidate=False)
+
     return pos_cases, neg_cases
 
 
@@ -3641,6 +3996,7 @@ def run_self_check_cases(
     *,
     run_cap_control: bool = True,
     work_dir: Path | None = None,
+    fail_fast: bool = False,
 ) -> int:
     for label, ref_dir, rec_dir, scn, allow_bt, allow_c_cand in pos_cases:
         ok, errs, _ = compare_records(
@@ -3674,6 +4030,8 @@ def run_self_check_cases(
         print(f"[control {tag}] {ctrl_count:02d}. {name}: {detail}")
         if not matched:
             all_ok = False
+            if fail_fast:
+                return 1
 
     if run_cap_control:
         if host_sim_bin is not None and host_sim_bin.is_file() and work_dir is not None:
