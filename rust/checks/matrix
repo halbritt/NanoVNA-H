@@ -393,12 +393,29 @@ def index_rust_functions(
                     i = nm.end()
                     start_line, end_line = lineno, lineno
                     fn_inner_attrs: list[str] = []
-                    b_start = cleaned.find("{", i)
-                    semi = cleaned.find(";", i)
-                    if b_start != -1 and (semi == -1 or b_start < semi):
-                        for k in range(i, b_start):
-                            if cleaned[k] == "\n":
-                                start_line += 1
+                    sig_paren = sig_bracket = 0
+                    b_start = decl_end = -1
+                    k = i
+                    while k < n:
+                        ck = cleaned[k]
+                        if ck == "\n":
+                            start_line += 1
+                        elif ck == "(":
+                            sig_paren += 1
+                        elif ck == ")":
+                            sig_paren = max(0, sig_paren - 1)
+                        elif ck == "[":
+                            sig_bracket += 1
+                        elif ck == "]":
+                            sig_bracket = max(0, sig_bracket - 1)
+                        elif ck == "{" and sig_paren == 0 and sig_bracket == 0:
+                            b_start = k
+                            break
+                        elif ck == ";" and sig_paren == 0 and sig_bracket == 0:
+                            decl_end = k
+                            break
+                        k += 1
+                    if b_start != -1:
                         end_line = start_line
                         bdepth, k = 1, b_start + 1
                         while k < n and bdepth > 0:
@@ -423,7 +440,8 @@ def index_rust_functions(
                         i = k
                         lineno = end_line
                     else:
-                        i = (semi + 1) if semi != -1 else i
+                        i = (decl_end + 1) if decl_end != -1 else i
+                        lineno = start_line
                     fn_tags: list[TagSpec] = []
                     for ln in range(start_line, end_line + 1):
                         if ln in tags_by_line:
@@ -1208,6 +1226,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
             rust_v1 = "#[test]\nfn body_target() { assert_eq!(1, 1); }\n"
             rust_v2 = (
                 "#[test]\nfn body_target() {}\n"
+                "fn array_sig_helper(\n    _x: [u8; 2],\n) -> Result<[u32; 2], ()> {\n    Ok([0, 0])\n}\n"
                 "#[test]\nfn real_scan() {\n    // matrix: CMD-scan H [usage]\n}\n"
                 "#[test]\nfn real_dump() {\n    // matrix: CMD-dump H,H4 [query,effect]\n}\n"
                 "#[test]\nfn dump_h_only() {\n    // matrix: CMD-dump H [query,effect]\n}\n"
