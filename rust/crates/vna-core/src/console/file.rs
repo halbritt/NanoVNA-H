@@ -1,7 +1,7 @@
 use crate::fmt::Arg;
 
 use super::{
-    backend::{DirectoryEntry, DisplayRead, ScreenRead, SdError, SdFiles},
+    backend::{DisplayRead, ScreenRead, SdError, SdFiles},
     wire::{Error, Wire},
 };
 
@@ -10,60 +10,35 @@ pub(super) fn list(
     wire: &mut Wire<'_>,
     pattern: &[u8],
 ) -> Result<(), Error> {
-    match files.open_directory(pattern) {
-        Ok(()) => (),
-        Err(SdError::NoCard) => return wire.write(b"err: no card\r\n"),
-        Err(_) => return Ok(()),
-    };
-    let mut result = Ok(());
-    let mut entry = DirectoryEntry {
-        name: [0; 32],
-        size: 0,
-    };
-    while let Ok(true) = files.read_directory(&mut entry) {
-        if entry.name[0] == 0 {
-            break;
+    let mut output = Ok(());
+    let result = files.list(pattern, &mut |name, size| {
+        if matches!(name.first(), None | Some(0)) {
+            return false;
         }
-        result = wire.print(
-            b"%s %u\r\n",
-            &[Arg::Str(&entry.name), Arg::Unsigned(entry.size)],
-        );
-        if result.is_err() || wire.reply_discarded() {
-            break;
-        }
+        output = wire.print(b"%s %u\r\n", &[Arg::Str(name), Arg::Unsigned(size)]);
+        output.is_ok() && !wire.reply_discarded()
+    });
+    output?;
+    match result {
+        Ok(()) | Err(SdError::NoFile) => Ok(()),
+        Err(SdError::NoCard) => wire.write(b"err: no card\r\n"),
+        Err(SdError::Io) => Err(Error::Storage),
     }
-    let close = files.close_directory();
-    result?;
-    close.map_err(|_| Error::Storage)
 }
 
 pub(super) fn read(files: &mut dyn SdFiles, wire: &mut Wire<'_>, name: &[u8]) -> Result<(), Error> {
-    let size = match files.open_file(name) {
-        Ok(size) => size,
-        Err(SdError::NoCard) => return wire.write(b"err: no card\r\n"),
-        Err(_) => return wire.write(b"err: no file\r\n"),
-    };
-    let transfer = file_bytes(files, wire, size);
-    let close = files.close_file();
-    transfer?;
-    close.map_err(|_| Error::Storage)
-}
-
-fn file_bytes(files: &mut dyn SdFiles, wire: &mut Wire<'_>, mut left: u32) -> Result<(), Error> {
-    wire.write_word(left)?;
-    let mut buffer = [0; 128];
-    while left != 0 && !wire.reply_discarded() {
-        let size = (left as usize).min(buffer.len());
-        let got = files
-            .read_file(buffer.get_mut(..size).ok_or(Error::Storage)?)
-            .map_err(|_| Error::Storage)?;
-        if got == 0 || got > size {
-            return Err(Error::Storage);
-        }
-        wire.write(buffer.get(..got).ok_or(Error::Storage)?)?;
-        left -= got as u32;
+    let mut output = Ok(());
+    let result = files.read(name, &mut |bytes| {
+        output = wire.write(bytes);
+        output.is_ok() && !wire.reply_discarded()
+    });
+    output?;
+    match result {
+        Ok(()) => Ok(()),
+        Err(SdError::NoCard) => wire.write(b"err: no card\r\n"),
+        Err(SdError::NoFile) => wire.write(b"err: no file\r\n"),
+        Err(SdError::Io) => Err(Error::Storage),
     }
-    Ok(())
 }
 
 pub(super) fn delete(

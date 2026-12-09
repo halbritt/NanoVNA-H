@@ -354,27 +354,20 @@ impl SdFiles for Fixture {
     fn check_mount(&mut self) -> Result<(), SdError> {
         Ok(())
     }
-    fn open_directory(&mut self, _: &[u8]) -> Result<(), SdError> {
+    fn list(&mut self, _: &[u8], _: &mut dyn FnMut(&[u8], u32) -> bool) -> Result<(), SdError> {
         Ok(())
     }
-    fn read_directory(&mut self, _: &mut DirectoryEntry) -> Result<bool, SdError> {
-        Ok(false)
-    }
-    fn close_directory(&mut self) -> Result<(), SdError> {
-        Ok(())
-    }
-    fn open_file(&mut self, _: &[u8]) -> Result<u32, SdError> {
+    fn read(&mut self, _: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), SdError> {
         self.file_offset = 0;
-        Ok(6)
-    }
-    fn read_file(&mut self, dst: &mut [u8]) -> Result<usize, SdError> {
-        let remaining = &b"abc123"[self.file_offset..];
-        let size = 2.min(dst.len()).min(remaining.len());
-        dst[..size].copy_from_slice(&remaining[..size]);
-        self.file_offset += size;
-        Ok(size)
-    }
-    fn close_file(&mut self) -> Result<(), SdError> {
+        let data = b"abc123";
+        if emit(&(data.len() as u32).to_le_bytes()) {
+            for chunk in data.chunks(2) {
+                self.file_offset += chunk.len();
+                if !emit(chunk) {
+                    break;
+                }
+            }
+        }
         self.change();
         Ok(())
     }
