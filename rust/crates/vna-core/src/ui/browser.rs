@@ -318,9 +318,9 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
             // after commenting out `chThdSleepMilliseconds(100)` ("Device hang
             // after ~2min in this place, not switch thread back",
             // vna_browser.c:187). Lead decision (`compat-viewer-wait`): keep
-            // `Host::wait` here; hardware gate requires BMP and TIFF viewer
-            // idle >= 10 minutes with and without console traffic (fallback: a
-            // dedicated `Host` CPU-delay method used only at this call).
+            // `Host::wait` of 100 ms here; hardware gate requires BMP and TIFF
+            // viewer idle for at least 10 minutes, with and without console
+            // traffic.
             host.wait(100 * TICKS_PER_MS);
             let old = selected;
             match pressed {
