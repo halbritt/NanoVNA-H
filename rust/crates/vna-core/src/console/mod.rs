@@ -11,8 +11,6 @@ mod handlers;
 use core::cell::{Cell, RefCell};
 use vna_hal::board::Capabilities;
 
-use crate::fmt::Arg;
-
 use self::{
     backend::{Backend, Connection, Region},
     dispatch::{Activity, Admission, Command, CommandSpec, SCRIPT, lookup},
@@ -38,23 +36,51 @@ impl Console {
         self.pending.get().is_some()
     }
 
+    /// A command that C admits immediately may run when the current point is complete.
+    pub fn waiting_for_point(&self) -> bool {
+        self.pending
+            .get()
+            .is_some_and(|command| command.flags & dispatch::WAIT == 0)
+    }
+
     pub fn poll(
         &self,
         backend: &mut dyn Backend,
         wire: &Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
+        if self.read_line(backend, wire)? {
+            self.admit::<false>(backend, wire, board)?;
+        }
+        Ok(())
+    }
+
+    /// Service a sweep or UI callback while the main dispatcher is below it on the stack.
+    pub fn poll_nested(
+        &self,
+        backend: &mut dyn Backend,
+        wire: &Wire<'_>,
+        board: &Capabilities,
+    ) -> Result<(), Error> {
+        if self.read_line(backend, wire)? {
+            self.admit::<true>(backend, wire, board)?;
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn read_line(&self, backend: &dyn Backend, wire: &Wire<'_>) -> Result<bool, Error> {
         if backend
             .activity()
             .intersects(Activity::CONSOLE_COMMAND_ACTIVE)
         {
-            return Ok(());
+            return Ok(false);
         }
         let connection = backend.connection();
         wire.select(connection);
         if !wire.connected() {
             self.clear_connection();
-            return Ok(());
+            return Ok(false);
         }
         let generation = wire.session_generation();
         if self.connected.get() != Some(connection) || self.generation.get() != generation {
@@ -66,14 +92,15 @@ impl Console {
             wire.write(PROMPT)?;
             if !self.same_session(backend, wire) {
                 self.clear_connection();
-                return Ok(());
+                return Ok(false);
             }
         }
         if self.pending.get().is_some() {
             if blocked(backend.activity()) {
-                return self.cancel_pending(backend, wire);
+                self.cancel_pending(backend, wire)?;
+                return Ok(false);
             }
-            return Ok(());
+            return Ok(false);
         }
         for _ in 0..LINE_BYTES {
             let Some(byte) = wire.try_read()? else {
@@ -89,9 +116,9 @@ impl Console {
                     wire.write(NEWLINE)?;
                     if !self.same_session(backend, wire) {
                         self.clear_connection();
-                        return Ok(());
+                        return Ok(false);
                     }
-                    return self.admit(backend, wire, board);
+                    return Ok(true);
                 }
             }
             if wire.session_generation() != generation {
@@ -99,7 +126,7 @@ impl Console {
                 break;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Stream a remote frame after the console has greeted the current USB session.
@@ -178,7 +205,7 @@ impl Console {
         self.finish(backend, wire, result)
     }
 
-    fn admit(
+    fn admit<const NESTED: bool>(
         &self,
         backend: &mut dyn Backend,
         wire: &Wire<'_>,
@@ -188,7 +215,11 @@ impl Console {
         let mut words = Tokens::default();
         let line = self.line.borrow();
         let result = match parse(line.bytes(), &mut words, wire) {
-            Ok(Some(command)) => match command.admission(backend.activity()) {
+            Ok(Some(command)) => match if NESTED {
+                command.nested_admission(backend.activity())
+            } else {
+                command.admission(backend.activity())
+            } {
                 Admission::Busy => wire.write(BUSY),
                 Admission::SweepUi { break_sweep } => {
                     if break_sweep {
@@ -201,7 +232,20 @@ impl Console {
                     if break_sweep {
                         backend.break_sweep();
                     }
-                    run(backend, wire, board, command, words.args())
+                    if NESTED {
+                        // nested_admission admits exactly touch and release here.
+                        handlers::remote_input(
+                            &mut Context {
+                                backend,
+                                wire,
+                                board,
+                            },
+                            command.command,
+                            words.args(),
+                        )
+                    } else {
+                        run(backend, wire, board, command, words.args())
+                    }
                 }
             },
             Ok(None) => Ok(()),
@@ -280,7 +324,8 @@ fn parse<'a>(
         return Ok(Some(command));
     }
     if !words.name.is_empty() {
-        wire.print(b"%s?\r\n", &[Arg::Str(words.name)])?;
+        wire.write(words.name)?;
+        wire.write(b"?\r\n")?;
     }
     Ok(None)
 }
@@ -336,13 +381,25 @@ pub fn execute_script(
     board: &Capabilities,
     input: &[u8],
 ) -> Result<(), Error> {
+    if let Some(message) = run_script_line(host, board, input)? {
+        // Release the command parser's stack before a message waits for input.
+        message.show(host);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn run_script_line<'a>(
+    host: &mut dyn ScriptHost,
+    board: &Capabilities,
+    input: &'a [u8],
+) -> Result<Option<handlers::Message<'a>>, Error> {
     let mut words = Tokens::default();
     let Some(command) = script_command(input, &mut words) else {
-        return Ok(());
+        return Ok(None);
     };
     if command.command == Command::Msg {
-        handlers::show_message(host, words.args());
-        return Ok(());
+        return Ok(handlers::Message::parse(words.args()));
     }
     host.with_script_wire(&mut |backend, wire| {
         let quiet = wire.set_quiet(true);
@@ -356,5 +413,6 @@ pub fn execute_script(
         );
         wire.set_quiet(quiet);
         result
-    })
+    })?;
+    Ok(None)
 }

@@ -10,6 +10,7 @@ from unicorn import arm_const as reg
 
 from boot import FLASH, TIMER, elapse_sleep, run
 from boundary import I2c
+from instrument_modal import ModalConsole
 from spi_model import SdCard, SpiDma
 from stack import disk_image
 
@@ -139,6 +140,7 @@ def experiment(
     path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
 ):
     uc, symbols = run(path, h4, stop_at_instrument=True)
+    modal = ModalConsole(h4, scenario) if scenario in ("script-busy", "save-wait") else None
     saved_baud = None
     if scenario == "version":
         # Seal the actual default config with a non-default rate and cold boot
@@ -201,6 +203,7 @@ def experiment(
     irq = False
     wakeups = 0
     pushed = False
+    button_pass = None
     button_reads = 0
     display_cells = 0
     usb_input = bytearray(b"version\r" if scenario == "version" else b"")
@@ -213,7 +216,7 @@ def experiment(
     session_generation = symbols.get("usb_generation")
     if session_generation:
         write(session_generation, 1)
-    card = SdCard(listing_media() if scenario == "sd-list" else disk_image())
+    card = SdCard(modal.media() if modal else listing_media() if scenario == "sd-list" else disk_image())
     startup = []
     boot_colors = set()
 
@@ -289,7 +292,11 @@ def experiment(
         "chSysHalt",
     ]
     ports = {symbols[n]: n for n in names}
-    if scenario == "queue-full":
+    if modal:
+        modal.observe_dialog(uc, symbols)
+        ports[symbols["obqWriteTimeout"]] = "output queue"
+        ports[symbols["_port_switch"] + (8 if h4 else 12)] = "saved switch"
+    if scenario == "queue-full" or modal:
         ports[symbols["chThdEnqueueTimeoutS"]] = "queue wait"
     start = symbols["vna_wait_for_interrupt"]
     end = min(addr for addr in symbols.values() if addr > start)
@@ -311,7 +318,11 @@ def experiment(
 
     def boundary(machine, pc, size, arg):
         nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
+        nonlocal button_pass
         name = ports[pc]
+        if name == "output queue":
+            modal.queue = machine.reg_read(reg.UC_ARM_REG_R0)
+            return
         if filling_queue and name in (
             "vna_cdc_connected",
             "vna_stream_write",
@@ -330,6 +341,8 @@ def experiment(
             ticks = machine.reg_read(reg.UC_ARM_REG_R0)
             if startup and startup[-1] != "initI2S" and ticks in (10000, 20000):
                 startup.append(ticks)
+            if modal:
+                modal.on_delay(ticks, usb_input)
             elapse_sleep(machine)
         elif name == "vna_cdc_connected":
             finish(1)
@@ -341,6 +354,10 @@ def experiment(
                 del usb_input[:count]
             finish(count)
         elif name == "vna_stream_write":
+            if modal and modal.injected:
+                _, source, count = regs()
+                modal.observe_write(bytes(machine.mem_read(source, count)))
+                return  # Execute the linked USB writer.
             _, source, count = regs()
             assert machine.reg_read(reg.UC_ARM_REG_R0) == 0
             assert count <= 4096 and len(output) + count <= frame_bytes + 4096
@@ -355,7 +372,16 @@ def experiment(
                 return
             output.extend(uc.mem_read(source, count))
             finish(count)
+        elif name == "saved switch":
+            if modal.sleep:
+                depth = ptop - machine.reg_read(reg.UC_ARM_REG_PSP)
+                modal.switch_depth = max(modal.switch_depth, depth)
+                scheduling = "wake writer"
+                machine.emu_stop()
         elif name == "queue wait":
+            if modal:
+                modal.on_enqueue(machine)
+                return
             ticks = machine.reg_read(reg.UC_ARM_REG_R1)
             if ticks:
                 assert wakeups and command_sent and 0 < ticks <= 10000
@@ -406,10 +432,19 @@ def experiment(
             if pushed and machine.reg_read(reg.UC_ARM_REG_R0) == 2:
                 button_reads += 1
         elif name == "vna_stack_guards":
+            if modal:
+                scheduling = modal.next_pass(usb_input)
+                if scheduling:
+                    machine.emu_stop()
+                return
             passes = word(symbols["BOOT_HEARTBEAT"])
-            if passes >= 2 and pushed:
+            # A query can yield at the first completed point. Accumulate the
+            # required audio blocks before the button interrupts a later pass.
+            minimum = 1 if scenario in ("capture", "sd-list") else 100
+            if pushed and passes > button_pass and wakeups > minimum:
                 scheduling = "done"
-            elif passes == 1 and not pushed:
+            elif passes >= 1 and not pushed and wakeups > minimum:
+                button_pass = passes
                 scheduling = "button"
             if scheduling:
                 machine.emu_stop()
@@ -440,7 +475,18 @@ def experiment(
     for _ in range(6000):
         scheduling = None
         pc = uc.reg_read(reg.UC_ARM_REG_PC)
-        uc.emu_start(pc | 1, FLASH, count=24000000 if h4 else 8000000)
+        uc.emu_start(pc | 1, FLASH, count=95000000 if modal else (24000000 if h4 else 8000000))
+        if scheduling == "prime":
+            filling_queue = True
+            try:
+                fill_cdc_queue(uc, symbols)
+            finally:
+                filling_queue = False
+            modal.primed = True
+            continue
+        if scheduling == "wake writer":
+            modal.wake_writer(uc, symbols)
+            continue
         if scheduling == "overflow":
             break
         if scheduling == "done":
@@ -455,7 +501,7 @@ def experiment(
             write(0x40020048, 192 if half else 96)
             write(TIMER + 0x24, word(TIMER + 0x24) + 25)
             interrupt("i2s_lld_serve_rx_interrupt", 2 if half else 4, 14 if h4 else 11)
-            if scenario != "version" and not command_sent:
+            if not modal and scenario != "version" and not command_sent:
                 # The WFI was reached inside the instrument's audio acquisition wait.
                 if scenario == "queue-full":
                     filling_queue = True
@@ -505,6 +551,10 @@ def experiment(
     print(
         f"{Path(path).name} {scenario} {'diagnostic PSP' if diagnostic else 'normal PSP'}: {scheduling}; PSP write {ptop - lows[0]} B{p_loc}, observed exception depth {ptop - exception_low} B, reserved {reserve} B; MSP write {mtop - lows[1]} B{m_loc}; audio {wakeups}, display transfers {display_cells}, button reads {button_reads}, USB {output[:120]!r}"
     )
+    if modal:
+        assert scheduling == "done" and bus.sent and not usb_input
+        modal.verify(uc, symbols, card)
+        return
     assert (
         scheduling == "done"
         and wakeups > (1 if scenario in ("capture", "sd-list") else 100)
@@ -549,7 +599,7 @@ if __name__ == "__main__":
     args.add_argument("--h4", action="store_true", help="use the STM32F303 board model")
     args.add_argument(
         "--scenario",
-        choices=("version", "capture", "queue-full", "sd-list"),
+        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait"),
         default="version",
     )
     args.add_argument(

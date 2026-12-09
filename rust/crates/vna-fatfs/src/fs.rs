@@ -325,6 +325,26 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
         }
     }
 
+    // The path is needed only during f_open. Return its 96 bytes to the thread
+    // stack before the file callback reads a script, runs a sweep, or draws.
+    #[inline(never)]
+    fn open_file(
+        &mut self,
+        disk: &mut dyn DiskBackend,
+        path: &[u8],
+        mode: OpenMode,
+    ) -> Result<(), FatError> {
+        self.ensure_mounted()?;
+        let mut c_path = [0 as c_char; PATH_CAP];
+        encode_c_path(path, &mut c_path)?;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` is aligned and exclusively borrowed; `c_path` is NUL-terminated.
+            unsafe { V::f_open(self.fil_ptr, c_path.as_ptr(), mode.0) }
+        };
+        FatError::from_fresult(rc)
+    }
+
     /// Open `path` with `mode`, invoke `op` once with the live [`File`], and always close it
     /// afterwards (even if `op` returns early or unwinds on host), detaching the volume on
     /// `f_close` error per `COMPAT` (`sd_close_file`).
@@ -362,15 +382,7 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
             }
         }
 
-        self.ensure_mounted()?;
-        let mut c_path = [0 as c_char; PATH_CAP];
-        encode_c_path(path, &mut c_path)?;
-        let rc = {
-            let _hook = V::hook_slot().enter(disk);
-            // SAFETY: `fil_ptr` is aligned and exclusively borrowed; `c_path` is NUL-terminated.
-            unsafe { V::f_open(self.fil_ptr, c_path.as_ptr(), mode.0) }
-        };
-        FatError::from_fresult(rc)?;
+        self.open_file(disk, path, mode)?;
         let fil_ptr = self.fil_ptr;
         let mut guard = CloseGuard {
             volume: self,

@@ -530,25 +530,42 @@ impl<H: Hal<N>, const N: usize> vna_core::console::ScriptHost for Device<'_, '_,
 
 impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
     pub fn service(&mut self, state: &mut AppState<N>, deferred: bool) {
+        if deferred {
+            self.service_top(state);
+        } else {
+            self.service_nested(state);
+        }
+    }
+
+    pub(crate) fn service_nested(&mut self, state: &mut AppState<N>) {
+        self.service_at::<true>(state)
+    }
+
+    pub(crate) fn service_top(&mut self, state: &mut AppState<N>) {
+        self.service_at::<false>(state)
+    }
+
+    #[inline(never)]
+    fn service_at<const NESTED: bool>(&mut self, state: &mut AppState<N>) {
         let Some((console, wire)) = self.idle_console() else {
             return;
         };
         self.servicing_console = true;
-        if deferred {
+        if !NESTED {
             self.command_break = false;
         }
         self.last_battery = self.adc.vbat().unwrap_or(-1);
         let mut dev = Device::new(state, self);
-        let result = if deferred {
-            console.dispatch(&mut dev, wire, H::Board::CAPS)
+        let result = if NESTED {
+            console.poll_nested(&mut dev, wire, H::Board::CAPS)
         } else {
-            console.poll(&mut dev, wire, H::Board::CAPS)
+            console.dispatch(&mut dev, wire, H::Board::CAPS)
         };
         if result.is_err() {
             dev.port.command_break = true;
         }
         if wire.connection() != connection(dev.state)
-            && console.poll(&mut dev, wire, H::Board::CAPS).is_err()
+            && console.poll_nested(&mut dev, wire, H::Board::CAPS).is_err()
         {
             dev.port.command_break = true;
         }

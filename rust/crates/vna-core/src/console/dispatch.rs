@@ -159,6 +159,28 @@ impl CommandSpec {
         (self.handler)(context, self.command, args)
     }
 
+    pub(super) fn nested_admission(&self, activity: Activity) -> Admission {
+        match self.admission(activity) {
+            Admission::SweepUi { break_sweep }
+                if matches!(self.command, Command::Touch | Command::Release) =>
+            {
+                Admission::Direct { break_sweep }
+            }
+            Admission::Direct { break_sweep }
+                if !matches!(self.command, Command::Touch | Command::Release) =>
+            {
+                if super::blocked(activity) {
+                    Admission::Busy
+                } else {
+                    Admission::SweepUi {
+                        break_sweep: break_sweep && self.flags & WAIT != 0,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
     pub fn admission(&self, activity: Activity) -> Admission {
         let f = self.flags;
         let bypass = f & UI != 0

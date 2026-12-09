@@ -637,6 +637,53 @@ fn console_flip_and_menu_input_in_one_pass_leave_the_open_menu_painted() {
 }
 
 #[test]
+fn repeated_version_queries_yield_after_a_complete_point_and_resume() {
+    fn check<B: Profile<N>, const N: usize>(single: bool) {
+        with_board::<B, N>(
+            |_, _| {},
+            |app, port, io| {
+                app.set_sweep_points(port, 21);
+                app.set_bandwidth(511);
+                if single {
+                    app.clear_sweep_mode(sweep_mode::ENABLE);
+                    app.set_sweep_mode(sweep_mode::ONCE);
+                }
+                io.codec_selections.borrow_mut().clear();
+                for point in 0..21 {
+                    assert_eq!(app.sweep_point(), point);
+                    io.output.borrow_mut().clear();
+                    io.input.borrow_mut().extend(b"version\r");
+                    step(app, port);
+                    assert!(io.output.borrow().ends_with(b"version\r\n1.2.50\r\nch> "));
+                    assert_eq!(app.sweep_point(), point + 1);
+                    assert_eq!(
+                        io.codec_selections.borrow().len(),
+                        usize::from(point + 1) * 2
+                    );
+                    let finished =
+                        app.capture_flags() & (app::capture::CH0 | app::capture::CH1) != 0;
+                    assert_eq!(finished, point == 20);
+                    assert_eq!(
+                        app.sweep_mode() & sweep_mode::ONCE != 0,
+                        single && !finished
+                    );
+                }
+                assert!(
+                    io.codec_selections
+                        .borrow()
+                        .chunks_exact(2)
+                        .all(|pair| pair == [4, 64])
+                );
+            },
+        );
+    }
+    for single in [false, true] {
+        check::<H, N>(single);
+        check::<plot::H4, { storage::H4_POINTS }>(single);
+    }
+}
+
+#[test]
 fn a_flip_received_during_a_sweep_draws_on_the_interrupted_pass() {
     with_board::<plot::H4, { storage::H4_POINTS }>(
         |_, _| {},

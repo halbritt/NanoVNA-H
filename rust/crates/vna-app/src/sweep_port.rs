@@ -85,6 +85,11 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
         self.command_break || self.input_bits != 0 || self.inputs.pending()
     }
 
+    fn yield_after_point(&self) -> bool {
+        self.console
+            .is_some_and(|(console, _)| console.waiting_for_point())
+    }
+
     fn set_frequency(&mut self, hz: u32, power: u8) -> u32 {
         self.synth
             .set_frequency(
@@ -118,7 +123,7 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
         self.progress(app, 0, width, self.grid_color);
     }
     fn poll_console(&mut self, app: &mut AppState<N>) -> bool {
-        self.service(app, false);
+        self.service_nested(app);
         self.idle_console()
             .is_some_and(|(console, _)| console.has_pending())
     }
@@ -132,7 +137,7 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
 
 impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
     fn run_console_commands(&mut self, app: &mut AppState<N>) {
-        self.service(app, true);
+        self.service_top(app);
     }
     fn transform_domain(&mut self, app: &mut AppState<N>, mask: u16) {
         if let Some(work) = self.workspace.as_deref_mut() {

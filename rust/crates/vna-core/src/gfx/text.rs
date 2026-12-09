@@ -299,9 +299,38 @@ impl<'b> Gfx<'b> {
         }
     }
 
-    /// Single glyph helper backing `draw_char`, `draw_char_with`, and `draw_char_size`.
-    /// `scale == 0` selects unscaled `1bpp` mode; `scale >= 1` scales `glyph.width`.
+    /// Expand the glyph before starting either the LCD or its USB mirror.
+    /// These calls can block and do not need the font decoder's stack.
     #[inline(never)]
+    fn prepare_glyph(
+        &self,
+        scratch: &mut [u8],
+        kind: FontKind,
+        ch: u8,
+        scale: u8,
+    ) -> (u16, u16, usize) {
+        let font = self.fonts.get(kind);
+        let Some(rows) = font.glyph_rows(ch) else {
+            return (0, 0, 0);
+        };
+        let Some((width, _)) = font.glyph_metrics(rows) else {
+            return (0, 0, 0);
+        };
+        let scale = u16::from(scale.max(1));
+        let (w, h) = (u16::from(width), u16::from(font.height));
+        let bytes = expand_bitmap_scaled_bytes(
+            w,
+            h,
+            scale,
+            rows,
+            self.colors.foreground,
+            self.colors.background,
+            scratch,
+        );
+        (w * scale, h * scale, bytes)
+    }
+
+    #[inline(always)]
     fn draw_glyph_scaled<D: DisplayTarget>(
         &self,
         ctx: &mut DrawCtx<'_, D>,
@@ -311,17 +340,11 @@ impl<'b> Gfx<'b> {
         y: u16,
         scale: u8,
     ) -> u16 {
-        let font = self.fonts.get(kind);
-        let Some(rows) = font.glyph_rows(ch) else {
-            return 0;
-        };
-        let Some((width, _)) = font.glyph_metrics(rows) else {
-            return 0;
-        };
-        let w = u16::from(width);
-        let eff_scale = u16::from(scale.max(1));
-        self.blit_bitmap_scale(ctx, x, y, w, u16::from(font.height), eff_scale, rows);
-        w.saturating_mul(eff_scale)
+        let (w, h, bytes) = self.prepare_glyph(ctx.scratch, kind, ch, scale);
+        if bytes != 0 {
+            ctx.target.bulk(x, y, w, h, &ctx.scratch[..bytes]);
+        }
+        w
     }
 
     /// Draw one character using the given font variant (`lcd_drawchar` / `lcd_draw_smallchar`).
