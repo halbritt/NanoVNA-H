@@ -44,8 +44,8 @@ def equalize_nans(cases):
     the real part; return how many cases that changed. Which of two different
     NaNs survives re*re + im*im depends on the operand order, which neither
     compiler promises, and the bit-level log reads the survivor, so the C and the
-    Rust can then decide differently (COMPAT.md, "Measure input with two
-    different NaNs"). With equal NaNs every difference is a failure."""
+    Rust can then decide differently (COMPAT.md, "Measure input with two NaN
+    payloads"). With equal NaNs every difference is a failure."""
     def nan(word):
         return word & 0x7FFFFFFF > 0x7F800000
 
