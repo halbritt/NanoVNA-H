@@ -436,5 +436,12 @@ end
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nsend \"\"\nend\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nframe f\nframe f\nend\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-magnitude data s=0.5 s=0.5 points=1 tol=1e-4\nend\n").is_err());
+        // R53d MEDIUM-4: CRLF accepted, bare interior CR and leading '+' on integers rejected.
+        let crlf = good.replace('\n', "\r\n");
+        assert_eq!(parse_scenario(&crlf).unwrap().directives, sc.directives);
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 300ms\rframe unexpected\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for +300ms\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-magnitude data s=0.5 points=+1 tol=1e-4\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-flash erased at=0x08018000 size=+32768\nend\n").is_err());
     }
 }
