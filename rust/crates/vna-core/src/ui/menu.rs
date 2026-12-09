@@ -201,7 +201,7 @@ pub fn invoke<const POINTS: usize, H: Host<POINTS>>(host: &mut H, position: i8) 
         if item.kind() == SUB {
             push_submenu(host, reference);
         } else if item.kind() != NEXT {
-            super::callbacks::call(host, reference, item.data(), None);
+            super::callbacks::activate(host, reference, item.data());
         }
     }
     if host.ui().mode == mode::MENU {

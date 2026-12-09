@@ -109,17 +109,21 @@ impl FatFs<'_, '_> {
     ) -> Result<Result<(), FatError>, FsError> {
         let volume = self.volume.as_mut().ok_or(FsError::Io)?;
         let mut info = FileInfo::empty();
-        let mut entry = Entry::empty();
-        Ok(
-            volume.scan_root(self.disk, pattern, self.pattern, &mut info, &mut |info| {
-                entry.name.fill(0);
-                for (dst, src) in entry.name.iter_mut().zip(info.name_bytes()) {
-                    *dst = *src;
-                }
-                entry.size = FileSize::from(info.size);
-                entry.directory = info.attrib & attr::DIRECTORY != 0;
-                visit(&entry)
-            })?,
-        )
+        Ok(volume.scan_root(self.disk, pattern, self.pattern, &mut info, &mut |info| {
+            visit_entry(info, visit)
+        })?)
     }
+}
+
+// FatFs reads the directory on the same stack. Convert its entry only after
+// the sector read returns, when the visitor needs the portable representation.
+#[inline(never)]
+fn visit_entry(info: &FileInfo, visit: &mut dyn FnMut(&Entry) -> bool) -> bool {
+    let mut entry = Entry::empty();
+    for (dst, src) in entry.name.iter_mut().zip(info.name_bytes()) {
+        *dst = *src;
+    }
+    entry.size = FileSize::from(info.size);
+    entry.directory = info.attrib & attr::DIRECTORY != 0;
+    visit(&entry)
 }

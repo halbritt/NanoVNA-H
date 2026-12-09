@@ -130,10 +130,11 @@ pub enum TouchAxis {
 /// One argument of a text pattern: the argument type of `vna_core::fmt` (T07).
 pub use crate::fmt::Arg;
 
-/// The bytes of a file name with its extension and a final zero byte:
-/// `files::SAVE_NAME_BYTES` of T09b and one more, which is also the name of a
-/// directory entry (`FF_LFN_BUF + 1`).
-pub const FILE_NAME_BYTES: usize = 33;
+/// Buffer for a generated save name, including its final zero byte.
+pub const FILE_NAME_BYTES: usize = crate::files::SAVE_NAME_BYTES + 1;
+
+/// Buffer for an existing 8.3 name on H or long name on H4.
+pub use crate::files::ENTRY_NAME_BYTES;
 
 /// What [`Host::save_file`] reports, for the message of ui.c:2208-2216.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -449,7 +450,7 @@ pub trait Host<const POINTS: usize> {
         kind: u8,
         index: u16,
         delete: bool,
-        name: &mut [u8; FILE_NAME_BYTES],
+        name: &mut [u8; ENTRY_NAME_BYTES],
     ) -> BrowserFile;
     /// The file part of `ui_save_file`, ui.c:2191-2222 (`files::create`):
     /// name the file from the keypad text ([`Ui::keypad_buffer`]) with

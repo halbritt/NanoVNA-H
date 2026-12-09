@@ -1,8 +1,8 @@
 //! The menu callbacks, ui.c:744-1460, 2231-2290 and 2818-2833.
 //!
-//! [`call`] runs the callback of one menu item. With a button it is the C
-//! call with `b != NULL`: the callback sets the icon, the colour and the label
-//! value that the item shows. Without one it is the action of the item.
+//! [`activate`] runs the action of a selected menu item. For an advanced
+//! item, [`call`] also handles the C `b != NULL` call that fills in its icon,
+//! colour and label value.
 
 use super::draw::{Button, color, icon, message_box};
 use super::keypad::{self, km};
@@ -414,16 +414,14 @@ fn fix_screenshot_format<const POINTS: usize, H: Host<POINTS>>(host: &mut H, for
     }
 }
 
-/// Run one callback of [`cb`] with the `data` byte of its menu item.
-pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
+/// Activate a menu item. The SD actions have fixed labels and can also open
+/// a second screen, so they run outside the button-formatting callback.
+pub(crate) fn activate<const POINTS: usize, H: Host<POINTS>>(
     host: &mut H,
     callback: u16,
     data: u8,
-    button: Option<&mut Button>,
 ) {
-    let app = host.app();
     match callback {
-        cb::BACK_CB => move_back(host, false),
         cb::SDCARD_BROWSE_CB => {
             let format = fix_screenshot_format(host, data);
             browser::mode_browser(host, format);
@@ -444,6 +442,20 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
                 keypad::mode_keypad(host, format + km::S1P_NAME);
             }
         }
+        _ => call(host, callback, data, None),
+    }
+}
+
+/// Run one callback of [`cb`] with the `data` byte of its menu item.
+pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
+    host: &mut H,
+    callback: u16,
+    data: u8,
+    button: Option<&mut Button>,
+) {
+    let app = host.app();
+    match callback {
+        cb::BACK_CB => move_back(host, false),
         cb::VNA_MODE_ACB => {
             let Some(b) = button else {
                 apply_vna_mode(host, data as u16, mode_op::TOGGLE);

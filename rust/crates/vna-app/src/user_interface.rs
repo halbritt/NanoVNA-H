@@ -407,7 +407,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         kind: u8,
         index: u16,
         delete: bool,
-        name: &mut [u8; ui::FILE_NAME_BYTES],
+        name: &mut [u8; ui::ENTRY_NAME_BYTES],
     ) -> ui::BrowserFile {
         self.open_browser_file(kind, index, delete, name)
     }
