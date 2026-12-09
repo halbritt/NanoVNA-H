@@ -232,6 +232,27 @@ def main(argv: list[str]) -> int:
             'for label, lp in (("C", c_dir / "lcd.trace"), ("Rust", r_dir / "lcd.trace")):',
             'for label, lp in (("Rust", r_dir / "lcd.trace"),):',
         ),
+        # R53d MEDIUM-3 intake logic mutants:
+        (
+            "flash receipt range/length validation bypassed (R53d-3)",
+            "if passed_n != sz:",
+            "if False:",
+        ),
+        (
+            "unasserted valid data numeric-reply requirement bypassed (R53d-3)",
+            "if must_be_numeric:",
+            "if False:",
+        ),
+        (
+            "unasserted data row-count check bypassed (R53d-3)",
+            'if name == "data" and expected_data_points is not None and len(crows) != expected_data_points:',
+            "if False:",
+        ),
+        (
+            "unasserted capture byte-length check bypassed (R53d-3)",
+            "if len(crep) != want_capture_bytes or len(rrep) != want_capture_bytes:",
+            "if False:",
+        ),
     ]
     extra_killed = 0
     for label, pat, repl in extra_checks:
