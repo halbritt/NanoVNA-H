@@ -318,6 +318,10 @@ def parse_scenario_expectations(scenario_path: Path | None, errors: list[str]) -
             last_frame = toks[1]
         elif toks[0] == "expect-capture":
             exps.append({"kind": "capture", "cmd_idx": last_cmd_idx, "frame": last_frame, "line": lineno})
+        elif toks[0] == "expect-reply":
+            m_rep = re.match(r'^expect-reply\s+"((?:\\.|[^"\\])*)"$', line)
+            if m_rep:
+                exps.append({"kind": "reply", "cmd_idx": last_cmd_idx, "bytes": _unescape_send(m_rep.group(1)), "line": lineno})
         elif toks[0] == "expect-magnitude" and len(toks) >= 2:
             rec: dict = {"kind": toks[1], "cmd_idx": last_cmd_idx, "line": lineno}
             for t in toks[2:]:
@@ -608,6 +612,9 @@ def compare_console(
                         errors.append(f"expect-capture on cmd #{idx}: missing frame {fname}.rgb565")
                     elif rrep != fp.read_bytes():
                         errors.append(f"expect-capture on cmd #{idx}: capture bytes differ from {fname}.rgb565")
+                elif b["kind"] == "reply":
+                    if rrep != b["bytes"]:
+                        errors.append(f"expect-reply on cmd #{idx}: got {rrep!r} want {b['bytes']!r}")
                 elif b["kind"] in ("data", "scan"):
                     errors.append(f"expect-magnitude {b['kind']} bound to non-numeric cmd #{idx} ({name})")
 
@@ -908,6 +915,7 @@ def build_self_check_cases(
     fn_ref = _make_copy(c_dir, work_dir / "ctrl-flash-missing-ref")
     fn_cand = _make_copy(c_dir, work_dir / "ctrl-flash-missing-cand")
     for d in (fn_ref, fn_cand):
+        (d / "flash.bin").unlink(missing_ok=True)
         ev_w = (d / "events.log").read_text("utf-8").replace("flash_erases=0 flash_programs=0", "flash_erases=1 flash_programs=58")
         (d / "events.log").write_text(ev_w, encoding="utf-8")
     _resign_sums(fn_ref)
@@ -922,6 +930,7 @@ def build_self_check_cases(
     fp_ref = _make_copy(c_dir, work_dir / "ctrl-flash-prog-only-ref")
     fp_cand = _make_copy(c_dir, work_dir / "ctrl-flash-prog-only-cand")
     for d in (fp_ref, fp_cand):
+        (d / "flash.bin").unlink(missing_ok=True)
         ev_p = (d / "events.log").read_text("utf-8").replace("flash_programs=0", "flash_programs=58")
         (d / "events.log").write_text(ev_p, encoding="utf-8")
     _resign_sums(fp_ref)
@@ -932,13 +941,18 @@ def build_self_check_cases(
         ref_dir=fp_ref,
     )
 
+    fr_ref = _make_copy(c_dir, work_dir / "ctrl-flash-rust-only-ref")
     fr_cand = _make_copy(c_dir, work_dir / "ctrl-flash-rust-only-cand")
+    (fr_ref / "flash.bin").unlink(missing_ok=True)
+    (fr_cand / "flash.bin").unlink(missing_ok=True)
+    _resign_sums(fr_ref)
     ev_r = (fr_cand / "events.log").read_text("utf-8").replace("flash_programs=0", "flash_programs=58")
     (fr_cand / "events.log").write_text(ev_r, encoding="utf-8")
     check_neg(
         "flash-rust-only-without-flash-bin",
         fr_cand,
         "flash.bin required when flash_erases/flash_programs > 0",
+        ref_dir=fr_ref,
     )
 
     # 7. Console greeting differs.
@@ -1218,6 +1232,22 @@ def build_self_check_cases(
         _bind_manifest_scenario(d, scn_cap)
     _resign_sums(cap_ref)
     check_neg("expect-capture-mismatch", cap_cand, "expect-capture on cmd #", ref_dir=cap_ref, scn=scn_cap)
+
+    # S2 expect-reply mismatch (identical C/Rust replies that both disagree with scenario expect-reply).
+    er_ref = _make_copy(c_dir, work_dir / "ctrl-expect-reply-ref")
+    er_cand = _make_copy(c_dir, work_dir / "ctrl-expect-reply-cand")
+    scn_er = work_dir / "ctrl-expect-reply.scn"
+    scn_er.write_text(
+        scenario.read_text("utf-8").replace(
+            'send "sweep\\r"\nrun until console-wait',
+            'send "sweep\\r"\nrun until console-wait\nexpect-reply "WRONG\\r\\n"',
+        ),
+        encoding="utf-8",
+    )
+    for d in (er_ref, er_cand):
+        _bind_manifest_scenario(d, scn_er)
+    _resign_sums(er_ref)
+    check_neg("expect-reply-mismatch", er_cand, "expect-reply on cmd #", ref_dir=er_ref, scn=scn_er)
 
     # 17. Unevaluated scenario expectation fails explicitly (R33 F1d).
     scn_unused = work_dir / "ctrl-unused-exp.scn"

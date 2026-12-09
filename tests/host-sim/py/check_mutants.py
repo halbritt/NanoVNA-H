@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""AST reporting-site and regex mutation audit for tests/host-sim/py/compare.py.
+"""AST reporting-site and regex/logic mutation audit for tests/host-sim/py/compare.py.
 
-Disables every `errors.append(...)` reporting site outside `run_self_check` and
-`main` one at a time, plus `FIXED_FLOAT_RE` leading-plus/zero guards and the
-`--scenario` CLI requirement, and verifies `compare.py --self-check` kills every
-required rule site.
+Disables every `errors.append(...)` reporting site outside the self-check and
+`main` one at a time, plus regex/logic guards and the `--scenario` CLI check.
+Uses an explicit allow-list of accepted defensive/secondary survivors (R33e
+reviewer note), so every other reporting site (including numeric parse error
+reporting and any newly added rule) MUST be killed by `--self-check`.
 
-Standard library only; invoke via `tests/host-sim/run mutants` or `python3 -I -B`.
+Standard library only; invoke via `tests/host-sim/run check` or `run mutants`.
 """
 
 import argparse
@@ -20,52 +21,32 @@ from pathlib import Path
 
 SKIP_FUNCS = {"build_self_check_cases", "run_self_check_cases", "run_self_check", "main"}
 
-# Required reporting-site substrings that MUST be killed by --self-check.
-REQUIRED_SITES = (
-    "SHA256SUMS mismatch",
-    "unhashed file(s) absent from SHA256SUMS",
-    "file set differs",
-    "missing manifest.json",
-    "malformed manifest.json:",
-    "manifest.json exit_status:",
-    "manifest.json scenario sha256 mismatch",
-    "events.log contains FAIL:",
-    "events.log contains directive FAIL:",
-    "events.log missing summary flash counts",
-    "events.log flash counts differ:",
-    "framebuffer set differs:",
-    "size differs (C=",
-    "differing pixel(s)",
-    "missing scenario file:",
-    "non-text reply differs",
-    "non-float reply differs",
-    "trailing CRLF",
-    "trailing space C=",
-    "row count C=",
-    "col count C=",
-    "frequency differs C=",
-    "decimal digits C=",
-    "(data) row {r_i}: |Rust-C|=",
-    "(scan) row {r_i} cols",
-    "|mag-{exp['s']}|=",
-    "|s11-{exp['s11']}|=",
-    "|s21-{exp['s21']}|=",
-    "console greeting differs:",
-    "console command count differs:",
-    "echo differs C=",
-    "trailing prompt differs",
-    "(info): non-Build-Time lines differ",
-    "reply differs (C ",
-    "capture bytes differ",
-    "unevaluated scenario expectation: line {exp.get('line')} ({exp.get('kind')}) bound to cmd #",
-    "i2c.trace event count differs:",
-    "i2c.trace event #{idx} differs:",
-    "lcd.trace has zero RAMWR",
-    "lcd.trace has zero MADCTL",
-    "lcd.trace has unexpected MADCTL",
-    "flash.bin required when flash_erases/flash_programs > 0",
-    "flash.bin differs",
-    "flash.trace differs",
+# Explicit allow-list of accepted defensive/secondary reporting sites (R33e de72c811).
+# Every site NOT matching one of these exact substrings MUST be killed by --self-check.
+ALLOWED_DEFENSIVE_SURVIVORS = (
+    "missing SHA256SUMS",
+    "SHA256SUMS:{lineno}: malformed line",
+    "SHA256SUMS references missing file",
+    "missing events.log",
+    "events.log non-integer",
+    "no *.rgb565 framebuffers found in C record",
+    "scan outmask={scan_mask} has no text floats",
+    "non-float reply ({c_err})",
+    "row {r_i} col {c_j}: |Rust-C|=",
+    "expect-magnitude data bound to non-data cmd",
+    "expected {exp['points']} rows, got",
+    "expected 2 columns, got",
+    "expect-magnitude scan bound to non-scan cmd",
+    "s11 columns missing",
+    "s21 columns missing",
+    "has no preceding send",
+    "bound to non-numeric cmd",
+    "missing frame {fname}.rgb565",
+    "missing i2c.trace in C or Rust record",
+    "missing lcd.trace in candidate record",
+    "flash.bin presence differs",
+    "flash.trace presence differs",
+    "missing console.bin in C or Rust record",
 )
 
 
@@ -145,8 +126,8 @@ def main(argv: list[str]) -> int:
     pos_cases, neg_cases = base_ns["build_self_check_cases"](args.c_dir, args.scenario, args.work_dir)
 
     killed = 0
-    survived: list[tuple[int, str, str]] = []
-    required_survived: list[tuple[int, str, str]] = []
+    allowed_survived: list[tuple[int, str, str]] = []
+    unallowed_survived: list[tuple[int, str, str]] = []
 
     for lineno, fname, stmt in sites:
         mut_tree = _replace_site(tree, lineno)
@@ -155,10 +136,10 @@ def main(argv: list[str]) -> int:
         snippet = " ".join(src_lines[lineno - 1 : getattr(stmt, "end_lineno", lineno)]).strip()
         if rc != 0:
             killed += 1
+        elif any(ok in snippet for ok in ALLOWED_DEFENSIVE_SURVIVORS):
+            allowed_survived.append((lineno, fname, snippet))
         else:
-            survived.append((lineno, fname, snippet))
-            if any(req in snippet for req in REQUIRED_SITES):
-                required_survived.append((lineno, fname, snippet))
+            unallowed_survived.append((lineno, fname, snippet))
 
     # Extra regex & logic mutants (R33b D, F; R33d LOW 3):
     extra_checks = [
@@ -181,7 +162,7 @@ def main(argv: list[str]) -> int:
         if rc != 0:
             extra_killed += 1
         else:
-            required_survived.append((0, "LOGIC_MUTANT", label))
+            unallowed_survived.append((0, "LOGIC_MUTANT", label))
 
     # Verify CLI refuses missing --scenario (R33b D).
     cli_proc = subprocess.run(
@@ -191,17 +172,17 @@ def main(argv: list[str]) -> int:
     )
     cli_ok = cli_proc.returncode == 2 and "--scenario" in cli_proc.stderr
     if not cli_ok:
-        required_survived.append((0, "CLI", "--scenario not required"))
+        unallowed_survived.append((0, "CLI", "--scenario not required"))
 
     print(
         f"check_mutants.py: reporting sites killed {killed}/{len(sites)} "
-        f"(defensive/secondary survivors: {len(survived)}); "
+        f"(allow-listed defensive survivors: {len(allowed_survived)}, unallowed: {len(unallowed_survived)}); "
         f"regex/logic mutants killed {extra_killed}/{len(extra_checks)}; "
         f"CLI --scenario required: {'OK' if cli_ok else 'FAIL'}"
     )
-    for ln, fn, snip in required_survived:
-        print(f"  REQUIRED SURVIVOR line {ln} ({fn}): {snip}", file=sys.stderr)
-    return 1 if required_survived else 0
+    for ln, fn, snip in unallowed_survived:
+        print(f"  UNALLOWED SURVIVOR line {ln} ({fn}): {snip}", file=sys.stderr)
+    return 1 if unallowed_survived else 0
 
 
 if __name__ == "__main__":
