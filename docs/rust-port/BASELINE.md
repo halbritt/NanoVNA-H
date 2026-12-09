@@ -49,7 +49,7 @@ Sources are `objdump -h`, GNU `size` and both map files. Berkeley `size` groups 
 
 ## Flash by linked input
 
-Counts are bytes after section GC, including per-input constant data and loadable initializers. The LCD and SD disk driver share `lcd.o`. Included UI and measurement sources inherit their containing translation unit (`ui.o` or `plot.o`). Button icons are counted with fonts and excluded from `ui.o`. The linker includes `-lm`, with zero retained `libm.a` input.
+Counts are bytes after section GC, including per-input constant data and loadable initializers. The LCD and SD disk driver share `lcd.o`. Included UI and measurement sources inherit their containing translation unit (`ui.o` or `plot.o`). The 132 B `button_icons` table belongs to `ui.o` on each board. The linker includes `-lm`, with zero retained `libm.a` input.
 
 | Map owner | H | H4 |
 |---|---:|---:|
@@ -59,7 +59,7 @@ Counts are bytes after section GC, including per-input constant data and loadabl
 | USB (CDC, generic and low-level USB, application descriptors) | 3,926 | 3,680 |
 | ChibiOS streams and formatter | 1,880 | 1,842 |
 | FatFs (`ff.o`, `ffunicode.o`) | 5,918 | 11,260 |
-| Font objects and UI button icons | 2,929 | 2,299 |
+| Font objects | 2,797 | 2,167 |
 | `libgcc.a` | 5,828 | 2,368 |
 | `libm.a` | 0 | 0 |
 | `libg_nano.a` (newlib) | 104 | 88 |
@@ -69,7 +69,7 @@ Counts are bytes after section GC, including per-input constant data and loadabl
 | `tlv320aic3204.o` | 188 | 196 |
 | `dsp.o` | 576 | 488 |
 | `plot.o` | 18,453 | 17,093 |
-| `ui.o` (excluding button icons) | 22,437 | 22,402 |
+| `ui.o` (including button icons) | 22,569 | 22,534 |
 | `lcd.o` | 3,509 | 2,889 |
 | `data_storage.o` | 654 | 644 |
 | `hardware.o` | 2,158 | 2,202 |
@@ -77,7 +77,7 @@ Counts are bytes after section GC, including per-input constant data and loadabl
 | Linker fill and alignment | 230 | 221 |
 | **Total** | **96,404** | **93,924** |
 
-R15b verified that the linker map lists seven merged strings that emit no additional bytes on each target. The corrected attribution counts each byte once and retains linker fill separately. For the T13a size projection, R15b measured 17,963 B of H constant data in the C implementation being replaced.
+The T08c per-symbol report sums the map entries for `ui.o` to 22,690 B on H and 22,657 B on H4, including the icon table. The linked totals above count only the bytes that each entry contributes. R15b verified that the linker map lists seven merged strings that emit no additional bytes on each target. The corrected attribution counts each byte once and retains linker fill separately. For the T13a size projection, R15b measured 17,963 B of H constant data in the C implementation being replaced.
 
 ## Static RAM map
 
@@ -156,7 +156,7 @@ streams = {"chprintf", "memstreams", "nullstreams"}
 apps = {"main", "common", "si5351", "tlv320aic3204", "dsp", "plot", "ui",
         "lcd", "data_storage", "hardware", "vna_math"}
 
-def group(section, owner):
+def group(owner):
     if owner is None:
         return "Linker fill/alignment"
     archive = re.search(r"/(lib[^/]+)\.a\(", owner)
@@ -175,16 +175,15 @@ def group(section, owner):
         return "ChibiOS streams"
     if obj.startswith("ch") or obj == "osal":
         return "Kernel, port, OSAL"
-    if obj.startswith(("Font", "numfont")) or section == ".rodata.button_icons":
-        return "Fonts and button icons"
-    assert obj in apps, (section, owner)
+    if obj.startswith(("Font", "numfont")):
+        return "Font objects"
+    assert obj in apps, owner
     return obj
 
 for filename in sys.argv[1:]:
     counts = Counter()
     total = 0
     output = ""
-    pending = ""
     inputs = []
     for line in Path(filename).read_text().splitlines():
         if line.startswith("Linker script and memory map"):
@@ -197,17 +196,14 @@ for filename in sys.argv[1:]:
             if output in outputs:
                 total += int(cols[2], 16)
         elif output in outputs:
-            if match := re.fullmatch(r" (\.\S+)\s*", line):
-                pending = match[1]
-            elif match := re.fullmatch(
+            if match := re.fullmatch(
                 r"\s*(?:(\.[^ ]+|\*fill\*)\s+)?(0x[0-9a-f]+)\s+"
                 r"(0x[0-9a-f]+)(?:\s+(\S+))?\s*", line
             ):
                 section, address, size, owner = match.groups()
                 if owner or section == "*fill*":
                     inputs.append((output, int(address, 16), int(size, 16),
-                                   group(section or pending, owner)))
-                pending = ""
+                                   group(owner)))
     for index, (section, address, size, owner) in enumerate(inputs):
         if index + 1 < len(inputs):
             next_section, next_address, _, _ = inputs[index + 1]
