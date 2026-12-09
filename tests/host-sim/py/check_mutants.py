@@ -17,7 +17,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-SKIP_FUNCS = {"build_self_check_cases", "run_self_check_cases", "run_self_check", "main"}
+SKIP_FUNCS = {
+    "build_self_check_cases",
+    "run_self_check_cases",
+    "run_self_check",
+    "_run_scenario_parser_parity",
+    "main",
+}
 
 # Zero blanket allow-list exemptions (R53): every reporting site in compare.py
 # MUST be killed independently by --self-check.
@@ -148,6 +154,62 @@ def main(argv: list[str]) -> int:
             "info Build Time deletion instead of in-place normalization",
             'b"Build Time: <normalized>" if line.startswith(b"Build Time:") else line\n        for line in reply.split(b"\\r\\n")',
             'line\n        for line in reply.split(b"\\r\\n")\n        if not line.startswith(b"Build Time:")',
+        ),
+        # R53c A-E logic mutants:
+        (
+            "scenario tokenizer rejects tab whitespace (A)",
+            "while i < n and raw_line[i] not in (0x20, 0x09, 0x23, 0x0A, 0x0D):",
+            "while i < n and raw_line[i] not in (0x20, 0x23, 0x0A, 0x0D):",
+        ),
+        (
+            "scenario unknown escape silently accepted (A/C)",
+            'return None, f"scenario line {lineno}: unknown escape \\\\{chr(c)}"',
+            "out.append(c); i += 1",
+        ),
+        (
+            "binary scan wire-length framing bypassed (B)",
+            "bin_spec = _binary_scan_wire_spec(verb, board)",
+            "bin_spec = None",
+        ),
+        (
+            "strict float finiteness check bypassed (C)",
+            "if not math.isfinite(val):\n        return None, f\"non-finite number {raw!r}\", True",
+            "if False:\n        return None, f\"non-finite number {raw!r}\", True",
+        ),
+        (
+            "data_tol finiteness/sign check bypassed (C)",
+            "if not math.isfinite(val) or val < 0.0:",
+            "if False:",
+        ),
+        (
+            "expect-magnitude data points= optional (C)",
+            "if s_val is None or pts_val is None or tol_val is None:",
+            "if s_val is None or tol_val is None:",
+        ),
+        (
+            "text scan row count vs scan points bypassed (D)",
+            "if is_scan and scan_points is not None and len(crows) != scan_points:",
+            "if False:",
+        ),
+        (
+            "scenario initial prompt requirement bypassed (D)",
+            'if scn_valid and scenario_spec.get("needs_initial_prompt") and (not c_gp or not r_gp):',
+            "if False:",
+        ),
+        (
+            "events.log expect-flash pass sequence check bypassed (D)",
+            "if counts is not None and passes != expected_flash_ops:",
+            "if False:",
+        ),
+        (
+            "trace non-numeric tick prefix silently stripped (E)",
+            'if len(parts) != 2 or not INT_TOK_RE.match(parts[0].encode("ascii", "replace")):',
+            "if False:",
+        ),
+        (
+            "Rust flat manifest bypasses C-fixture shape check (E)",
+            "if not _is_c_oracle_manifest(data):",
+            'if "spi_timing" in data or data.get("schema") == "nanovna-host-sim/1":',
         ),
     ]
     extra_killed = 0
