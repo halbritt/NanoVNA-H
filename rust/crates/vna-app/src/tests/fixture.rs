@@ -63,6 +63,7 @@ pub struct Signals {
     pub input: RefCell<VecDeque<u8>>,
     pub output: RefCell<Vec<u8>>,
     pub usb_enabled: Cell<bool>,
+    pub usb_generation: Cell<u32>,
 }
 #[derive(Clone)]
 pub struct Model(pub Rc<Signals>, Option<vna_core::ui::TouchLine>);
@@ -97,6 +98,7 @@ impl Model {
                 input: RefCell::default(),
                 output: RefCell::default(),
                 usb_enabled: Cell::new(true),
+                usb_generation: Cell::new(0),
             }),
             None,
         )
@@ -358,7 +360,7 @@ impl Cdc for Model {
         self.0.usb_enabled.get()
     }
     fn generation(&self) -> u32 {
-        0
+        self.0.usb_generation.get()
     }
     fn read(&mut self, dst: &mut [u8]) -> usize {
         let mut queue = self.0.input.borrow_mut();

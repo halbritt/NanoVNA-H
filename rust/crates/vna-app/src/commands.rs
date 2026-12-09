@@ -570,8 +570,5 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
             dev.port.command_break = true;
         }
         self.servicing_console = false;
-        if !wire.usb_connected() {
-            state.clear_sweep_mode(sweep_mode::REMOTE);
-        }
     }
 }

@@ -861,6 +861,46 @@ fn refresh_mirrors_the_plot_front_panel_console_message_and_sweep_progress() {
 }
 
 #[test]
+fn refresh_survives_usb_reenumeration_while_the_screen_is_idle() {
+    use vna_core::ui::Host;
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |app, port, io| {
+                app.pause_sweep();
+                shell(app, port, io, b"refresh on");
+                port.draw(app);
+                io.output.borrow_mut().clear();
+
+                let writes = io.display_writes.get();
+                io.usb_enabled.set(false);
+                port.service_nested(app);
+                port.service_top(app);
+                assert_eq!(io.display_writes.get(), writes);
+                assert!(io.output.borrow().is_empty());
+
+                io.usb_generation.set(io.usb_generation.get() + 1);
+                io.usb_enabled.set(true);
+                port.service_nested(app);
+                assert_eq!(&*io.output.borrow(), b"\r\nNanoVNA Shell\r\nch> ");
+                io.output.borrow_mut().clear();
+
+                let color = port.ui_bg.0;
+                Host::lcd_fill(&mut Device::new(app, port), 2, 3, 4, 5);
+                let mut frame = std::vec::Vec::from(&b"fill\r\n"[..]);
+                for word in [2_u16, 3, 4, 5, color] {
+                    frame.extend(word.to_le_bytes());
+                }
+                frame.extend(b"ch> \r\n");
+                assert_eq!(*io.output.borrow(), frame);
+            },
+        );
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
 fn capture_returns_every_lcd_pixel_and_the_following_prompt() {
     fn check<B: Profile<P>, const P: usize>() {
         with_board::<B, P>(

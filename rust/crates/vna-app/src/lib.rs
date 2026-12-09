@@ -172,9 +172,14 @@ pub trait Hal<const N: usize> {
     fn touch_channel(axis: vna_core::ui::TouchAxis) -> <Self::Adc as hal::Adc>::Channel;
     type Clock: Monotonic;
     type Audio: Audio;
-    /// Send one LCD update in the greeted console session.
-    fn mirror_region(console: &Console, wire: &Wire<'_>, header: &[u8; 14], pixels: &[u8]) -> bool {
-        console.send_display_record(wire, wire, header, pixels).is_ok() && wire.usb_connected()
+    /// Send one LCD update in the greeted console session. Inactive USB turns off mirroring.
+    fn mirror_region(
+        console: &Console,
+        wire: &Wire<'_>,
+        header: &[u8; 14],
+        pixels: &[u8],
+    ) -> Result<bool, vna_core::console::wire::Error> {
+        console.send_display_record(wire, wire, header, pixels)
     }
 
     /// Connect the shell transports after the panel and synthesizer are ready.

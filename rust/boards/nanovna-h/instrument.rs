@@ -75,9 +75,8 @@ impl vna_app::Hal<POINTS> for TargetHal {
         wire: &vna_core::console::wire::Wire<'_>,
         header: &[u8; 14],
         pixels: &[u8],
-    ) -> bool {
-        console.send_display_record(wire, &TargetHal, header, pixels).is_ok()
-            && unsafe { peripherals::vna_cdc_connected() }
+    ) -> Result<bool, vna_core::console::wire::Error> {
+        console.send_display_record(wire, &TargetHal, header, pixels)
     }
     fn working_i2c(i2c: &mut Self::I2c) {
         i2c.use_working_timing();

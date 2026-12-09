@@ -131,11 +131,15 @@ impl<'io, H: Hal<N>, const N: usize> Desktop<'io, H, N> {
 
     #[inline(always)]
     fn send(&mut self, header: &[u8; 14], pixels: &[u8]) {
-        if let Some((console, wire)) = self.console
-            && !H::mirror_region(console, wire, header, pixels)
-        {
-            self.console = None;
-            self.stop = true;
+        if let Some((console, wire)) = self.console {
+            match H::mirror_region(console, wire, header, pixels) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.console = None;
+                    self.stop = true;
+                }
+                Err(_) => self.console = None,
+            }
         }
     }
 
