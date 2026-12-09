@@ -313,8 +313,6 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         clock: hw.clock,
         last_battery: -1,
         command_break: false,
-        sweep_color: app.config.palette[17],
-        grid_color: app.config.palette[2],
     };
     let _ = port.panel.init(&mut port.spi, port.clock);
     port.draw_boot(app);

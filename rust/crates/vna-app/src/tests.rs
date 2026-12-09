@@ -288,6 +288,36 @@ fn consuming_input_also_clears_the_console_sweep_break() {
 }
 
 #[test]
+fn slow_sweep_progress_uses_the_current_console_palette() {
+    use vna_core::gfx::Pixel;
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            let reply = shell(app, port, io, b"color 17 0x123456");
+            assert_eq!(
+                app.config.palette[17],
+                Pixel::from_hex(0x123456).0,
+                "{reply:?}"
+            );
+            shell(app, port, io, b"color 2 0xabcdef");
+            app.set_sweep_points(port, 3);
+            app.set_bandwidth(511);
+            io.fills.borrow_mut().clear();
+            assert!(sweep::sweep(app, port, false, 0));
+            let fills = io.fills.borrow();
+            let (last, lines) = fills.split_last().unwrap();
+            assert!(!lines.is_empty());
+            assert!(
+                lines
+                    .iter()
+                    .all(|&(color, _)| color == Pixel::from_hex(0x123456).0.swap_bytes())
+            );
+            assert_eq!(last.0, Pixel::from_hex(0xabcdef).0.swap_bytes());
+        },
+    );
+}
+
+#[test]
 fn invalid_rtc_year_is_unavailable() {
     with_board::<H, N>(
         |_, _| {},
