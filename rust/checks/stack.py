@@ -4,7 +4,7 @@ import struct
 import sys
 from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ
 from unicorn import arm_const as reg
-from boot import FLASH, TIMER, run, elapse_sleep
+from boot import FLASH, RAM, TIMER, run, elapse_sleep
 from spi_model import SdCard, SpiDma
 
 
@@ -47,7 +47,9 @@ def experiment(path):
     lows = {}
     nested = False
     direct_disk_hooks = True
-    card = SdCard(media)
+    card = SdCard(media, init_busy_replies=1)
+    sleeping = None
+    slow_card_stack = []
     spi = SpiDma(uc, card.exchange)
     calls = set()
     stages = {
@@ -59,6 +61,7 @@ def experiment(path):
     }
 
     def instruction(_, pc, size, arg):
+        nonlocal sleeping
         if measuring:
             sp = uc.reg_read(reg.UC_ARM_REG_SP)
             lows[measuring] = min(lows.get(measuring, sp), sp)
@@ -70,8 +73,26 @@ def experiment(path):
             if pc in stages:
                 calls.add(stages[pc])
             if pc == syms["chThdSleep"]:
-                elapse_sleep(uc)
-                return
+                if uc.reg_read(registers[0]) == 1000 and card.commands[-1:] == [41]:
+                    # Run the real 10-ms card retry through the outgoing context save.
+                    sleeping = (uc.context_save(), bytes(uc.mem_read(RAM, 0x4000)))
+                else:
+                    elapse_sleep(uc)
+                    return
+            if (
+                sleeping is not None
+                and syms["_port_switch"] <= pc < syms["_port_switch"] + 32
+            ):
+                # Thumb "mov sp,r3" switches to the idle thread. Both callee-save
+                # pushes on the caller's stack have already executed here.
+                if bytes(uc.mem_read(pc, 2)) == b"\x9d\x46":
+                    slow_card_stack.append(ptop - uc.reg_read(reg.UC_ARM_REG_SP))
+                    state, memory = sleeping
+                    sleeping = None
+                    uc.mem_write(RAM, memory)
+                    uc.context_restore(state)
+                    elapse_sleep(uc)
+                    return
             if pc == syms["vna_stream_read"]:
                 assert uc.reg_read(registers[0]) == 0
                 uc.mem_write(uc.reg_read(registers[1]), b"F")
@@ -173,6 +194,8 @@ def experiment(path):
     print(
         f"Modal command completed through FatFs, Rust SD and board DMA: {card.reads} sector reads, {card.writes} writes"
     )
+    assert len(slow_card_stack) == 1, slow_card_stack
+    print(f"PSP slow-card retry including kernel context save {slow_card_stack[0]} B")
     observed = {name: ptop - sp for name, sp in lows.items()}
     for name, n in sorted(observed.items()):
         print(f"PSP {name} {n} B")
@@ -184,16 +207,37 @@ def experiment(path):
     audio_before = rd(syms["BOOT_AUDIO"])
     audio_ring = syms["audio_dma"]
     uc.mem_write(audio_ring, struct.pack("<h", 1234))
-    call("Vector6C", msp=mtop, irq=11)
+    audio_vector = "__wrap_Vector6C"
+    assert rd(FLASH + 4 * (16 + 11)) == syms[audio_vector] | 1
+    call(audio_vector, msp=mtop, irq=11)
     assert (
         rd(syms["BOOT_AUDIO"]) & 0xFFFF == 1234
         and rd(syms["BOOT_AUDIO"]) != audio_before
     )
-    audio_depth = mtop - lows["Vector6C"]
-    # Modelling preemption at the deepest observed audio instruction is
-    # conservative for these paths. Hardware stacks 8 words, plus up to one pad word.
+    # The EXTI, ADC watchdog and USB interrupts also enter at priority three.
+    # Script the pending flags so each vector actually serves an event.
+    exti_pr = 0x40010414
+    wr(exti_pr, 2)
+    call("Vector54", msp=mtop, irq=5)
+    wr(exti_pr, 12)
+    call("Vector58", msp=mtop, irq=6)
+    wr(0x40012400, 1 << 7)
+    call("Vector70", msp=mtop, irq=12)
+    # The retained USB RESET path reinitializes EP0 and calls the event callback.
+    generation = rd(syms["usb_generation"])
+    wr(0x40005C44, 1 << 10)
+    call("VectorBC", msp=mtop, irq=31)
+    assert rd(syms["usb_generation"]) != generation
+    bases = {
+        n: mtop - lows[n]
+        for n in [audio_vector, "Vector54", "Vector58", "Vector70", "VectorBC"]
+    }
+    for vector, depth in bases.items():
+        print(f"MSP {vector} {depth} B")
+    deepest_base = max(bases.values())
+    # Model preemption at the deepest observed instruction of any level-3 handler. Hardware stacks 8 words, plus up to one pad word.
     nested = True
-    nested_top = (mtop - audio_depth - 32) & ~7
+    nested_top = (mtop - deepest_base - 32) & ~7
     wr(TIMER + 0x10, 2)
     wr(TIMER + 0x24, rd(TIMER + 0x24) + 200)
     call("Vector7C", msp=nested_top, irq=15)
@@ -211,13 +255,13 @@ def experiment(path):
     combined = max(mtop - lows[n] for n in ("Vector7C", "VectorAC"))
     pmax = max(observed.values())
     print(
-        f"MSP audio {audio_depth} B; audio + exception frame + TIM2 {mtop - lows['Vector7C']} B; audio + frame + USART1 {mtop - lows['VectorAC']} B"
+        f"MSP deepest level-3 handler {deepest_base} B; with TIM2 {mtop - lows['Vector7C']} B; with USART1 {mtop - lows['VectorAC']} B"
     )
     print(
-        f"Observed fixture maxima: PSP {pmax} B, plus up to 36 B for exception entry; MSP {combined} B including nested exception frame."
+        f"Observed fixture maxima: PSP {pmax} B plus 36 B hardware and 32 B ChibiOS artificial frame = {pmax + 68} B; MSP {combined} B including nested frame."
     )
     assert (
-        pmax + 36 < ptop - syms["__process_stack_base__"]
+        pmax + 68 < ptop - syms["__process_stack_base__"]
         and combined < mtop - syms["__main_stack_base__"]
     )
 

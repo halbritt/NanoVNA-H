@@ -97,8 +97,9 @@ class SpiDma:
 class SdCard:
     """SDHC command responses, single-sector data tokens and persistent FAT12 sectors."""
 
-    def __init__(self, media):
+    def __init__(self, media, init_busy_replies=0):
         self.media = media
+        self.init_busy_replies = init_busy_replies
         self.reply = deque()
         self.commands = []
         self.write_at = None
@@ -144,7 +145,8 @@ class SdCard:
                 self.reply.append(1)
             elif cmd == 41:
                 assert self.commands[-2:] == [55, 41] and arg == 1 << 30
-                self.reply.append(0)
+                self.reply.append(int(self.init_busy_replies > 0))
+                self.init_busy_replies = max(self.init_busy_replies - 1, 0)
             elif cmd == 58:
                 self.reply.extend(b"\x00\x40\x00\x00\x00")
             elif cmd in (17, 24):

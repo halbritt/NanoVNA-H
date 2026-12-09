@@ -75,7 +75,7 @@ unsafe extern "C" {
     fn vna_ticks() -> u32;
     fn vna_thread_sleep(ticks: u32);
     fn vna_stack_guards() -> bool;
-    fn vna_audio_copy(flags: u32, dst: *mut i16) -> bool;
+    fn vna_audio_copy(flags: u32, dst: *mut u32) -> bool;
     fn vna_touch_mask();
 }
 
@@ -118,6 +118,10 @@ static AUDIO_SINK: AtomicUsize = AtomicUsize::new(0);
 static AUDIO_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static AUDIO_LOST: AtomicBool = AtomicBool::new(false);
 
+#[repr(C, align(4))]
+struct AlignedBlock(AudioBlock);
+const _: () = assert!(core::mem::size_of::<AlignedBlock>() == 48 * 4);
+
 #[unsafe(no_mangle)]
 extern "C" fn i2s_lld_serve_rx_interrupt(flags: u32) {
     // Only this non-reentrant IRQ modifies the sequence and loss marker.
@@ -127,14 +131,16 @@ extern "C" fn i2s_lld_serve_rx_interrupt(flags: u32) {
     if sink == 0 {
         return;
     }
-    let mut block: AudioBlock = [[0; 2]; 48];
+    let mut block = core::mem::MaybeUninit::<AlignedBlock>::uninit();
     if flags & 6 == 0 || !unsafe { vna_audio_copy(flags, block.as_mut_ptr().cast()) } {
         AUDIO_LOST.store(true, Ordering::Relaxed);
         return;
     }
     // The single writer stores only a static Rust function of this exact type.
     let call: fn(u32, bool, &AudioBlock) = unsafe { core::mem::transmute(sink) };
-    call(seq, AUDIO_LOST.load(Ordering::Relaxed), &block);
+    // A successful transfer initialized all 48 aligned words. Every i16 bit pattern is valid.
+    let block = unsafe { block.assume_init_ref() };
+    call(seq, AUDIO_LOST.load(Ordering::Relaxed), &block.0);
     AUDIO_LOST.store(false, Ordering::Relaxed);
 }
 

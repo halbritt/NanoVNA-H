@@ -7,8 +7,11 @@
 
 extern uint32_t vna_ticks(void);
 static bool active;
-static uint8_t discard;
-static uint16_t repeat_word;
+uint8_t vna_spi_discard;
+uint16_t vna_spi_repeat_word;
+#ifdef NANOVNA_F303
+uint8_t vna_spi_ccm_tail;
+#endif
 static uint32_t started, allowance;
 
 void vna_spi_init(void) {
@@ -63,8 +66,8 @@ void vna_spi_dc(bool data) {
   else palClearPad(GPIOB, GPIOB_LCD_CD);
 }
 
-/* Join the DMA addresses and the SPI shift register, even if TX DMA completed
-   early. Only a fault or a deadline resets the peripheral. */
+/* The audio DMA vector clears only channel 4. Channel 2/3 errors stay latched
+   until this join resets SPI. Join the shift register even when TX DMA finishes first. */
 uint8_t vna_spi_wait(void) {
   uint32_t start = active ? started : vna_ticks();
   uint32_t limit = active ? allowance : 2000;
@@ -124,10 +127,9 @@ uint8_t vna_spi_begin(const uint8_t *tx, uint8_t *rx, unsigned n, uint16_t fill)
   if (in_ccm(tx)) {
     /* A caller may lend CPU-only memory to a scoped display write. Send the
        prefix on the CPU, then submit the last byte from DMA-visible SRAM. */
-    static uint8_t ccm_tail;
     if (n > 1 && (error = cpu_transfer(tx, NULL, n - 1, fill)) != 0) return error;
-    ccm_tail = tx[n - 1];
-    tx = &ccm_tail;
+    vna_spi_ccm_tail = tx[n - 1];
+    tx = &vna_spi_ccm_tail;
     n = 1;
     started = vna_ticks();
   }
@@ -135,14 +137,14 @@ uint8_t vna_spi_begin(const uint8_t *tx, uint8_t *rx, unsigned n, uint16_t fill)
   uint32_t prio = STM32_DMA_CR_PL(STM32_SPI_SPI1_DMA_PRIORITY);
   uint32_t tmode = tx ? STM32_DMA_CR_MINC : 0;
   unsigned tn = n;
-  repeat_word = (uint16_t)((fill << 8) | (fill >> 8));
+  vna_spi_repeat_word = (uint16_t)((fill << 8) | (fill >> 8));
   if (!tx && fill != 0xffff) {
     tn = n / 2;
     tmode |= STM32_DMA_CR_PSIZE_HWORD | STM32_DMA_CR_MSIZE_HWORD;
   }
   DMA1->IFCR = 0xff0;
-  dmaChannelSetMemory(DMA1_Channel2, rx ? rx : &discard);
-  dmaChannelSetMemory(DMA1_Channel3, tx ? (uintptr_t)tx : (uintptr_t)&repeat_word);
+  dmaChannelSetMemory(DMA1_Channel2, rx ? rx : &vna_spi_discard);
+  dmaChannelSetMemory(DMA1_Channel3, tx ? (uintptr_t)tx : (uintptr_t)&vna_spi_repeat_word);
   dmaChannelSetTransactionSize(DMA1_Channel2, n);
   dmaChannelSetTransactionSize(DMA1_Channel3, tn);
   active = true;

@@ -26,6 +26,7 @@ from unicorn.arm_const import (
     UC_ARM_REG_SP,
     UC_ARM_REG_XPSR,
     UC_ARM_REG_PRIMASK,
+    UC_ARM_REG_BASEPRI,
     UC_CPU_ARM_CORTEX_M0,
     UC_CPU_ARM_CORTEX_M4,
 )
@@ -148,6 +149,8 @@ def run(path, h4):
     def execute(uc, a, size, arg):
         if a in markers:
             seen.add(markers[a])
+            if markers[a] == "initI2S":
+                assert rd(0x40005410) != (0x00AA2841 if h4 else 0x00AA171E)
         if a == syms["chThdSleep"]:
             assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
             delta = uc.reg_read(UC_ARM_REG_R0)
@@ -181,6 +184,9 @@ def run(path, h4):
         sleeps,
     )
     assert rd(magic) == 0xA5A5A5A5
+    # Main switches I2C1 from its initialization timing after I2S is ready.
+    assert rd(0x40005410) == (0x00AA2841 if h4 else 0x00AA171E), hex(rd(0x40005410))
+    assert bool(rd(0x40007400) & (1 << 16)) == h4
     assert (rd(RCC + 4), rd(RCC + 0x2C), rd(RCC + 0x30)) == (
         (0x071D040A, 0x2110, 0x30) if h4 else (0x0728000A, 0, 0x10)
     )
@@ -209,6 +215,14 @@ def run(path, h4):
         uc.reg_write(UC_ARM_REG_LR, FLASH | 1)
         step(syms["vna_thread_sleep"] | 1)
         assert halted == [1], "nested ChibiOS call did not halt with PRIMASK set"
+        if h4:
+            uc.context_restore(state)
+            halted.clear()
+            uc.reg_write(UC_ARM_REG_PRIMASK, 0)
+            uc.reg_write(UC_ARM_REG_BASEPRI, 0x40)
+            uc.reg_write(UC_ARM_REG_LR, FLASH | 1)
+            step(syms["vna_thread_sleep"] | 1)
+            assert halted, "nested ChibiOS call with BASEPRI set did not halt"
         uc.hook_del(guard_hook)
         uc.context_restore(state)
         print(

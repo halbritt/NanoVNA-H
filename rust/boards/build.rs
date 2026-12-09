@@ -45,7 +45,11 @@ fn main() {
         .arg("chibios")
         .output()
         .expect("run c-baseline chibios");
-    assert!(sources.status.success(), "{}", String::from_utf8_lossy(&sources.stderr));
+    assert!(
+        sources.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sources.stderr)
+    );
     let chibios = Path::new(std::str::from_utf8(&sources.stdout).unwrap().trim());
     for variable in [
         "ARM_GCC_BIN",
@@ -139,6 +143,11 @@ fn main() {
     fs::write(out.join("board.ld"), linker).unwrap();
     let arg = |flag: &str| println!("cargo::rustc-link-arg-bin={name}={flag}");
     arg("--entry=Reset_Handler");
+    arg(if h4 {
+        "--wrap=Vector78"
+    } else {
+        "--wrap=Vector6C"
+    });
     match env::var("VNA_ARITHMETIC").as_deref() {
         Ok("builtins") => arg("--defsym=__vna_builtin_arithmetic=1"),
         Err(_) | Ok("libgcc") => (),

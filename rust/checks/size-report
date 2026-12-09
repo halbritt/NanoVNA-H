@@ -77,6 +77,8 @@ def group(owner, section, label):
         return "libgcc"
     if re.search(r"lib[gc](_nano)?\.a\(", owner):
         return "newlib"
+    if "libvna_fatfs-" in owner and owner.endswith(("(ff.o)", "(ffunicode.o)")):
+        return "FatFs"
     if "libretained.a(" in owner:
         obj = owner.rsplit("(", 1)[1][:-1]
         if obj in {"board.o", "crt0_v6m.o", "crt0_v7m.o", "crt1.o", "vectors.o"}:

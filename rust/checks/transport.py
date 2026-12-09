@@ -18,7 +18,11 @@ def exercise(path, h4):
     def wr(a, n):
         uc.mem_write(a, struct.pack("<I", n & 0xFFFF_FFFF))
 
+    on_wait = None
+    resume_wait = None
+
     def call(fn, *args, irq=None):
+        nonlocal resume_wait
         uc.context_restore(state)
         uc.reg_write(reg.UC_ARM_REG_PRIMASK, 0)
         if irq is not None:
@@ -28,9 +32,19 @@ def exercise(path, h4):
         for r, x in zip(regs, args):
             uc.reg_write(r, x)
         uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
-        uc.emu_start(
-            (syms[fn] if isinstance(fn, str) else fn) | 1, FLASH, count=150_000
-        )
+        start = (syms[fn] if isinstance(fn, str) else fn) | 1
+        while True:
+            uc.emu_start(start, FLASH, count=150_000)
+            if resume_wait is None:
+                break
+            # Enqueue data on the interrupt stack; do not overwrite the paused
+            # queue reader's process stack. Then resume its satisfied wait.
+            handle, resume_wait = resume_wait, None
+            frame = uc.context_save()
+            message = handle()
+            uc.context_restore(frame)
+            uc.reg_write(regs[0], 0 if message is None else message)
+            start = uc.reg_read(reg.UC_ARM_REG_LR)
         assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH, (
             fn,
             hex(uc.reg_read(reg.UC_ARM_REG_PC)),
@@ -41,14 +55,19 @@ def exercise(path, h4):
     waits = []
 
     def observe(uc, pc, size, arg):
+        nonlocal on_wait, resume_wait
         name = entries[pc]
         if name == "chThdEnqueueTimeoutS":
             ticks = uc.reg_read(regs[1])
             if ticks:
                 # No interrupt controller advances the kernel's finite blocked wait.
-                # Execute the real immediate path. Only model expiry for a positive wait.
+                # The interrupt fixture satisfies selected waits; the others expire.
                 assert ticks != 0xFFFF_FFFF
                 waits.append(ticks)
+                if on_wait is not None:
+                    resume_wait, on_wait = on_wait, None
+                    uc.emu_stop()
+                    return
                 wr(TIMER + 0x24, rd(TIMER + 0x24) + ticks)
                 uc.reg_write(regs[0], 0xFFFF_FFFF)  # MSG_TIMEOUT
                 uc.reg_write(reg.UC_ARM_REG_PC, uc.reg_read(reg.UC_ARM_REG_LR))
@@ -93,6 +112,40 @@ def exercise(path, h4):
     assert wire and rd(buf + 32) == 3 and uc.mem_read(wire, 3) == b"VNA"
     call("obqReleaseEmptyBufferI", usb_out)
     assert call("vna_stream_read", 0, buf, 1, 17) == 0 and waits == [17]
+
+    def usb_packet(data):
+        block = call("ibqGetEmptyBufferI", usb_in, irq=irq_usb)
+        assert block
+        uc.mem_write(block, data)
+        call("ibqPostFullBufferI", usb_in, len(data), irq=irq_usb)
+
+    irq_usb = 20 if h4 else 31
+    on_wait = lambda: usb_packet(b"ABC")
+    assert call("vna_stream_read", 0, buf, 3, 23) == 3
+    assert uc.mem_read(buf, 3) == b"ABC"
+
+    # The first satisfied byte can be returned. The remaining bytes belong
+    # to the reconfigured session and must survive for the next read.
+    def reconfigured_packet():
+        call(rd(config), driver, 2, irq=irq_usb)
+        usb_packet(b"XYZ")
+
+    on_wait = reconfigured_packet
+    assert call("vna_stream_read", 0, buf, 3, 23) == 1
+    assert uc.mem_read(buf, 1) == b"X"
+    assert call("vna_stream_read", 0, buf, 2, 0) == 2
+    assert uc.mem_read(buf, 2) == b"YZ"
+
+    def suspend():
+        uc.mem_write(driver, b"\x05")
+        call(rd(config), driver, 3, irq=irq_usb)
+        return 0xFFFF_FFFE  # MSG_RESET on a suspended queue
+
+    on_wait = suspend
+    assert call("vna_stream_read", 0, buf, 2, 23) == 0
+    assert call("vna_cdc_connected") == 0
+    uc.mem_write(driver, b"\x04")
+    call(rd(config), driver, 2)
 
     # USART1 RDR and RXNE are supplied by the model. Run the real vector and queues.
     irq = 37 if h4 else 27

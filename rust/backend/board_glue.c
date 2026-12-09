@@ -13,7 +13,21 @@ _Static_assert(sizeof(config_t) == 116 && _Alignof(config_t) == 4, "Rust config 
 _Static_assert(offsetof(config_t, _vna_mode) == 20 && offsetof(config_t, _vbat_offset) == 24, "retained config readers");
 _Static_assert(sizeof(systime_t) == 4 && CH_CFG_ST_FREQUENCY == 100000, "TIM2 10 us clock");
 
-static volatile int16_t audio_dma[2][48 * 2] __attribute__((aligned(4)));
+/* I2S DMA writes 96 halfwords per half. Both halves are word-aligned. */
+volatile uint32_t audio_dma[2][48];
+
+/* Audio uses channel 4. Leave channels 2 and 3 latched for the SPI owner
+   until vna_spi_wait has observed their error bits, even on the shared F0 IRQ. */
+#ifdef NANOVNA_F303
+OSAL_IRQ_HANDLER(__wrap_Vector78)
+#else
+OSAL_IRQ_HANDLER(__wrap_Vector6C)
+#endif
+{
+  uint32_t flags = (DMA1->ISR >> 12) & STM32_DMA_ISR_MASK;
+  DMA1->IFCR = flags << 12;
+  if (flags) i2s_lld_serve_rx_interrupt(flags);
+}
 
 uint32_t vna_ticks(void) { return chVTGetSystemTimeX(); }
 
@@ -23,7 +37,7 @@ bool vna_stack_guards(void) {
          *(volatile uint32_t *)&__process_stack_base__ == 0x55555555U;
 }
 
-bool vna_audio_copy(uint32_t flags, int16_t *dst) {
+bool vna_audio_copy(uint32_t flags, uint32_t *dst) {
   /* C owns DMA memory. Rust receives a snapshot, never a reference to memory
      the peripheral can overwrite. A new half flag during the copy invalidates it. */
   unsigned half = (flags & STM32_DMA_ISR_TCIF) ? 1U : 0U;
@@ -34,7 +48,7 @@ bool vna_audio_copy(uint32_t flags, int16_t *dst) {
   uint32_t remaining = DMA1_Channel4->CNDTR;
   if (((remaining <= 96U && remaining != 0U) ? 1U : 0U) == half)
     return false;
-  for (unsigned i = 0; i < 96; ++i) dst[i] = audio_dma[half][i];
+  for (unsigned i = 0; i < 48; ++i) dst[i] = audio_dma[half][i];
   bad |= half ? STM32_DMA_ISR_HTIF : STM32_DMA_ISR_TCIF;
   return !(flags & STM32_DMA_ISR_TEIF) && !((DMA1->ISR >> 12) & bad);
 }
@@ -67,7 +81,9 @@ int main(void) {
   initPal();
   initTimers();
   rtc_init();
+#ifdef NANOVNA_F303
   dac_init();
+#endif
   i2c_start();
   vna_spi_init();
   extStart();
@@ -88,6 +104,9 @@ int main(void) {
   initI2S((void *)audio_dma, sizeof(audio_dma) / sizeof(int16_t));
   vna_rust_main();
 }
+
+/* The instrument calls this once its codec setup and I2S startup have finished. */
+void vna_i2c_working_timing(void) { i2c_set_timings(STM32_I2C_TIMINGR); }
 
 bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
 
@@ -293,15 +312,18 @@ void vna_dfu(void) {
   }
   SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk;
   SCB->VTOR = STM32F303xC_SYSTEM_MEMORY;
-  /* boardDFUEnter sets MSP before branching. Switch out of the ChibiOS PSP. */
+  const volatile uint32_t *vectors = (const volatile uint32_t *)STM32F303xC_SYSTEM_MEMORY;
+  uint32_t stack = vectors[0], reset = vectors[1];
   __DSB();
   __ISB();
-  __set_CONTROL(0);
-  __ISB();
-  __enable_irq();
-#endif
+  /* No compiler epilogue may use the application stack after the switch. */
+  __asm volatile ("msr control, %0\n\tisb\n\tmsr msp, %1\n\tcpsie i\n\tbx %2"
+                  :: "r"(0U), "r"(stack), "r"(reset) : "memory");
+  __builtin_unreachable();
+#else
   boardDFUEnter();
   for (;;) {}
+#endif
 }
 
 #include "FatFs/diskio.h"

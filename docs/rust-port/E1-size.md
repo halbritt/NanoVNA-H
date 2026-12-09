@@ -1,6 +1,24 @@
 # F072 fixed-cost and stack measurements
 
-## R11 board and simulator measurements
+## Pre-wait board package with T09a
+
+This package combines the R11c HAL interface at `851471c`, the retained boards at `e888ed9` and the approved T09a code at `45a0896`. The production configuration and the oracles use C at `cb6427c9c20002ebe26efd55808e50daee837bce`. Both targets keep a 1,792-byte process stack and a 640-byte interrupt stack.
+
+The F072 full-boundary ELF occupies **28,776 B of flash**. The identical binary built with line tables attributes 658 B to the synthetic caller in `probe.rs`. The fixed boundary therefore costs **28,118 B**, including 5,894 B for FatFs. It exceeds the 24,000-byte E1 allowance by 4,118 B. Its static SRAM use is 5,716 B and 8,220 B remain below the reserved DFU word. Run `rust/run e1` for the full-boundary link and use the line-table comparison below to reproduce the subtraction.
+
+| F072 stack observation | Bytes |
+|---|---:|
+| Deepest thread path during the modal console file operation | 1,456 |
+| Slow-card ACMD41 retry, through the real ChibiOS outgoing context save | 1,148 |
+| Thread high-water allowance including 36 B hardware entry and 32 B ChibiOS artificial frame | 1,524 of 1,792 |
+| Audio, EXTI 0/1, EXTI 2/3, ADC watchdog and USB reset handlers | 244, 48, 48, 48, 124 |
+| Deepest level-3 base plus hardware frame and TIM2 or USART1 | 320 or 328 of 640 |
+
+The observed margins are 268 B on the process stack and 312 B on the interrupt stack. The card model keeps ACMD41 busy once. The real driver sleeps for 10 ms and the kernel saves its outgoing registers before the fixture models the wake. The file operation completes nine sector reads and nine writes. These measurements cover the board fixture. The integrated UI, DSP, USB endpoint traffic and physical high-water marks have separate gates.
+
+The boot and boundary checks read the working I²C timing on each board and the DAC enable state. The audio vector clears channel 4 alone so simultaneous DMA errors on SPI channels 2 and 3 survive until the SPI join reports them. The H4 ROM transfer loads the vector's stack and branches without a compiler epilogue. `rust/run transport` exercises a satisfied queue wait, reconfiguration and suspension during a transfer on the two board images. `rust/run boundary` checks the SPI error and H4 ROM paths.
+
+## Historical R11 board and simulator measurements
 
 **F072 fixed boundary F = 28,170 bytes, 4,170 above the 24,000-byte allowance.** The preceding A10 boundary used 28,546 bytes. The signature changes and corrected adapters reduce it by 376. FatFs contributes **5,894 bytes** of the new F. The remaining fixed code occupies **22,276 bytes**. The allowance applies to their sum.
 
@@ -62,7 +80,7 @@ git_dir=$(git rev-parse --absolute-git-dir)
 (cd "$review_dir/rust" && GIT_DIR="$git_dir" CARGO_TARGET_DIR="$review_dir/build" ./run e1)
 ```
 
-## First synchronous A10 implementation
+## Historical first synchronous A10 implementation
 
 At `af7fd267b478d7f473e6c71672401f88159ca2b4`, the F072 fixed boundary **F is 28,546 bytes**, 4,546 above the 24,000-byte gate and 2,582 below the earlier scheduler boundary. The committed A10 signatures are `212adf9353a7cbf00014cd6269c875eb995240eb`. T09a's provisional `635b5fdcc791e7b496aa204990b6b32f1785f750` supplies the sole FatFs archive and disk-hook implementation. R11 requires a change to those signatures. These numbers record the implementation before that change.
 
@@ -121,7 +139,7 @@ The modeled nested command leaves **460 PSP bytes** and the nested IRQ fixture l
 
 At `af7fd26`, run `rust/run check`, `rust/run negative`, `rust/run boot`, `rust/run e1`, `rust/run e1-h4` and `rust/run stack`. `BOOT_PYTHON` selects the Unicorn 2 environment. Run `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only rust/run e1` with its own `CARGO_TARGET_DIR`. Pass the resulting ELF and `firmware.map` to `rust/checks/size-report ELF ARM_BIN --map MAP --glue --probe-lines`. Rebuild under another target directory with `VNA_C_SIZE=1` to measure the size-optimized retained C selection.
 
-## Earlier revision 3 and blocking control at df98c14
+## Historical revision 3 and blocking control at df98c14
 
 The measurements and commands below describe the historical `df98c14` checkout. Its original runtime and comparison build features are available at that revision.
 
@@ -130,7 +148,7 @@ The revision 3 board image at `f58d57c38ed36a05bf613794615c29027aa04067` uses **
 
 Keep the original ChibiOS startup, HAL, USB implementation, FatFs configuration and GNU arithmetic for the next integrated measurement. The one-thread blocking loop has the smallest retained-C boot image measured with stable Rust and GNU arithmetic. A board-wide change needs the campaign concurrency decision. The compiler comparison below does not establish a need to change the workspace toolchain.
 
-## What the linker includes
+## Historical linker attribution
 
 Flash is the distance from the first to the last file-backed load byte, including alignment and SRAM initializers. Static SRAM extends through `__ram0_free__` after deducting PSP and MSP. The unallocated heap span costs zero static bytes. The boot image roots the F072 FatFs operations and the C baseline's arithmetic surface for later application use. The full probe adds dynamic bus, stream, flash, clock, analog, RTC, SD-hook and system operations. It also reaches both console resets, the signed battery read and the LCD D/C operation. The measured HAL and board implementations are from `f58d57c`. The additional link roots live in `rust/boards/retained/probe.rs`. H4 links its own USB driver, hardware configuration and hard-float ABI.
 
@@ -206,7 +224,7 @@ GNU `nm -S -P --size-sort` gives the following linked symbol sizes. R3 refers to
 
 Application integration must give the C symbol `config` the address of the single `AppState.config` field, with its target size and offsets checked. The bring-up exports in the board and the T09a FatFs crate also need one owner for the six disk hooks when the real SD adapter is linked. The measurements above do not include a second config, a second filesystem or the application SD protocol.
 
-## Controlled comparisons
+## Historical controlled comparisons
 
 Each row changes one selection on the same retained-C boot code at `8733eb0433011f95456bcaf6644cb21969a1a48f`. Every row uses a 1,792-byte PSP, 640-byte MSP and 16-byte F072 DFU reservation. Later boundary fixes add 96 bytes to the default boot image and 84 to the blocking boot image. Deltas from different rows cannot be added to predict an integrated link.
 
@@ -235,7 +253,7 @@ The T04 `b5200e2352631b6e4e787caea8da421f232b86d0` replay covered 264 blocks of 
 
 `nightly-2026-12-07` is rustc `1.102.0-nightly (d25cb0721 2026-12-06)`. The T05b direct-call probe at `b6e9a4a0876916e8f11d4663a99e588207a580e7` gives stable/nightly linked text of 48/48 bytes for the empty probe, 1,514/1,500 for storage, 6,326/5,372 for calibration, and 7,788/6,824 combined. The combined saving is 964 bytes on that module fixture. The 148-byte nightly gain on the boot image and 56 additional bytes from frame-pointer omission are separate measurements. The nightly toolchain remains an experiment.
 
-## Full-port budgets
+## Historical full-port budgets
 
 The following are planning ceilings for the integrated H image. Replace them with linked bytes as the application enters the image. The fixed-code cap below is already exceeded by the R3 boundary.
 
@@ -253,7 +271,7 @@ The following are planning ceilings for the integrated H image. Replace them wit
 
 The C plot indices alone use 2,020 bytes. That leaves only 48 of the 2,068 application bytes for other state if every reservation holds. Integrating the complete application state, plot buffers and command paths can force a budget change. The final E6 flash ceiling is 97,304 bytes to leave 1,000 unused.
 
-## E5 stack evidence
+## Historical E5 stack evidence
 
 The full fixed probe's 5,872 static bytes include 4,096 shared workspace, 384 audio DMA and 176 ChibiOS idle working area. The other 1,216 include drivers, queues, configuration, 32-byte TX/RX SPI staging and alignment. The two R3 futures use 72 and 20 bytes allocated on PSP. The separately measured blocking variant has zero task futures. F072 reserves 16 bytes at `0x20003ff0`. F303 reserves four at `0x20009ffc`, has a 312-byte idle area, and its default image occupies 24,812 flash and 6,104 static bytes. Saved data starts at `0x08018000` and `0x08023800` respectively.
 

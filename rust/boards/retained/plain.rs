@@ -40,6 +40,7 @@ fn audio(seq: u32, gap: bool, block: &AudioBlock) {
 extern "C" fn vna_rust_main() -> ! {
     let mut board = Board::take().unwrap();
     board.set_audio_callback(audio);
+    board.i2c.use_working_timing();
     let mut echo = Echo {
         byte: 0,
         pending: false,

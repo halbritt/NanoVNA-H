@@ -95,6 +95,82 @@ def execute(path, h4):
     def write_word(addr, val):
         uc.mem_write(addr, struct.pack("<I", val & 0xFFFF_FFFF))
 
+    # Raise a channel-4 audio half and both SPI DMA error flags together.
+    # The MCU implements IFCR as write-one-to-clear; the audio vector may
+    # acknowledge only its channel, leaving the SPI join to see the errors.
+    dma = 0x40020000
+    spi_errors = (1 << 7) | (1 << 11)
+    flags = spi_errors | (4 << 12)
+    irq = 14 if h4 else 11
+    handler = word(FLASH + 4 * (16 + irq))
+    writes = []
+
+    def clear_dma(machine, access, address, size, bits, arg):
+        writes.append(bits)
+        write_word(dma, word(dma) & ~bits)
+
+    clear_hook = uc.hook_add(UC_HOOK_MEM_WRITE, clear_dma, begin=dma + 4, end=dma + 4)
+    write_word(dma, flags)
+    write_word(dma + 0x48, 48)
+    uc.reg_write(reg.UC_ARM_REG_CONTROL, 0)
+    uc.reg_write(reg.UC_ARM_REG_XPSR, (1 << 24) | (16 + irq))
+    uc.reg_write(reg.UC_ARM_REG_MSP, syms["__main_stack_end__"])
+    uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+    uc.emu_start(handler, FLASH, count=6000)
+    assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH and writes == [4 << 12]
+    assert word(dma) == spi_errors
+    uc.context_restore(state)
+    uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+    uc.emu_start(syms["vna_spi_wait"] | 1, FLASH, count=6000)
+    assert (
+        uc.reg_read(reg.UC_ARM_REG_PC) == FLASH and uc.reg_read(reg.UC_ARM_REG_R0) == 2
+    )
+    assert not (word(dma) & spi_errors)
+    uc.hook_del(clear_hook)
+    uc.context_restore(state)
+    uc.mem_write(ram, saved_ram)
+    print(
+        "Shared audio interrupt preserved both SPI DMA errors through the linked join"
+    )
+
+    if h4:
+        rom = 0x1FFFD800
+        rom_entry = rom + 0x100
+        rom_stack = 0x20008000
+        write_word(rom, rom_stack)
+        write_word(rom + 4, rom_entry | 1)
+        # Emulate a ROM vector, then stop at its first instruction.
+        uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+        uc.emu_start(syms["vna_dfu"] | 1, rom_entry, count=80000)
+        assert uc.reg_read(reg.UC_ARM_REG_PC) == rom_entry
+        assert word(0xE000ED08) == rom and uc.reg_read(reg.UC_ARM_REG_CONTROL) == 0
+        assert uc.reg_read(reg.UC_ARM_REG_MSP) == rom_stack, hex(
+            uc.reg_read(reg.UC_ARM_REG_MSP)
+        )
+        assert uc.reg_read(reg.UC_ARM_REG_PRIMASK) == 0
+        for address, mask in (
+            (0x4002001C, 1),
+            (0x40020030, 1),
+            (0x40020044, 1),
+            (0x4000381C, 1 << 10),
+            (0x40013000, 1 << 6),
+            (0x40005400, 1),
+            (0x40013800, 1),
+            (0x50000004, 0xFFFFFFFF),
+            (0x50000104, 0xFFFFFFFF),
+            (0x4000000C, 0xFFFFFFFF),
+            (0x4000040C, 0xFFFFFFFF),
+            (0x40010400, 0xFFFFFFFF),
+        ):
+            assert word(address) & mask == 0, hex(address)
+        print(
+            "H4 entered the emulated ROM with its vector stack and peripheral sources quiesced"
+        )
+        # DFU is terminal. Restart this virtual board for the independent bus cases.
+        uc, syms = run(path, h4)
+        state = uc.context_save()
+        saved_ram = bytes(uc.mem_read(ram, 0xA000))
+
     def tick(*_):
         write_word(TIMER + 0x24, word(TIMER + 0x24) + 257)
 
