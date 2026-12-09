@@ -8,6 +8,7 @@ Defect (host build): the body is a Thumb assembler loop (subs, nop, bne 1b with
   it; at -O0 GCC keeps it and the assembler fails, so the -O0 build cannot link.
 Change: the asm statement is compiled only when __arm__ is defined. The host
   function returns at once.
+ARM-object: unchanged
 ARM unchanged: arm-none-eabi-gcc defines __arm__, so the device preprocesses the
   same statement. run.sh arm compiles common.c with the device's own command
   (make -n TARGET=F072) with and without this patch and requires the same

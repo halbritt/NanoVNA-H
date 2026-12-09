@@ -85,17 +85,27 @@ device dependency files show `chprintf.c` and `numfont16x22.c`). Not compiled, r
 ## Patch list
 
 Each patch file starts with a header (`git apply` skips it): entry, location, baseline, defect,
-change, the ARM argument, and the COMPAT report. The manifest records each patch's sha256.
+change, `ARM-object: unchanged` or `ARM-object: changes`, the ARM evidence or argument, and the
+COMPAT report. The manifest records each patch's sha256.
 
-| Entry | Location | Defect | ARM evidence |
+The list is shared with the T08b plot oracle (agent-3618), agreed on 2026-12-08: 0001, 0003 and
+0004 are the same text in both host-C builds; T08b does not need 0002 and accepts it.
+
+| Entry | Location | Defect | ARM |
 |---|---|---|---|
-| 0001 | `plot.c:275` | `y*((w+7)>>3)` with negative `y` is a `uint32_t`; the pointer subtraction relies on 32-bit wraparound and moves `bmp` about 4 GiB on x86-64 (spike: ASan SEGV at `plot.c:278`) | `run.sh arm` |
-| 0002 | `common.c:227-241` | `_delay_8t` is a Thumb asm loop. GCC deletes the non-volatile asm at -O2 (dead output) but keeps it at -O0, where x86-64 cannot assemble it | `run.sh arm`; in H.elf `_delay_8t` at 0x08008d74 is `bx lr` |
+| 0001 | `plot.c:275` | `y*((w+7)>>3)` with negative `y` is a `uint32_t`; the pointer subtraction relies on 32-bit wraparound and moves `bmp` about 4 GiB on x86-64 (spike: ASan SEGV at `plot.c:278`) | unchanged (`run.sh arm`) |
+| 0002 | `common.c:227-241` | `_delay_8t` is a Thumb asm loop. GCC deletes the non-volatile asm at -O2 (dead output) but keeps it at -O0, where x86-64 cannot assemble it | unchanged (`run.sh arm`); in H.elf `_delay_8t` at 0x08008d74 is `bx lr` |
+| 0003 | `plot.c:219` | A zero span makes `grid_width` 0 and the grid computes `x % 0`: x86-64 traps (T08b) | changes; by meaning: H.elf's `__aeabi_uidivmod` (0x08000310) returns the numerator as the remainder for a zero divisor, as the patch does |
+| 0004 | `plot.c:497` | Not a C defect: written in the order the fast-math device build computes (T08b: H.elf 0x08009c98), so the host's group delay rounds as the device's does | unchanged (`run.sh arm`) |
 
 `run.sh arm` compiles each changed file with the device's own command (`make -n TARGET=F072
 USE_VERBOSE_COMPILE=yes`, pinned `arm-none-eabi-gcc` 8-2018-q4, ChibiOS from the pinned
-`ChibiOS.7z`, sha256 checked) with and without the patch. It requires the same `objdump -dr`
-and byte-identical objects after `--strip-debug`. Result at M1: both entries pass.
+`ChibiOS.7z`, sha256 checked) with and without the patch, alone. For `ARM-object: unchanged`
+it requires the same `objdump -dr` and byte-identical objects after `--strip-debug`. For
+`ARM-object: changes` it requires that the objects differ, so the header cannot go stale, and
+that the header gives its argument by meaning. Result: 0001, 0002 and 0004 unchanged, 0003
+changed as declared. S1 reaches neither 0003 nor 0004; its outputs did not change when they
+were added.
 
 ChibiOS: until the helper's `chibios` verb lands, `run.sh arm` unpacks `ChibiOS.7z` from the
 pinned copy (`uvx py7zr==1.1.4`) into the build directory. It converts when the verb exists.
@@ -141,7 +151,8 @@ signed, or it proves nothing.
   O0 and O2 could disagree), `-ffp-contract=off`, x86-64 SSE2 with `FLT_EVAL_METHOD` 0.
 - `-fwrapv` is not used: GCC does not instrument `shift-base` under it, which hid the triaged
   reports. Without it, signed overflow is undefined as on the device, and the san build reports
-  it.
+  it. The T08b oracle builds with `-fwrapv`; the two builds give the same results as long as no
+  signed overflow happens, which the san run checks for S1.
 - Defines kept (the F072 UDEFS of the `Makefile`): `-DARM_MATH_CM0`,
   `-DVERSION="1.2.50-37-gcb6427c"` (as the baseline images), `-DVNA_AUTO_SELECT_RTC_SOURCE`.
   Dropped: the port defines `CORTEX_USE_FPU`, `THUMB`, `THUMB_PRESENT`, `THUMB_NO_INTERWORKING`
@@ -229,7 +240,7 @@ The LCD model fails the run on a MADCTL write other than 0x28, the value init wr
 
 | Point | M1 result (`run.sh check`, 2026-12-08) |
 |---|---|
-| 1. Builds from cb6427c with only listed, reviewed patches | Pinned copy only; patches 0001 and 0002; dependency rule and its 2 negative controls pass; both patches pass the ARM comparison |
+| 1. Builds from cb6427c with only listed, reviewed patches | Pinned copy only; patches 0001-0004 (shared with T08b); dependency rule and its 2 negative controls pass; ARM comparison: 0001, 0002, 0004 unchanged, 0003 changed as declared |
 | 2. S1 twice, O0 and O2: identical sha256 | Same `SHA256SUMS` for O2 twice, O0, and san; same manifest for O2 twice; equal to `expected/S1.SHA256SUMS` |
 | 3. Capture equals the model framebuffer | `expect-capture`: 153,600 bytes equal |
 | 4. 0.5 and 0.8 recovered within 1e-4 | `scan`: largest deviation 2.706e-05 (S11 and S21); `data 0`: 2.637e-05 |
@@ -244,11 +255,12 @@ The LCD model fails the run on a MADCTL write other than 0x28, the value init wr
 - Device timing and other thread interleavings: a switch happens only at a hook point (ChibiOS
   preempts at any interrupt); interrupts happen only while every thread is blocked; SPI DMA
   finishes at once; busy-wait delays take no time (on the device `_delay_8t` is also empty).
-- ARM float results: the host does not use `-ffast-math` and is not ARM software float. Known
-  differences: H.elf computes group delay in fast-math order; for F072 the image under Unicorn
+- ARM float results: the host does not use `-ffast-math` and is not ARM software float, so
+  float-derived digits and pixels can differ from the device at rounding boundaries. Patch 0004
+  aligns the one expression known to matter (group delay); for F072 the image under Unicorn
   stays the float authority.
-- `x % 0`: x86-64 traps where ARM's `__aeabi_uidivmod` returns x (CW mode). S1 does not reach
-  it; a scenario that does needs a patch entry first.
+- `x % 0` elsewhere: patch 0003 covers the zero-span grid only. Any other remainder or division
+  by zero that a later scenario reaches traps on x86-64 and needs its own patch entry.
 - The DUT sees the frequency in firmware state (`si5351_get_frequency()`, `config._IF_freq`),
   not one decoded from the Si5351 register writes; the I2C trace records those writes.
 - Hardware behaviour of the panel, codec, synthesizer and USB beyond the models; I2C reads
@@ -258,7 +270,7 @@ The LCD model fails the run on a MADCTL write other than 0x28, the value init wr
 ## Line counts (M1)
 
 `shim/` 434 (with `override/`), `models/` 610, `glue/` 1487 (`runner.c` 729, `app.c` 375,
-`os.c` 275, the rest 133), `run.sh` 396, `tools/checks.py` 291.
+`os.c` 275, the rest 133), `run.sh` 407, `tools/checks.py` 291.
 
 ## Slice 2 proposals (not in this slice)
 

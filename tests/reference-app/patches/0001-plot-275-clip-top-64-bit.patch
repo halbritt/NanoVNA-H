@@ -8,6 +8,7 @@ Host effect: on x86-64 the subtraction moves `bmp` about 4 GiB back. The spike's
   unpatched ASan build faults at plot.c:278 (`bits = *bmp++`) when a bitmap is
   clipped at the top edge of a cell; the faulting address is about 2^32 below the
   binary's image.
+ARM-object: unchanged
 ARM unchanged: on the 32-bit target `bmp - (2^32 - k)` wraps to `bmp + k` with
   k = |y|*stride, which skips the clipped rows as intended. H.elf at cb6427c (image
   sha256 87858bc2..., BASELINE.md) computes it with `muls r1, r4` at 0x08009754 and

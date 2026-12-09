@@ -289,9 +289,20 @@ arm_compare() {
         PATH="$ARM_BIN:$PATH" arm-none-eabi-objcopy --strip-debug "$w/$name/$tree/build/obj/$stem.o" "$w/$name/$tree.stripped.o"
         PATH="$ARM_BIN:$PATH" arm-none-eabi-objdump -dr "$w/$name/$tree/build/obj/$stem.o" | tail -n +3 > "$w/$name/$tree.dis"
       done
-      cmp -s "$w/$name/orig.dis" "$w/$name/patched.dis" || { diff "$w/$name/orig.dis" "$w/$name/patched.dis" | head -20 >&2; die "ARM comparison: $name changes the disassembly of $rel"; }
-      cmp -s "$w/$name/orig.stripped.o" "$w/$name/patched.stripped.o" || die "ARM comparison: $name changes a non-debug section of $rel"
-      say "ARM comparison: $name leaves $rel unchanged on the device (disassembly with relocations equal; objects without debug sections byte-identical)"
+      # The header declares the class: "ARM-object: unchanged" must compare
+      # equal; "ARM-object: changes" must differ (so the header cannot go
+      # stale) and must carry its argument by meaning.
+      case "$(sed -n 's/^ARM-object: //p' "$p")" in
+        unchanged)
+          cmp -s "$w/$name/orig.dis" "$w/$name/patched.dis" || { diff "$w/$name/orig.dis" "$w/$name/patched.dis" | head -20 >&2; die "ARM comparison: $name changes the disassembly of $rel"; }
+          cmp -s "$w/$name/orig.stripped.o" "$w/$name/patched.stripped.o" || die "ARM comparison: $name changes a non-debug section of $rel"
+          say "ARM comparison: $name leaves $rel unchanged on the device (disassembly with relocations equal; objects without debug sections byte-identical)" ;;
+        changes)
+          grep -q '^ARM argument (by meaning):' "$p" || die "ARM comparison: $name declares a changed object but gives no argument"
+          ! cmp -s "$w/$name/orig.stripped.o" "$w/$name/patched.stripped.o" || die "ARM comparison: $name declares a changed object, but $rel compiles the same: correct its header"
+          say "ARM comparison: $name changes $rel on the device, as its header declares; the argument by meaning is in the header" ;;
+        *) die "ARM comparison: $name has no 'ARM-object: unchanged' or 'ARM-object: changes' line" ;;
+      esac
     done
   done
 }

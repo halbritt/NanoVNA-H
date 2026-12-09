@@ -1,0 +1,29 @@
+Patch-list entry: 0004
+Location: plot.c:497 (group delay)
+Baseline: cb6427c9c20002ebe26efd55808e50daee837bce
+Shared list: found by T08b (agent-3618); the same text in the T08b plot oracle
+  and in T12a, agreed on 2026-12-08.
+Defect: none in the C. The device build uses -ffast-math and computes
+  vna_atan2f_deg(i, r) / (360.0f * deltaf) as a multiply by 1/360 followed by
+  a divide by deltaf (T08b: H.elf 0x08009c98). A host build without
+  -ffast-math follows the source order, so group-delay digits and pixels can
+  differ at rounding boundaries (T08b: 131 of 400 random frame cases).
+Change: the expression is written in the device's compiled order. S1 does not
+  compute a group delay.
+ARM-object: unchanged
+ARM evidence: run.sh arm compiles plot.c with the device's own command with
+  and without the patch and requires the same disassembly with relocations
+  and byte-identical objects without debug sections. The unchanged object is
+  itself the evidence that the device computes this order.
+
+--- a/plot.c
++++ b/plot.c
+@@ -494,7 +494,7 @@
+   // atan(w)-atan(v) = atan((w-v)/(1+wv)), for complex v and w result q = v / w
+   float r = w[0]*v[0] + w[1]*v[1];
+   float i = w[0]*v[1] - w[1]*v[0];
+-  return vna_atan2f_deg(i, r) / (360.0f * deltaf);
++  return vna_atan2f_deg(i, r) * (1.0f / 360.0f) / deltaf;
+ #else
+   return (vna_atan2f_deg(w[0], w[1]) - vna_atan2f_deg(v[0], v[1])) / (360.0f * deltaf);
+ #endif
