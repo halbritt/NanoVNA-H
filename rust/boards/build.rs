@@ -15,7 +15,7 @@ fn run(command: &mut Command) {
 
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
-    let repo = manifest.ancestors().nth(3).unwrap();
+    let rust = manifest.ancestors().nth(2).unwrap(); // c-source-guard: allow (the package is rust/boards/nanovna-h or nanovna-h4, so its second parent is rust/)
     let name = env::var("CARGO_PKG_NAME").unwrap();
     let h4 = name == "nanovna-h4";
     println!("cargo::rustc-check-cfg=cfg(board_h4)");
@@ -25,13 +25,12 @@ fn main() {
     let board = if h4 { "F303" } else { "F072" };
     let dir = format!("NANOVNA_STM32_{board}");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let rust = repo.join("rust");
     let backend = rust.join("backend");
     let helper = rust.join("checks/c-baseline");
     for file in [&helper, &helper.with_extension("pin"), &backend] {
         println!("cargo::rerun-if-changed={}", file.display());
     }
-    let snapshot = Command::new(helper).output().expect("run c-baseline");
+    let snapshot = Command::new(&helper).output().expect("run c-baseline");
     assert!(
         snapshot.status.success(),
         "{}",
@@ -42,8 +41,12 @@ fn main() {
     // A pin change must rebuild both ChibiOS and the objects made from its headers.
     let pinned_out = out.join(baseline.file_name().unwrap());
     fs::create_dir_all(&pinned_out).unwrap();
-    let archive = baseline.join("ChibiOS.7z");
-    let chibios = pinned_out.join("ChibiOS");
+    let sources = Command::new(&helper)
+        .arg("chibios")
+        .output()
+        .expect("run c-baseline chibios");
+    assert!(sources.status.success(), "{}", String::from_utf8_lossy(&sources.stderr));
+    let chibios = Path::new(std::str::from_utf8(&sources.stdout).unwrap().trim());
     for variable in [
         "ARM_GCC_BIN",
         "VNA_C_SIZE",
@@ -67,21 +70,6 @@ fn main() {
         &dir,
     ] {
         println!("cargo::rerun-if-changed={}", baseline.join(path).display());
-    }
-    // Verify the shipped archive before expanding it. OUT_DIR is private to this
-    // board and build profile, including for concurrent Cargo invocations.
-    let digest = Command::new("sha256sum").arg(&archive).output().unwrap();
-    assert!(digest.status.success());
-    assert!(
-        digest
-            .stdout
-            .starts_with(b"11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21cb ")
-    );
-    if !chibios.join("os/rt/rt.mk").is_file() {
-        run(Command::new("uvx")
-            .args(["py7zr@1.1.4", "x"])
-            .arg(&archive)
-            .arg(&pinned_out));
     }
     let gcc = env::var_os("ARM_GCC_BIN")
         .map(PathBuf::from)
