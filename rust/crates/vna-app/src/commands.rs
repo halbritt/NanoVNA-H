@@ -9,7 +9,7 @@ use vna_core::{
     plot, sweep,
 };
 use vna_hal::Monotonic;
-use vna_hal::{Adc, Calendar, Rtc, RtcControl, SystemControl};
+use vna_hal::{Adc, RtcControl, SystemControl};
 
 pub(super) struct Device<'a, 'io, H: Hal<N>, const N: usize> {
     pub state: &'a mut AppState<N>,
@@ -407,13 +407,6 @@ impl<H: Hal<N>, const N: usize> SynthControl for Device<'_, '_, H, N> {
     }
 }
 
-fn bcd(n: u8) -> u32 {
-    u32::from(n / 10) * 16 + u32::from(n % 10)
-}
-fn digits(word: u32) -> u8 {
-    let n = word as u8;
-    (n >> 4) * 10 + (n & 15)
-}
 impl<H: Hal<N>, const N: usize> System for Device<'_, '_, H, N> {
     fn connection(&self) -> Connection {
         connection(self.state)
@@ -434,27 +427,11 @@ impl<H: Hal<N>, const N: usize> System for Device<'_, '_, H, N> {
         self.state.config.battery_offset = offset as u16;
     }
     fn rtc_bcd(&self) -> (u32, u32) {
-        let Ok(v) = self.port.rtc.read() else {
-            return (0, 0);
-        };
-        let Some(year @ 0..=99) = v.year.checked_sub(2000) else {
-            return (0, 0);
-        };
-        (
-            bcd(year as u8) << 16 | bcd(v.month) << 8 | bcd(v.day),
-            bcd(v.hour) << 16 | bcd(v.minute) << 8 | bcd(v.second),
-        )
+        let raw = self.port.rtc.read_bcd();
+        (raw.date, raw.time)
     }
-    fn set_rtc_bcd(&mut self, d: u32, t: u32) {
-        let date = Calendar {
-            year: 2000 + u16::from(digits(d >> 16)),
-            month: digits(d >> 8),
-            day: digits(d),
-            hour: digits(t >> 16),
-            minute: digits(t >> 8),
-            second: digits(t),
-        };
-        let _ = self.port.rtc.set(date);
+    fn set_rtc_bcd(&mut self, date: u32, time: u32) -> bool {
+        self.port.rtc.write_bcd(date, time)
     }
     fn set_rtc_ppm(&mut self, ppm: f32) {
         let _ = self.port.rtc.set_trim_ppm(ppm);

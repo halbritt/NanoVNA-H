@@ -318,6 +318,52 @@ fn slow_sweep_progress_uses_the_current_console_palette() {
 }
 
 #[test]
+fn rtc_command_and_keypad_preserve_raw_calendar_and_report_a_rejected_write() {
+    use vna_core::ui::Host;
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            Host::set_rtc_bcd(&mut Device::new(app, port), 0x230229, 0x123456);
+            assert_eq!(io.rtc_words.get(), Some((0x230229, 0x123456)));
+            let _ = shell(app, port, io, b"time b 0x23fa7f 0xaa6aff");
+            assert_eq!(io.rtc_words.get(), Some((0x23fa7f, 0xaa6aff)));
+            io.rtc_busy.set(true);
+            for cmd in [b"time d 29".as_slice(), b"time b 0x230229 0"] {
+                let reply = shell(app, port, io, cmd);
+                assert!(
+                    reply.windows(21).any(|s| s == b"err: rtc write failed"),
+                    "{reply:?}"
+                );
+                assert_eq!(io.rtc_words.get(), Some((0x23fa7f, 0xaa6aff)));
+            }
+        },
+    );
+}
+
+#[test]
+fn rtc_register_read_matches_console_status_and_fatfs_for_out_of_range_digits() {
+    use vna_core::ui::Host;
+    use vna_hal::RtcControl;
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            io.rtc_words.set(Some((0x23fa7f, 0xaa6aff)));
+            let device = &mut Device::new(app, port);
+            assert_eq!(System::rtc_bcd(device), (0x231a3f, 0x2a6a7f));
+            // Decimal fields printed by the status screen: 2023/20/45 30:70:85.
+            assert_eq!(Host::rtc_binary(device), (0x17142d, 0x1e4655));
+            assert_eq!(port.rtc.read_bcd().fattime(), 0x56ad_f8ea);
+            let reply = shell(app, port, io, b"time");
+            assert!(
+                reply.windows(19)
+                    .any(|s| s == b"2023/1A/3F 2A:6A:7F"),
+                "{reply:?}"
+            );
+        },
+    );
+}
+
+#[test]
 fn invalid_rtc_year_is_unavailable() {
     with_board::<H, N>(
         |_, _| {},

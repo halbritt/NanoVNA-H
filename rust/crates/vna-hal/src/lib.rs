@@ -261,8 +261,81 @@ pub trait Uart {
     fn write(&mut self, src: &[u8], timeout: Ticks) -> usize;
 }
 
+/// The STM32 calendar shadow registers as exposed by the instrument.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RtcRegisters {
+    pub date: u32,
+    pub time: u32,
+}
+
+impl RtcRegisters {
+    /// Discard weekday and reserved bits as hardware.h does on reads.
+    pub fn masked(date: u32, time: u32) -> Self {
+        Self {
+            date: date & 0x00ff_1f3f,
+            time: time & 0x007f_7f7f,
+        }
+    }
+
+    pub fn from_calendar(c: Calendar) -> Option<Self> {
+        let year = c.year.checked_sub(2000).filter(|&y| y < 100)?;
+        let bcd = |v: u8| u32::from(v / 10) << 4 | u32::from(v % 10);
+        Some(Self {
+            date: bcd(year as u8) << 16 | bcd(c.month) << 8 | bcd(c.day),
+            time: bcd(c.hour) << 16 | bcd(c.minute) << 8 | bcd(c.second),
+        })
+    }
+
+    /// rtc_v2.c converts each field even if its digits are outside civil ranges.
+    pub fn binary(self) -> (u32, u32) {
+        let digits =
+            |word, tens| (word & 0x000f_0f0f) + ((word & tens) >> 1) + ((word & tens) >> 3);
+        (
+            digits(self.date, 0x00f0_1030),
+            digits(self.time, 0x0070_7070),
+        )
+    }
+
+    pub fn calendar(self) -> Calendar {
+        let (date, time) = self.binary();
+        Calendar {
+            year: 2000 + (date >> 16) as u16,
+            month: (date >> 8) as u8,
+            day: date as u8,
+            hour: (time >> 16) as u8,
+            minute: (time >> 8) as u8,
+            second: time as u8,
+        }
+    }
+
+    /// FatFs uses the entire converted byte of each field, including out-of-range values.
+    pub fn fattime(self) -> u32 {
+        let (d, t) = self.binary();
+        (t & 255) >> 1
+            | ((t >> 8) & 255) << 5
+            | ((t >> 16) & 255) << 11
+            | (d & 255) << 16
+            | ((d >> 8) & 255) << 21
+            | (((d >> 16) & 255) + 20) << 25
+    }
+}
+
 /// Calibration output and retained words live in the RTC backup domain.
 pub trait RtcControl: Rtc {
+    /// Read TR before DR on hardware so the two words refer to the same instant.
+    fn read_bcd(&self) -> RtcRegisters {
+        self.read()
+            .ok()
+            .and_then(RtcRegisters::from_calendar)
+            .unwrap_or_default()
+    }
+    /// Raw-capable devices write both input words as supplied. Adapters with only
+    /// a civil calendar can accept a value they represent exactly.
+    fn write_bcd(&mut self, date: u32, time: u32) -> bool {
+        let raw = RtcRegisters { date, time };
+        let calendar = raw.calendar();
+        RtcRegisters::from_calendar(calendar) == Some(raw) && self.set(calendar).is_ok()
+    }
     fn trim_ppm(&self) -> f32;
     fn set_trim_ppm(&mut self, ppm: f32) -> Result<(), Self::Error>;
     fn output_512hz(&self) -> bool;

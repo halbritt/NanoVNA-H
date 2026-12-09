@@ -46,6 +46,8 @@ pub struct Signals {
     pub battery: Cell<i16>,
     pub backlight: Cell<Option<u16>>,
     pub year: Cell<u16>,
+    pub rtc_words: Cell<Option<(u32, u32)>>,
+    pub rtc_busy: Cell<bool>,
     pub backup: Cell<[u32; app::BACKUP_WORDS]>,
     pub display_writes: Cell<usize>,
     screen_pixels: usize,
@@ -82,6 +84,8 @@ impl Model {
                 battery: Cell::new(3700),
                 backlight: Cell::new(None),
                 year: Cell::new(2026),
+                rtc_words: Cell::new(None),
+                rtc_busy: Cell::new(false),
                 backup: Cell::new([0; app::BACKUP_WORDS]),
                 display_writes: Cell::new(0),
                 screen_pixels,
@@ -315,11 +319,28 @@ impl Rtc for Model {
         })
     }
     fn set(&mut self, time: Calendar) -> Result<(), ()> {
+        self.0.rtc_words.set(None);
         self.0.year.set(time.year);
         Ok(())
     }
 }
 impl RtcControl for Model {
+    fn read_bcd(&self) -> vna_hal::RtcRegisters {
+        if let Some((date, time)) = self.0.rtc_words.get() {
+            return vna_hal::RtcRegisters::masked(date, time);
+        }
+        self.read()
+            .ok()
+            .and_then(vna_hal::RtcRegisters::from_calendar)
+            .unwrap_or_default()
+    }
+    fn write_bcd(&mut self, date: u32, time: u32) -> bool {
+        if self.0.rtc_busy.get() {
+            return false;
+        }
+        self.0.rtc_words.set(Some((date, time)));
+        true
+    }
     fn trim_ppm(&self) -> f32 {
         0.
     }

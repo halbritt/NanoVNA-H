@@ -145,7 +145,7 @@ pub trait System {
     fn set_battery_offset(&mut self, offset: i16);
     /// Return (date, time) BCD register images.
     fn rtc_bcd(&self) -> (u32, u32);
-    fn set_rtc_bcd(&mut self, date: u32, time: u32);
+    fn set_rtc_bcd(&mut self, date: u32, time: u32) -> bool;
     fn set_rtc_ppm(&mut self, ppm: f32);
     fn configure(&mut self, mode: u8, value: u32);
     fn request_reset(&mut self, dfu: bool);

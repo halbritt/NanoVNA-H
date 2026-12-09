@@ -362,8 +362,9 @@ impl System for Fixture<'_> {
     fn rtc_bcd(&self) -> (u32, u32) {
         (0, 0)
     }
-    fn set_rtc_bcd(&mut self, _: u32, _: u32) {
+    fn set_rtc_bcd(&mut self, _: u32, _: u32) -> bool {
         self.change();
+        true
     }
     fn set_rtc_ppm(&mut self, _: f32) {
         self.change();

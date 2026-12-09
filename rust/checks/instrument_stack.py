@@ -218,7 +218,25 @@ def experiment(
     button_pass = None
     button_reads = 0
     display_cells = 0
-    usb_input = bytearray(b"version\r" if scenario == "version" else b"")
+    usb_input = bytearray()
+    rtc_writes = []
+    rtc_init_polls = 0
+    if scenario == "version":
+        usb_input.extend(b"time b 0x230229 0x123456\rtime\rtime b 0x23fa7f 0xaa6aff\rtime\rtime d 11\rversion\r")
+
+        def rtc_write(machine, access, address, size, value, unused):
+            assert size == 4
+            rtc_writes.append((address, value))
+        def rtc_busy(machine, access, address, size, value, unused):
+            nonlocal rtc_init_polls
+            if len(rtc_writes) == 4:
+                # Hold INITF low on the third command, after the two successful writes.
+                flags, = struct.unpack("<I", machine.mem_read(address, 4))
+                machine.mem_write(address, struct.pack("<I", flags & ~(1 << 6)))
+                rtc_init_polls += 1
+
+        uc.hook_add(UC_HOOK_MEM_WRITE, rtc_write, begin=RTC, end=RTC + 7)
+        uc.hook_add(UC_HOOK_MEM_READ, rtc_busy, begin=RTC + 0x0c, end=RTC + 0x0c)
     output = bytearray()
     queue_waits = []
     filling_queue = False
@@ -619,6 +637,14 @@ def experiment(
     )
     assert bus.sent and not usb_input
     assert word(symbols["BOOT_HEARTBEAT"]) >= 2
+    if scenario == "version":
+        assert rtc_writes == [
+            (RTC, 0x123456), (RTC + 4, 0x230229), (RTC, 0xaa6aff), (RTC + 4, 0x23fa7f),
+        ], rtc_writes
+        assert rtc_init_polls >= 4 * 65536 - 1, rtc_init_polls
+        assert b"ch> time d 11\r\nerr: rtc write failed\r\nch> version" in output, output
+        assert b"2023/02/29 12:34:56\r\n" in output, output
+        assert b"2023/1A/3F 2A:6A:7F\r\n" in output, output
     if scenario == "capture":
         reply = b"err: unavailable\r\n" if capture_unavailable else bytes(frame_bytes)
         assert b"capture\r\n" + reply + b"ch> version\r\n1.2.50\r\nch> " in output

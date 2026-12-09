@@ -849,6 +849,7 @@ impl Dac for SimDac {
 
 pub struct SimRtc {
     pub calendar: Calendar,
+    raw: Option<vna_hal::RtcRegisters>,
     pub trim_ppm: f32,
     pub output_512hz: bool,
     pub backup: [u32; 5],
@@ -861,6 +862,7 @@ impl Default for SimRtc {
             trim_ppm: 0.0,
             output_512hz: false,
             backup: [0; 5],
+            raw: None,
         }
     }
 }
@@ -871,12 +873,25 @@ impl Rtc for SimRtc {
         Ok(self.calendar)
     }
     fn set(&mut self, time: Calendar) -> Result<(), Self::Error> {
+        self.raw = None;
         self.calendar = time;
         Ok(())
     }
 }
 
 impl RtcControl for SimRtc {
+    fn read_bcd(&self) -> vna_hal::RtcRegisters {
+        // The public calendar also allows a fixture to set civil time directly.
+        self.raw.filter(|raw| raw.calendar() == self.calendar)
+            .or_else(|| vna_hal::RtcRegisters::from_calendar(self.calendar))
+            .unwrap_or_default()
+    }
+    fn write_bcd(&mut self, date: u32, time: u32) -> bool {
+        let raw = vna_hal::RtcRegisters::masked(date, time);
+        self.calendar = raw.calendar();
+        self.raw = Some(raw);
+        true
+    }
     fn trim_ppm(&self) -> f32 {
         self.trim_ppm
     }

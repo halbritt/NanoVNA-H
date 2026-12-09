@@ -28,7 +28,8 @@ unsafe extern "C" {
     fn vna_flash_program(address: u32, data: *const u16, count: usize) -> bool;
     fn rtc_get_tr_bin() -> u32;
     fn rtc_get_dr_bin() -> u32;
-    fn rtc_set_time(date: u32, time: u32);
+    fn vna_rtc_read_bcd() -> u64;
+    fn vna_rtc_write_bcd(date: u32, time: u32) -> bool;
     fn rtc_get_cal() -> f32;
     fn vna_rtc_trim(ppm: f32) -> bool;
     fn vna_rtc_output() -> bool;
@@ -301,16 +302,25 @@ impl Rtc for RtcPort {
         if !valid(c) {
             return Err(Error::Range);
         }
-        fn bcd(v: u8) -> u32 {
-            u32::from((v / 10) << 4 | (v % 10))
+        let raw = vna_hal::RtcRegisters::from_calendar(c).ok_or(Error::Range)?;
+        if self.write_bcd(raw.date, raw.time) {
+            Ok(())
+        } else {
+            Err(Error::Busy)
         }
-        let d = bcd((c.year - 2000) as u8) << 16 | bcd(c.month) << 8 | bcd(c.day);
-        let t = bcd(c.hour) << 16 | bcd(c.minute) << 8 | bcd(c.second);
-        unsafe { rtc_set_time(d, t) };
-        Ok(())
     }
 }
 impl RtcControl for RtcPort {
+    fn read_bcd(&self) -> vna_hal::RtcRegisters {
+        let raw = critical_section::with(|_| unsafe { vna_rtc_read_bcd() });
+        vna_hal::RtcRegisters {
+            date: raw as u32,
+            time: (raw >> 32) as u32,
+        }
+    }
+    fn write_bcd(&mut self, date: u32, time: u32) -> bool {
+        unsafe { vna_rtc_write_bcd(date, time) }
+    }
     fn trim_ppm(&self) -> f32 {
         unsafe { rtc_get_cal() }
     }

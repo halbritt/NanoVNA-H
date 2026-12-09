@@ -914,10 +914,16 @@ fn sweep(backend: &mut dyn Backend, wire: &Wire<'_>, args: &[&[u8]]) -> Result<(
 
 fn time(backend: &mut dyn Backend, wire: &Wire<'_>, args: &[&[u8]]) -> Result<(), Error> {
     let (mut date, mut time) = backend.rtc_bcd();
+    let store = |backend: &mut dyn Backend, date, time| {
+        if backend.set_rtc_bcd(date, time) {
+            Ok(())
+        } else {
+            wire.write(b"err: rtc write failed\r\n")
+        }
+    };
     match args {
         [mode, date, time] if *mode == b"b" => {
-            backend.set_rtc_bcd(unsigned(date), unsigned(time));
-            return Ok(());
+            return store(backend, unsigned(date), unsigned(time));
         }
         [field, value] => {
             if let Some(field) = keyword(field, b"y|m|d|h|min|sec|ppm") {
@@ -935,8 +941,7 @@ fn time(backend: &mut dyn Backend, wire: &Wire<'_>, args: &[&[u8]]) -> Result<()
                     let word = if field < 3 { &mut date } else { &mut time };
                     let bcd = (value / 10) << 4 | value % 10;
                     *word = (*word & !(255 << shift)) | (bcd << shift);
-                    backend.set_rtc_bcd(date, time);
-                    return Ok(());
+                    return store(backend, date, time);
                 }
             }
         }
