@@ -219,7 +219,7 @@ use it. `refapp --limits` prints the limits as JSON, and the manifest records th
 The models latch their first error (`max_bytes` reached, or a request a model does not handle).
 From then on they drop every record write, so a trace never has a gap or a partial last line.
 The runner checks the models after each bus access. `tests/sim-models/test_limits.c` tests
-this for `cdc_pipe`, `i2c_bus` and `lcd_ili9341`. The flash model keeps counts and no trace.
+this for `cdc_pipe`, `i2c_bus` and `lcd_ili9341`. The flash model keeps counts and no trace: pages erased, half-words written and failed calls.
 
 **Run scope.** `run.sh` runs every program it builds through `scoped`: refapp, the ABI probes
 and the model tests. `scoped` is `systemd-run --user --scope --collect` with `MemoryMax=6G`,
@@ -300,10 +300,13 @@ slots 1 to 4 with the config page erased at the end. The addresses, sizes and ma
 INVENTORY rows P-SLOTS, P-PROPS and P-CONFIG.
 
 Result (`run.sh run O2`): all 17 checks pass; `flash_erases=23` (3 pages for each properties
-save, 1 for the config, 16 for the clear) and `flash_programs=3`. Slot 0 and slot 1 hold the
-same record (checksum 0x3954ad68). A recall of an erased slot prints `Err, default load` but
-keeps the current properties: `caldata_recall` returns before its `memcpy`, and the `save 0`
-after the failed recall stores the 2 MHz to 20 MHz sweep.
+save, 1 for the config, 16 for the clear) and `flash_programs=4310`: half-words written, 2,126
+for each properties record and 58 for the config. The model counts half-words, not calls
+(RM0091 3.2.2: one program operation per half-word), so the C glue's one call per record and
+vna-core's calls of 32 half-words give the same count (agreed with T11 for review R33b,
+finding C). Slot 0 and slot 1 hold the same record (checksum 0x3954ad68). A recall of an erased
+slot prints `Err, default load` but keeps the current properties: `caldata_recall` returns
+before its `memcpy`, and the `save 0` after the failed recall stores the 2 MHz to 20 MHz sweep.
 
 C evidence for the MATRIX rows CMD-save, CMD-recall, CMD-saveconfig, CMD-clearconfig, P-CONFIG,
 P-PROPS, P-SLOTS, P-CHECKSUM and RET-FLASH.

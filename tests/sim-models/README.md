@@ -40,12 +40,13 @@ agent-3626 (T12a) owns the five models below. agent-3629 (T11) adds `si5351_deco
 | `cdc_pipe` | USB CDC console (`SDU1`) | Byte pipe in both directions; queue reset | ChibiOS HAL: `hal_buffers.c` (byte-queue order); `hal_serial_usb.c:284-304`, `sduDisconnectI()` and `sduConfigureHookI()` reset the input queue |
 | `i2c_bus` | I2C1 with the TLV320AIC3204 codec at 0x18 | One trace line per write; the codec's page, and the receiver that P1_R55 routes to the right MICPGA | SLAA557 2.8.1 (address 0011000, auto-increment), 5.2.1 and 5.3.1 (page select), 5.2.52 (P0_R55 is not routing), 5.3.29 (P1_R55 bits) |
 | `lcd_ili9341` | ILI9341 panel on SPI1 | CASET, PASET, RAMWR, RAMRD; framebuffer as addressed; trace with CRC-32 | ILI9341 V1.11 7.6.2 (pages 63-64: 16-bit write, 18-bit read after a dummy byte), 8.2.20 and 8.2.21 (parameters, reset defaults), 8.2.22 (another command stops RAMWR; reset keeps memory), 8.2.24, 9.3 (page 208: address counters) |
-| `flash` | STM32F072 internal flash | Page erase, half-word programming, PGERR | RM0091 Rev 10 2.2.1 (little endian), 3.2.1 Table 5 (2 KB pages), 3.2.2 (programming and its 0x0000 exception, page erase), 3.5.4 (PGERR: not 0xFFFF) |
+| `flash` | STM32F072 internal flash | Page erase, half-word programming, PGERR; counts pages erased, half-words written (one program operation each, so the count does not depend on how the caller splits a buffer) and failed calls | RM0091 Rev 10 2.2.1 (little endian), 3.2.1 Table 5 (2 KB pages), 3.2.2 (16 bits at a time, its 0x0000 exception, page erase), 3.5.4 (PGERR: not 0xFFFF) |
 | `tone_dut` | An ideal device under test behind the codec | Reference tone on the left, the routed receiver on the right, by its documented formula | SLAA557 2.6.3 (I2S: left, then right) and 5.3.29 (routing to the right MICPGA); the formula is measured with a DFT, not recomputed |
 
-Each test was checked against seeded faults in a scratch copy of the models, and all 11 were
+Each test was checked against seeded faults in a scratch copy of the models, and all 12 were
 caught: I2C receivers swapped, page ignored, no auto-increment; LCD page wrap lost, reset
-clears memory, read byte order; PGERR rule dropped, erase of one half-word instead of a page;
+clears memory, read byte order; PGERR rule dropped, erase of one half-word instead of a page,
+programs counted per call instead of per half-word (3 of 22 checks fail);
 queue reset ignored; tone channels swapped, wrong phase.
 
 ## References

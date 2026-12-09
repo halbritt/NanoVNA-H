@@ -20,13 +20,18 @@ typedef struct {
   uint32_t base;     /* address of the first byte, 0x08000000 */
   uint32_t size;     /* bytes */
   uint32_t pagesize; /* bytes */
-  unsigned long erases, programs, errors; /* errors: PGERR, misalignment, outside */
+  /* erases: pages erased. programs: half-words written, because RM0091 3.2.2
+   * programs the flash 16 bits at a time, one operation per half-word, so the
+   * count does not depend on how a caller splits its buffers. errors: failed
+   * calls (PGERR, misalignment, outside). */
+  unsigned long erases, programs, errors;
 } flash_model;
 
 void flash_model_init(flash_model *f, uint8_t *mem, uint32_t base, uint32_t size, uint32_t pagesize);
 /* Erase the page containing addr; returns 0, or -1 outside the flash. */
 int flash_model_erase_page(flash_model *f, uint32_t addr);
-/* Program count half-words at addr; returns 0, or -1 on the first error. */
+/* Program count half-words at addr; returns 0, or -1 on the first error. The
+ * half-words before a PGERR stay written, as each is its own operation. */
 int flash_model_program(flash_model *f, uint32_t addr, const uint16_t *src, uint32_t count);
 
 #endif
