@@ -57,11 +57,15 @@ Every run (unless `--no-controls`) executes runnable negative controls that must
 each produce a new `FAIL` in `verify.py` (any unexpected `PASS` fails the run):
 
 - Modified fixture refused by `verify.py --self-check`
-- Code-level ELF instruction-patch controls re-executed under Unicorn for every
-  group and target (`storage.checksum` F072/F303, `dsp.table` F072/F303,
-  `dsp.accumulate` F303 + `F303Accumulator` on F072, `dsp.gamma` F072/F303,
-  `math.sincos` F072 + two F303 ABI controls), each requiring a new `FAIL`
-- Unwritten declared output buffer rejected by `TargetEmu` (`storage.checksum` F072/F303)
+- Code-level ELF instruction-patch controls re-executed under Unicorn for all
+  16/16 subject-target pairs (`storage.checksum`, `storage.layout`,
+  `storage.constants`, `dsp.table`, `dsp.accumulate`, `dsp.gamma`,
+  `math.sincos` on both `F072` and `F303`, plus `storage.device` and
+  `storage.device_fields` on `F072`), alongside the `F303Accumulator`-on-`F072`
+  and two `F303` ABI controls; each requires a new `FAIL` in `verify.py`
+- Harness-invariant controls: unwritten declared output buffer rejected
+  (`storage.checksum` F072/F303) and wrong named-callee entry count rejected
+  (`storage.checksum` and `math.sincos` F072/F303)
 - Judge-level controls: one output bit flipped (`storage.checksum`, `dsp.gamma`,
   `math.sincos`) and swapped output columns (`storage.layout`, `dsp.gamma`, `math.sincos`)
 

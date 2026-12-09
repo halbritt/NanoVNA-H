@@ -256,8 +256,34 @@ def control_unwritten_output_rejected(emu, sym, args, label):
     }
 
 
+def control_callee_entry_count_rejected(emu, sym, args, result, entries, label):
+    """Expect an incorrect named-callee entry count; TargetEmu must FAIL."""
+    emu.scratch_reset()
+    try:
+        emu.call(sym, args=args, result=result, entries=entries)
+    except RuntimeError as exc:
+        msg = str(exc)
+        ok = "callee " in msg and "expected " in msg
+        return {
+            "name": f"callee-entry-count-rejected ({label})",
+            "expected": "FAIL",
+            "actual": "FAIL" if ok else "ERROR",
+            "ok": ok,
+            "exit_code": 1 if ok else 0,
+            "judge_output": msg,
+        }
+    return {
+        "name": f"callee-entry-count-rejected ({label})",
+        "expected": "FAIL",
+        "actual": "PASS",
+        "ok": False,
+        "exit_code": 0,
+        "judge_output": "TargetEmu did not reject wrong callee entry count",
+    }
+
+
 # Code-level ELF instruction mutations tying candidate output directly to
-# executed machine code for every group and target (review R20 B2).
+# executed machine code for every subject and target (16/16 pairs, R20 B2/C2).
 ELF_CODE_MUTATIONS = {
     ("storage.checksum", "F072"): (
         "checksum_step",
@@ -271,6 +297,42 @@ ELF_CODE_MUTATIONS = {
         (0xEB03, 0x70B0),
         "ror #31->#30",
     ),
+    ("storage.layout", "F072"): (
+        "emu_layout_entry",
+        r"str\s+r3,\s*\[r2,\s*#4\]",
+        (0x6051,),
+        "str r3->r1 (size)",
+    ),
+    ("storage.layout", "F303"): (
+        "emu_layout_entry",
+        r"str\s+r3,\s*\[r2,\s*#4\]",
+        (0x6051,),
+        "str r3->r1 (size)",
+    ),
+    ("storage.constants", "F072"): (
+        "emu_constant",
+        r"movs\s+r3,\s*#101\b",
+        (0x2364,),
+        "SWEEP_POINTS_MAX 101->100",
+    ),
+    ("storage.constants", "F303"): (
+        "emu_constant",
+        r"movw\s+r6,\s*#401\b",
+        (0xF240, 0x1690),
+        "SWEEP_POINTS_MAX 401->400",
+    ),
+    ("storage.device", "F072"): (
+        "6recall",
+        r"movs\s+r0,\s*#255\b",
+        (0x2000,),
+        "recall Ok->Err",
+    ),
+    ("storage.device_fields", "F072"): (
+        "emu_device_read_config_field",
+        r"ldr\s+r0,\s*\[r0,\s*#4\]",
+        (0x6800,),
+        "ldr [r0,#4]->[r0,#0]",
+    ),
     ("dsp.table", "F072"): (
         "emu_dsp_table",
         r"movs\s+r1,\s*#63\b",
@@ -282,6 +344,12 @@ ELF_CODE_MUTATIONS = {
         r"vmov\.f32\s+s0,\s*#96\b",
         (0xEEB7, 0x0A00),
         "0.5f->1.0f",
+    ),
+    ("dsp.accumulate", "F072"): (
+        "correlate_f072",
+        r"cmp\s+r4,\s*#192\b",
+        (0x2CBC,),
+        "48->47 frames",
     ),
     ("dsp.accumulate", "F303"): (
         "emu_f303_acc_process",
@@ -306,6 +374,12 @@ ELF_CODE_MUTATIONS = {
         r"movs\s+r1,\s*#17\b",
         (0x2110,),
         "movs r1,#17->#16",
+    ),
+    ("math.sincos", "F303"): (
+        "trig7sincosf",
+        r"vmla\.f32\s+s2,\s*s0,\s*s4\b",
+        (0xEE00, 0x1A42),
+        "vmla->vmls",
     ),
 }
 
