@@ -336,6 +336,7 @@ fn pad(sink: &mut dyn Sink, byte: u8, count: usize) -> Result<(), Error> {
 /// Format raw firmware bytes. The return value counts bytes accepted by the sink.
 /// A sink failure can leave a partial output. Unused arguments are ignored as in C.
 /// Width and precision accept literal digits. An asterisk is invalid.
+/// A finite float outside the selected conversion's range is omitted, including padding.
 pub fn format(
     sink: &mut dyn Sink,
     pattern: &[u8],
@@ -454,10 +455,14 @@ pub fn format(
                                 } else {
                                     let precision =
                                         precision.unwrap_or(if kind == b'F' { 3 } else { 9 });
-                                    if kind == b'F' {
-                                        field.engineering(n, precision, sep)?;
+                                    let result = if kind == b'F' {
+                                        field.engineering(n, precision, sep)
                                     } else {
-                                        field.fixed(n, precision as usize, sep)?;
+                                        field.fixed(n, precision as usize, sep)
+                                    };
+                                    match result {
+                                        Err(Error::NumberOutOfRange) => continue,
+                                        other => other?,
                                     }
                                     if flags & ZERO != 0 {
                                         flags &= !ZERO;
