@@ -1,0 +1,29 @@
+# Size probe for the storage of the F072 board: one exported wrapper for each
+# operation of `Storage`, built with the C layout and with storage layout A24.
+# Not a workspace member; build it with ./measure.
+[package]
+name = "a24-size"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+vna-core = { path = "../.." }
+
+[features]
+a24 = ["vna-core/a24-storage"]
+
+[workspace]
+
+# The release profile of rust/Cargo.toml.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
