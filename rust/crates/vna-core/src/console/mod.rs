@@ -46,15 +46,26 @@ impl Console {
     // On the hard-float H4, inlining keeps the next line parser's scratch
     // on the stack throughout the current SD command.
     #[cfg_attr(target_abi = "eabihf", inline(never))]
+    fn poll_once(
+        &self,
+        backend: &mut dyn Backend,
+        wire: &Wire<'_>,
+        board: &Capabilities,
+    ) -> Result<bool, Error> {
+        if self.read_line(backend, wire)? {
+            self.admit::<false>(backend, wire, board)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn poll(
         &self,
         backend: &mut dyn Backend,
         wire: &Wire<'_>,
         board: &Capabilities,
     ) -> Result<(), Error> {
-        if self.read_line(backend, wire)? {
-            self.admit::<false>(backend, wire, board)?;
-        }
+        self.poll_once(backend, wire, board)?;
         Ok(())
     }
 
@@ -213,7 +224,7 @@ impl Console {
             };
             drop(line);
             self.finish(backend, wire, result)?;
-            self.poll(backend, wire, board)?;
+            while self.pending.get().is_none() && self.poll_once(backend, wire, board)? {}
         }
         Ok(())
     }
