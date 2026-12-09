@@ -28,7 +28,7 @@ macro_rules! commands {
         #[repr(u8)]
         pub enum Command { $($command,)* }
 
-        const NAMES: &[u8] = concat!($($name, "\0",)*).as_bytes();
+        const NAMES: &[u8] = concat!($($name,)*).as_bytes();
 
         pub static COMMANDS: &[CommandSpec] = &{
             let mut offset = 0;
@@ -39,7 +39,7 @@ macro_rules! commands {
                     flags: $flags,
                     command: Command::$command,
                 };
-                offset += $name.len() as u16 + 1;
+                offset += $name.len() as u16;
                 spec
             },)*];
             assert!(offset as usize == NAMES.len() && offset < 512);
