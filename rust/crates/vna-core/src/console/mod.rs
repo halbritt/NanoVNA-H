@@ -32,6 +32,11 @@ pub struct Console {
 }
 
 impl Console {
+    /// Whether `Frontend::poll_console` should report a stored sweep-thread command.
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     pub fn poll(
         &mut self,
         backend: &mut dyn Backend,

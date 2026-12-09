@@ -790,6 +790,34 @@ fn command_replies_match_c() {
 }
 
 #[test]
+fn stored_command_is_visible_until_the_sweep_point_or_cancellation() {
+    for cancel in [false, true] {
+        let mut fixture = Fixture::new(0, false);
+        let output = RefCell::new(Vec::new());
+        let mut usb = CdcPort {
+            input: b"offset\r".iter().copied().collect(),
+            output: &output,
+            cap: 16,
+            scan_input: None,
+        };
+        let mut uart = SerialPort::default();
+        let clock = TestClock::default();
+        let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+        let mut console = console::Console::default();
+        assert!(!console.has_pending());
+        assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
+        assert!(console.has_pending());
+        if cancel {
+            assert!(console.cancel_pending(&fixture, &mut wire).is_ok());
+            assert!(output.borrow().ends_with(b"err: busy\r\nch> "));
+        } else {
+            assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
+        }
+        assert!(!console.has_pending());
+    }
+}
+
+#[test]
 fn scan_waits_for_the_sweep_point_and_writes_short_chunks_once() {
     let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
