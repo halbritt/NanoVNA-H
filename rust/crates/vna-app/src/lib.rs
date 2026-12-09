@@ -174,6 +174,8 @@ pub trait Hal<const N: usize> {
     type Audio: Audio;
     /// Connect the shell transports after the panel and synthesizer are ready.
     fn start_console(_clock: &Self::Clock) {}
+    /// Start the sampling trigger once the panel electrodes are in sense mode.
+    fn start_touch_timer(_adc: &mut Self::Adc) {}
     fn working_i2c(_i2c: &mut Self::I2c) {}
     fn rtc_on_crystal() -> bool {
         false
@@ -262,10 +264,10 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
     let _ = port.panel.init(&mut port.spi, port.clock);
     port.draw_boot(&app.config.palette);
     if H::Board::CAPS.backlight_dac {
-        vna_drivers::lcd::set_brightness(
-            &mut port.dac,
-            H::BACKLIGHT_CHANNEL,
-            app.config.brightness,
+        let brightness = app.config.brightness;
+        vna_core::ui::screens::set_brightness(
+            &mut commands::Device::new(app, &mut port),
+            brightness,
         );
     }
     let _ = port.synth.init(&mut port.i2c, port.clock, mode);
@@ -278,6 +280,10 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
     if app.vna_mode(app::vna_mode::FLIP_DISPLAY) {
         port.panel.set_flip(&mut port.spi, true);
     }
+    let mut device = commands::Device::new(app, &mut port);
+    vna_core::ui::input::touch_prepare_sense(&mut device);
+    H::start_touch_timer(&mut device.port.adc);
+    vna_core::ui::input::touch_start_watchdog(&mut device);
     port.graph.init();
     port.console = Some(hw.console.insert((
         Console::default(),

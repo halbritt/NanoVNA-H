@@ -20,6 +20,14 @@ impl sweep::Accumulator for Sums {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum TouchEvent {
+    Mode(vna_core::ui::TouchLine, PinMode),
+    Drive(vna_core::ui::TouchLine, bool),
+    Timer,
+    Watchdog(bool),
+}
+
 pub struct FirstClear {
     pub color: u16,
     pub commands: Vec<u8>,
@@ -45,6 +53,7 @@ pub struct Signals {
     pub fills: RefCell<Vec<(u16, usize)>>,
     pub output_at_clear: Cell<usize>,
     pub buttons: Cell<u8>,
+    pub touch_events: RefCell<Vec<TouchEvent>>,
     pub card: RefCell<Option<super::image_spi::ImageSpiCard<Vec<u8>>>>,
     pub lcd_commands: RefCell<Vec<u8>>,
     pub input: RefCell<VecDeque<u8>>,
@@ -52,33 +61,37 @@ pub struct Signals {
     pub usb_enabled: Cell<bool>,
 }
 #[derive(Clone)]
-pub struct Model(pub Rc<Signals>);
+pub struct Model(pub Rc<Signals>, Option<vna_core::ui::TouchLine>);
 impl Model {
     fn new(screen_pixels: usize) -> Self {
-        Self(Rc::new(Signals {
-            now: Cell::new(0),
-            gate: sweep::Acquisition::new(Sums),
-            bus_down: Cell::new(false),
-            bus_error: Cell::new(None),
-            idles: Cell::new(0),
-            battery: Cell::new(3700),
-            backlight: Cell::new(None),
-            year: Cell::new(2026),
-            display_writes: Cell::new(0),
-            screen_pixels,
-            full_screen_fills: Cell::new(0),
-            first_clear: RefCell::new(None),
-            boot_pixels: RefCell::default(),
-            i2c_started: Cell::new(false),
-            fills: RefCell::default(),
-            output_at_clear: Cell::new(0),
-            buttons: Cell::new(0),
-            card: RefCell::new(None),
-            lcd_commands: RefCell::default(),
-            input: RefCell::default(),
-            output: RefCell::default(),
-            usb_enabled: Cell::new(true),
-        }))
+        Self(
+            Rc::new(Signals {
+                now: Cell::new(0),
+                gate: sweep::Acquisition::new(Sums),
+                bus_down: Cell::new(false),
+                bus_error: Cell::new(None),
+                idles: Cell::new(0),
+                battery: Cell::new(3700),
+                backlight: Cell::new(None),
+                year: Cell::new(2026),
+                display_writes: Cell::new(0),
+                screen_pixels,
+                full_screen_fills: Cell::new(0),
+                first_clear: RefCell::new(None),
+                boot_pixels: RefCell::default(),
+                i2c_started: Cell::new(false),
+                fills: RefCell::default(),
+                output_at_clear: Cell::new(0),
+                buttons: Cell::new(0),
+                touch_events: RefCell::default(),
+                card: RefCell::new(None),
+                lcd_commands: RefCell::default(),
+                input: RefCell::default(),
+                output: RefCell::default(),
+                usb_enabled: Cell::new(true),
+            }),
+            None,
+        )
     }
 }
 impl Audio for Model {
@@ -214,8 +227,22 @@ impl Monotonic for Model {
     }
 }
 impl GpioPin for Model {
-    fn configure(&mut self, _: PinMode) {}
-    fn set_high(&mut self, _: bool) {}
+    fn configure(&mut self, mode: PinMode) {
+        if let Some(line) = self.1 {
+            self.0
+                .touch_events
+                .borrow_mut()
+                .push(TouchEvent::Mode(line, mode));
+        }
+    }
+    fn set_high(&mut self, high: bool) {
+        if let Some(line) = self.1 {
+            self.0
+                .touch_events
+                .borrow_mut()
+                .push(TouchEvent::Drive(line, high));
+        }
+    }
     fn is_high(&self) -> bool {
         false
     }
@@ -237,7 +264,12 @@ impl Dac for Model {
     }
 }
 impl AdcWatchdog for Model {
-    fn set_touch_watchdog(&mut self, _: bool) {}
+    fn set_touch_watchdog(&mut self, on: bool) {
+        self.0
+            .touch_events
+            .borrow_mut()
+            .push(TouchEvent::Watchdog(on));
+    }
 }
 impl InputEdges for Model {
     type Input = u8;
@@ -392,6 +424,9 @@ impl<B: Profile<N>, const N: usize> Hal<N> for TestHal<B> {
     fn buttons(inputs: &Model) -> u8 {
         inputs.0.buttons.get()
     }
+    fn start_touch_timer(adc: &mut Model) {
+        adc.0.touch_events.borrow_mut().push(TouchEvent::Timer);
+    }
     fn touch_channel(_: vna_core::ui::TouchAxis) -> u8 {
         0
     }
@@ -421,7 +456,10 @@ pub fn with_board<B: Profile<N>, const N: usize>(
             graph: &mut graph,
             workspace: &mut workspace,
             lcd_reset: m.clone(),
-            touch: core::array::from_fn(|_| m.clone()),
+            touch: {
+                use vna_core::ui::TouchLine::*;
+                [XP, XN, YP, YN].map(|line| Model(m.0.clone(), Some(line)))
+            },
             spi: m.clone(),
             i2c: m.clone(),
             flash,

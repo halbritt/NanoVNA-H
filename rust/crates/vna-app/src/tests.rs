@@ -102,6 +102,35 @@ fn backlight_boot_uses_the_h4_dac_and_stored_brightness() {
     with_board::<H, N>(|_, _| {}, |_, _, io| assert_eq!(io.backlight.get(), None));
 }
 #[test]
+fn boot_prepares_the_touch_lines_before_arming_the_watchdog() {
+    use TouchEvent::{Drive, Mode, Timer, Watchdog};
+    use hal::PinMode::{Input, InputPullDown, OutputHigh};
+    use vna_core::ui::TouchLine::{XN, XP, YN, YP};
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |_, _, io| {
+                assert_eq!(
+                    &**io.touch_events.borrow(),
+                    &[
+                        Mode(YN, Input),
+                        Mode(YP, InputPullDown),
+                        Drive(XN, true),
+                        Drive(XP, true),
+                        Mode(XN, OutputHigh),
+                        Mode(XP, OutputHigh),
+                        Timer,
+                        Watchdog(true),
+                    ]
+                );
+            },
+        );
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
 fn invalid_rtc_year_is_unavailable() {
     with_board::<H, N>(
         |_, _| {},

@@ -58,6 +58,9 @@ impl vna_app::Hal<POINTS> for TargetHal {
         }
         unsafe { vna_rtc_on_crystal() }
     }
+    fn start_touch_timer(_: &mut Self::Adc) {
+        unsafe { crate::vna_start_touch_timer() }
+    }
     fn start_console(_: &Self::Clock) {
         unsafe { crate::vna_start_console() }
     }

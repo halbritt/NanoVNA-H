@@ -87,13 +87,16 @@ int main(void) {
 #endif
   i2c_start();
   vna_spi_init();
+  adc_init();
   extStart();
   ext_channel_enable(1, EXT_CH_MODE_RISING_EDGE | EXT_MODE_GPIOA);
   ext_channel_enable(2, EXT_CH_MODE_RISING_EDGE | EXT_MODE_GPIOA);
   ext_channel_enable(3, EXT_CH_MODE_RISING_EDGE | EXT_MODE_GPIOA);
-  adc_init();
-  startTimer(TIM3, 10);
   vna_rust_main();
+}
+
+void vna_start_touch_timer(void) {
+  startTimer(TIM3, 10);
 }
 
 void vna_start_console(void) {
