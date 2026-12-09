@@ -1628,20 +1628,41 @@ def load_probes(keys: list[str]) -> dict[str, dict]:
     return probes
 
 
-def materialize(commit: str, root: Path) -> Path:
-    """A git archive of `commit` from this repository, extracted once under root."""
-    repo = RUST.parent  # git archive from a subdirectory would archive only that directory
-    full = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", f"{commit}^{{commit}}"],
+def link_firmware(tree: Path, baseline: Path) -> None:
+    for entry in baseline.iterdir():
+        (tree / entry.name).symlink_to(entry)
+
+
+def materialize(commit: str, root: Path, baseline: Path) -> Path:
+    """Stage a probe's Rust sources beside the verified firmware inputs."""
+    if not re.fullmatch(r"[0-9a-fA-F]{4,40}", commit):
+        raise ToolError(f"probe commit {commit!r} must be a Git object id")
+    full = subprocess.run(["git", "-C", str(RUST), "rev-parse", "--verify", f"{commit}^{{commit}}"],
                           capture_output=True, text=True)
     if full.returncode:
         raise ToolError(f"commit {commit} is not in this repository")
     full_id = full.stdout.strip()
+    if not full_id.startswith(commit.lower()):
+        raise ToolError(f"{commit} does not identify commit {full_id}")
+    # Old cache entries contain private copies of firmware files. A different
+    # baseline or cache location also needs its own set of links.
+    root = root / hashlib.sha256(os.fsencode(baseline)).hexdigest()
     tree = root / full_id
     if not (tree / ".complete").exists():
-        tree.mkdir(parents=True, exist_ok=True)
-        archive = subprocess.run(["git", "-C", str(repo), "archive", full_id], capture_output=True, check=True)
-        subprocess.run(["tar", "-x", "-C", str(tree)], input=archive.stdout, check=True)
-        (tree / ".complete").write_text(full_id + "\n")
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as temp:
+            stage = Path(temp) / "tree"
+            (stage / "rust").mkdir(parents=True)
+            archive = ["git", "-C", str(RUST.parent), "archive", f"{full_id}:rust"]  # c-source-guard: allow (only the pinned Rust subtree)
+            data = subprocess.run(archive, capture_output=True, check=True).stdout
+            subprocess.run(["tar", "-x", "-C", str(stage / "rust")], input=data, check=True)
+            link_firmware(stage, baseline)
+            (stage / ".complete").write_text(full_id + "\n")
+            try:
+                stage.rename(tree)
+            except OSError:
+                if not (tree / ".complete").is_file():
+                    raise
     return tree
 
 
@@ -1720,9 +1741,7 @@ def lld_for(toolchain: str) -> str:
     return str(Path(sysroot) / "lib/rustlib" / host / "bin/rust-lld")
 
 
-def measure_probe(key: str, spec: dict, args, config: dict, c_image) -> dict:
-    root = Path(args.work) if args.work else Path(default_work_root()) / "table"
-    tree = Path(args.tree[key]) if key in args.tree else materialize(spec["commit"], root / "trees")
+def measure_probe(key: str, spec: dict, args, config: dict, c_image, root: Path, tree: Path) -> dict:
     crate_opt = dict(kv.split("=", 1) for kv in args.crate_opt)
     label = args.label or args.config
     crate = root / "crates" / label / key
@@ -1777,17 +1796,38 @@ def measure_probe(key: str, spec: dict, args, config: dict, c_image) -> dict:
 def cmd_table(args) -> int:
     config = load_config(args.config)
     probes = load_probes(args.probe)
-    args.tree = dict(t.split("=", 1) for t in args.tree_dir)
+    overrides = dict(t.split("=", 1) for t in args.tree_dir)
+    root = Path(args.work).resolve() if args.work else Path(default_work_root()) / "table"
+    root.mkdir(parents=True, exist_ok=True)
+    baseline = Path(subprocess.check_output([RUST / "checks" / "c-baseline"], text=True).strip())
     c_image = None
     if args.c_elf:
         elf = Elf(Path(args.c_elf).read_bytes(), args.c_elf)
         c_image = (elf, parse_map(find_map(elf, Path(args.c_elf), args.c_map or str(Path(args.c_elf).with_suffix(".map")))))
     results, failed = [], []
-    for key, spec in probes.items():
-        result = measure_probe(key, spec, args, config, c_image)
-        results.append(result)
-        if result["checks"]["core_fmt"] or result["checks"]["panic_strings"]:
-            failed.append(key)
+    with tempfile.TemporaryDirectory(dir=root) as temp:
+        def exclude_builds(directory, names):
+            # The caller may put --work inside the supplied Rust tree.
+            return [n for n in names if n == "target" or Path(directory, n) in (root, Path(temp))]
+
+        for key, spec in probes.items():
+            if key in overrides:
+                # Keep the supplied Rust edits; historical build scripts find
+                # their firmware inputs relative to the crate directory.
+                tree = Path(temp) / key
+                rust_sources = Path(overrides[key]).resolve() / "rust"
+                if not rust_sources.is_dir():
+                    raise ToolError(f"{key}: missing Rust sources at {rust_sources}")
+                shutil.copytree(rust_sources, tree / "rust", symlinks=True, ignore=exclude_builds)
+                link_firmware(tree, baseline)
+            else:
+                tree = materialize(spec["commit"], root / "trees", baseline)
+            result = measure_probe(key, spec, args, config, c_image, root, tree)
+            if key in overrides:
+                result["tree"] = overrides[key]
+            results.append(result)
+            if result["checks"]["core_fmt"] or result["checks"]["panic_strings"]:
+                failed.append(key)
     label = args.label or args.config
     print(f"configuration {label}: toolchain {config['toolchain']}, runtime {args.runtime}, opt-level "
           f"{args.opt_level}" + (f", per crate {' '.join(args.crate_opt)}" if args.crate_opt else "")
@@ -2303,7 +2343,7 @@ def main(argv=None) -> int:
     tab.add_argument("--runtime", choices=("builtins", "libgcc"), default="builtins")
     tab.add_argument("--opt-level", default="z", help="release opt-level of the probe build (default z)")
     tab.add_argument("--crate-opt", action="append", default=[], help="CRATE=LEVEL per-package opt-level")
-    tab.add_argument("--tree-dir", action="append", default=[], help="KEY=DIR source tree instead of git archive")
+    tab.add_argument("--tree-dir", action="append", default=[], help="use the Rust sources from KEY=DIR for a probe")
     tab.add_argument("--c-elf", help="C baseline ELF built with --emit-relocs, for the C columns")
     tab.add_argument("--c-map", help="its map (default: the .map beside it, checked)")
     tab.add_argument("--depth", type=int, default=2)

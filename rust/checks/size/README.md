@@ -148,9 +148,11 @@ Each `probes/KEY.toml` names a candidate commit, the workspace crates its probe
 uses, the probe source (`KEY.rs` here, or `tree:PATH` for an author's probe
 inside the candidate tree), probe features, the C functions and objects at
 cb6427c that the module replaces, and the author's own figure and method.
-`size.py table` extracts `git archive` of the commit once under
-`~/.cache/build/nanovna-rust-port/size/table/trees/<sha>` (`--tree-dir KEY=DIR`
-substitutes a patched scratch copy), writes a scratch package with the probe
+`size.py table` caches the commit's `rust/` subtree under
+`<work>/trees/<baseline-path-hash>/<commit>`. Firmware inputs beside it link
+to the verified directory from `rust/checks/c-baseline`. With
+`--tree-dir KEY=DIR`, the tool stages the caller's patched `DIR/rust` with
+the same firmware inputs. It writes a scratch package with the probe
 as a staticlib, path dependencies on the candidate's crates, its Cargo.lock,
 the workspace release profile and line tables, builds it with `--offline`,
 links and measures it, and sizes the C set with `size.py c --symbol`. The
@@ -192,11 +194,13 @@ their runtime callees) that the boot image lacks are added, compared by name
 and alias: pair a boot image with tables of the same arithmetic runtime.
 Exit 4 means the projection exceeds the gate (97,304 B).
 
-`levers/levers.sh` repeats every lever measurement of RESULTS.md: `setup`
-(git archive of agent-3611's boot image at ad90eec, clones of T04 at
-e24b4b9 with the two scratch variants in `levers/*.patch`, and
-`levers/cargo-nofp`, which turns T04's own thumbv6m builds into lever b),
-`boot`, `e2`, `table`, `probeflash` and `project`.
+`levers/levers.sh setup` prints the reference directories for the T01 boot
+image at ad90eec and the T04 oracle at e24b4b9. T01 links to the verified C
+files. The T04 clones copy them so the historical oracle can check them
+against its Git index. Two clones also carry the variants in `levers/*.patch`.
+`levers/cargo-nofp` selects lever b for T04's thumbv6m builds. Use the
+`boot`, `e2`, `table`, `probeflash` and `project` commands to repeat the
+measurements in RESULTS.md.
 
 ## Validation
 
@@ -207,8 +211,10 @@ C baseline at cb6427c, built twice as BASELINE.md describes, the second time
 with `USE_LDOPT=--emit-relocs`:
 
 ```sh
-make -j6 TARGET=F072 VERSION=1.2.50-37-gcb6427c CHIBIOS=$HOME/.cache/toolchains/chibios-nanovna-h/ChibiOS \
-  BUILDDIR=$S/c-cb6427c-relocs/f072 USE_LDOPT=--emit-relocs     # in a git archive of cb6427c
+baseline=$(rust/checks/c-baseline)
+chibios=$(rust/checks/c-baseline chibios)
+make -C "$baseline" -j3 TARGET=F072 VERSION=1.2.50-37-gcb6427c CHIBIOS="$chibios" \
+  BUILDDIR="$S/c-cb6427c-relocs/f072" USE_LDOPT=--emit-relocs
 sha256sum $S/c-cb6427c-relocs/f072/H.bin   # 87858bc2...c52ca, 96,404 B, as without --emit-relocs
 rust/checks/size/size.py c $S/c-cb6427c-relocs/f072/H.elf --map $S/c-cb6427c-relocs/f072/H.map
 ```
@@ -222,11 +228,12 @@ their listed sizes, which overlap the next input: H ui.o 22,437 (BASELINE.md
 and main.o 17,048 (17,111), fill 211 (25). `size.py c` prints the clipped
 bytes (H 184, H4 186). BASELINE.md's owner is told.
 
-The T01 boot image at ad90eec (agent-3611), built offline from a git archive:
+Use the T01 directory printed by `levers/levers.sh setup` as `T01` to build
+agent-3611's boot image at ad90eec offline.
 
 ```sh
-cd $S/src/t01/rust && UV_OFFLINE=1 CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-  CARGO_TARGET_DIR=$S/target/t01-lines ./run e1
+(cd "$T01/rust" && UV_OFFLINE=1 CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  CARGO_TARGET_DIR="$S/target/t01-lines" ./run e1)
 rust/checks/size/size.py rust $S/target/t01-lines/e1-retained/thumbv6m-none-eabi/release/nanovna-h \
   --map $S/target/t01-lines/e1-retained/thumbv6m-none-eabi/release/build/nanovna-h-*/out/firmware.map \
   --glue-path 'retained/probe\.rs$'
