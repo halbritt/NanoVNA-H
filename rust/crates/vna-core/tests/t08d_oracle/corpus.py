@@ -323,6 +323,11 @@ def golden():
     add(shape("cable_h4_entered_length", cable(length=2.5, vf=0.68, z0=75.0), start, stop, [6], points=401, cells=h4_cells, length=bits(2.5)))
     add(shape("cable_h4_no_marker", cable(length=3.0, z0=50.0), start, stop, [6], points=401, cells=h4_cells, active=-1))
     add(shape("cable_h4_short_no_zero", cable(length=0.05), start, 100 * mhz, [6], points=401, cells=h4_cells))
+
+    # MEAS-RESONANCE (mode 7): H4 degenerate cases (off-band no X=0, flat no peak/crossing, cw f0==f1).
+    add(shape("resonance_h4_off_band", antenna(), 30 * mhz, 40 * mhz, [7], points=401, cells=h4_cells))
+    add(shape("resonance_h4_flat", constant(0.3 + 0.2j, 0.05 + 0j), mhz, 30 * mhz, [7], points=401, cells=h4_cells))
+    add(shape("resonance_h4_cw", antenna(), 14 * mhz, 14 * mhz, [7], points=401, cells=h4_cells))
     return cases
 
 
