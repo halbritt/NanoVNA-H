@@ -2,6 +2,7 @@
 
 use super::color::Pixel;
 use super::font::{FONT_5X7, FontSpec};
+use super::text::{Decimal, FormatterFn, PrintfArg, TextSink};
 
 /// Default cell dimensions (`CELLWIDTH = 32`, `CELLHEIGHT = 32` in `nanovna.h`).
 pub const CELL_WIDTH: usize = 32;
@@ -322,5 +323,68 @@ impl<'a> CellSurface<'a> {
     #[inline]
     pub fn draw_text_shadow(&mut self, pos: CellPos, bytes: &[u8]) -> i32 {
         self.draw_text_inner(pos, bytes, true)
+    }
+
+    #[inline(never)]
+    fn draw_printf_inner(
+        &mut self,
+        pos: CellPos,
+        decimal: Decimal,
+        formatter: FormatterFn,
+        pattern: &[u8],
+        args: &[PrintfArg<'_>],
+        shadow: bool,
+    ) -> usize {
+        struct CellTextStream<'a, 'b> {
+            cell: &'a mut CellSurface<'b>,
+            x: i32,
+            y: i16,
+            shadow: bool,
+        }
+        impl TextSink for CellTextStream<'_, '_> {
+            #[inline(never)]
+            fn push_byte(&mut self, ch: u8) {
+                if self.x < CELL_WIDTH as i32 {
+                    self.x += self.cell.draw_char_inner(CellPos::new(self.x as i16, self.y), ch, self.shadow);
+                }
+            }
+        }
+        let fh = i32::from(self.font.height);
+        if ((pos.y() + fh) as u32) >= (CELL_HEIGHT as i32 + fh) as u32 || pos.x() >= CELL_WIDTH as i32 {
+            return 0;
+        }
+        let mut s = CellTextStream {
+            cell: self,
+            x: pos.x(),
+            y: pos.y() as i16,
+            shadow,
+        };
+        formatter(&mut s, pattern, args, decimal)
+    }
+
+    /// Non-closure, non-generic formatted text into a cell without shadow (`plot.c:359`).
+    #[inline]
+    pub fn draw_printf(
+        &mut self,
+        pos: CellPos,
+        decimal: Decimal,
+        formatter: FormatterFn,
+        pattern: &[u8],
+        args: &[PrintfArg<'_>],
+    ) -> usize {
+        self.draw_printf_inner(pos, decimal, formatter, pattern, args, false)
+    }
+
+    /// Non-closure, non-generic formatted text into a cell with 1px shadow border.
+    #[inline]
+    pub fn draw_printf_shadow(
+        &mut self,
+        pos: CellPos,
+        decimal: Decimal,
+        formatter: FormatterFn,
+        pattern: &[u8],
+        args: &[PrintfArg<'_>],
+    ) -> usize {
+        self.draw_printf_inner(pos, decimal, formatter, pattern, args, true)
     }
 }

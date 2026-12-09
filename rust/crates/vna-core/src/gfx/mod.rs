@@ -24,4 +24,7 @@ pub use primitives::{
     VectorSegment, expand_bitmap_1bpp, expand_bitmap_scaled, expand_bitmap_scaled_bytes,
     expand_char_scaled,
 };
-pub use text::{BoundedText, DisplayTarget, DrawCtx, Gfx, Rect, Screen, TextSink, TextStream};
+pub use text::{
+    BoundedText, Decimal, DisplayTarget, DrawCtx, FormatterFn, Gfx, PrintfArg, Rect, Screen,
+    TextSink, TextStream,
+};

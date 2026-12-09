@@ -7,11 +7,10 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::gfx::{
-    BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR, CTRL_FG_COLOR,
-    CellPos, CellSurface, ColorId, ColorState, DisplayTarget, DrawCtx, FONT_5X7,
-    FONT_6X10, FONT_7X11B, FontKind, FontSet, Gfx, MarkerSet, Pixel, REFERENCE_BITMAP,
-    REFERENCE_HEIGHT, REFERENCE_WIDTH, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink,
-    VectorSegment, button_icon,
+    BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CellPos, CellSurface, ColorId,
+    ColorState, Decimal, DisplayTarget, DrawCtx, FONT_5X7, FONT_6X10, FONT_7X11B, FontKind,
+    FontSet, Gfx, MarkerSet, Pixel, PrintfArg, REFERENCE_BITMAP, REFERENCE_HEIGHT, REFERENCE_WIDTH,
+    TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink, VectorSegment, button_icon,
 };
 use vna_core::gfx::generated::{
     MARKER_BITMAP_SET1, MARKER_BITMAP_SET2, NUMFONT16X22, X5X7_BITS, X6X10_BITS, X7X11B_BITS,
@@ -596,6 +595,47 @@ fn run_c_gfx_oracle(target: &str) -> COracleOutput {
     }
 }
 
+fn oracle_mini_fmt(sink: &mut dyn TextSink, pattern: &[u8], args: &[PrintfArg<'_>], _dec: Decimal) -> usize {
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    let mut count = 0usize;
+    while i < pattern.len() {
+        if pattern[i] == b'%' && i + 1 < pattern.len() {
+            if pattern[i + 1] == b's' {
+                if let Some(PrintfArg::Str(s)) = args.get(arg_idx) {
+                    sink.push_bytes(s);
+                    count += s.len();
+                }
+                arg_idx += 1;
+                i += 2;
+                continue;
+            } else if pattern[i + 1] == b'd' {
+                if let Some(PrintfArg::Signed(v)) = args.get(arg_idx) {
+                    let s = format!("{v}");
+                    sink.push_bytes(s.as_bytes());
+                    count += s.len();
+                }
+                arg_idx += 1;
+                i += 2;
+                continue;
+            } else if pattern[i..].starts_with(b"%08d") {
+                if let Some(PrintfArg::Signed(v)) = args.get(arg_idx) {
+                    let s = format!("{v:08}");
+                    sink.push_bytes(s.as_bytes());
+                    count += s.len();
+                }
+                arg_idx += 1;
+                i += 4;
+                continue;
+            }
+        }
+        sink.push_byte(pattern[i]);
+        count += 1;
+        i += 1;
+    }
+    count
+}
+
 fn run_rust_primitives(
     caps: &board::Capabilities,
     fonts: &'static FontSet,
@@ -603,7 +643,7 @@ fn run_rust_primitives(
     marker_set: MarkerSet,
 ) -> (Vec<TraceByte>, Vec<u16>, Vec<u8>) {
     let mut target = FramebufferTarget::new(caps.lcd_size.0, caps.lcd_size.1, false);
-    let mut gfx = Gfx::new(ColorState::default(), fonts);
+    let mut gfx = Gfx::new(ColorState::default(), fonts).with_formatter(oracle_mini_fmt, Decimal::Dot);
     let mut ws = H4Workspace::new();
     let scratch = ws.display();
 
@@ -652,26 +692,21 @@ fn run_rust_primitives(
             }
 
             gfx.set_font(FontKind::Normal);
-            gfx.draw_printf(&mut ctx, 8, 160, &mut |sink| {
-                sink.push_bytes(b"Hello VNA -42\n");
-                sink.push_byte(CTRL_FG_COLOR);
-                sink.push_byte(6);
-                sink.push_byte(CTRL_BG_COLOR);
-                sink.push_byte(2);
-                sink.push_bytes(b"Trace1 \x16\x1c\x1e");
-            });
+            gfx.draw_printf(
+                &mut ctx,
+                8,
+                160,
+                b"Hello %s %d\n\x02\x06\x01\x02Trace1 \x16\x1c\x1e",
+                &[PrintfArg::Str(b"VNA"), PrintfArg::Signed(-42)],
+            );
 
             if fonts.normal != fonts.small {
                 gfx.set_font(FontKind::Small);
-                gfx.draw_printf(&mut ctx, 8, 190, &mut |sink| {
-                    sink.push_bytes(b"Small 0123456789~");
-                });
+                gfx.draw_printf(&mut ctx, 8, 190, b"Small 0123456789~", &[]);
                 gfx.set_font(FontKind::Normal);
             }
 
-            gfx.draw_printf_vertical(&mut ctx, 1, 1, &mut |sink| {
-                sink.push_bytes(b"T:00012345");
-            });
+            gfx.draw_printf_vertical(&mut ctx, 1, 1, b"T:%08d", &[PrintfArg::Signed(12345)]);
 
             gfx.colors.set_foreground_id(ColorId::Trace1);
             gfx.draw_line(&mut ctx, 10, 10, 80, 10);
@@ -758,30 +793,36 @@ fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
         };
         assert_eq!(gfx.draw_char(&mut ctx, 0x05, 0, 0), 0);
         assert_eq!(gfx.draw_char(&mut ctx, 0x7f, 0, 0), 0);
-        assert!(ctx.target.trace.is_empty());
-
-        // Control-code boundary at 0x09 (text.rs: ch < 0x09):
-        // 0x08 MUST consume 'X', whereas 0x09 MUST NOT consume 'Z'.
-        gfx.draw_printf(&mut ctx, 0, 0, &mut |s| s.push_bytes(b"\x08X\x09Z"));
-        assert!(
-            !ctx.target.trace.is_empty(),
-            "0x09 must not swallow the following printable glyph 'Z'"
-        );
-        let z_trace_len = {
-            let mut ref_target = FramebufferTarget::new(320, 240, false);
-            let mut ref_scratch = [0u8; 256];
-            let mut ref_ctx = DrawCtx {
-                target: &mut ref_target,
-                scratch: &mut ref_scratch,
-            };
-            gfx.draw_char(&mut ref_ctx, b'Z', 0, 0);
-            ref_target.trace
-        };
-        assert_eq!(
-            ctx.target.trace, z_trace_len,
-            "0x08 must consume 'X' and 0x09 must leave only 'Z' rendered at (0, 0)"
-        );
     }
+    assert!(target.trace.is_empty());
+
+    // Control-code boundary at 0x09 (text.rs: ch < 0x09):
+    // 0x08 MUST consume 'X', whereas 0x09 MUST NOT consume 'Z'.
+    {
+        let mut ctx = DrawCtx {
+            target: &mut target,
+            scratch: &mut scratch,
+        };
+        gfx.draw_printf(&mut ctx, 0, 0, b"\x08X\x09Z", &[]);
+    }
+    assert!(
+        !target.trace.is_empty(),
+        "0x09 must not swallow the following printable glyph 'Z'"
+    );
+    let z_trace_len = {
+        let mut ref_target = FramebufferTarget::new(320, 240, false);
+        let mut ref_scratch = [0u8; 256];
+        let mut ref_ctx = DrawCtx {
+            target: &mut ref_target,
+            scratch: &mut ref_scratch,
+        };
+        gfx.draw_char(&mut ref_ctx, b'Z', 0, 0);
+        ref_target.trace
+    };
+    assert_eq!(
+        target.trace, z_trace_len,
+        "0x08 must consume 'X' and 0x09 must leave only 'Z' rendered at (0, 0)"
+    );
 
     let mut sink = BoundedText::<4>::new();
     sink.push_bytes(b"ABCDEF");
@@ -805,6 +846,22 @@ fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
     assert_eq!(adv, adv2);
     c2.draw_char(CellPos::new(2 + adv2 as i16, 4), b'!');
     assert_eq!(c1.as_bytes(), c2.as_bytes());
+
+    // Verify CellSurface::draw_printf and draw_printf_shadow format args cleanly without closures.
+    c1.clear(Pixel::BLACK);
+    c2.clear(Pixel::BLACK);
+    c1.draw_text_shadow(CellPos::new(1, 2), b"V:-7");
+    let n = c2.draw_printf_shadow(CellPos::new(1, 2), Decimal::Dot, oracle_mini_fmt, b"%s:%d", &[PrintfArg::Str(b"V"), PrintfArg::Signed(-7)]);
+    assert_eq!(n, 4);
+    assert_eq!(c1.as_bytes(), c2.as_bytes());
+
+    c1.clear(Pixel::BLACK);
+    c2.clear(Pixel::BLACK);
+    c1.draw_text(CellPos::new(1, 2), b"V:-7");
+    let n2 = c2.draw_printf(CellPos::new(1, 2), Decimal::Dot, oracle_mini_fmt, b"%s:%d", &[PrintfArg::Str(b"V"), PrintfArg::Signed(-7)]);
+    assert_eq!(n2, 4);
+    assert_eq!(c1.as_bytes(), c2.as_bytes());
+    assert_eq!(c2.draw_printf_shadow(CellPos::new(32, 0), Decimal::Dot, oracle_mini_fmt, b"A", &[]), 0);
 }
 
 #[test]

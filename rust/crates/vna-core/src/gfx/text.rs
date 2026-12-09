@@ -6,10 +6,42 @@ use super::font::{FontKind, FontSet, num_font_glyph};
 use super::generated::{NUM_FONT_HEIGHT, NUM_FONT_WIDTH};
 use super::primitives::{VectorSegment, expand_bitmap_scaled_bytes};
 
+/// Decimal point separator matching `vna_core::fmt::Decimal`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Decimal {
+    #[default]
+    Dot,
+    Comma,
+}
+
+/// Non-generic printf argument matching `vna_core::fmt::Arg<'a>` layout (12 B, 4 B align on Cortex-M0).
+#[derive(Clone, Copy)]
+pub enum PrintfArg<'a> {
+    Signed(i32),
+    Unsigned(u32),
+    Float(f32),
+    Char(u8),
+    Str(&'a [u8]),
+    NullStr,
+}
+
+/// Out-of-line formatter function pointer matching `vna_core::fmt::format` without closures.
+pub type FormatterFn = fn(&mut dyn TextSink, &[u8], &[PrintfArg<'_>], Decimal) -> usize;
+
+fn raw_passthrough_formatter(
+    sink: &mut dyn TextSink,
+    pattern: &[u8],
+    _args: &[PrintfArg<'_>],
+    _decimal: Decimal,
+) -> usize {
+    sink.push_bytes(pattern);
+    pattern.len()
+}
+
 /// Minimal synchronous byte sink for `vna_core::fmt` (T07) integration.
 ///
-/// Until T07 lands, callers can implement or write directly into `BoundedText`
-/// and pass its bytes to `Gfx::draw_printf`.
+/// Callers can implement or write into `BoundedText`, or pass `pattern: &[u8]`
+/// and `&[PrintfArg<'_>]` directly to `Gfx::draw_printf`.
 pub trait TextSink {
     fn push_byte(&mut self, byte: u8);
 
@@ -180,6 +212,8 @@ pub struct Gfx<'a> {
     pub colors: ColorState<'a>,
     pub fonts: &'static FontSet,
     pub active_font: FontKind,
+    pub decimal: Decimal,
+    pub formatter: FormatterFn,
 }
 
 impl<'b> Gfx<'b> {
@@ -188,7 +222,15 @@ impl<'b> Gfx<'b> {
             colors,
             fonts,
             active_font: FontKind::Normal,
+            decimal: Decimal::Dot,
+            formatter: raw_passthrough_formatter,
         }
+    }
+
+    pub const fn with_formatter(mut self, formatter: FormatterFn, decimal: Decimal) -> Self {
+        self.formatter = formatter;
+        self.decimal = decimal;
+        self
     }
 
     #[inline]
@@ -269,7 +311,7 @@ impl<'b> Gfx<'b> {
     }
 
     /// Single glyph helper backing `draw_char`, `draw_char_with`, and `draw_char_size`.
-    /// `scale == 0` selects unscaled `1bpp` mode (`step` width); `scale >= 1` scales `glyph.width`.
+    /// `scale == 0` selects unscaled `1bpp` mode; `scale >= 1` scales `glyph.width`.
     #[inline(never)]
     fn draw_glyph_scaled<D: DisplayTarget>(
         &self,
@@ -381,32 +423,38 @@ impl<'b> Gfx<'b> {
         s.push_bytes(bytes);
     }
 
-    /// Non-generic streaming printf-style text call forwarding bytes from a sink closure.
+    /// Non-closure, statically typed streaming printf call forwarding `(pattern, args)`
+    /// via `self.formatter` (`vna_core::fmt::format` contract).
     #[inline(never)]
     pub fn draw_printf<D: DisplayTarget>(
         &mut self,
         ctx: &mut DrawCtx<'_, D>,
         x: u16,
         y: u16,
-        format_fn: &mut dyn FnMut(&mut dyn TextSink),
-    ) {
+        pattern: &[u8],
+        args: &[PrintfArg<'_>],
+    ) -> usize {
+        let fmt = self.formatter;
+        let dec = self.decimal;
         let mut s = self.text_stream(ctx, x, y);
-        format_fn(&mut s);
+        fmt(&mut s, pattern, args, dec)
     }
 
-    /// Vertical streaming printf-style text call matching `lcd_printfV` (`lcd.c:871-888`).
+    /// Vertical non-closure printf call matching `lcd_printfV` (`lcd.c:871-888`).
     #[inline(never)]
     pub fn draw_printf_vertical<D: DisplayTarget>(
         &mut self,
         ctx: &mut DrawCtx<'_, D>,
         x: u16,
         y: u16,
-        format_fn: &mut dyn FnMut(&mut dyn TextSink),
-    ) {
+        pattern: &[u8],
+        args: &[PrintfArg<'_>],
+    ) -> usize {
         self.colors.set_color_ids(ColorId::Fg, ColorId::Bg);
         ctx.target.set_rotation(3);
-        self.draw_printf(ctx, x, y, format_fn);
+        let written = self.draw_printf(ctx, x, y, pattern, args);
         ctx.target.set_rotation(0);
+        written
     }
 
     /// Draw a Bresenham line matching `lcd_line` (`lcd.c:732-750`).
