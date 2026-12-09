@@ -5,8 +5,8 @@ Each row is marked UI (task T08c), T09b (file formats, file flows and directory
 reading) or shared (one C function holds code of both). A UI row that the port
 does not replace before milestone M2 or M3 is marked "UI later"; a UI row whose
 content has another owner in the port is marked "UI elsewhere". The sizes are
-the input sections of ui.o in the linker maps, so the rows add up to the
-object's share of the image.
+the input sections of ui.o in the linker maps, each counted up to the next map
+entry, so the rows add up to the object's share of the linked image.
 
 Usage: split.py [H.map H4.map] prints the table of symbols and the totals.
        split.py --probe H.sizes H4.sizes prints the replaced part by area next
@@ -147,26 +147,37 @@ def probe(paths):
 
 
 def sections(map_path):
-    """(symbol, kind) -> bytes for the loadable and RAM input sections of ui.o."""
+    """(symbol, kind) -> bytes for the loadable and RAM input sections of ui.o.
+
+    The map gives each input section the size it has in its object. Where the
+    linker found all strings of a section in an earlier one, the section takes
+    no room and the next map entry has its address. A section counts up to
+    the address of the next entry, so each byte of the image is counted once
+    (the rule of docs/rust-port/BASELINE.md)."""
     lines = open(map_path).read().split("\n")
     start = lines.index("Linker script and memory map")
-    sizes = collections.OrderedDict()
+    entries = []
     for number in range(start, len(lines)):
-        line = lines[number]
-        match = re.match(r"^\s+(\S+)?\s*0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+\S*/obj/ui\.o$", line)
-        if not match or int(match.group(2), 16) == 0:
+        match = re.match(r"^\s+(\S+)?\s*0x([0-9a-f]+)\s+0x([0-9a-f]+)\s+(\S+)$", lines[number])
+        if match and int(match.group(2), 16) != 0:
+            entries.append((int(match.group(2), 16), int(match.group(3), 16),
+                            match.group(1) or lines[number - 1].strip(), match.group(4)))
+    sizes = collections.OrderedDict()
+    for index, (address, size, name, source) in enumerate(entries):
+        if not source.endswith("/obj/ui.o"):
             continue
-        name = match.group(1) or lines[number - 1].strip()
         parts = re.match(r"^\.(text|rodata|data|bss)\.?(.*)$", name)
         if not parts:
             continue
+        if index + 1 < len(entries) and address <= entries[index + 1][0] < address + size:
+            size = entries[index + 1][0] - address
         symbol, kind = parts.group(2), KIND[parts.group(1)]
         if symbol == "str1.1" or symbol.endswith(".str1.1"):
             symbol, kind = symbol[: -len("str1.1")].rstrip("."), "strings"
         # GCC clones: snp_parse_line.constprop.51, ui_mode_menu.part.29, c_list.8083.
         symbol = re.sub(r"\.(constprop|part|isra)\.\d+", "", symbol)
         symbol = re.sub(r"\.\d+$", "", symbol) or "(file scope)"
-        sizes[(symbol, kind)] = sizes.get((symbol, kind), 0) + int(match.group(3), 16)
+        sizes[(symbol, kind)] = sizes.get((symbol, kind), 0) + size
     return sizes
 
 

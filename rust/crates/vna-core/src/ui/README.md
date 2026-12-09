@@ -17,24 +17,26 @@ Status: milestone M1. The menu tree, the menu engine, the lever and touch state 
 
 ## Size split of ui.o
 
-`ui.o` holds `ui.c`, `icons_menu.c` and `vna_browser.c`. The table at the end of this file lists every input section of `ui.o` in the two baseline images, with its owner. Reproduce it with `tests/t08c_size/split.py` (it reads `H.map` and `H4.map` of the pinned C build under `~/.cache/build/nanovna-rust-port/t03-cb6427c`).
+`ui.o` holds `ui.c`, `icons_menu.c` and `vna_browser.c`. The table at the end of this file lists every input section of `ui.o` in the two baseline images, with its owner. Reproduce it with `tests/t08c_size/split.py` (it reads `H.map` and `H4.map` of the pinned C build under `~/.cache/build/nanovna-rust-port/t03-cb6427c`). A size is the room that the section takes in the linked image: the map gives each input section its size in the object, and the script counts it up to the address of the next map entry, as BASELINE.md does.
 
 | Owner | H flash | H4 flash | Content |
 |---|---:|---:|---|
-| UI, replaced through M1 | 14,783 | 14,564 | What the Rust code of this milestone replaces |
+| UI, replaced through M1 | 14,662 | 14,441 | What the Rust code of this milestone replaces |
 | UI, later milestones | 2,815 | 3,002 | Rows marked "UI later" in the table: normal mode, screens, browser, start-up |
 | UI, another owner in the port | 32 | 32 | `handle_button_interrupt` and `handle_touch_interrupt`: the request flags are behind `Host::requests` (T06) |
-| UI | 17,630 | 17,598 | Everything of T08c that no other task shares |
+| UI | 17,509 | 17,475 | Everything of T08c that no other task shares |
 | shared | 1,647 | 1,676 | `ui_save_file`, `browser_key_press`, `browser_draw_page` with their strings |
 | T09b | 3,413 | 3,383 | File formats, loaders and savers, `file_opt`, `sd_findnext`, `sd_close_file` |
-| ui.o | 22,690 | 22,657 | |
+| ui.o | 22,569 | 22,534 | |
 
 Static RAM of `ui.o`: 77 B on both boards (`kp_buf` is 19 B on both).
 
-Two corrections to the M0 table:
+Three corrections to earlier tables:
+
+- Linked sizes. Three string sections of `ui.o` take no room in the image, because the linker found each of their strings in an earlier section: those of `menu_channel_acb` (25 B), `menu_draw` (82 B on H, 84 B on H4) and `menu_rtc_out_acb` (14 B). The table of M1 at `13907eb` counted them at their size in the object. That made the C figures 121 B (H) and 123 B (H4) too high: `ui.o` 22,690 and 22,657, UI 17,630 and 17,598, the replaced part 14,783 and 14,564, and the margin of the port 256 B and 135 B. BASELINE.md has `ui.o` without the button icons: 22,437 and 22,402, which is this table less 132 B.
 
 - `units` (16 B, the frequency units of the SnP header parser, ui.c:1602) is T09b's. M0 counted it for the UI, so the UI row was 17,646 and 17,614.
-- The total is 132 B above the `ui.o` row of BASELINE.md on both boards (22,558 and 22,525). The cause is `button_icons` (icons_menu.c, 132 B on both boards: six 11x11 icons of 22 B), which ui.c includes and which is an input section of `ui.o`. The port holds the icons in the UI too (`draw::ICONS`), so they are on both sides of the comparison below.
+- At M0 the object sizes were 132 B above the `ui.o` row of BASELINE.md on both boards (22,690 and 22,657 against 22,558 and 22,525). The cause is `button_icons` (icons_menu.c, 132 B on both boards: six 11x11 icons of 22 B), which ui.c includes and which is an input section of `ui.o`. The port holds the icons in the UI too (`draw::ICONS`), so they are on both sides of the comparison below.
 
 The three shared functions each hold code of both tasks:
 
@@ -42,7 +44,7 @@ The three shared functions each hold code of both tasks:
 - `browser_key_press` (vna_browser.c:268; 840 B and 96 B of strings on H) contains `browser_open_file` and `browser_run_file_io`. T09b selects, deletes and loads the file (`files::browser`). The UI owns the keys, the claims, the message box and the viewer loop.
 - `browser_draw_page` (vna_browser.c:215; 296 B and 26 B of strings on H). T09b reads the directory page. The UI draws the buttons, the page line and the NO CARD box.
 
-The split inside these functions is not measured. With about half of each on either side, the UI base is about 18,450 B on H; the limits are 17,630 B and 19,277 B.
+The split inside these functions is not measured. With about half of each on either side, the UI base is about 18,330 B on H; the limits are 17,509 B and 19,156 B.
 
 ## Size of the ported part (M0 and M1)
 
@@ -52,14 +54,14 @@ The split inside these functions is not measured. With about half of each on eit
 |---|---:|---:|---:|---:|
 | Buttons and touch | 900 | 840 | 940 | 786 |
 | Process, modes, menu and keypad engine | 1,988 | 2,398 | 1,876 | 2,342 |
-| Drawing | 1,054 | 1,468 | 988 | 1,498 |
-| Menu callbacks | 3,636 | 4,316 | 3,442 | 4,362 |
+| Drawing | 972 | 1,468 | 904 | 1,498 |
+| Menu callbacks | 3,597 | 4,316 | 3,403 | 4,362 |
 | Keypad callbacks | 1,338 | 1,488 | 1,346 | 1,388 |
 | Tables, texts and initial data | 5,867 | 3,939 | 5,972 | 3,939 |
 | Probe only: `Host` methods and shared code | 0 | 78 | 0 | 114 |
-| Total | 14,783 | 14,527 | 14,564 | 14,429 |
+| Total | 14,662 | 14,527 | 14,441 | 14,429 |
 
-The Rust code is 256 B (H) and 135 B (H4) below the part of `ui.o` that it replaces.
+The Rust code is 135 B (H) and 12 B (H4) below the part of `ui.o` that it replaces.
 
 The areas and not the functions are compared: with link-time optimization a Rust function holds every function that it alone calls. `callbacks::call` (3,924 B on H) is all 49 menu callbacks, `keypad::callback` (1,488 B) is the 17 input callbacks and `ui_keyboard_cb`, and the exported `ui_process` (800 B) holds the lever and touch handlers of the menu and the keypad. `measure --symbols` lists the sections of the probe; `split.py` lists the C symbols and gives each its area.
 
@@ -248,7 +250,7 @@ A manual check on 2026-12-08, not part of the repository: 15 single-line changes
 
 ## Symbols of ui.o
 
-Every loadable and RAM input section of `ui.o` in `H.map` and `H4.map` (output of `tests/t08c_size/split.py`). Sizes are bytes; 0 means that the board does not have the symbol.
+Every loadable and RAM input section of `ui.o` in `H.map` and `H4.map` (output of `tests/t08c_size/split.py`). Sizes are bytes in the linked image; 0 means that the board does not have the symbol, or that the linker found all strings of the section in an earlier one.
 
 | Symbol | Kind | H | H4 | Owner |
 |---|---|---:|---:|---|
@@ -374,7 +376,7 @@ Every loadable and RAM input section of `ui.o` in `H.map` and `H4.map` (output o
 | `menu_calop` | rodata | 80 | 80 | UI |
 | `menu_calop_acb` | code | 60 | 64 | UI |
 | `menu_channel_acb` | code | 88 | 84 | UI |
-| `menu_channel_acb` | strings | 25 | 25 | UI |
+| `menu_channel_acb` | strings | 0 | 0 | UI |
 | `menu_clear` | rodata | 20 | 20 | UI |
 | `menu_config` | rodata | 80 | 90 | UI |
 | `menu_config_cb` | code | 412 | 400 | UI later |
@@ -387,7 +389,7 @@ Every loadable and RAM input section of `ui.o` in `H.map` and `H4.map` (output o
 | `menu_dfu_cb` | code | 8 | 4 | UI later |
 | `menu_display` | rodata | 90 | 90 | UI |
 | `menu_draw` | code | 464 | 372 | UI |
-| `menu_draw` | strings | 82 | 84 | UI |
+| `menu_draw` | strings | 0 | 0 | UI |
 | `menu_format2` | rodata | 100 | 100 | UI |
 | `menu_format3` | rodata | 80 | 80 | UI |
 | `menu_format4` | rodata | 80 | 80 | UI |
@@ -435,7 +437,7 @@ Every loadable and RAM input section of `ui.o` in `H.map` and `H4.map` (output o
 | `menu_recall_acb` | code | 40 | 40 | UI |
 | `menu_rtc` | rodata | 50 | 50 | UI |
 | `menu_rtc_out_acb` | code | 52 | 44 | UI |
-| `menu_rtc_out_acb` | strings | 14 | 14 | UI |
+| `menu_rtc_out_acb` | strings | 0 | 0 | UI |
 | `menu_save` | rodata | 70 | 90 | UI |
 | `menu_save_acb` | code | 64 | 64 | UI |
 | `menu_save_acb` | strings | 18 | 18 | UI |
