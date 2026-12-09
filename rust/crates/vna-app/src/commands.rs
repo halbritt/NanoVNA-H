@@ -529,14 +529,6 @@ impl<H: Hal<N>, const N: usize> vna_core::console::ScriptHost for Device<'_, '_,
 }
 
 impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
-    pub fn service(&mut self, state: &mut AppState<N>, deferred: bool) {
-        if deferred {
-            self.service_top(state);
-        } else {
-            self.service_nested(state);
-        }
-    }
-
     pub(crate) fn service_nested(&mut self, state: &mut AppState<N>) {
         self.service_at::<true>(state)
     }

@@ -358,34 +358,6 @@ fn parse<'a>(
     Ok(None)
 }
 
-/// Execute an already framed line at a sweep service point, without echo.
-pub fn execute(
-    backend: &mut dyn Backend,
-    wire: &Wire<'_>,
-    board: &Capabilities,
-    input: &[u8],
-) -> Result<(), Error> {
-    if backend
-        .activity()
-        .intersects(Activity::CONSOLE_COMMAND_ACTIVE)
-    {
-        return Ok(());
-    }
-    wire.begin_reply();
-    let mut words = Tokens::default();
-    let Some(command) = parse(input, &mut words, wire)? else {
-        return Ok(());
-    };
-    let break_sweep = match command.admission(backend.activity()) {
-        Admission::Busy => return wire.write(BUSY),
-        Admission::Direct { break_sweep } | Admission::SweepUi { break_sweep } => break_sweep,
-    };
-    if break_sweep {
-        backend.break_sweep();
-    }
-    run(backend, wire, board, command, words.args())
-}
-
 /// Parse an SD script line with the same command table as interactive input.
 pub fn script_command<'a>(bytes: &'a [u8], words: &mut Tokens<'a>) -> Option<&'static CommandSpec> {
     if !words.parse(bytes).ok()? {

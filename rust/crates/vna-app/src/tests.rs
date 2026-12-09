@@ -277,7 +277,7 @@ fn consuming_input_also_clears_the_console_sweep_break() {
         |_, _| {},
         |app, port, io| {
             io.input.borrow_mut().extend(b"touch 7 8\r");
-            port.service(app, false);
+            port.service_nested(app);
             assert!(port.command_break);
             assert!(port.operation_requested());
             Host::clear_requests(&mut Device::new(app, port));
@@ -670,7 +670,7 @@ fn console_flip_and_menu_input_in_one_pass_leave_the_open_menu_painted() {
         |_, _| {},
         |app, port, io| {
             app.pause_sweep();
-            port.service(app, false);
+            port.service_nested(app);
             let flipped = port.panel.is_flipped();
             io.input.borrow_mut().extend(b"config flip 2\r");
             io.buttons.set(button::PUSH);
@@ -735,7 +735,7 @@ fn a_flip_received_during_a_sweep_draws_on_the_interrupted_pass() {
     with_board::<plot::H4, { storage::H4_POINTS }>(
         |_, _| {},
         |app, port, io| {
-            port.service(app, false);
+            port.service_nested(app);
             io.output.borrow_mut().clear();
             io.input.borrow_mut().extend(b"config flip 2\r");
             let flipped = port.panel.is_flipped();
@@ -849,7 +849,7 @@ fn refresh_mirrors_the_plot_front_panel_console_message_and_sweep_progress() {
                 assert_eq!(app.sweep_mode() & sweep_mode::REMOTE, 0);
                 assert!(io.output.borrow().is_empty());
                 io.usb_enabled.set(true);
-                port.service(app, false);
+                port.service_nested(app);
                 io.output.borrow_mut().clear();
                 Host::lcd_fill(&mut Device::new(app, port), 2, 3, 4, 5);
                 assert!(io.output.borrow().is_empty());

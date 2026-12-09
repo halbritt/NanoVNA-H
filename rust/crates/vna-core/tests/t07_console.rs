@@ -609,27 +609,42 @@ fn command_bytes_with_fixture(
     bytes
 }
 
+fn poll_and_dispatch(
+    console: &console::Console,
+    fixture: &mut Fixture<'_>,
+    wire: &Wire<'_>,
+    board: &vna_hal::board::Capabilities,
+) -> Result<(), WireError> {
+    console.poll(fixture, wire, board)?;
+    console.dispatch(fixture, wire, board)
+}
+
 fn run_command_with_fixture(
     fixture: &mut Fixture<'_>,
     board: &vna_hal::board::Capabilities,
     line: &[u8],
 ) -> (Result<(), WireError>, Vec<u8>) {
     let output = RefCell::new(Vec::new());
+    let mut input = VecDeque::new();
+    if line != b"@region" {
+        input.extend(line);
+        input.push_back(b'\r');
+    }
     let mut usb = CdcPort {
-        input: VecDeque::new(),
+        input,
         output: &output,
         cap: 7,
         scan_input: None,
     };
     let mut uart = SerialPort::default();
     let clock = TestClock::default();
-    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    let result = if line == b"@region" {
-        let console = console::Console::default();
-        assert!(console.poll(fixture, &mut wire, board).is_ok());
+    let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    let console = console::Console::default();
+    if line == b"@region" {
+        assert!(console.poll(fixture, &wire, board).is_ok());
         output.borrow_mut().clear();
-        console.send_region(
-            &mut wire,
+        let result = console.send_region(
+            &wire,
             Region {
                 x: -1,
                 y: 2,
@@ -638,11 +653,20 @@ fn run_command_with_fixture(
                 fill: true,
                 pixels: &[0x34, 0x12],
             },
-        )
-    } else {
-        console::execute(fixture, &mut wire, board, line)
-    };
-    (result, output.into_inner())
+        );
+        return (result, output.into_inner());
+    }
+    let result = poll_and_dispatch(&console, fixture, &wire, board);
+    let transcript = output.into_inner();
+    // The C oracle returns only the handler bytes. Check the Rust framing too.
+    let prefix = [console::wire::GREETING, console::wire::PROMPT, line, b"\r\n"].concat();
+    let reply = transcript
+        .strip_prefix(prefix.as_slice())
+        .expect("greeting and echo");
+    let bytes = reply
+        .strip_suffix(console::wire::PROMPT)
+        .expect("command prompt");
+    (result, bytes.to_vec())
 }
 
 #[test]
@@ -1011,9 +1035,11 @@ fn line_echo_limits_and_connection_transport() {
 
     output.borrow_mut().clear();
     let clock = TestClock::default();
-    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Serial);
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"version").is_ok());
-    assert_eq!(uart.output, b"1.2.50\r\n");
+    uart.input.extend(b"version\r");
+    fixture.connection = Connection::Serial;
+    let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Serial);
+    assert!(poll_and_dispatch(&console::Console::default(), &mut fixture, &wire, &H).is_ok());
+    assert_eq!(uart.output, b"\r\nNanoVNA Shell\r\nch> version\r\n1.2.50\r\nch> ");
     assert!(output.borrow().is_empty());
 }
 
@@ -1058,19 +1084,9 @@ fn invalid_flash_slot_has_a_defined_usage_reply() {
 #[test]
 fn sweep_keywords_use_the_named_stimulus_modes() {
     let mut fixture = Fixture::new(0, false);
-    let output = RefCell::new(Vec::new());
-    let mut usb = CdcPort {
-        input: VecDeque::new(),
-        output: &output,
-        cap: 4,
-        scan_input: None,
-    };
-    let mut uart = SerialPort::default();
-    let clock = TestClock::default();
-    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"sweep span 16000").is_ok());
+    command_bytes_with_fixture(&mut fixture, &H, b"sweep span 16000");
     assert_eq!(fixture.last_frequency_change, Some((4, 16000)));
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"sweep cw 19000").is_ok());
+    command_bytes_with_fixture(&mut fixture, &H, b"sweep cw 19000");
     assert_eq!(fixture.last_frequency_change, Some((3, 19000)));
 }
 
@@ -1079,15 +1095,15 @@ fn sd_read_closes_the_file_if_the_host_stops_reading() {
     let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
-        input: VecDeque::new(),
+        input: VecDeque::from(*b"sd_read file\r"),
         output: &output,
         cap: 0,
         scan_input: None,
     };
     let mut uart = SerialPort::default();
     let clock = TestClock::default();
-    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"sd_read file").is_ok());
+    let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    assert!(poll_and_dispatch(&console::Console::default(), &mut fixture, &wire, &H).is_ok());
     assert!(output.borrow().is_empty());
     assert_eq!(fixture.file_offset, 0);
     assert_eq!(fixture.mutations.get(), 1, "file close was recorded");
@@ -1098,32 +1114,39 @@ fn sd_chunks_and_serial_bridge_do_not_drop_short_writes() {
     let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
-        input: VecDeque::new(),
+        input: VecDeque::from(*b"sd_read file\r"),
         output: &output,
         cap: 1,
         scan_input: None,
     };
     let mut uart = SerialPort::default();
     let clock = TestClock::default();
-    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"sd_read file").is_ok());
-    assert_eq!(*output.borrow(), b"\x06\0\0\0abc123");
+    let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    assert!(poll_and_dispatch(&console::Console::default(), &mut fixture, &wire, &H).is_ok());
+    assert_eq!(
+        *output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> sd_read file\r\n\x06\0\0\0abc123ch> "
+    );
     assert_eq!(fixture.mutations.get(), 1, "file close was recorded");
 
     output.borrow_mut().clear();
+    usb.input.extend(b"usart \"cmd line\" 17\r");
     uart.input = b"uart\0".iter().copied().collect();
     let clock = TestClock::default();
-    let mut wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"usart \"cmd line\" 17").is_ok());
+    let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Usb);
+    assert!(poll_and_dispatch(&console::Console::default(), &mut fixture, &wire, &H).is_ok());
     assert_eq!(uart.output, b"cmd line\r\n");
-    assert_eq!(*output.borrow(), b"uart\0");
+    assert_eq!(
+        *output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> usart \"cmd line\" 17\r\nuart\0ch> "
+    );
 }
 
 #[test]
 fn script_uses_the_ui_reservation_and_suppresses_shell_text() {
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
-        input: VecDeque::new(),
+        input: VecDeque::from(*b"config flip 1\r"),
         output: &output,
         cap: 1,
         scan_input: None,
@@ -1138,9 +1161,12 @@ fn script_uses_the_ui_reservation_and_suppresses_shell_text() {
     assert!(console::execute_script(&mut fixture, &H, b"scan 1 20").is_ok());
     assert_eq!(fixture.mutations.get(), 1);
     assert!(output.borrow().is_empty());
-    let (_, mut wire) = fixture.script_console.take().unwrap();
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"config flip 1").is_ok());
-    assert_eq!(*output.borrow(), b"err: busy\r\n");
+    let (console, wire) = fixture.script_console.take().unwrap();
+    assert!(poll_and_dispatch(&console, &mut fixture, &wire, &H).is_ok());
+    assert_eq!(
+        *output.borrow(),
+        b"\r\nNanoVNA Shell\r\nch> config flip 1\r\nerr: busy\r\nch> "
+    );
     assert_eq!(fixture.mutations.get(), 1);
 }
 
@@ -1356,15 +1382,17 @@ fn usb_timeout_drops_the_current_suffix_and_prompt_and_probes_before_waiting_aga
     assert_eq!(clock.now().elapsed_since(started), Ticks::from_ms(100));
     assert_eq!(host.timeouts.get(), 1);
     assert_eq!(*host.output.borrow(), b"vbat\r\n40");
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"version").is_ok());
+    host.input.borrow_mut().extend(b"version\r");
+    assert!(console.poll(&mut fixture, &wire, &H).is_ok());
     assert_eq!(clock.now().elapsed_since(started), Ticks::from_ms(100));
     assert_eq!(*host.output.borrow(), b"vbat\r\n40");
 
     clock.delay(Ticks::from_ms(1));
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"version").is_ok());
+    host.input.borrow_mut().extend(b"version\r");
+    assert!(console.poll(&mut fixture, &wire, &H).is_ok());
     assert_eq!(clock.now().elapsed_since(started), Ticks::from_ms(101));
     assert_eq!(host.timeouts.get(), 1);
-    assert_eq!(*host.output.borrow(), b"vbat\r\n401.2.50\r\n");
+    assert_eq!(*host.output.borrow(), b"vbat\r\n40version\r\n1.2.50\r\nch> ");
 }
 
 #[test]
@@ -1385,8 +1413,10 @@ fn usb_accepts_a_slow_reader_and_resets_stall_on_reconfigure() {
     host.output.borrow_mut().clear();
     host.room.set(0);
     host.ready_at.set(None);
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"version").is_ok());
-    assert!(console::execute(&mut fixture, &mut wire, &H, b"version").is_ok());
+    host.input.borrow_mut().extend(b"version\r");
+    assert!(console.poll(&mut fixture, &wire, &H).is_ok());
+    host.input.borrow_mut().extend(b"version\r");
+    assert!(console.poll(&mut fixture, &wire, &H).is_ok());
     assert_eq!(clock.now(), Ticks::from_ms(199));
     assert_eq!(host.timeouts.get(), 1);
     assert!(host.output.borrow().is_empty());
