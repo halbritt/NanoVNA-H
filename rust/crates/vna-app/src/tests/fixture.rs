@@ -40,6 +40,7 @@ pub struct Signals {
     screen_pixels: usize,
     pub full_screen_fills: Cell<usize>,
     pub first_clear: RefCell<Option<FirstClear>>,
+    pub boot_pixels: RefCell<Vec<u8>>,
     i2c_started: Cell<bool>,
     pub fills: RefCell<Vec<(u16, usize)>>,
     pub output_at_clear: Cell<usize>,
@@ -66,6 +67,7 @@ impl Model {
             screen_pixels,
             full_screen_fills: Cell::new(0),
             first_clear: RefCell::new(None),
+            boot_pixels: RefCell::default(),
             i2c_started: Cell::new(false),
             fills: RefCell::default(),
             output_at_clear: Cell::new(0),
@@ -123,12 +125,13 @@ impl SpiTransaction for Selected<'_> {
         self.data = data;
     }
     fn write(&mut self, bytes: &[u8]) {
-        if self.mode == SpiMode::DisplayWrite && !self.data {
-            self.model
-                .0
-                .lcd_commands
-                .borrow_mut()
-                .extend_from_slice(bytes);
+        let io = &self.model.0;
+        if self.mode == SpiMode::DisplayWrite {
+            if !self.data {
+                io.lcd_commands.borrow_mut().extend_from_slice(bytes);
+            } else if !io.i2c_started.get() && io.lcd_commands.borrow().last() == Some(&0x2c) {
+                io.boot_pixels.borrow_mut().extend_from_slice(bytes);
+            }
         }
     }
     fn read(&mut self, dst: &mut [u8]) {

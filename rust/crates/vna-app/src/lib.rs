@@ -33,6 +33,7 @@ pub use sweep_port::Port;
 
 pub trait Profile<const N: usize>: plot::Board {
     type Panel: PanelFamily;
+    const NAME: &'static [u8];
     const CAPS: &'static board::Capabilities;
     const UI: vna_core::ui::Board;
     const LAYOUT: Layout<N>;
@@ -42,6 +43,7 @@ pub trait Profile<const N: usize>: plot::Board {
 }
 impl Profile<{ storage::H_POINTS }> for plot::H {
     type Panel = HPanel;
+    const NAME: &'static [u8] = b"NanoVNA-H";
     const CAPS: &'static board::Capabilities = &board::H;
     const UI: vna_core::ui::Board = vna_core::ui::H;
     const LAYOUT: Layout<{ storage::H_POINTS }> = storage::H;
@@ -53,6 +55,7 @@ impl Profile<{ storage::H_POINTS }> for plot::H {
 }
 impl Profile<{ storage::H4_POINTS }> for plot::H4 {
     type Panel = H4Panel;
+    const NAME: &'static [u8] = b"NanoVNA-H 4";
     const CAPS: &'static board::Capabilities = &board::H4;
     const UI: vna_core::ui::Board = vna_core::ui::H4;
     const LAYOUT: Layout<{ storage::H4_POINTS }> = storage::H4;
@@ -139,37 +142,17 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         app.load_default_properties();
     }
     hw.audio.reference(app.config.if_frequency);
-    let mut panel = Lcd::with_panel(H::Board::panel(), hw.lcd_reset);
-    let _ = panel.init(&mut hw.spi, hw.clock);
-    let (w, h) = H::Board::CAPS.lcd_size;
-    panel.fill(&mut hw.spi, 0, 0, w, h, vna_core::gfx::Pixel::BLACK.0);
-    if H::Board::CAPS.backlight_dac {
-        vna_drivers::lcd::set_brightness(&mut hw.dac, H::BACKLIGHT_CHANNEL, app.config.brightness);
-    }
-    if app.vna_mode(app::vna_mode::FLIP_DISPLAY) {
-        panel.set_flip(&mut hw.spi, true);
-    }
     let mode = BandMode::from_raw(app.config.band_mode.into());
-    let mut synth = Si5351::new(
+    let synth = Si5351::new(
         mode,
         app.config.crystal_frequency,
         app.config.harmonic_threshold,
         app.config.if_frequency,
     );
-    let _ = synth.init(&mut hw.i2c, hw.clock, mode);
-    let mut card = SdCard::c_compat();
-    let _ = card.initialize(&mut hw.spi, hw.clock);
-    let _ = Tlv320Aic3204::init(&mut hw.i2c);
-    hw.clock.delay(Ticks::from_ms(200));
-    hw.graph.init();
-    let console = hw.console.insert((
-        Console::default(),
-        Wire::new(hw.cdc, hw.uart, hw.clock, commands::connection(app)),
-    ));
-    let mut port = Port {
+    let mut port = Port::<H, N> {
         measurements: hw.measurements,
         graph: hw.graph,
-        card,
+        card: SdCard::c_compat(),
         ui: vna_core::ui::Ui::new(H::Board::UI),
         ui_font: vna_core::gfx::FontKind::Normal,
         ui_fg: vna_core::gfx::Pixel::BLACK,
@@ -178,9 +161,9 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         input_bits: 0,
         flip_redraw_pending: false,
         workspace: hw.workspace,
-        console: Some(console),
+        console: None,
         storage,
-        panel,
+        panel: Lcd::with_panel(H::Board::panel(), hw.lcd_reset),
         synth,
         flash: hw.flash,
         rtc: hw.rtc,
@@ -196,6 +179,23 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         sweep_color: app.config.palette[17],
         grid_color: app.config.palette[2],
     };
+    let _ = port.panel.init(&mut port.spi, port.clock);
+    port.draw_boot(&app.config.palette);
+    if H::Board::CAPS.backlight_dac {
+        vna_drivers::lcd::set_brightness(&mut hw.dac, H::BACKLIGHT_CHANNEL, app.config.brightness);
+    }
+    if app.vna_mode(app::vna_mode::FLIP_DISPLAY) {
+        port.panel.set_flip(&mut port.spi, true);
+    }
+    let _ = port.synth.init(&mut port.i2c, port.clock, mode);
+    let _ = port.card.initialize(&mut port.spi, port.clock);
+    let _ = Tlv320Aic3204::init(&mut port.i2c);
+    port.clock.delay(Ticks::from_ms(200));
+    port.graph.init();
+    port.console = Some(hw.console.insert((
+        Console::default(),
+        Wire::new(hw.cdc, hw.uart, port.clock, commands::connection(app)),
+    )));
     port.apply_properties(app);
     app.request_to_redraw(app::redraw::PLOT | app::redraw::ALL);
     port
