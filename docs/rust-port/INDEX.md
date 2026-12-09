@@ -6,7 +6,7 @@ Cairn campaign: `nanovna-rust-port`. Lead: `role/nanovna-rust-port/root`.
 Assignments, blockers and decisions are tracked in the Cairn campaign ledger (`cairn ledger get --campaign nanovna-rust-port`).
 This file is the status record of the campaign. The documentarian keeps it current on `master`. It is not a reviewed scope.
 
-Snapshot: 2026-12-08 16:08 PST, covers `master` up to `a4b9a50`.
+Snapshot: 2026-12-08 16:18 PST, covers `master` up to `50ca6c3`.
 
 - Owner decision pending: how to fit the NanoVNA-H. A size projection says the full image does not fit (R15b pending). See the next section.
 - Architecture: [DECISION.md](DECISION.md) revision 5 is approved (R09b) and on `master` as `3aadba7`: one thread, blocking calls, no executor.
@@ -31,7 +31,7 @@ A first size projection says that the full Rust firmware does not fit the NanoVN
 
 Options:
 
-1. Keep every feature. Adopt A24 now. Allow a pinned nightly compiler for this board. Reduce every module to the size of its C. Decide about fallbacks at the first linked image.
+1. Keep every feature. Adopt A24 now. Allow a pinned nightly compiler for this board. Reduce every module to the size of its C. Decide about fallbacks at the first full linked image.
 2. Remove features from this board. Candidates by C size: measurement functions (about 6.4 KiB), one of five calibration slots (4.1 KiB, with A24), Touchstone import (1.1 KiB), TIFF (0.7 KiB) and BMP loading.
 3. Mix C and Rust on this board. Keep C where Rust is larger (console, files). It fits sooner, but this board is then not a full Rust port.
 4. Do the NanoVNA-H4 first. It has no flash pressure. This board then gets fewer features, or follows later.
@@ -41,8 +41,8 @@ The lead recommends option 1, with A24 approved now. The lead also asks for an a
 Limits of these figures:
 
 - Three quarters of the C code, above all the user interface, is estimated from the ported modules.
-- The projection starts from 24,332 B of fixed code, an earlier design. The current design measures 28,170 B, so the real gap can be larger.
-- The first linked image (T13) is expected in one to two hours (lead, 16:05). It replaces this projection.
+- The projection starts from 24,332 B of fixed code, an earlier design. The current design measures 28,170 B, so the real gap can be larger. The lead asked about this.
+- A first partial link exists (27,268 B), without much of the application. A full linked image replaces this projection.
 ## Model pool
 
 | Requested | Runner | Resolved identifier | Note |
@@ -100,23 +100,25 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | T03 | Feature inventory, compatibility list, C baseline, test matrix | none | agent-3610 | landed | Updated notes are on `master` (`996b7ab`). |
 | T04 | Math and signal processing | T01 workspace | agent-3614 | approved, not landed | Fully approved (R06b). Waits to land. |
 | T05 | First storage and calibration port | T01 workspace | agent-3615 | landed | Landed before review (`c981549`, `5a64e72`, `238eeb0`). T05b replaces it. |
-| T05b | Storage and calibration at the size of C | T05 | agent-3615 | approved, not landed | Approved (R13). Check R13c comes before it lands, with the state change. |
-| T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | changes required | State change approved (R13). The fix for R14 (sweep engine) is in progress. |
-| T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | in progress | Formatter approved (R10c). Check R10d comes before it lands. Console not in review. |
+| T05b | Storage and calibration at the size of C | T05 | agent-3615 | landed | On `master` (`50ca6c3`). |
+| T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | changes required | State is on `master`. The fix for R14 (sweep engine) is in progress. |
+| T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | in progress | Formatter approved (R10d) and next to land. Console not in review. |
 | T08a | Display driver, text and drawing | T01 boundary | agent-3620 | in review | In review R17. |
 | T08b | Plot | T04, T07 formatter, T08a | agent-3618 | changes required | R19b asks for one fix. A closing check follows. |
 | T08c | User interface and menus | T06, T08a, T08b | agent-3627 | in progress | One of its tests used 49.6 GiB of memory and was stopped. |
 | T08d | Measurement functions | T04, T08b | agent-3614 | changes required | R16 asks for changes to tests and notes. |
-| T09a | SD card driver and FatFs wrapper | T01 boundary | agent-3619 | in review | Closing check R08c (`2ef3e61`). |
+| T09a | SD card driver and FatFs wrapper | T01 boundary | agent-3619 | in review | Closing check R08c (`2ef3e61`, `47755f6`). |
 | T09b | Touchstone and calibration files | T05b | agent-3615 | in review | In review R23 (`990a8c1`). |
 | T10 | Synthesizer and audio codec drivers | T01 boundary | agent-3619 | in review | In review R22 (`f296ea8`). |
 | T11 | Host instrument simulator | T01 boundary, T02 | not assigned | planned | A first simulator crate is part of T01. |
 | T12 | Target code under a CPU emulator | T02, T04 | agent-3629 | in review | Harness in review R20. |
 | T12a | Whole-application C oracle | T02 | agent-3626 | in progress | First milestone in progress. |
-| T13 | NanoVNA-H image integration | T01, E1, E5 | agent-3611 | in progress | Module versions assembled. A linked image is next. |
+| T13 | NanoVNA-H image integration | T01, E1, E5 | agent-3611 | in progress | First partial link: 27,268 B of flash. |
 | T13a | Size tool and whole-image size projection | T01 | agent-3622 | in review | In review R15b (`359ff29`). |
-| E8 | Experiment: storage layout on the NanoVNA-H | none | agent-3615 | done | Two layouts measured (`1f304db`). Part of the owner decision. |
+| E8 | Experiment: storage layout on the NanoVNA-H | none | agent-3615 | in review | Two layouts measured (`1f304db`). In review R24. Part of the owner decision. |
 | E9 | Experiment: smaller plot cache | none | agent-3618 | done | Saves 506 B of RAM for 92 B of flash. Optional commit. |
+| E10-SD | Size pass on the SD code | T09a | agent-3619 | in progress | Starts from 1,544 B against 982 B of C. |
+| E10-LCD | Size pass on display text and cell drawing | T08a | agent-3620 | in progress | Starts from 1,602 B against 980 B, and 978 B against 640 B. |
 | T14 | NanoVNA-H4 image integration | T13 | agent-3611 (after T13) | planned |  |
 | T15 | Whole-microcontroller emulation | T13 or T14 image | not assigned | planned | Only if a test needs it. |
 | T16 | Hardware qualification | T13, T14 | not assigned | planned | Some checks are blocked. See open risks. |
@@ -150,15 +152,15 @@ One row per review. Approval is bound to the commit shown.
 | R10 | Number formatter (reviewed as `94c596d`, same patch) | `77b28c6` | GPT-6.2 Sol | Gemini 4 Neon | Approve with required changes | With R10c |
 | R10b | Re-check of the formatter fixes | `c3eab64` | GPT-6.2 Sol | Gemini 4 Neon | Approve | Not yet |
 | R10c | Formatter size commit | `cb8d567` | GPT-6.2 Sol | Gemini 4 Neon | Approve | Not yet |
-| R10d | Formatter moved to the pinned C copy | `dcb6d9b` | GPT-6.2 Sol | Gemini 4 Neon | In review | No |
+| R10d | Formatter moved to the pinned C copy | `dcb6d9b` | GPT-6.2 Sol | Gemini 4 Neon | Approve | Not yet |
 | R11 | One-thread boundary signatures | `212adf9` | GPT-6.2 Astra | Gemini 4 Neon | Approve with required changes | With R11c |
 | R11b | Re-check of the signature fixes | `7d2ec35` | GPT-6.2 Astra | Gemini 4 Neon | Approve with required changes | With R11c |
 | R11c | Closing check of the signatures | `851471c` | GPT-6.2 Astra | Gemini 4 Neon | Approve | Not yet |
 | R11d | Added wait-for-interrupt call | `80f18a9` | GPT-6.2 Astra | Gemini 4 Neon | In review | No |
 | R12 | Verification plan and C reference data | `67baf7f` | Claude Opus 5.5 | Gemini 4 Neon | Approve with required changes | With R12b |
 | R12b | Re-check of the verification fixes | `a59064f` | Claude Opus 5.5 | Gemini 4 Neon | Approve | `08d5f8c` |
-| R13 | Re-check of R07 fixes, and the state change | `d8e7ebe, 5178cf9` | GPT-6.2 Sol, Claude Fable 5.2 | Claude Opus 5.5 | Approve | Not yet |
-| R13c | Storage and state moved to the pinned C copy | `708165d` | Claude Fable 5.2 | Claude Opus 5.5 | In review | No |
+| R13 | Re-check of R07 fixes, and the state change | `d8e7ebe, 5178cf9` | GPT-6.2 Sol, Claude Fable 5.2 | Claude Opus 5.5 | Approve | `50ca6c3` |
+| R13c | Storage and state moved to the pinned C copy | `708165d` | Claude Fable 5.2 | Claude Opus 5.5 | Approve | `50ca6c3` |
 | R14 | Sweep engine | `2df07ca` | Claude Fable 5.2 | Gemini 4 Neon | Approve with required changes | No |
 | R15 | Shared size tool | `1206193` | Claude Opus 5.5 | Claude Fable 5.2 | Changes required | With R15b |
 | R15b | Size tool fixes and the whole-image projection | `359ff29` | Claude Opus 5.5 | Gemini 4 Neon | In review | No |
@@ -172,6 +174,7 @@ One row per review. Approval is bound to the commit shown.
 | R21 | Whole board layer | `e888ed9` | GPT-6.2 Astra | Claude Opus 5.5 | Approve with required changes | No |
 | R22 | Synthesizer and codec drivers | `f296ea8` | Gemini 4 Hydrogen | Claude Opus 5.5 | In review | No |
 | R23 | File formats and file layer | `990a8c1` | GPT-6.2 Sol | Claude Opus 5.5 | In review | No |
+| R24 | Experiment: storage layouts A24 and B24 | `1f304db` | GPT-6.2 Sol | Claude Fable 5.2 | In review | No |
 
 Main findings:
 
@@ -256,7 +259,7 @@ The first linked image (T13) will give the real figure. The levers are the divis
 
 Kept in [MATRIX.md](MATRIX.md). States: PASS, FAIL, UNIMPLEMENTED, BLOCKED, NOT APPLICABLE.
 
-At `a4b9a50`: 133 feature rows and 16 retained-C rows, 8 evidence cells each. 1,044 cells UNIMPLEMENTED, 148 NOT APPLICABLE, none PASS, FAIL or BLOCKED. Host C oracles need `-fshort-enums -funsigned-char` to match the target compiler (agent-3626). Hardware availability is below.
+At `50ca6c3`: 133 feature rows and 16 retained-C rows, 8 evidence cells each. 1,044 cells UNIMPLEMENTED, 148 NOT APPLICABLE, none PASS, FAIL or BLOCKED. Host C oracles need `-fshort-enums -funsigned-char` to match the target compiler (agent-3626). Hardware availability is below.
 
 ## Hardware availability and qualification
 
@@ -269,7 +272,6 @@ At `a4b9a50`: 133 feature rows and 16 retained-C rows, 8 evidence cells each. 1,
 | Ledger key | Item | Owner |
 |---|---|---|
 | `f072-flash-fit` | Projection (R15b pending): the full image is 12,982 B over at best. Fixed code is 28,170 B against a 24,000 B gate. | lead |
-| `c-baseline-moved` | The helper that pins the C sources is on `master` (`a4b9a50`). The ledger still marks the blocker open. | lead |
 | `hw-h4-absent` | No NanoVNA-H4 (F303) board. Every F303 hardware check is BLOCKED. A handoff is required. | lead |
 | `hw-rust-write-auth` | The approval covers only one C candidate window on the F072 unit. A Rust image needs a new approval. | owner |
 | `codex-3-login` | The `codex-3` subscription asks for an interactive sign-in. | owner |
@@ -301,7 +303,7 @@ The Rust port is written to use the correct behavior. That code has not landed.
 
 ## C changes after the baseline
 
-From git, 2026-12-08. These commits come from C work outside the campaign. The port imports them in one later step. agent-3610 keeps the task mapping in `BASELINE.md` (in check R04f).
+From git, 2026-12-08. These commits come from C work outside the campaign. The port imports them in one later step. agent-3610 keeps the task mapping in `BASELINE.md` (updated in `996b7ab`).
 
 | Commit | Time | Change | C files |
 |---|---|---|---|
@@ -321,8 +323,9 @@ From git, 2026-12-08. These commits come from C work outside the campaign. The p
 
 ## Where sources disagree
 
-- Fixed code: the size projection uses 24,332 B (earlier design, before the board methods). The current design measures 28,170 B (ledger `f072-flash-fit`).
+- Fixed code: the size projection uses 24,332 B (earlier design, before the board methods). The current design measures 28,170 B (ledger `f072-flash-fit`). The lead asked agent-3622 and agent-3613.
+- The first partial link (27,268 B, `93f8062`) is smaller than the fixed code alone (28,170 B). The two are not measured in the same way, and the difference is not explained yet.
 - SD code size: the lead gives 1,684 B against 1,078 B of C. The size tool gives 1,544 B against 982 B (`b67854c`). The R08 reviewer gave 1,472 B against 1,070 B.
 - Console C size: an earlier lead note compared about 12.8 KiB with about 9 KiB of C. The lead now gives 16,348 B against 12,233 B. The scope is not stated.
-- Display text and drawing: the author's probe gives 1,936 B against 870 B of C. The size tool gives 4,399 B against 3,777 B, with a different scope.
-- `COMPAT.md` on `master` still describes a cooperative executor for filesystem calls. `DECISION.md` revision 5 has no executor.
+- Display text and drawing: the author's probe gives 1,936 B against 870 B of C. The size tool gives 4,399 B against 3,777 B. The E10-LCD item gives 1,602 B against 980 B. The scopes differ.
+- `COMPAT.md` on `master` still describes a cooperative executor for filesystem calls. `DECISION.md` revision 5 has no executor. The lead gave the fix to agent-3610.
