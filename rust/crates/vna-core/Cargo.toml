@@ -12,4 +12,4 @@ critical-section = "1.2"
 
 [dev-dependencies]
 critical-section = { version = "1.2", features = ["std"] }
-vna-drivers.workspace = true
+vna-sd.workspace = true

@@ -55,6 +55,8 @@ restore_after_cal_read_error;^restore_after_cal_read_error$;[.]t06_restore_after
 config_recall caldata_recall get_properties;^(config_recall|caldata_recall|get_properties)$;11recall_slot|13recall_config|23apply_loaded_properties|8vna_core7storage'
 settings_rust='[.]t06_(load_settings|load_properties|restore_after_cal_read_error|update_backup)$|8settings|8vna_core7storage'
 sweep_rust='[.]t06_(audio_block|sweep|sweep_mask|reacquire_sweep|prepare_touchstone_export|scan|cal_collect|loop_step|dump_start|restore_domain_mode|remeasure_import_grid)$|8vna_core5sweep'
+fatfs_hook_sym=$(awk '!/^[[:space:]]*(#|$)/ { out = (out ? out "|" : "") $1 } END { print "(" out ")" }' ../fatfs_probe_hooks.txt)
+fatfs_hook_sec="^[.]text[.]${fatfs_hook_sym}$"
 
 probe() { # board target [feature]
     cargo build --locked --release --target "$2" ${3:+--features "$3"} >&2
@@ -62,12 +64,31 @@ probe() { # board target [feature]
     work=$(mktemp -d "$CARGO_TARGET_DIR/probe.XXXXXXXX")
     object=$("$arm_bin/arm-none-eabi-ar" t "$archive" | grep '^t06_size')
     (cd "$work" && "$arm_bin/arm-none-eabi-ar" x "$archive" "$object")
-    "$arm_bin/arm-none-eabi-size" -A "$work/$object" | awk -v board="$1" '
+    if "$arm_bin/arm-none-eabi-nm" "$work/$object" | awk -v allow="^${fatfs_hook_sym}$" '
+        $NF ~ /vna_fatfs/ && $NF !~ allow { print > "/dev/stderr"; bad = 1 }
+        END { exit bad }'; then
+        :
+    else
+        echo "$1 Rust probe contains unexpected vna_fatfs symbol" >&2
+        rm -r "$work"
+        exit 1
+    fi
+    "$arm_bin/arm-none-eabi-size" -A "$work/$object" | awk -v board="$1" -v allow="$fatfs_hook_sec" '
+        $1 ~ /^[.](text|rodata|data|bss)/ && $1 ~ allow { excluded += $2; next }
+        $1 ~ /^[.](text|rodata|data|bss)/ && $1 ~ /vna_fatfs/ {
+            print board " Rust probe contains unexpected vna_fatfs section: " $1 > "/dev/stderr"
+            bad = 1
+            next
+        }
         $1 ~ /^\.text/ { text += $2 } $1 ~ /^\.rodata/ { rodata += $2 }
         $1 ~ /^\.data/ { data += $2 } $1 ~ /^\.bss/ { bss += $2 }
-        END { printf "%s Rust probe: text %d, rodata %d, total %d, .data %d, .bss %d (with the zeroed state)\n", board, text, rodata, text + rodata, data, bss }'
+        END {
+            if (bad) exit 1
+            printf "%s Rust probe: text %d, rodata %d, total %d, .data %d, .bss %d (with the zeroed state); excluded vna-fatfs hooks: %d B\n",
+                board, text, rodata, text + rodata, data, bss, excluded
+        }'
     "$arm_bin/arm-none-eabi-size" -A "$work/$object" |
-        awk '$1 ~ /^[.](text|rodata)/ { print $1, $2 }' > "$CARGO_TARGET_DIR/$1.rust.sections"
+        awk -v allow="$fatfs_hook_sec" '$1 ~ /^[.](text|rodata)/ && $1 !~ allow { print $1, $2 }' > "$CARGO_TARGET_DIR/$1.rust.sections"
     awk -v board="$1" -v sweep="$sweep_rust" -v settings="$settings_rust" '
         { if ($1 ~ settings) t += $2; else if ($1 ~ sweep) s += $2; else a += $2 }
         END { printf "%s Rust code and constants: state group %d, sweep group %d, settings group %d\n", board, a, s, t }' \

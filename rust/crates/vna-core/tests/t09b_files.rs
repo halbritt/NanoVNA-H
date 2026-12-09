@@ -9,9 +9,9 @@ use vna_core::files::{
     image::{self, Panel, Screen},
     script, shell, touchstone,
 };
-use vna_drivers::sd::DiskResult;
 use vna_fatfs::DiskBackend;
 use vna_hal::workspace::HWorkspace;
+use vna_sd::sd::DiskResult;
 
 struct Fat12Disk {
     bytes: Vec<u8>,
