@@ -13,8 +13,16 @@ use vna_fatfs::DiskBackend;
 use vna_hal::workspace::HWorkspace;
 use vna_sd::sd::DiskResult;
 
-#[path = "t09b_files/sd_read.rs"]
-mod sd_read;
+mod sd_read {
+    include!("t09b_files/sd_read.rs");
+
+    #[test]
+    fn sd_read_frames_and_handle_lifetime_match_both_later_c_pins() {
+        // matrix: CMD-sd_read H,H4 [query,error]
+        // matrix: SD-RECOVERY H,H4 [error,effect]
+        compare_frames_and_handle_lifetime();
+    }
+}
 
 struct Fat12Disk {
     bytes: Vec<u8>,

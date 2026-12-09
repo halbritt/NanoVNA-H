@@ -130,12 +130,14 @@ fn exercise<B: Profile<P>, const P: usize>(chip: &str) {
 
 #[test]
 fn sd_read_commands_use_the_board_volume_and_console_writer() {
+    // matrix: CMD-sd_read H,H4 [usage,query,error]
     exercise::<plot::H, { storage::H_POINTS }>("F072");
     exercise::<plot::H4, { storage::H4_POINTS }>("F303");
 }
 
 #[test]
 fn sd_read_h4_uses_the_full_exfat_size() {
+    // matrix: CMD-sd_read H4 [query,error]
     use std::{fs::File, os::unix::fs::FileExt, process::Command};
     use vna_fatfs::{OpenMode, f303::MountedVolume};
 

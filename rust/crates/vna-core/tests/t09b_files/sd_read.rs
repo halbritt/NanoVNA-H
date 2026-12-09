@@ -59,8 +59,7 @@ fn compare(exe: &COracle, size: u64, mode: ReadMode, fault: Faults) {
     assert_eq!(wire, frame, "{exe:?} {size} {mode:?} {fault:?}");
 }
 
-#[test]
-fn sd_read_frames_and_handle_lifetime_match_both_later_c_pins() {
+fn compare_frames_and_handle_lifetime() {
     let no_fault = Faults::default();
     for revision in ["wire", "release"] {
         for (chip, _) in BOARDS {
