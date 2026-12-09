@@ -520,6 +520,23 @@ at an offset that the tool does not know. The case of `control_escape` that give
 stack argument now calls a callee that reads it. At 5cd5427 the output is the
 same as cd624f7's, every through query included.
 
+A further narrowing (fix B) restricts register passing at a direct call (`bl`)
+to the argument registers (`r0`-`r3`) that the callee can read before writing on
+every path (`entry_reads`): forward must-written dataflow over each function's
+control flow graph (intersection at joins; read operands, `push`/`stmia` lists
+and `str`/`strb`/`strh` sources count as reads), closed to a fixpoint over
+direct callees (`bl`) and branches into other functions. Indirect calls and
+tail calls (`blx`/`bx rN`), unmodelled instructions, and variadic entries fail
+closed to all four registers. For functions with a DWARF subprogram entry,
+formal parameters are mapped to AAPCS `r0`-`r3` registers; where machine code
+reads a register that DWARF does not name, the callee falls back to all four
+and the report names it (`dwarf_mismatches`). `control_entry_reads` passes when a
+callee ignores or overwrites a stale stack address in `r1` before reading `r1`
+(failing on 91d052b), and `control_entry_reads_fail_closed` keeps calls
+unresolved across one-path reads, one-path writes before a read, callee/tail
+readers, indirect calls, unmodelled instructions, DWARF mismatches, variadic
+entries, `push` saves and `str` spills.
+
 The self-test covers:
 - frames over the control flow graph, including a shrink-wrapped return and
   a cold block after an early `add sp`; the frame pointer epilogue, a
