@@ -63,7 +63,11 @@ of a register that the tool follows. The tool assumes that code reaches through 
 only the words at and above it (compilers form an address in a frame by adding a non-negative
 offset; a register offset that is a known constant is added as it is, negative or not) and that
 a callee given one, in r0-r3 or in a stack argument, stores it, or returns an address derived
-from it, only at or above it. Once a path stored a stack address through a pointer, a word
+from it, only at or above it. A callee reads its stack arguments through its own stack pointer:
+one that touches its stack only below its entry stack pointer, at offsets that the tool knows,
+holds no address at or above it, lets no stack address leave and enters only such functions by
+its tail calls reads none (no_stack_args), as the stack arguments of its own calls lie in its
+frame; a bl to it gives it r0-r3 only. Once a path stored a stack address through a pointer, a word
 loaded through any pointer may be that address. A load through a register that may hold a
 stack address reads a word that the tool cannot name.
 
@@ -559,7 +563,8 @@ def step(img, insn, state):
     ("ge", KEY): every word at or above KEY); and out, the floor of the stack addresses that a
     path stored through a pointer (a register that holds no stack address, or a received one),
     None for none. A callee is given the stack addresses in r0-r3 and in a stack argument (a word
-    at or above the stack pointer, as Flow.escapes counts them). An address that a callee
+    at or above the stack pointer, as Flow.escapes counts them); a direct callee that reads no
+    stack argument (no_stack_args) is given those in r0-r3 only. An address that a callee
     returns, or stores at or above an address that it was given, has the floor RECEIVED, and so
     has every word loaded through a pointer once out is set: it may be an address stored there,
     or one that a callee read from there and returned (a call's result is no stack address here,
@@ -603,8 +608,10 @@ def step(img, insn, state):
     elif mn == "pop":
         depth = max(0, depth - 4 * nregs(ops))
     if mn in ("bl", "blx"):
+        quiet = mn == "bl" and int(ops.split()[0], 16) in getattr(img, "no_stack_args", ())
         given = functools.reduce(lower, [may[r] for r in ARGS if r in may]
-                                 + [fl for key, fl in spw.items() if type(key) is tuple or key >= -depth], None)
+                                 + ([] if quiet else [fl for key, fl in spw.items()
+                                                      if type(key) is tuple or key >= -depth]), None)
         if given is not None:  # a callee given a stack address may store it at or above itself, or return it
             hold(("ge", given), RECEIVED)
         for r in CLOBBER:
@@ -763,6 +770,73 @@ def join(a, b):
 START = (0, {}, {}, {}, {}, None)
 
 
+def touches_above(insn, state):
+    """Whether an instruction may touch a stack word at or above the stack pointer at the
+    function's entry (no_stack_args): through sp or a register that holds a stack address on every
+    path, at a word that reaches key 0 or at an offset that the tool does not know; or through a
+    register that may hold a stack address, at any offset."""
+    _, mn, ops = insn
+    depth, consts, sp, may = state[0], state[1], state[2], state[3]
+    if mn == "pop":
+        return 4 * nregs(ops) - depth > 0
+    if mn in ("ldmia", "stmia"):
+        base = ops.split(",")[0].rstrip("!").strip()
+        return 4 * nregs(ops) - sp[base] > 0 if base in sp else base in may
+    size = {"ldr": 4, "str": 4, "ldrh": 2, "ldrsh": 2, "strh": 2, "ldrb": 1, "ldrsb": 1, "strb": 1}.get(mn)
+    if size is None:
+        return False
+    m = re.match(r"r\d+, \[(r\d+|sp)(?:, #(\d+))?\]$", ops)
+    if m:
+        s = depth if m.group(1) == "sp" else sp.get(m.group(1))
+        return int(m.group(2) or 0) - s + size > 0 if s is not None else m.group(1) in may
+    m = re.match(r"r\d+, \[(r\d+), (r\d+)\]$", ops)
+    if m:
+        for b, i in ((m.group(1), m.group(2)), (m.group(2), m.group(1))):
+            if b in sp:
+                return i not in consts or signed(consts[i]) - sp[b] + size > 0
+        return m.group(1) in may or m.group(2) in may
+    return False
+
+
+def no_stack_args(img, flows):
+    """The functions that read no stack argument, so that a bl to one gives it the stack addresses
+    in r0-r3 only (step): a function whose depth is the same on every path, that touches its stack
+    only below its entry stack pointer (touches_above), holds no address at or above it and none
+    that it does not know exactly (a floor is a bound below: it may reach above), lets no
+    stack address leave (Flow.escapes), and whose tail calls (a branch or a computed jump into
+    another function, a bl before it pushes a frame) enter only such functions. A register tail
+    call (bx rN, or blx before a frame) or a function without code may read them. The stack
+    arguments that a function passes to its own calls lie in its frame, below that pointer."""
+    ok, tails = set(), {}
+    for f in img.starts:
+        flow = flows.get(f)
+        if flow is None or not flow.ins or flow.state is None or not flow.exact or flow.escaped is not None:
+            continue
+        ts = set(flow.tails)
+        for k, insn in enumerate(flow.ins):
+            a, mn, ops = insn
+            st = flow.state[k]
+            out = flow.outs[k]
+            if touches_above(insn, st) or any(v <= 0 for v in out[2].values()) \
+                    or any(fl != RECEIVED for r, fl in out[3].items() if r not in out[2]):
+                break  # an address that it does not know exactly may lie at or above its entry
+            if (mn == "bx" and ops != "lr") or (mn == "blx" and st[0] == 0):
+                break
+            if mn == "bl" and st[0] == 0:
+                ts.add(enters(img, f, int(ops.split()[0], 16), a, call=True))
+        else:
+            ok.add(f)
+            tails[f] = ts
+    changed = True
+    while changed:
+        changed = False
+        for f in sorted(ok):
+            if any(t not in ok for t in tails[f]):
+                ok.discard(f)
+                changed = True
+    return ok
+
+
 class Flow:
     """The control flow graph of one function, the state at each instruction, and the queries
     that follow every path back from an instruction (module docstring)."""
@@ -773,11 +847,14 @@ class Flow:
         at = {a: k for k, (a, _, _) in enumerate(ins)}
 
         def inside(t, a, what):
-            if enters(img, f, t, a) is not None:
+            e = enters(img, f, t, a)
+            if e is not None:  # a tail call (no_stack_args)
+                self.tails.add(e)
                 return []
             if t not in at:
                 raise ToolError(f"{img.label[f]} {a:#x}: {what} {t:#x}, not an instruction of the function")
             return [at[t]]
+        self.tails = set()
         self.succ = []
         for k, (a, mn, ops) in enumerate(ins):
             nxt = [k + 1] if k + 1 < n else []
@@ -958,7 +1035,9 @@ class Flow:
         loaded or computed it, or a string: "entry rN" (the register's value at the function's
         entry), "stack argument" (a word of the caller's frame that no path writes), "call" (a
         call's result) or "lost: WHY" (the tool cannot follow it). Register moves, additions of
-        constants and the stack words that the function wrote are followed (stores)."""
+        constants, the base that ldmia or stmia writes back (the base before it plus 4 for each
+        register; in a loop the chain grows past eight steps and is lost) and the stack words that
+        the function wrote are followed (stores)."""
         out = set()
         for d in self.defs(k, reg):
             if hops > 8:
@@ -989,6 +1068,10 @@ class Flow:
             return {(d, 0, reg)}
         if is_move(mn, ops):
             return self.origins(d, regs[1], hops + 1)
+        if mn in ("ldmia", "stmia") and "!" in ops and reg == ops.split(",")[0].rstrip("!").strip():
+            # the writeback (Thumb: an ldmia whose list holds its base has none, and no "!"): the
+            # base before it plus 4 for each register
+            return {(j, a + 4 * nregs(ops), r) for j, a, r in self.origins(d, reg, hops + 1)}
         key = self.read_key(d, reg)
         if key is None:
             if mn in ("ldr", "ldmia") and set(re.findall(r"r\d+", ops.split(",", 1)[1] if mn == "ldr" else
@@ -1310,7 +1393,18 @@ class Bound:
         for a, t in targets.items():
             if isinstance(t, str):
                 raise ToolError(t)
-        self.frames, self.calls, sites, jumps = analyse(img, self.flow, self.switches)
+        # The callees that read no stack argument narrow what a call gives (step, no_stack_args):
+        # found on the flows that assume none, then on the flows that assume those found, until
+        # they stay the same (fewer addresses given, fewer leave: the set only grows).
+        img.no_stack_args = set()
+        for _ in range(4):
+            self.frames, self.calls, sites, jumps = analyse(img, self.flow, self.switches)
+            quiet = no_stack_args(img, self.flow)
+            if quiet == img.no_stack_args:
+                break
+            img.no_stack_args = quiet
+        else:
+            raise ToolError("stack arguments: the callees that read none change with the flows")
         self.site_addrs = {a for _, a, *_ in sites}
         self.sites_of = defaultdict(list)
         for f, a, *_ in sites:
@@ -2209,7 +2303,8 @@ def selftest():
 
 CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_views", "control_join", "control_through",
             "control_provenance", "control_sp_register", "control_prefix", "control_spill_kill",
-            "control_lost_base", "control_escape", "control_negative_offset", "control_arch", "control_jump_entries")
+            "control_lost_base", "control_escape", "control_negative_offset", "control_arch", "control_jump_entries",
+            "control_writeback", "control_writeback_count", "control_quiet_callee", "control_reading_callee")
 
 
 def controls(check, raises, failures):
@@ -2509,25 +2604,29 @@ def control_lost_base(check, raises):
 
 def control_escape(check, raises):
     """c6197e65 finding 3: S's vtable, loaded from T's supertrait pointer +20, waits in [sp, #8],
-    whose address then leaves the function: in a stack argument of a call, or stored through a
-    pointer before a call or before a load through that pointer. The call's result, or the word
-    loaded, may be that address, so the vtable loaded through it is a word that the tool cannot
-    name: the call is unresolved (a4c865f took T's vtable, m1 alone, for each). A call's result
-    when no address left, and a vtable loaded through the pointer before the store, resolve."""
+    whose address then leaves the function: in a stack argument of a call to a function that reads
+    it (arg0 returns [sp, #0]; c20 reads none, no_stack_args), or stored through a pointer before a
+    call or before a load through that pointer. The call's result, or the word loaded, may be that
+    address, so the vtable loaded through it is a word that the tool cannot name: the call is
+    unresolved (a4c865f took T's vtable, m1 alone, for each). A call's result when no address
+    left, and a vtable loaded through the pointer before the store, resolve."""
     vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
+    A0 = 0x2340
 
     def run(body):
         ins = [(F, "push", "{r4, r5, r6, r7, lr}"), (F + 2, "sub", "sp, #16")]
         for mn, ops in body + [("ldr", "r2, [r1, #12]"), ("blx", "r2"), ("add", "sp, #16"), ("pop", "{r4, r5, r6, r7, pc}")]:
             ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2), mn, ops))
-        b = one("_ZN1f", ins, METHODS, traits={F: {"T"}}, vtables=vts)
+        b = one("_ZN1f", ins, {**METHODS, A0: ("arg0", [(A0, "ldr", "r0, [sp, #0]"), (A0 + 2, "bx", "lr")])},
+                traits={F: {"T"}}, vtables=vts)
         return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
     spill = [("ldr", "r1, [r0, #4]"), ("ldr", "r1, [r1, #20]"), ("str", "r1, [sp, #8]"), ("add", "r4, sp, #8")]
     call = ("bl", f"{C20:x} <c20>")
     check("no address left: the call's result", run(spill + [call, ("ldr", "r1, [r0, #4]")]), ([[M1]], 0))
     check("a load through the pointer before the store", run(spill + [("ldr", "r1, [r3, #4]"), ("str", "r4, [r3, #0]")]),
           ([[M1]], 0))
-    check("in a stack argument of a call", run(spill + [("str", "r4, [sp, #0]"), call, ("ldr", "r1, [r0, #0]")]), ([], 1))
+    check("in a stack argument of a call", run(spill + [("str", "r4, [sp, #0]"), ("bl", f"{A0:x} <arg0>"),
+                                                        ("ldr", "r1, [r0, #0]")]), ([], 1))
     check("stored through a pointer, then a call", run(spill + [("str", "r4, [r3, #0]"), call, ("ldr", "r1, [r0, #0]")]),
           ([], 1))
     check("stored through a pointer, then loaded back", run(spill + [("str", "r4, [r3, #0]"), ("ldr", "r6, [r3, #0]"),
@@ -2564,6 +2663,111 @@ def control_negative_offset(check, raises):
     leave = [("ldr", "r6, [r4, r5]"), ("str", "r6, [r1, #0]"), ("str", "r2, [r1, #4]"), ("str", "r2, [sp, #4]")]
     check("r5 = 4: a load above the address", run(leave, c=4, setup=held, word="r3, [sp, #0]"), ([[SMALL]], 0))
     check("load through r4 + r5 of an address that leaves", run(leave, setup=held, word="r3, [sp, #0]"), ([], 1))
+
+
+def control_writeback(check, raises):
+    """R46e delta: ldmia rB!, {...} (or stmia) leaves rB plus 4 for each register, so the base of
+    a load is followed through it. An object's vtable word after a writeback and subs #8, a vtable
+    walked by ldmia to its supertrait pointer (+8, then +12: S's vtable), and an object's word
+    after stmia and subs #4 resolve (cd624f7 took the writeback for a load at an offset that it
+    does not know, or a value that it computes: unresolved, as T has a supertrait pointer)."""
+    vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
+
+    def run(body):
+        ins = [(F, "push", "{r4, r5, r6, r7, lr}")]
+        for mn, ops in body + [("ldr", "r2, [r1, #12]"), ("blx", "r2"), ("pop", "{r4, r5, r6, r7, pc}")]:
+            ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2), mn, ops))
+        b = one("_ZN1f", ins, METHODS, traits={F: {"T"}}, vtables=vts)
+        return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
+    check("an object's vtable word after a writeback and subs #8",
+          run([("mov", "r5, r0"), ("ldmia", "r5!, {r0, r1}"), ("subs", "r5, #8"), ("ldmia", "r5!, {r0, r1}")]),
+          ([[M1]], 0))
+    check("a vtable walked by ldmia to its supertrait pointer",
+          run([("ldr", "r5, [r0, #4]"), ("ldmia", "r5!, {r2, r3}"), ("ldr", "r1, [r5, #12]")]), ([[M1, SM]], 0))
+    check("an object's word after stmia and subs #4",
+          run([("mov", "r5, r0"), ("stmia", "r5!, {r2}"), ("subs", "r5, #4"), ("ldr", "r1, [r5, #4]")]), ([[M1]], 0))
+
+
+def control_writeback_count(check, raises):
+    """R46e delta: in a loop the tool cannot see how many times ldmia r5! has run, so r5 may be
+    the base plus any multiple of 8: the chain back through the writeback grows past eight steps,
+    the base is lost, and the call stays unresolved (T has a supertrait pointer)."""
+    vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
+    ins = [(F, "push", "{r4, r5, r6, r7, lr}"), (F + 2, "mov", "r5, r0"), (F + 4, "ldmia", "r5!, {r0, r1}"),
+           (F + 6, "cmp", "r0, #0"), (F + 8, "bne", f"{F + 4:x} <f+0x4>"), (F + 10, "ldr", "r2, [r1, #12]"),
+           (F + 12, "blx", "r2"), (F + 14, "pop", "{r4, r5, r6, r7, pc}")]
+    b = one("_ZN1f", ins, METHODS, traits={F: {"T"}}, vtables=vts)
+    check("a writeback in a loop", ([r[3] for r in b.resolved if r[0] == F], len(b.unresolved)), ([], 1))
+
+
+Q, Q2 = 0x2300, 0x2380
+
+
+def quiet_run(callee, more=None, words=None):
+    """f gives c20 the address sp+8, so every word at or above it may hold an address that c20
+    stored there; f then calls q with r0 = its own argument and r1 = 0, and calls through the
+    vtable at +4 of q's result."""
+    vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
+    body = [("push", "{r4, r5, r6, r7, lr}"), ("sub", "sp, #16"), ("mov", "r6, r0"), ("add", "r1, sp, #8"),
+            ("bl", f"{C20:x} <c20>"), ("movs", "r1, #0"), ("mov", "r0, r6"), ("bl", f"{Q:x} <q>"),
+            ("ldr", "r1, [r0, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2"), ("add", "sp, #16"),
+            ("pop", "{r4, r5, r6, r7, pc}")]
+    ins = []
+    for mn, ops in body:
+        ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2) if ins else F, mn, ops))
+    extra = {**METHODS, Q: ("_ZN1q", callee), **(more or {})}  # a Rust name: its register calls resolve by value
+    b = one("_ZN1f", ins, extra, traits={F: {"T"}}, vtables=vts, words=words)
+    return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
+
+
+def control_quiet_callee(check, raises):
+    """R46e delta: q loads a field of its argument and returns; it reads no stack argument, so the
+    bl gives it r0-r3 only, which hold no stack address, and the vtable that f loads through q's
+    result resolves (cd624f7 gave q the words at or above sp+8, so q's result was an address that
+    f may have received, and the vtable loaded through it a word that the tool cannot name)."""
+    check("q reads no stack argument", quiet_run([(Q, "ldr", "r0, [r0, #0]"), (Q + 2, "bx", "lr")]), ([[M1]], 0))
+
+
+def control_reading_callee(check, raises):
+    """R46e delta: a callee that may read a stack argument is still given every word at or above
+    the stack pointer, so q's result may be the address that c20 received and the call through it
+    stays unresolved: q reads [sp, #0] at its entry, tail-calls a function that does (by a branch,
+    through a register, or by a bl before it has a frame), lets an address of its own frame leave,
+    returns the address of its stack arguments or an address of its stack at an offset that the
+    tool does not know (or passes one to its tail call), reads through a stack address at an offset that
+    the tool does not know (an addition or a register offset), pops a word that it did not push,
+    or reads [sp, #4] at a depth that differs between paths (0 on one)."""
+    reads = [(Q2, "ldr", "r0, [sp, #0]"), (Q2 + 2, "bx", "lr")]
+    check("q reads its stack argument", quiet_run([(Q, "ldr", "r0, [sp, #0]"), (Q + 2, "bx", "lr")]), ([], 1))
+    check("q tail-calls a function that reads one", quiet_run([(Q, "b", f"{Q2:x} <q2>")], {Q2: ("q2", reads)}),
+          ([], 1))
+    check("q lets an address of its frame leave", quiet_run([(Q, "push", "{r7, lr}"), (Q + 2, "mov", "r0, sp"),
+                                                            (Q + 4, "bl", f"{C20:x} <c20>"),
+                                                            (Q + 8, "pop", "{r7, pc}")]), ([], 1))
+    check("q returns the address of its stack arguments", quiet_run([(Q, "mov", "r0, sp"), (Q + 2, "bx", "lr")]),
+          ([], 1))
+    check("q reads through a stack address at an offset not known",
+          quiet_run([(Q, "push", "{r7, lr}"), (Q + 2, "mov", "r1, sp"), (Q + 4, "adds", "r1, r1, r0"),
+                     (Q + 6, "ldr", "r0, [r1, #0]"), (Q + 8, "pop", "{r7, pc}")]), ([], 1))
+    check("q reads at a register offset not known", quiet_run([(Q, "push", "{r7, lr}"), (Q + 2, "mov", "r1, sp"),
+                                                                (Q + 4, "ldr", "r0, [r1, r0]"),
+                                                                (Q + 6, "pop", "{r7, pc}")]), ([], 1))
+    check("q pops its stack argument", quiet_run([(Q, "pop", "{r0}"), (Q + 2, "sub", "sp, #4"), (Q + 4, "bx", "lr")]),
+          ([], 1))
+    framed = [(Q, "push", "{r7, lr}"), (Q + 2, "sub", "sp, #8"), (Q + 4, "mov", "r1, sp"),
+              (Q + 6, "adds", "r1, r1, r0"), (Q + 8, "mov", "r0, r1"), (Q + 10, "add", "sp, #8")]
+    check("q returns an address of its stack at an offset not known",
+          quiet_run(framed + [(Q + 12, "pop", "{r7, pc}")]), ([], 1))
+    check("q passes one to its tail call",
+          quiet_run(framed + [(Q + 12, "pop", "{r7}"), (Q + 14, "pop", "{r2}"), (Q + 16, "mov", "lr, r2"),
+                              (Q + 18, "b", f"{Q2:x} <q2>")], {Q2: ("q2", [(Q2, "bx", "lr")])}), ([], 1))
+    check("q's depth differs between paths", quiet_run([(Q, "cmp", "r0, #0"), (Q + 2, "beq", f"{Q + 6:x} <q+0x6>"),
+                                                         (Q + 4, "sub", "sp, #8"), (Q + 6, "ldr", "r0, [sp, #4]"),
+                                                         (Q + 8, "bx", "lr")]), ([], 1))
+    check("q tail-calls through a register", quiet_run([(Q, "ldr", "r3, [pc, #4]"), (Q + 2, "bx", "r3")],
+                                                       {Q2: ("q2", reads)}, words={Q + 8: Q2 | 1}), ([], 1))
+    check("q calls a function that reads one before it has a frame",
+          quiet_run([(Q, "bl", f"{Q2:x} <q2>"), (Q + 4, "bx", "lr")], {Q2: ("q2", reads)}), ([], 1))
 
 
 def control_arch(check, raises):
@@ -2624,13 +2828,13 @@ def run_controls(other=None):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         ns = dict(vars(mod))
-        names = {"C20", "ROOT", "W", "F", "M1", "M2", "M3", "SM", "METHODS", "VT_T", "VT_S", "CONTROLS"}
+        names = {"C20", "ROOT", "W", "F", "M1", "M2", "M3", "SM", "METHODS", "VT_T", "VT_S", "CONTROLS", "Q", "Q2"}
 
         def assigned(node):
             ts = [e for t in node.targets for e in (t.elts if isinstance(t, ast.Tuple) else [t])]
             return any(isinstance(t, ast.Name) and t.id in names for t in ts)
         body = [n for n in ast.parse(Path(__file__).read_text()).body
-                if (isinstance(n, ast.FunctionDef) and (n.name == "one" or n.name.startswith("control_")))
+                if (isinstance(n, ast.FunctionDef) and (n.name in ("one", "quiet_run") or n.name.startswith("control_")))
                 or (isinstance(n, ast.Assign) and assigned(n))]
         exec(compile(ast.Module(body=body, type_ignores=[]), __file__, "exec"), ns)
     status = 0

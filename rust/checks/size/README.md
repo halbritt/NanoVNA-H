@@ -494,6 +494,32 @@ for each (`control_lost_base`, `control_escape`, `control_negative_offset`,
 and each fix reverted alone fails its control. At 5cd5427 the output is the
 same as a4c865f's, every through query included.
 
+After R46e, the lead's answer to the four calls that the repaired tool left
+unresolved at 95f5ae8, 1b54d70 and 9fbf6b0 (fix A) adds two facts that the tool
+now shows itself. An `ldmia` or `stmia` that writes its base back (`rB!`)
+leaves the base plus 4 for each register, so a load through that base is
+followed (before, the base was a load at an offset that the tool did not
+know). A direct callee that reads no stack argument is given the stack
+addresses in r0-r3 only: over the flows, the tool finds the functions whose
+depth is the same on every path, that touch their stack only below the stack
+pointer at their entry and at offsets that it knows, hold no address at or
+above that pointer and none that the tool does not know exactly, let no stack
+address leave, and enter only such functions
+by their tail calls. A `bl` to one of them does not give it the words at or
+above the stack pointer. The tool then analyses the flows again with the set
+that it found, until the set stays the same. `control_writeback` and
+`control_quiet_callee` fail on cd624f7 and pass now. `control_writeback_count`
+(a writeback in a loop) and `control_reading_callee` stay unresolved on both.
+The callees in `control_reading_callee` read a stack argument, tail-call a
+reader (by a branch, through a register, or by a `bl` before they have a
+frame), pop a word that they did not push, read through a stack address at an
+offset that the tool does not know, read at a depth that differs between
+paths, let an address of their frame leave, return the address of their
+stack arguments, or return (or pass to a tail call) an address of their stack
+at an offset that the tool does not know. The case of `control_escape` that gives an address in a
+stack argument now calls a callee that reads it. At 5cd5427 the output is the
+same as cd624f7's, every through query included.
+
 The self-test covers:
 - frames over the control flow graph, including a shrink-wrapped return and
   a cold block after an early `add sp`; the frame pointer epilogue, a
