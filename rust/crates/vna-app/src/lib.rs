@@ -141,6 +141,8 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
     hw.audio.reference(app.config.if_frequency);
     let mut panel = Lcd::with_panel(H::Board::panel(), hw.lcd_reset);
     let _ = panel.init(&mut hw.spi, hw.clock);
+    let (w, h) = H::Board::CAPS.lcd_size;
+    panel.fill(&mut hw.spi, 0, 0, w, h, vna_core::gfx::Pixel::BLACK.0);
     if H::Board::CAPS.backlight_dac {
         vna_drivers::lcd::set_brightness(&mut hw.dac, H::BACKLIGHT_CHANNEL, app.config.brightness);
     }
