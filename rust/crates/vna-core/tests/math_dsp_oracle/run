@@ -9,48 +9,45 @@
 #   run fft-defect          what the F072 firmware's FFT does to one reflection
 #   run build               only build the images
 #
-# Builds the unchanged firmware with the repository Makefile for both targets,
-# and the probe image for both Rust targets, then runs the Python script under
-# Unicorn. Output goes under ~/.cache, never into the checkout.
+# Builds the unchanged firmware for both targets from the pinned copies of the C
+# baseline and its ChibiOS (rust/checks/c-baseline), and the probe image for both
+# Rust targets, then runs the Python script under Unicorn. Output goes under
+# ~/.cache, never into the checkout. At most three build jobs (JOBS).
 set -euo pipefail
+jobs=${JOBS:-3}
+export CARGO_BUILD_JOBS=$jobs
 
 here=$(cd "$(dirname "$0")" && pwd)
-repo=$(git -C "$here" rev-parse --show-toplevel)
-out=${ORACLE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/oracle-$(basename "$repo")}
-chibios=${CHIBIOS:-$HOME/.cache/toolchains/chibios-nanovna-h/ChibiOS}
+rust=$(cd "$here/../../../.." && pwd)
+checkout=$(basename "$(git -C "$here" rev-parse --show-toplevel)")  # c-source-guard: allow (the name of the checkout)
+out=${ORACLE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/oracle-$checkout}
 arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
 export PATH="$arm_bin:$PATH"
-baseline=cb6427c9c20002ebe26efd55808e50daee837bce
-# The compiler and ChibiOS archive of docs/rust-port/BASELINE.md.
+# The compiler of docs/rust-port/BASELINE.md.
 gcc_release='8.2.1 20181213 (release) [gcc-8-branch revision 267074]'
-chibios_sha256=11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21cb
 
 command=${1:-}
 case "$command" in
     check | vectors | e2 | size | fft-defect | build) shift ;;
-    *) sed -n '2,16p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,/^set /{/^set /!p}' "$0" >&2; exit 2 ;;
 esac
 
 build() {
-    [[ -f $chibios/os/hal/hal.mk ]] || {
-        echo "ChibiOS not found: extract $repo/ChibiOS.7z and set CHIBIOS (now $chibios)" >&2
-        exit 2
-    }
-    git -C "$repo" diff --quiet "$baseline" -- '*.c' '*.h' Makefile NANOVNA_STM32_F072 NANOVNA_STM32_F303 \
-        ':(exclude)rust' ||
-        { echo "C sources differ from the baseline $baseline" >&2; exit 2; }
+    local baseline chibios found
     found=$(arm-none-eabi-gcc --version | head -n 1)
     [[ $found == *"$gcc_release" ]] ||
         { echo "need GCC $gcc_release, found: $found" >&2; exit 2; }
-    echo "$chibios_sha256  $repo/ChibiOS.7z" | sha256sum --check --status ||
-        { echo "$repo/ChibiOS.7z is not the baseline archive" >&2; exit 2; }
+    baseline=$("$rust/checks/c-baseline")
+    chibios=$("$rust/checks/c-baseline" chibios)
     mkdir -p "$out"
     # F303-unfused is the F303 firmware with -ffp-contract=off. It is not a
     # shipped image: it separates the effect of C's fused multiply-add from any
     # other difference.
     for build in F072:F072: F303:F303: F303:F303-unfused:-ffp-contract=off; do
         IFS=: read -r chip name copt <<<"$build"
-        make -C "$repo" -j"$(nproc)" TARGET="$chip" CHIBIOS="$chibios" BUILDDIR="$out/$name" VERSION=oracle \
+        # From nothing: make would take an object of another source tree as current.
+        rm -rf "${out:?}/$name"
+        make -C "$baseline" -j"$jobs" TARGET="$chip" CHIBIOS="$chibios" BUILDDIR="$out/$name" VERSION=oracle \
             USE_COPT="$copt" >"$out/$name.log" 2>&1 || { tail -30 "$out/$name.log" >&2; exit 1; }
     done
 
@@ -85,8 +82,8 @@ EOF
     # the toolchain.
     probe=$out/probe-crate
     rm -rf "$probe" && mkdir -p "$probe"
-    sed "s|path = \"../../..\"|path = \"$repo/rust/crates/vna-core\"|" "$here/probe/Cargo.toml" >"$probe/Cargo.toml"
-    cp "$repo/rust/Cargo.lock" "$probe/Cargo.lock"
+    sed "s|path = \"../../..\"|path = \"$rust/crates/vna-core\"|" "$here/probe/Cargo.toml" >"$probe/Cargo.toml"
+    cp "$rust/Cargo.lock" "$probe/Cargo.lock"
     ln -s "$here/probe/src" "$here/probe/build.rs" "$here/probe/probe.ld" "$probe/"
     for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
         (cd "$here/probe" && CARGO_TARGET_DIR="$out/probe" \
@@ -129,4 +126,4 @@ case "$command" in
     fft-defect) script=fft_defect.py ;;
 esac
 ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" OBJDUMP="$arm_bin/arm-none-eabi-objdump" \
-    OBJCOPY="$arm_bin/arm-none-eabi-objcopy" REPO="$repo" "$python" -B "$here/$script" "$@"
+    OBJCOPY="$arm_bin/arm-none-eabi-objcopy" "$python" -B "$here/$script" "$@"

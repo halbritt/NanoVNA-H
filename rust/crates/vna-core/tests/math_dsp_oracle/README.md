@@ -16,12 +16,13 @@ evidence: bounds, references and fixtures belong to the verification owner.
 | `./run size` | the same | Flash bytes of the F072 set against the C functions |
 | `./run fft-defect` | the same | The shipped F072 FFT on one reflection, beside an exact DFT |
 
-`./run` builds the firmware with the repository Makefile for F072 and F303. It
-stops if the C sources differ from the campaign baseline, or if the compiler or
-`ChibiOS.7z` is not the one in `docs/rust-port/BASELINE.md`. The archive check
-covers the file in the repository, not the extracted tree `CHIBIOS` names. The
-vector files record the SHA-256 of each build's `vna_math.o` and `dsp.o`. Output goes to
-`~/.cache/build/nanovna-rust-port/oracle-<worktree>`.
+`./run` builds the firmware for F072 and F303 from the pinned copies that
+`rust/checks/c-baseline` and `c-baseline chibios` print and verify, never from
+the working tree. It stops if the compiler is not the one in
+`docs/rust-port/BASELINE.md`. The vector files record the SHA-256 of each build's
+`vna_math.o` and `dsp.o`. Output goes to
+`~/.cache/build/nanovna-rust-port/oracle-<worktree>`, with at most three build
+jobs; on a shared host, also bound the memory.
 
 ## Which C each Rust result is compared with
 
