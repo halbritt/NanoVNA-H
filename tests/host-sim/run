@@ -254,6 +254,11 @@ case "${1:-}" in
             --scenario "$here/scenarios/S0_m1.scn" \
             --work-dir "$OUT/compare-controls" \
             --host-sim-bin "$bin"
+        python3 -I -B "$here/py/check_mutants.py" \
+            --c-dir "$OUT/c-S0_m1-O2-1" \
+            --scenario "$here/scenarios/S0_m1.scn" \
+            --work-dir "$OUT/mutant-check" \
+            --host-sim-bin "$bin"
         say "ALL M1 GROUNDWORK CHECKS PASSED"
         ;;
     *)
