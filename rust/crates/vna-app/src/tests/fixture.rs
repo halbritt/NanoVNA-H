@@ -20,6 +20,13 @@ impl sweep::Accumulator for Sums {
     }
 }
 
+pub struct FirstClear {
+    pub color: u16,
+    pub commands: Vec<u8>,
+    pub backlight: Option<u16>,
+    pub i2c_started: bool,
+}
+
 pub struct Signals {
     now: Cell<u32>,
     gate: sweep::Acquisition<Sums>,
@@ -32,6 +39,8 @@ pub struct Signals {
     pub display_writes: Cell<usize>,
     screen_pixels: usize,
     pub full_screen_fills: Cell<usize>,
+    pub first_clear: RefCell<Option<FirstClear>>,
+    i2c_started: Cell<bool>,
     pub fills: RefCell<Vec<(u16, usize)>>,
     pub output_at_clear: Cell<usize>,
     pub buttons: Cell<u8>,
@@ -56,6 +65,8 @@ impl Model {
             display_writes: Cell::new(0),
             screen_pixels,
             full_screen_fills: Cell::new(0),
+            first_clear: RefCell::new(None),
+            i2c_started: Cell::new(false),
             fills: RefCell::default(),
             output_at_clear: Cell::new(0),
             buttons: Cell::new(0),
@@ -86,6 +97,7 @@ impl Audio for Model {
 }
 impl I2c for Model {
     fn write(&mut self, _: Address7, _: &[u8]) {
+        self.0.i2c_started.set(true);
         if self.0.bus_down.get() {
             self.0.bus_error.set(Some(I2cError::Nack));
         }
@@ -126,6 +138,14 @@ impl SpiTransaction for Selected<'_> {
         let io = &self.model.0;
         io.fills.borrow_mut().push((color, count));
         if count == io.screen_pixels {
+            if io.first_clear.borrow().is_none() {
+                *io.first_clear.borrow_mut() = Some(FirstClear {
+                    color,
+                    commands: io.lcd_commands.borrow().clone(),
+                    backlight: io.backlight.get(),
+                    i2c_started: io.i2c_started.get(),
+                });
+            }
             io.full_screen_fills.set(io.full_screen_fills.get() + 1);
             io.output_at_clear.set(io.output.borrow().len());
         }

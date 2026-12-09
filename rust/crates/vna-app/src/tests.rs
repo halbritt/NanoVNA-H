@@ -40,6 +40,27 @@ fn saved_boot_updates_markers_and_draws_the_flipped_panel_before_the_first_step(
     );
 }
 #[test]
+fn lcd_boot_clears_gram_after_display_on_and_before_backlight_and_rf() {
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |_, _, io| {
+                let first = io.first_clear.borrow();
+                let first = first.as_ref().unwrap();
+                // DISPON, CASET, RASET, RAMWR: the first pixel transfer covers the entire panel.
+                assert!(first.commands.ends_with(&[0x29, 0x2a, 0x2b, 0x2c]));
+                assert_eq!(first.commands.iter().filter(|&&cmd| cmd == 0x2c).count(), 1);
+                assert_eq!(first.color, 0);
+                assert_eq!(first.backlight, None);
+                assert!(!first.i2c_started);
+            },
+        );
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
 fn backlight_boot_uses_the_h4_dac_and_stored_brightness() {
     with_board::<plot::H4, { storage::H4_POINTS }>(
         |app, _| app.config.brightness = 23,
@@ -275,7 +296,9 @@ fn a_script_flip_waits_for_its_workspace_and_does_not_block_a_later_draw() {
             let mut dev = Device { state: app, port };
             dev.ui_claim(sweep_mode::UI_BUSY);
             let pair = dev.port.console.take().unwrap();
-            assert!(console::execute_script(&mut dev, &mut pair.1, H::CAPS, b"config flip 2").is_ok());
+            assert!(
+                console::execute_script(&mut dev, &mut pair.1, H::CAPS, b"config flip 2").is_ok()
+            );
             dev.port.console = Some(pair);
             assert_ne!(dev.state.sweep_mode() & sweep_mode::UI_BUSY, 0);
             assert_ne!(dev.port.panel.is_flipped(), flipped);
