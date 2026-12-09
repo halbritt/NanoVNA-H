@@ -14,6 +14,7 @@ pub(crate) mod color {
     pub const MENU_TEXT: u8 = 4;
     pub const MENU_ACTIVE: u8 = 5;
     pub const TRACE_1: u8 = 6;
+    pub const TRACE_2: u8 = 7;
     pub const RISE_EDGE: u8 = 15;
     pub const FALLEN_EDGE: u8 = 16;
     pub const INPUT_TEXT: u8 = 19;
@@ -144,7 +145,7 @@ const MENU_BORDER: i32 = 1;
 const MENU_TEXT_OFFSET: i32 = 6;
 const MENU_ICON_OFFSET: i32 = 4;
 /// `FONT_STR_HEIGHT` of the normal font and of the small font of the H image.
-pub(crate) const FONT_STR_HEIGHT: i32 = 11;
+pub const FONT_STR_HEIGHT: i32 = 11;
 const SMALL_FONT_STR_HEIGHT: i32 = 8;
 /// `MESSAGE_BOX_WIDTH`, nanovna.h.
 const MESSAGE_BOX_WIDTH: i32 = 180;
@@ -164,6 +165,9 @@ pub struct Button {
 }
 
 impl Button {
+    // Out of line: five callers, each smaller with a call than with the
+    // clearing of the label (40 B on the H, `tests/t08c_size/measure`).
+    #[inline(never)]
     pub(crate) const fn new(bg: u8, border: u8) -> Self {
         Self {
             bg,
@@ -204,19 +208,36 @@ pub(crate) fn button<const POINTS: usize, H: Host<POINTS>>(
     let kind = b.border;
     let bw = (kind & border::WIDTH_MASK) as i32;
     if bw != 0 {
-        let edges = [
-            (border::TOP, x, y, width, bw),
-            (border::LEFT, x, y, bw, height),
-            (border::RIGHT, x + width - bw, y, bw, height),
-            (border::BOTTOM, x, y + height - bw, width, bw),
-        ];
-        for (side, x, y, width, height) in edges {
+        // The four bars in the order of C: top, left, right, bottom. The top
+        // and the bottom bar have the width of the button, the left and the
+        // right bar its height.
+        for side in [border::TOP, border::LEFT, border::RIGHT, border::BOTTOM] {
             host.lcd_background(if kind & side != 0 {
                 color::RISE_EDGE
             } else {
                 color::FALLEN_EDGE
             });
-            host.lcd_fill(x as i16, y as i16, width as i16, height as i16);
+            let (bar_width, bar_height) = if side & (border::TOP | border::BOTTOM) != 0 {
+                (width, bw)
+            } else {
+                (bw, height)
+            };
+            let bar_x = if side == border::RIGHT {
+                x + width - bw
+            } else {
+                x
+            };
+            let bar_y = if side == border::BOTTOM {
+                y + height - bw
+            } else {
+                y
+            };
+            host.lcd_fill(
+                bar_x as i16,
+                bar_y as i16,
+                bar_width as i16,
+                bar_height as i16,
+            );
         }
     }
     host.lcd_colors(b.fg, b.bg);

@@ -8,7 +8,7 @@ use super::draw::{Button, color, icon, message_box};
 use super::keypad::{self, km};
 use super::menu::{move_back, push_submenu, set_submenu};
 use super::menu_data::{cb, menu as menus};
-use super::{Arg, Host, mode_normal, screen};
+use super::{Arg, Host, mode_normal, screen, screens};
 use crate::app::{
     AppState, DRIVE_STRENGTH_AUTO, LM_EDELAY, LM_MARKER, MARKER_INVALID, Stimulus, props_mode,
     redraw, sweep_mode, vna_mode,
@@ -76,7 +76,8 @@ fn bit(index: u8) -> u32 {
     1u32.checked_shl(index as u32).unwrap_or(0)
 }
 
-/// `select_lever_mode`, ui.c:744.
+/// `select_lever_mode`, ui.c:744. Out of line as in C: three callers.
+#[inline(never)]
 pub(crate) fn select_lever_mode<const POINTS: usize, H: Host<POINTS>>(
     host: &mut H,
     lever_mode: u8,
@@ -804,7 +805,7 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
             };
             check(b, app.props.mode & props_mode::TD_MARKER_TRACK != 0);
         }
-        cb::DFU_CB => host.pending_screen(screen::DFU, 0),
+        cb::DFU_CB => screens::enter_dfu(host),
         cb::SERIAL_SPEED_ACB => {
             let speed = USART_SPEED.get(data as usize).copied().unwrap_or(0);
             let Some(b) = button else {
@@ -824,9 +825,9 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
         cb::CONFIG_CB => {
             // `MENU_CONFIG_*`, ui.c:846.
             match data {
-                0 => host.pending_screen(screen::TOUCH_CAL, 0),
-                1 => host.pending_screen(screen::TOUCH_TEST, 0),
-                2 => host.pending_screen(screen::VERSION, 0),
+                0 => screens::touch_cal_exec(host),
+                1 => screens::touch_draw_test(host),
+                2 => screens::show_version(host),
                 3 => {
                     if host.save_config() {
                         move_back(host, true);
@@ -885,7 +886,11 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
         }
         cb::BRIGHTNESS_ACB => {
             let Some(b) = button else {
-                host.pending_screen(screen::BRIGHTNESS, 0);
+                // The item is in the menu of the H4 only; the H image does
+                // not link the screen.
+                if H::BOARD.h4 {
+                    screens::brightness(host);
+                }
                 return;
             };
             b.value = app.config.brightness as u32;

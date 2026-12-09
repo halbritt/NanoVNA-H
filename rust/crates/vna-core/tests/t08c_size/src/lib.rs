@@ -54,6 +54,17 @@ unsafe extern "C" {
     fn lcd_char_size(character: u8, x: i16, y: i16, size: u8);
     fn lcd_text_size(text: *const u8, len: usize, x: i16, y: i16, size: u8);
     fn lcd_set_flip(flip: bool);
+    fn lcd_print(
+        x: i16,
+        y: i16,
+        pattern: *const u8,
+        len: usize,
+        args: *const Arg<'_>,
+        count: usize,
+    );
+    fn lcd_clear();
+    fn lcd_line(x0: i16, y0: i16, x1: i16, y1: i16);
+    fn lcd_backlight(code: u16);
     fn fmt_format(
         out: *mut u8,
         size: usize,
@@ -80,6 +91,9 @@ unsafe extern "C" {
     fn plot_group_delay(image: &mut Image, channel: u8, index: u16) -> f32;
     fn plot_marker_search(image: &mut Image);
     fn plot_marker_search_dir(image: &mut Image, from: u16, direction: i8);
+    fn plot_distance_to_index(image: &mut Image, trace: u8, index: u16, x: i16, y: i16) -> i32;
+    fn plot_search_nearest_index(image: &mut Image, x: i16, y: i16, trace: i8) -> i32;
+    fn plot_redraw_marker(image: &mut Image, marker: i8);
     fn plot_stored_traces() -> u8;
     fn plot_toggle_stored_trace(index: u8);
     fn plot_update_grid(start: u32, stop: u32);
@@ -104,6 +118,11 @@ unsafe extern "C" {
     fn sys_update_serial_speed(image: &mut Image, baud: u32);
     fn sys_reset_console();
     fn sys_reset();
+    fn sys_enter_dfu();
+    fn sys_info_line(index: u8, len: &mut usize) -> *const u8;
+    fn sys_battery_millivolts() -> i16;
+    fn rtc_binary(pair: &mut [u32; 2]);
+    fn rtc_on_crystal() -> bool;
     fn rtc_output() -> bool;
     fn rtc_toggle_output();
     fn rtc_bcd(pair: &mut [u32; 2]);
@@ -210,6 +229,27 @@ impl Host<POINTS> for Image {
     fn lcd_set_flip(&mut self, flip: bool) {
         unsafe { lcd_set_flip(flip) }
     }
+    fn lcd_print(&mut self, x: i16, y: i16, pattern: &[u8], args: &[Arg<'_>]) {
+        unsafe {
+            lcd_print(
+                x,
+                y,
+                pattern.as_ptr(),
+                pattern.len(),
+                args.as_ptr(),
+                args.len(),
+            )
+        }
+    }
+    fn lcd_clear(&mut self) {
+        unsafe { lcd_clear() }
+    }
+    fn lcd_line(&mut self, x0: i16, y0: i16, x1: i16, y1: i16) {
+        unsafe { lcd_line(x0, y0, x1, y1) }
+    }
+    fn backlight(&mut self, code: u16) {
+        unsafe { lcd_backlight(code) }
+    }
     fn format(&mut self, out: &mut [u8], pattern: &[u8], args: &[Arg<'_>]) -> usize {
         unsafe {
             fmt_format(
@@ -261,6 +301,15 @@ impl Host<POINTS> for Image {
     }
     fn marker_search_dir(&mut self, from: u16, direction: i8) {
         unsafe { plot_marker_search_dir(self, from, direction) }
+    }
+    fn distance_to_index(&mut self, trace: u8, index: u16, x: i16, y: i16) -> i32 {
+        unsafe { plot_distance_to_index(self, trace, index, x, y) }
+    }
+    fn search_nearest_index(&mut self, x: i16, y: i16, trace: i8) -> i32 {
+        unsafe { plot_search_nearest_index(self, x, y, trace) }
+    }
+    fn redraw_marker(&mut self, marker: i8) {
+        unsafe { plot_redraw_marker(self, marker) }
     }
     fn stored_traces(&mut self) -> u8 {
         unsafe { plot_stored_traces() }
@@ -326,6 +375,25 @@ impl Host<POINTS> for Image {
     fn system_reset(&mut self) {
         unsafe { sys_reset() }
     }
+    fn enter_dfu(&mut self) {
+        unsafe { sys_enter_dfu() }
+    }
+    fn info_line(&mut self, index: u8) -> Option<&'static [u8]> {
+        let mut len = 0;
+        let pointer = unsafe { sys_info_line(index, &mut len) };
+        (!pointer.is_null()).then(|| text(pointer, len))
+    }
+    fn battery_millivolts(&mut self) -> i16 {
+        unsafe { sys_battery_millivolts() }
+    }
+    fn rtc_binary(&mut self) -> (u32, u32) {
+        let mut pair = [0; 2];
+        unsafe { rtc_binary(&mut pair) };
+        (pair[0], pair[1])
+    }
+    fn rtc_on_crystal(&mut self) -> bool {
+        unsafe { rtc_on_crystal() }
+    }
     fn rtc_output(&mut self) -> bool {
         unsafe { rtc_output() }
     }
@@ -366,14 +434,29 @@ macro_rules! export {
 
 export! {
     // What other modules call in ui.o, of the part that is ported: main.c
-    // calls `ui_process` (:308), `apply_VNA_mode` (:699), `touch_position`
-    // (:2717), `remote_touch_set` (:3039, :3049) and `ui_message_box` (:3139).
+    // calls `ui_process` (:308), `ui_enter_dfu` (:645), `apply_VNA_mode`
+    // (:699), `ui_touch_cal_exec` (:2588), `ui_touch_draw_test` (:2599),
+    // `touch_position` (:2717), `remote_touch_set` (:3039, :3049),
+    // `ui_message_box` (:3139) and, on the H4, `lcd_setBrightness` (:3640).
     // Every other ported function is called inside ui.o only, and is reached
     // here through `ui::process` as it is in the image.
     t08c_ui_process(image) { ui::process(image) }
-    t08c_remote_touch_set(image, state: u8, x: i16, y: i16) -> u8 { ui::input::remote_touch_set(image, state, x, y) }
+    t08c_remote_touch(image, pressed: bool, x: i16, y: i16) -> u8 { ui::remote_touch(image, pressed, x, y) }
     t08c_apply_vna_mode(image, index: u16, operation: u8) { ui::callbacks::apply_vna_mode(image, index, operation) }
     t08c_touch_position(image, out: &mut [i16; 2]) { let (x, y) = ui::input::touch_position(image); *out = [x, y]; }
+    // `ui_touch_cal_exec`. The four words that `ui::touch_calibration` gives
+    // the console are read in main.o in C (main.c:2590), so the probe does
+    // not store them.
+    t08c_touch_calibration(image) { let _ = ui::touch_calibration(image); }
+    t08c_touch_test(image) { ui::touch_test(image) }
+    t08c_enter_dfu(image) { ui::screens::enter_dfu(image) }
+}
+
+/// `lcd_setBrightness`, ui.c:1426, as the start-up of the H4 image calls it.
+#[cfg(feature = "h4")]
+#[unsafe(no_mangle)]
+pub extern "C" fn t08c_set_brightness(image: &mut Image, percent: u8) {
+    ui::screens::set_brightness(image, percent);
 }
 
 /// `ui_message_box`, ui.c:542, with both texts.
@@ -386,11 +469,11 @@ pub extern "C" fn t08c_message_box(
     body_len: usize,
     delay_ms: u32,
 ) {
-    ui::draw::message_box(
+    ui::message(
         image,
-        Some(text(header, header_len)),
-        Some(text(body, body_len)),
         delay_ms,
+        Some(text(body, body_len)),
+        Some(text(header, header_len)),
     );
 }
 

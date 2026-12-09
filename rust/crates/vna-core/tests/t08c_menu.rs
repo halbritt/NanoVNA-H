@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use t08c_common::{MENUS, build_oracle, unhex};
-use vna_core::ui::{draw, keypad};
+use vna_core::ui::{draw, input, keypad, normal, screens};
 
 use vna_core::ui::menu::{self as engine, Item};
 use vna_core::ui::menu_data::{ITEMS, cb, menu};
@@ -239,6 +239,7 @@ fn check(target: &str, board: Board) {
     // The keypad tables: modes, layouts, button grids and the font of the board.
     let mut modes = 0;
     let mut icons = 0;
+    let (mut plot_areas, mut touch_marks) = (0, 0);
     for record in &oracle.other {
         let number = |i: usize| record[i].parse::<i64>().unwrap();
         match record[0].as_str() {
@@ -297,6 +298,49 @@ fn check(target: &str, board: Board) {
                 assert_eq!(draw::ICONS.to_vec(), unhex(&record[4]), "{target}: icons");
                 icons += 1;
             }
+            "plotarea" => {
+                // `OFFSETX`, `OFFSETY`, `HEIGHT`, `FREQUENCIES_XPOS2`,
+                // `FREQUENCIES_XPOS3`, `MARKER_PICKUP_DISTANCE`, `UI_MARKER_Y0`,
+                // `CALIBRATION_OFFSET`, `FONT_STR_HEIGHT` and `BOARD_NAME`.
+                // `OFFSETY` is zero, and the port has no constant for it.
+                assert_eq!(
+                    [
+                        board.offset_x as i64,
+                        0,
+                        board.grid_height as i64,
+                        board.frequencies_x2 as i64,
+                        board.frequencies_x3 as i64,
+                        board.marker_pickup as i64,
+                        normal::MARKER_TEXT_BOTTOM as i64,
+                        input::CALIBRATION_OFFSET as i64,
+                        draw::FONT_STR_HEIGHT as i64,
+                    ]
+                    .to_vec(),
+                    (1..=9).map(number).collect::<Vec<_>>(),
+                    "{target}: plot area"
+                );
+                assert_eq!(board.name.to_vec(), unhex(&record[10]), "{target}: name");
+                plot_areas += 1;
+            }
+            "touchmark" => {
+                // `TOUCH_MARK_W`, `TOUCH_MARK_H`, `TOUCH_MARK_X`, `TOUCH_MARK_Y`
+                // and the bytes of `touch_bitmap`.
+                let (size, centre) = (
+                    screens::TOUCH_MARK as i64,
+                    screens::TOUCH_MARK_CENTRE as i64,
+                );
+                assert_eq!(
+                    [size, size, centre, centre].to_vec(),
+                    (1..=4).map(number).collect::<Vec<_>>(),
+                    "{target}: touch mark"
+                );
+                assert_eq!(
+                    screens::TOUCH_BITMAP.to_vec(),
+                    unhex(&record[5]),
+                    "{target}: touch mark"
+                );
+                touch_marks += 1;
+            }
             "font" => assert_eq!(
                 (
                     board.font_width as i64,
@@ -311,6 +355,11 @@ fn check(target: &str, board: Board) {
     }
     assert_eq!(modes, keypad::MODES.len(), "{target}: keypad modes");
     assert_eq!(icons, 1, "{target}: the icon record");
+    assert_eq!(
+        (plot_areas, touch_marks),
+        (1, 1),
+        "{target}: the plot area and touch mark records"
+    );
 
     // Negative control: two items of the top menu in the wrong order are found.
     let mut reordered = ITEMS;

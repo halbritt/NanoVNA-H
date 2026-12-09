@@ -32,6 +32,11 @@
 
 #include "tests/host/stubs/hal.h"
 
+// The stub names one board. The test gives the name of the board's own
+// board.h of the pinned baseline.
+#undef BOARD_NAME
+#define BOARD_NAME T08C_BOARD_NAME
+
 #define _base_sequential_stream_methods \
   size_t (*write)(void *, const uint8_t *, size_t); \
   size_t (*read)(void *, uint8_t *, size_t); \
@@ -141,6 +146,9 @@ static void host_toggle_stored(int index);
 static float host_atof(const char *text);
 static uint32_t host_atoui(const char *text);
 static void host_rtc_set_cal(float ppm);
+static int host_distance(int t, int index, int x, int y);
+static int host_nearest(int x, int y, int t);
+static void host_redraw_marker(int marker);
 static uint8_t host_stored, host_rtc_output;
 static float host_rtc_cal;
 enum { HOST_TRACE_TYPES = sizeof(trace_info_list) / sizeof(trace_info_list[0]) };
@@ -178,6 +186,9 @@ static trace_info_t host_trace_info[HOST_TRACE_TYPES];
 #define rtc_set_time(dr, tr) host_log("rtc_set %08x %08x", (unsigned)(dr), (unsigned)(tr))
 #define rtc_get_cal() host_rtc_cal
 #define rtc_set_cal(ppm) host_rtc_set_cal(ppm)
+#define distance_to_index(t, index, x, y) host_distance((t), (index), (x), (y))
+#define search_nearest_index(x, y, t) host_nearest((x), (y), (t))
+#define redraw_marker(marker) host_redraw_marker(marker)
 
 // Saving a file (`ui_save_file`, ui.c:2170) and the screens of
 // `menu_config_cb`, the DFU item, the brightness item and the file browser
@@ -215,6 +226,61 @@ static void host_touch_wait_release(void) {
 #define T08C_TWR_void() t08c_touch_wait_release(void)
 #define T08C_TWR_() host_touch_wait_release()
 #define touch_wait_release(...) T08C_TWR_##__VA_ARGS__()
+
+// Two more loops of ui.c spin: the outer loop of `ui_touch_draw_test`
+// (ui.c:630) and the outer loop of `menu_brightness_acb` (ui.c:1441). Each
+// pass begins with `btn_check`. The port waits `IDLE_WAIT` at the end of a
+// pass, so here each `btn_check` of such a loop after the first one records
+// that wait before it runs. The macros rename the three definitions in ui.c
+// and send the calls to the stand-ins; the callback keeps its name in the
+// menu table, where the wrapper stands for it.
+static uint16_t t08c_btn_check(void);
+static int host_spin, host_spin_checks;
+static uint16_t host_btn_check(void) {
+  if (host_spin && host_spin_checks++ > 0) host_sleep(1);
+  return t08c_btn_check();
+}
+#define T08C_BC_void() t08c_btn_check(void)
+#define T08C_BC_() host_btn_check()
+#define btn_check(...) T08C_BC_##__VA_ARGS__()
+void t08c_ui_touch_draw_test(void);
+static void host_touch_draw_test(void) {
+  int outer = host_spin, checks = host_spin_checks;
+  host_spin = 1;
+  host_spin_checks = 0;
+  t08c_ui_touch_draw_test();
+  host_spin = outer;
+  host_spin_checks = checks;
+}
+#define T08C_TDT_void() t08c_ui_touch_draw_test(void)
+#define T08C_TDT_() host_touch_draw_test()
+#define ui_touch_draw_test(...) T08C_TDT_##__VA_ARGS__()
+#define menu_brightness_acb(...) \
+  t08c_brightness(__VA_ARGS__); \
+  static void menu_brightness_acb(__VA_ARGS__) { \
+    int outer = host_spin, checks = host_spin_checks; \
+    host_spin = b == NULL; \
+    host_spin_checks = 0; \
+    t08c_brightness(data, b); \
+    host_spin = outer; \
+    host_spin_checks = checks; \
+  } \
+  static void t08c_brightness(__VA_ARGS__)
+
+// The drag loop of `touch_pickup_marker` (ui.c:3936) spins while the marker
+// moves. The port waits `IDLE_WAIT` after it has moved the marker; here the
+// stand-in of `redraw_marker` records that wait while the drag runs.
+static bool t08c_touch_pickup_marker(int touch_x, int touch_y);
+static int host_in_drag;
+static bool host_touch_pickup_marker(int x, int y) {
+  host_in_drag = 1;
+  bool found = t08c_touch_pickup_marker(x, y);
+  host_in_drag = 0;
+  return found;
+}
+#define T08C_TPM_int t08c_touch_pickup_marker(int
+#define T08C_TPM_touch_x host_touch_pickup_marker(touch_x
+#define touch_pickup_marker(a, b) T08C_TPM_##a, b)
 
 #include "ui.c"
 #undef main
@@ -343,6 +409,17 @@ int main(int argc, char **argv) {
   printf("font\t%d\t%d\t%d\n", FONT_WIDTH, FONT_GET_HEIGHT, _USE_FONT_ != _USE_SMALL_FONT_);
   // The mode bits that `apply_VNA_mode` has a table row for.
   printf("modes\t%d\n", (int)COUNT(vna_mode_data));
+  printf("plotarea\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t", OFFSETX, OFFSETY, HEIGHT, FREQUENCIES_XPOS2,
+         FREQUENCIES_XPOS3, MARKER_PICKUP_DISTANCE, UI_MARKER_Y0, CALIBRATION_OFFSET, FONT_STR_HEIGHT);
+  print_hex(BOARD_NAME);
+  printf("\ntouchmark\t%d\t%d\t%d\t%d\t", TOUCH_MARK_W, TOUCH_MARK_H, TOUCH_MARK_X, TOUCH_MARK_Y);
+  for (size_t i = 0; i < sizeof(touch_bitmap); i++) printf("%02x", touch_bitmap[i]);
+  putchar('\n');
+  for (int i = 0; info_about[i]; i++) {
+    printf("info\t%d\t", i);
+    print_hex(info_about[i]);
+    putchar('\n');
+  }
   printf("icons\t%d\t%d\t%d\t", ICON_WIDTH, ICON_HEIGHT, ICON_SIZE);
   for (size_t i = 0; i < sizeof(button_icons); i++) printf("%02x", button_icons[i]);
   putchar('\n');
@@ -531,6 +608,9 @@ void lcd_drawstring_size(const char *str, int x, int y, uint8_t size) {
   printf(" %d %d %d\n", x, y, size);
 }
 void lcd_set_flip(bool flip) { host_log("flip %d", flip); }
+void lcd_clear_screen(void) { host_log("clear"); }
+void lcd_line(int x0, int y0, int x1, int y1) { host_log("line %d %d %d %d", x0, y0, x1, y1); }
+void dac_setvalue_ch2(uint16_t code) { host_log("backlight %d", code); }
 #ifndef lcd_set_font
 void lcd_set_font(int type) { host_log("font %d", type == FONT_SMALL); }
 #endif
@@ -612,6 +692,44 @@ static void host_rtc_set_cal(float ppm) {
   host_log("rtc_trim %08x", bits(ppm));
   host_rtc_cal = ppm;
 }
+// The plot model of both test hosts: point `index` of trace `t` is at
+// x = 2 * index + 5 * t and y = 60 + 40 * t in the plot area.
+static int host_distance_model(int t, int index, int x, int y) {
+  int dx = x - (2 * index + 5 * t), dy = y - (60 + 40 * t);
+  return dx * dx + dy * dy;
+}
+static int host_distance(int t, int index, int x, int y) {
+  int distance = host_distance_model(t, index, x, y);
+  host_log("distance %d %d %d %d %d", t, index, x, y, distance);
+  return distance;
+}
+static int host_nearest(int x, int y, int t) {
+  int nearest = -1, least = MARKER_PICKUP_DISTANCE * MARKER_PICKUP_DISTANCE;
+  for (int i = 0; i < sweep_points; i++) {
+    int distance = host_distance_model(t, i, x, y);
+    if (distance >= least) continue;
+    least = distance;
+    nearest = i;
+  }
+  host_log("nearest %d %d %d %d", x, y, t, nearest);
+  return nearest;
+}
+static void host_redraw_marker(int marker) {
+  host_log("redraw_marker %d", marker);
+  if (host_in_drag) host_sleep(1);
+}
+// `rtc_get_tr_bin` and `rtc_get_dr_bin` as rtc_v2.c:22-33 has them.
+uint32_t rtc_get_tr_bin(void) {
+  uint32_t tr = host_rtc.TR;
+  return (tr & 0x0F0F0F) + ((tr & 0x707070) >> 1) + ((tr & 0x707070) >> 3);
+}
+uint32_t rtc_get_dr_bin(void) {
+  uint32_t dr = host_rtc.DR;
+  return (dr & 0x000F0F0F) + ((dr & 0x00F01030) >> 1) + ((dr & 0x00F01030) >> 3);
+}
+static int16_t host_vbat = 4123;
+int16_t adc_vbat_read(void) { host_log("battery"); return host_vbat; }
+void boardDFUEnter(void) { host_log("dfu"); }
 static float host_value(int index, const float *v) {
   host_log("value %d", index);
   return v[0];
@@ -639,6 +757,8 @@ static void host_state(void) {
          (int)config._IF_freq, (unsigned)config._serial_speed, (unsigned)config._xtal_freq,
          (unsigned)config._harmonic_freq_threshold, config._vbat_offset, bits(config._measure_r),
          config._brightness);
+  printf(" tc=%d,%d,%d,%d", config._touch_cal[0], config._touch_cal[1], config._touch_cal[2],
+         config._touch_cal[3]);
   printf(" | f0=%u f1=%u pts=%d cs=%04x pm=%04x ct=%d am=%d pv=%d pw=%d cpw=%d ms=%d vf=%d ed=%08x,%08x "
          "vd=%08x s21=%08x vq=%u sf=%d ls=%d cable=%08x st=%d rtc=%d",
          (unsigned)frequency0, (unsigned)frequency1, sweep_points, cal_status, props_mode, current_trace,
@@ -683,6 +803,9 @@ static void host_poke(const char *name, long long v) {
   SET("rtc_out", host_rtc_output) SET("stored", host_stored) SET("rtc_tr", host_rtc.TR)
   SET("rtc_dr", host_rtc.DR) SET("cal_points", cal_sweep_points) SET("cal_f0", cal_frequency0)
   SET("cal_f1", cal_frequency1) SET("redraw", redraw_request) SET("selection", selection)
+  SET("bdcr", host_rcc.BDCR) SET("vbat_mv", host_vbat) SET("xtal", config._xtal_freq)
+  SET("f0", frequency0) SET("f1", frequency1)
+  SETF("edelay0", current_props._electrical_delay[0]) SETF("edelay1", current_props._electrical_delay[1])
   SETF("var_delay", current_props._var_delay) SETF("cable", real_cable_len) SETF("rtc_cal", host_rtc_cal)
   SETF("s21", s21_offset) SETF("measure_r", config._measure_r)
 #undef SET
@@ -783,6 +906,17 @@ static int run_events(void) {
     } else if (strcmp(word, "msg") == 0) {
       sscanf(text, "%*s %lli", &a);
       ui_message_box("Head", a & 0x10000 ? NULL : "Text", (uint32_t)(a & 0xffff));
+    } else if (strcmp(word, "touchcal") == 0) {
+      ui_touch_cal_exec();
+      host_state();
+    } else if (strcmp(word, "touchtest") == 0) {
+      ui_touch_draw_test();
+      host_state();
+    } else if (strcmp(word, "brightness") == 0) {
+#ifdef __LCD_BRIGHTNESS__
+      sscanf(text, "%*s %lli", &a);
+      lcd_setBrightness((uint16_t)a);
+#endif
     } else if (strcmp(word, "apply_mode") == 0) {
       sscanf(text, "%*s %lli %lli", &a, &b);
       apply_VNA_mode((uint16_t)a, (vna_mode_ops)b);

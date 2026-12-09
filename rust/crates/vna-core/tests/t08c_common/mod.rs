@@ -105,6 +105,7 @@ pub fn build_oracle(target: &str, tag: &str) -> PathBuf {
             "-I{}",
             baseline.join("NANOVNA_STM32_F072").display()
         ))
+        .arg(format!("-DT08C_BOARD_NAME={}", board_name(target)))
         .arg(crate_dir.join("src/ui/oracle.c"))
         .args(["-lm", "-Wl,--unresolved-symbols=ignore-all", "-o"])
         .arg(&executable);
@@ -118,6 +119,25 @@ pub fn build_oracle(target: &str, tag: &str) -> PathBuf {
         String::from_utf8_lossy(&compiled.stderr)
     );
     executable
+}
+
+/// `BOARD_NAME` of a board, as a C string literal, from its board.h of the
+/// pinned baseline. The host stubs that the oracle is built with name one
+/// board only.
+pub fn board_name(target: &str) -> String {
+    let baseline = c_baseline();
+    let mut file = baseline.join("NANOVNA_STM32_F072/board.h");
+    if target == "F303" {
+        file = baseline.join("NANOVNA_STM32_F303/board.h");
+    }
+    let header = std::fs::read_to_string(file).unwrap();
+    let name = header
+        .lines()
+        .find_map(|line| line.strip_prefix("#define BOARD_NAME"))
+        .expect("board.h names the board")
+        .trim();
+    assert!(name.starts_with('"') && name.ends_with('"'), "{name}");
+    name.to_owned()
 }
 
 /// The bytes of a hexadecimal field; `=` and `-` are the empty text.
