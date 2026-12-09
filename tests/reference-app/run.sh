@@ -422,6 +422,11 @@ scenario_controls() {
     "flash-bad-number|2|${head}"$'expect-flash erased at=0x0801800g size=2048\nend\n'
     "flash-part-word|2|${head}"$'expect-flash record at=0x08018002 size=4252 magic=0x434f4e54\nend\n'
     "flash-over-32-bits|2|${head}"$'expect-flash erased at=0x108018000 size=2048\nend\n'
+    "dut-header-range|2|"$'nanovna-scenario 1\nscenario neg\nboard F072\ndut tone refl=4 trans=0.8\nend\n'
+    "dut-range|2|${head}"$'dut tone refl=-1.5 trans=0\nend\n'
+    "dut-no-trans|2|${head}"$'dut tone refl=0.5\nend\n'
+    "complex-no-im|2|${head}"$'expect-complex scan s11=0.5 tol=1e-4\nend\n'
+    "complex-raw-phase|1|${head}"$'run until console-wait\nsend "scan 1000000 10000000 21 7\\r"\nrun until console-wait\nexpect-complex scan s11=0.5,0 tol=1e-4\nend\n'
   )
   mkdir -p "$r/neg"
   for c in "${cases[@]}"; do

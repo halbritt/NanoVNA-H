@@ -1,0 +1,107 @@
+# S3: calibration through the console, from the erased flash, on one grid: 1 MHz to 10 MHz,
+# 21 points (SWEEP_POINTS_MIN in nanovna.h; the firmware raises fewer points to 21), so no
+# calibration point is interpolated. The five standards are set on the tone DUT with run-time
+# dut lines; then cal done, the error terms read back with data 2 to 6, the calibrated scan
+# of the test DUT, save 0 (the properties record with the terms, P-PROPS), cal off and a raw
+# scan, recall 0 and the calibrated scan again.
+#
+# Standards (tests/sim-models/tone_dut.h): reflection factor 1 (open), -1 (short) or 0 (load),
+# each with the model's delay phase -f / 1 MHz; transmission factor 1 (thru) or 0 (isolation:
+# both ports terminated). The firmware's open model is ideal (main.c eterm_calc_es:
+# s11ao = 1), so Ed and Es come out 0, and Er and 1/Et have magnitude 1 and carry the delay.
+# After cal done the test DUT reads its factors with no phase: S11 = 0.5 + 0j and
+# S21 = 0.8 + 0j.
+#
+# Replies: the cal subcommands print nothing; 'cal' alone lists the status bits that are set,
+# each followed by a space (main.c cmd_cal: load open short thru isoln Es Er Et cal'ed).
+# data 2 to 6 print cal_data 0 to 4: Ed, Es, Er, Et (stored inverted) and Ex after cal done
+# (nanovna.h ETERM_ED to ETERM_EX).
+nanovna-scenario 1
+scenario S3
+board F072
+dut tone refl=0.5 trans=0.8
+
+run until console-wait
+run for 1s
+send "sweep 1000000 10000000 21\r"
+run until console-wait
+expect-reply ""
+send "cal reset\r"
+run until console-wait
+expect-reply ""
+send "cal\r"
+run until console-wait
+expect-reply "\r\n"
+
+dut tone refl=1 trans=0           # open on port 1, port 2 terminated
+send "cal open\r"
+run until console-wait
+expect-reply ""
+dut tone refl=-1 trans=0          # short
+send "cal short\r"
+run until console-wait
+expect-reply ""
+dut tone refl=0 trans=0           # load on port 1, port 2 terminated
+send "cal load\r"
+run until console-wait
+expect-reply ""
+send "cal isoln\r"
+run until console-wait
+expect-reply ""
+dut tone refl=0 trans=1           # thru
+send "cal thru\r"
+run until console-wait
+expect-reply ""
+send "cal\r"
+run until console-wait
+expect-reply "load open short thru isoln \r\n"
+send "cal done\r"
+run until console-wait
+expect-reply ""
+send "cal\r"
+run until console-wait
+expect-reply "load isoln Es Er Et cal'ed \r\n"
+
+send "data 2\r"                   # Ed, from the load
+run until console-wait
+expect-magnitude data s=0 points=21 tol=1e-4
+send "data 3\r"                   # Es
+run until console-wait
+expect-magnitude data s=0 points=21 tol=1e-4
+send "data 4\r"                   # Er: the reflection delay
+run until console-wait
+expect-magnitude data s=1 points=21 tol=1e-4
+send "data 5\r"                   # Et, stored inverted: 1 / the thru
+run until console-wait
+expect-magnitude data s=1 points=21 tol=1e-4
+send "data 6\r"                   # Ex, from the isolation
+run until console-wait
+expect-magnitude data s=0 points=21 tol=1e-4
+
+dut tone refl=0.5 trans=0.8       # the test DUT again
+send "scan 1000000 10000000 21 7\r"
+run until console-wait
+expect-complex scan s11=0.5,0 s21=0.8,0 tol=1e-4
+send "save 0\r"
+run until console-wait
+expect-reply ""
+expect-flash record at=0x08018000 size=4252 magic=0x434f4e54
+
+send "cal off\r"
+run until console-wait
+expect-reply ""
+send "scan 1000000 10000000 21 7\r"
+run until console-wait
+expect-magnitude scan s11=0.5 s21=0.8 tol=1e-4
+send "recall 0\r"
+run until console-wait
+expect-reply ""
+send "cal\r"
+run until console-wait
+expect-reply "load isoln Es Er Et cal'ed \r\n"
+send "scan 1000000 10000000 21 7\r"
+run until console-wait
+expect-complex scan s11=0.5,0 s21=0.8,0 tol=1e-4
+run for 1s                        # calibrated sweeps on the screen
+frame calibrated
+end

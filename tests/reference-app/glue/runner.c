@@ -237,6 +237,7 @@ int32_t bus_flash_program(uint32_t addr, const uint16_t *src, uint32_t count) {
 #define D_EXPECT_REPLY 9
 #define D_EXPECT_FLASH_RECORD 10
 #define D_EXPECT_FLASH_ERASED 11
+#define D_DUT 12
 
 typedef struct {
   int kind;
@@ -247,7 +248,9 @@ typedef struct {
   size_t nbytes;
   char name[64];       /* frame */
   int has_s11, has_s21;
-  double s11, s21, s, tol;
+  double s11, s21, s, tol; /* also dut: s11 = refl, s21 = trans */
+  int cplx;                /* expect-complex: s11 + j s11_im, s21 + j s21_im */
+  double s11_im, s21_im;
   long points;
   uint32_t at, size, magic; /* expect-flash */
 } directive;
@@ -376,6 +379,35 @@ static double keyval(const tokens *t, int i, const char *key, int line) {
   return d;
 }
 
+/* A DUT factor: a decimal from -1 to 1. The tone DUT is passive, and a short
+ * is -1 (tests/sim-models/tone_dut.h); the bound also keeps the model below
+ * its full scale. */
+static double keyfactor(const tokens *t, int i, const char *key, int line) {
+  size_t k = strlen(key);
+  if (i >= t->n || t->quoted[i] || strncmp(t->tok[i], key, k) || t->tok[i][k] != '=') bad(line, "expected %s=VALUE", key);
+  const char *v = t->tok[i] + k + 1;
+  char *end;
+  errno = 0;
+  double d = strtod(v, &end);
+  if (errno || end == v || *end || !isfinite(d) || d < -1 || d > 1) bad(line, "bad value in %s (from -1 to 1)", t->tok[i]);
+  return d;
+}
+
+/* key=RE,IM: two decimals and one comma, nothing else. */
+static void keycomplex(const tokens *t, int i, const char *key, int line, double *re, double *im) {
+  size_t k = strlen(key);
+  if (i >= t->n || t->quoted[i] || strncmp(t->tok[i], key, k) || t->tok[i][k] != '=') bad(line, "expected %s=RE,IM", key);
+  const char *v = t->tok[i] + k + 1, *w;
+  char *end;
+  errno = 0;
+  *re = strtod(v, &end);
+  if (errno || end == v || *end != ',' || !isfinite(*re)) bad(line, "bad value in %s (expected RE,IM)", t->tok[i]);
+  w = end + 1;
+  errno = 0;
+  *im = strtod(w, &end);
+  if (errno || end == w || *end || !isfinite(*im)) bad(line, "bad value in %s (expected RE,IM)", t->tok[i]);
+}
+
 static int has_key(const tokens *t, int i, const char *key) {
   size_t k = strlen(key);
   return i < t->n && !t->quoted[i] && !strncmp(t->tok[i], key, k) && t->tok[i][k] == '=';
@@ -448,8 +480,8 @@ static void parse_scenario(const char *path) {
     }
     if (stage == 3) {
       if (!(word(&t, 0, "dut") && word(&t, 1, "tone") && t.n == 4)) bad(line, "expected 'dut tone refl=X trans=Y'");
-      dut.refl_mag = keyval(&t, 2, "refl", line);
-      dut.trans_mag = keyval(&t, 3, "trans", line);
+      dut.refl_mag = keyfactor(&t, 2, "refl", line);
+      dut.trans_mag = keyfactor(&t, 3, "trans", line);
       stage = 4;
       continue;
     }
@@ -507,6 +539,21 @@ static void parse_scenario(const char *path) {
       if (!d->has_s11 && !d->has_s21) bad(line, "expect-magnitude scan needs s11= or s21=");
       d->tol = keyval(&t, i++, "tol", line);
       if (i != t.n) bad(line, "unexpected text after tol=");
+    } else if (word(&t, 0, "expect-complex") && word(&t, 1, "scan")) {
+      d->kind = D_EXPECT_SCAN;
+      d->cplx = 1;
+      int i = 2;
+      if (has_key(&t, i, "s11")) { d->has_s11 = 1; keycomplex(&t, i++, "s11", line, &d->s11, &d->s11_im); }
+      if (has_key(&t, i, "s21")) { d->has_s21 = 1; keycomplex(&t, i++, "s21", line, &d->s21, &d->s21_im); }
+      if (!d->has_s11 && !d->has_s21) bad(line, "expect-complex scan needs s11= or s21=");
+      d->tol = keyval(&t, i++, "tol", line);
+      if (i != t.n) bad(line, "unexpected text after tol=");
+    } else if (word(&t, 0, "dut") && word(&t, 1, "tone") && t.n == 4) {
+      d->kind = D_DUT;
+      d->s11 = keyfactor(&t, 2, "refl", line);
+      d->s21 = keyfactor(&t, 3, "trans", line);
+    } else if (word(&t, 0, "dut")) {
+      bad(line, "expected 'dut tone refl=X trans=Y'");
     } else if (word(&t, 0, "expect-magnitude") && word(&t, 1, "data")) {
       d->kind = D_EXPECT_DATA;
       if (t.n != 5) bad(line, "expected 'expect-magnitude data s=X points=N tol=T'");
@@ -542,7 +589,7 @@ static void parse_scenario(const char *path) {
     } else if (word(&t, 0, "end") && t.n == 1) {
       d->kind = D_END;
       ended = 1;
-    } else if (word(&t, 0, "nanovna-scenario") || word(&t, 0, "scenario") || word(&t, 0, "board") || word(&t, 0, "dut")) {
+    } else if (word(&t, 0, "nanovna-scenario") || word(&t, 0, "scenario") || word(&t, 0, "board")) {
       bad(line, "'%s' repeated", t.tok[0]);
     } else {
       bad(line, "unknown directive '%s'", t.tok[0]);
@@ -713,6 +760,18 @@ static int check_magnitudes(const double *v, long nvals, int stride, int offset,
   return ok;
 }
 
+/* Each value within tol of re + j im, as a distance in the complex plane. */
+static int check_complex(const double *v, long nvals, int stride, int offset, double re, double im, double tol,
+                         double *worst) {
+  int ok = 1;
+  for (long i = offset; i + 1 < nvals; i += stride) {
+    double dev = hypot(v[i] - re, v[i + 1] - im);
+    if (dev > *worst) *worst = dev;
+    if (!(dev <= tol)) ok = 0;
+  }
+  return ok;
+}
+
 static int nchecks_failed;
 
 /* The tick a run directive may reach: now + ticks, but never past the tick
@@ -832,13 +891,26 @@ static void run_directives(void) {
       }
       double worst = 0;
       int ok = 1, base = (mask & 1) ? 1 : 0;
-      if (d->has_s11) ok &= check_magnitudes(v, nv, nf, base, d->s11, d->tol, &worst);
-      if (d->has_s21) ok &= check_magnitudes(v, nv, nf, base + ((mask & 2) ? 2 : 0), d->s21, d->tol, &worst);
+      int b21 = base + ((mask & 2) ? 2 : 0);
+      if (d->cplx) {
+        if (d->has_s11) ok &= check_complex(v, nv, nf, base, d->s11, d->s11_im, d->tol, &worst);
+        if (d->has_s21) ok &= check_complex(v, nv, nf, b21, d->s21, d->s21_im, d->tol, &worst);
+      } else {
+        if (d->has_s11) ok &= check_magnitudes(v, nv, nf, base, d->s11, d->tol, &worst);
+        if (d->has_s21) ok &= check_magnitudes(v, nv, nf, b21, d->s21, d->tol, &worst);
+      }
       event("%s -> %s %ld rows, largest deviation %.3e", d->text, ok ? "pass" : "FAIL", points, worst);
       if (!ok) nchecks_failed++;
       free(v);
       break;
     }
+    case D_DUT:
+      /* The audio blocks filled from now on carry the new DUT; the firmware
+       * sees it at its next sweep point. */
+      dut.refl_mag = d->s11;
+      dut.trans_mag = d->s21;
+      event("%s -> ok", d->text);
+      break;
     case D_EXPECT_DATA: {
       size_t n = 0;
       const uint8_t *r = reply(&n, why, sizeof why);

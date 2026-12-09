@@ -1,8 +1,9 @@
 # Whole-application C host oracle (T12a)
 
 **Status: slice 1 accepted and landed (master `9a54b7e`); slice 2 in work.** Slice 2 adds
-scenarios one at a time; the first is S2, the flash through the console ("S2: flash through the
-console" below), not reviewed yet. Slice 1: The layout and formats below follow the M0 proposal with the
+scenarios one at a time (sections below): S2, the flash through the console, reviewed (R26d,
+R26e) and landed at master `658fa92`; S3, calibration through the console, not reviewed yet.
+Slice 1: The layout and formats below follow the M0 proposal with the
 changes agent-3609 (acceptance owner) required in the M0 answer. Review R26b (agent-3613)
 approved `1b7af09`, and agent-3609 accepted it at `1b7af09`, reproduced in a separate build
 directory; `expected/S1.SHA256SUMS` holds the accepted outputs of S1. The commits were rebased
@@ -31,12 +32,12 @@ tests/reference-app/run.sh arm
 |---|---|
 | `build` | Source farm from the pinned copy plus `patches/series`; macro rule, `bridge.h` rule, ABI probe, `CHPRINTF_USE_FLOAT`; builds `O0`, `O2` and `san`; dependency rule on every object; negative controls of the source rule |
 | `run VARIANT SCENARIO OUTDIR` | One scenario with one build; writes the outputs, `SHA256SUMS` and `manifest.json`; `OUTDIR.stderr` beside it |
-| `check` | `build`; the run scope check; the shared models' tests (`tests/sim-models/check.sh`, with the sanitizers); each scenario in `scenarios/` (S1, S2) at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/NAME.SHA256SUMS`; 29 scenario controls; the limit controls; the 3 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
+| `check` | `build`; the run scope check; the shared models' tests (`tests/sim-models/check.sh`, with the sanitizers); each scenario in `scenarios/` (S1, S2, S3) at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/NAME.SHA256SUMS`; 34 scenario controls; the limit controls; the 5 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
 | `arm` | The ARM object comparison of each patch entry |
 
 Build output: `~/.cache/build/nanovna-rust-port/reference-app/<worktree>/` (`REFAPP_BUILD`
 names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the repository or to
-`rust/fixtures`. `check` takes about 70 s on proximal.
+`rust/fixtures`. `check` takes about 130 s on proximal.
 
 ## Layout
 
@@ -53,8 +54,8 @@ names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the rep
 | `glue/os.c`, `glue/os.h` | The two-thread hand-off and virtual time (host flags) |
 | `glue/runner.c` | Scenario reader, bus wiring, checks and outputs (host flags) |
 | `glue/abi_probe.c` | The ABI probe |
-| `../sim-models/` | The device models, shared with T11: `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`, each with its own test against datasheet facts (`tests/sim-models/README.md`) |
-| `scenarios/S1.scn`, `scenarios/S2.scn` | The scenarios; `check` runs every `scenarios/*.scn` |
+| `../sim-models/` | The device models, shared with T11: `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`, each with its own test against datasheet facts (`tests/sim-models/README.md`); and T11's `si5351_decode` (AN619), which the oracle does not use yet (S4) |
+| `scenarios/S1.scn` to `scenarios/S3.scn` | The scenarios; `check` runs every `scenarios/*.scn` |
 | `expected/NAME.SHA256SUMS` | The expected outputs of each scenario; a change is reviewed like a fixture change |
 | `controls/*.patch` | Seeded firmware changes for the negative controls. Each names the outputs it must change (`# must-change:`); optional `# scenario: NAME` (default S1) and `# must-exit: N` |
 
@@ -249,7 +250,8 @@ directives after the header (see "Limits").
 | Line | Meaning |
 |---|---|
 | `nanovna-scenario 1` | Required first line |
-| `scenario NAME`, `board F072`, `dut tone refl=X trans=Y` | Required, in this order, once |
+| `scenario NAME`, `board F072`, `dut tone refl=X trans=Y` | Required, in this order, once. X and Y are the tone DUT's signed S11 and S21 factors, from -1 to 1 (`tests/sim-models/tone_dut.h`): open 1, short -1, load 0; thru 1, isolation 0 |
+| `dut tone refl=X trans=Y` (after the header) | Change the tone DUT now, with the same values: the audio blocks filled from this tick on carry it, so the firmware sees it at its next sweep point. S3 sets the calibration standards with it |
 | `run for DURATION` | Advance virtual time; the threads run meanwhile |
 | `run until console-wait [limit DURATION]` | Run until the shell waits for console bytes that have not arrived (default limit 60 s; reaching it fails) |
 | `send "BYTES"` | Put bytes into the console receive queue now |
@@ -257,6 +259,7 @@ directives after the header (see "Limits").
 | `expect-capture` | The reply to the last send, which must be `capture\r`, is exactly 153,600 bytes and equals the framebuffer now |
 | `expect-magnitude scan s11=X s21=Y tol=T` | The last send is `scan START STOP POINTS MASK\r` (text output); `s11` needs MASK bit 2, `s21` bit 4; the reply has exactly POINTS rows of strictly parsed decimals; every selected complex value has the magnitude within T |
 | `expect-magnitude data s=X points=N tol=T` | The last send is a `data` command; exactly N rows of two decimals; every magnitude within T |
+| `expect-complex scan s11=RE,IM s21=RE,IM tol=T` | As `expect-magnitude scan`, but every selected value lies within T of RE + j IM, as a distance in the complex plane: the phase is checked too |
 | `expect-reply "BYTES"` | The reply to the last send, anchored as below, is exactly BYTES; `""` for a command that prints nothing |
 | `expect-flash record at=A size=N magic=M` | The N bytes at A lie in the save area; the first word is M, and the last word is the checksum of the words before it by the INVENTORY P-CHECKSUM rule (from zero: rotate left by one, add each little-endian word). A, N and M are decimal or `0x` hex; A and N whole words, N at least 8 |
 | `expect-flash erased at=A size=N` | The N bytes at A lie in the save area and are all 0xFF |
@@ -316,6 +319,45 @@ still verifies its own records, so its replies do not change; `flash.bin` and `e
 change and the run must exit 1, because `expect-flash record` computes the documented checksum
 itself.
 
+## S3: calibration through the console
+
+`scenarios/S3.scn`, from the erased flash, on one grid: 1 MHz to 10 MHz, 21 points.
+`SWEEP_POINTS_MIN` is 21 (`nanovna.h`): `sweep` raises fewer points to 21, so a scan with
+other points would read interpolated calibration data. The scenario runs:
+1. `cal reset`.
+2. The five standards, each set with a run-time `dut` line: open (`refl=1`), short (`refl=-1`),
+   load and isolation (`refl=0 trans=0`), thru (`trans=1`). The port 2 factor is 0 while port 1
+   is measured.
+3. `cal done`, then `data 2` to `data 6`: Ed, Es, Er, Et (stored inverted) and Ex.
+4. The calibrated scan of the test DUT (0.5 and 0.8), then `save 0`.
+5. `cal off` and a raw scan; `recall 0`; the calibrated scan again; a frame.
+
+Every reply is checked; `cal` alone lists the status bits that are set. Result (`run.sh run
+O2`):
+- All 24 checks pass: 15 replies, 5 `data` arrays, 3 scans and the slot 0 record.
+- Ed, Es and Ex are exactly 0; |Er| and |Et| are within 3.2e-05 of 1.
+- The calibrated scans lie within 4.5e-05 of 0.5 + 0j and 0.8 + 0j, so calibration removes the
+  model's delay. The raw scan has magnitudes 0.5 and 0.8 within 3.4e-05, at the delay's phase.
+- After `recall 0`, `cal` again reads `load isoln Es Er Et cal'ed` and the scan is calibrated.
+- The frame shows -6.02 dB, 150 Ω and -1.94 dB.
+
+The firmware's open model is ideal (`main.c` `eterm_calc_es`: the capacitance model is under
+`#if 0`), so the model's ideal standards leave no residual error. The firmware reports the raw
+phase as +f/1 MHz for S11 (`data 4` is e^(+j f/1 MHz)): the opposite sign to the model's
+`phi`. A port's DSP must keep that sign; S1 and S3 record it byte for byte in `console.bin`.
+
+C evidence for the MATRIX rows CMD-cal, CMD-data, CMD-scan, CMD-save, CMD-recall, P-PROPS (the
+record with the calibration terms), ACQ-SWEEP (calibration applied in the sweep) and ACQ-DSP
+(the raw phase sign). Not P-CAL: that row is the SD card CAL file, which S3 does not use.
+
+Controls on S3, each with exit 1 and a changed `console.bin`, `events.log` and `flash.bin`:
+- `cal-er-sign`: `eterm_calc_er` does not negate Er's imaginary part.
+- `cal-et-inverse`: `eterm_calc_et` stores Et without the conjugate of its inverse.
+
+Er and Et keep magnitude 1, so the `data` checks still pass and only `expect-complex` sees the
+errors. Scenario control `complex-raw-phase` shows the same check failing on an uncalibrated scan
+(deviation 0.9985).
+
 ## Acceptance points (judged by agent-3609)
 
 | Point | M1 result (`run.sh check`, 2026-12-08) |
@@ -360,16 +402,15 @@ oracle (review R26, Low notes; not fixed in slice 1):
   model's tests check that framebuffer against the ILI9341 datasheet; nothing here compares it
   with a real panel.
 
-## Line counts (S2)
+## Line counts (S3)
 
-`shim/` 434 (with `override/`), `glue/` 1776 (`runner.c` 1008, `app.c` 376, `os.c` 279, the
-rest 113), `run.sh` 520, `tools/checks.py` 264. The shared models in `tests/sim-models/`: 655,
-their tests 500, `check.sh` 39.
+`shim/` 434 (with `override/`), `glue/` 1848 (`runner.c` 1080, `app.c` 376, `os.c` 279, the
+rest 113), `run.sh` 525, `tools/checks.py` 264. The shared models in `tests/sim-models/`: 942
+with T11's `si5351_decode`, their tests 722, `check.sh` 39.
 
 ## Slice 2 plan (lead agent-3639, 2026-12-08)
 
-In this order: S2 (above); S3 calibration, with a `dut` directive that switches the tone DUT to
-open, short, load, thru and isolation (for agent-3609's calibration milestone); S4 stimulus and
+In this order: S2 and S3 (above; S3 is for agent-3609's calibration milestone); S4 stimulus and
 settings once `tone_dut` takes its frequency from `si5351_decode` (agreed with T11 for R33 F4);
 S5 the SD card only on the lead's word (the SD path has its own oracles, T09a and T09b). Later:
 conditions on firmware events ("one sweep done"), touch and buttons, F303, an RTC that advances

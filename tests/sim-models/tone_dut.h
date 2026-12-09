@@ -12,7 +12,8 @@
  *   signal(n)    = round(A * m * cos(w n + phi))
  * with A = 10000, w = 2 pi f_if / fs, and for input 0 m = refl_mag,
  * phi = -f_rf / 1 MHz rad; for input 1 m = trans_mag, phi = -f_rf / 2 MHz rad
- * (the V6 spike's model). w n is reduced exactly: (f_if * n) mod fs in
+ * (the V6 spike's model). m is a signed factor: S11 = refl_mag e^(j phi), so a
+ * short is refl_mag = -1, an open 1 and a load 0; a thru is trans_mag = 1. w n is reduced exactly: (f_if * n) mod fs in
  * integers, so a long run loses no phase accuracy. */
 #ifndef SIM_MODELS_TONE_DUT_H
 #define SIM_MODELS_TONE_DUT_H
@@ -20,8 +21,8 @@
 #include <stdint.h>
 
 typedef struct {
-  double refl_mag;  /* |S11| */
-  double trans_mag; /* |S21| */
+  double refl_mag;  /* S11 factor; negative turns the phase by pi */
+  double trans_mag; /* S21 factor */
 } tone_dut;
 
 /* Fill `frames` frames (2 * frames int16) starting at sample number first. */

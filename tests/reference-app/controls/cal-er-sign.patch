@@ -1,0 +1,22 @@
+Negative control (not a patch-list entry): a seeded change in the reflection
+calibration. main.c eterm_calc_er negates both parts of Er for the short
+(sign < 0); the control drops the negation of the imaginary part, so Er is
+the conjugate of the delay. Its magnitude stays 1, so the data 4 check still
+passes. run.sh check builds S3 with this change at O2 and requires that
+console.bin, events.log and flash.bin differ from the clean run, and that the
+run exits 1: the calibrated S11 turns by twice the delay, so both
+expect-complex checks fail.
+# must-change: console.bin events.log flash.bin
+# scenario: S3
+# must-exit: 1
+
+--- a/main.c
++++ b/main.c
+@@ -1939,7 +1939,6 @@
+     float eri = esr * s11si + esi * s11sr;
+     if (sign < 0) {
+       err = -err;
+-      eri = -eri;
+     }
+     cal_data[ETERM_ER][i][0] = err;
+     cal_data[ETERM_ER][i][1] = eri;

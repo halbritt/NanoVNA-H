@@ -1,0 +1,24 @@
+Negative control (not a patch-list entry): a seeded change in the
+transmission calibration. main.c eterm_calc_et stores Et as the inverse of
+the thru (less the isolation), with the imaginary part negated; the control
+drops that negation, so Et is the thru divided by its squared magnitude and
+not its inverse. Its magnitude stays 1, so the data 5 check still passes.
+run.sh check builds S3 with this change at O2 and requires that console.bin,
+events.log and flash.bin differ from the clean run, and that the run exits 1:
+the calibrated S21 turns by twice the delay, so both expect-complex checks
+fail.
+# must-change: console.bin events.log flash.bin
+# scenario: S3
+# must-exit: 1
+
+--- a/main.c
++++ b/main.c
+@@ -1963,7 +1963,7 @@
+       cal_data[ETERM_ET][i][1] = 0.0f;
+     } else {
+       float invr =  etr / sq;
+-      float invi = -eti / sq;
++      float invi = eti / sq;
+       cal_data[ETERM_ET][i][0] = invr;
+       cal_data[ETERM_ET][i][1] = invi;
+     }

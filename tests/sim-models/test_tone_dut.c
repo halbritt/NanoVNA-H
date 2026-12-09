@@ -49,6 +49,13 @@ int main(void) {
   sig = measure(a, N, 1);
   CHECK(fabsl(sig.amp / ref.amp - 0.8L) < 1e-4L && fabsl(sig.phase - ref.phase + 1.5L) < 1e-4L);
 
+  /* A negative factor turns the phase by pi at the same amplitude: a short. */
+  tone_dut sh = {-0.5, -0.8};
+  tone_dut_fill(&sh, a, N, 0, 1e6, FIF, FS, 0);
+  ref = measure(a, N, 0);
+  sig = measure(a, N, 1);
+  CHECK(fabsl(sig.amp / ref.amp - 0.5L) < 1e-4L && fabsl(remainderl(sig.phase - ref.phase + 1.0L - PI, 2 * PI)) < 1e-4L);
+
   /* Nothing routed: the right channel is silent; the reference stays. */
   tone_dut_fill(&d, a, N, -1, 1e6, FIF, FS, 0);
   int silent = 1;
