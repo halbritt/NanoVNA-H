@@ -317,10 +317,10 @@ fn transform_differences(fault: u16) -> (usize, usize) {
 
 #[test]
 fn transform_matches_the_firmware() {
-    assert_eq!(transform_differences(0), (68, 0));
+    assert_eq!(transform_differences(0), (82, 0));
     // The cases tell another window apart.
     assert_eq!(
         transform_differences(props_mode::TD_WINDOW_MINIMUM),
-        (68, 68)
+        (82, 82)
     );
 }
