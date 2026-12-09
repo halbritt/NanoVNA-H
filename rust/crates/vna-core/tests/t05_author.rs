@@ -497,7 +497,7 @@ fn solve_apply_and_interpolate_for<const POINTS: usize>(target: &str, points: u1
             } else {
                 // F303 applied S11/S21 values are covered by the T02 exact-rational
                 // bounds in `cal_golden.rs` (`cal_f303_matches_oracle_fixture`), per
-                // COMPAT.md row 112 ("F303 reciprocal in calibration division").
+                // COMPAT.md ("F303 reciprocal in calibration division").
                 skip_samples(s11, &mut c, scenario);
                 skip_samples(s21, &mut c, scenario);
             }

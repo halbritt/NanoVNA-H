@@ -233,6 +233,9 @@ fn fft_rule_problem(
             ));
         }
     }
+    if target == "F303" && rules.contains(&"bound") && rules.iter().any(|&r| r != "bound") {
+        return Err("math.fft F303 cannot mix bound and non-bound rules in one row".to_owned());
+    }
     Ok(())
 }
 
@@ -302,4 +305,42 @@ fn fft_f072_matches_oracle_fixture() {
 fn fft_f303_matches_oracle_fixture() {
     let rows = check_fft_oracle_fixture::<512>("fft-F303.vec", "F303");
     assert!(rows > 0);
+}
+
+#[test]
+fn fft_oracle_rule_problem_refuses_mixed_f303_rules() {
+    let one = 1.0f32.to_bits();
+    let qnan = 0x7fc0_0001u32;
+    assert!(fft_rule_problem(
+        "F303",
+        &["bound", "exact"],
+        &[one, one],
+        &[1.0, 0.0],
+        &[1e-6, 0.0]
+    )
+    .is_err());
+    assert!(fft_rule_problem(
+        "F303",
+        &["bound", "nan_any"],
+        &[one, qnan],
+        &[1.0, 0.0],
+        &[1e-6, 0.0]
+    )
+    .is_err());
+    assert!(fft_rule_problem(
+        "F303",
+        &["bound", "bound"],
+        &[one, one],
+        &[1.0, 1.0],
+        &[1e-6, 1e-6]
+    )
+    .is_ok());
+    assert!(fft_rule_problem(
+        "F303",
+        &["exact", "nan_any"],
+        &[one, qnan],
+        &[0.0, 0.0],
+        &[0.0, 0.0]
+    )
+    .is_ok());
 }
