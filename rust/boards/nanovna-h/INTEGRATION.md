@@ -1,5 +1,20 @@
 # Instrument image integration
 
+## T13 repair images
+
+The repair image at `36f1b9f38672f9c5b37298c9871380a76f4fe728` includes the console, plot and markers, UI and browser, measurement, and files. Its normal release links give the following sizes in bytes. Free SRAM is the space below the DFU words after static data and both stack reservations.
+
+| Board | Application flash | Flash used | Aligned static SRAM | Free SRAM | Process stack reserved | Interrupt stack reserved |
+|---|---:|---:|---:|---:|---:|---:|
+| H (F072) | 98,304 | 125,704 | 13,520 | 416 | 1,792 | 640 |
+| H4 (F303) | 145,408 | 124,712 | 37,176 | 836 | 2,304 | 640 |
+
+H exceeds its application flash by 27,400 bytes. Its normal linker rejects the image at the saved-data boundary. Unicorn uses a separate H analysis ELF with the production code addresses and RAM layout. The normal H4 ELF links with 20,696 bytes of flash available.
+
+All eight linked scenarios ran on each board. The largest observed process stack depth, including an exception or saved writer context, was 1,680 bytes on H and 1,720 bytes on H4. On H4, the CDC display writer reached 1,668 bytes and the USART writer reached 1,596 bytes. With the R46g site checked at this image, analyzer `91d052b` resolves all 176 H register calls and reports 1,764 bytes of process stack and 388 bytes of interrupt stack. This figure is provisional pending the independent check at the final integration pin.
+
+The following sections record earlier integration builds and the reservations in effect at the time.
+
 ## M0
 
 The first integration commit is `7965de0` on the disposable `wt/rp-t13` branch. Its first parent is the T01 review commit `e888ed9`. It takes each module and its author tests from the commit in the table. The shared crate roots combine the module declarations. The C firmware stays at `cb6427c`. The audio wait and updated synthesizer/codec bring the branch to `f9f5428`.
@@ -24,7 +39,7 @@ T13 owns the composition adapters, state placement and link measurements. T06 ow
 
 ## Linked instrument images
 
-Both boards use the retained reset vector and the `instrument` feature. Flash is the span of file-backed load segments in bytes. Static SRAM includes alignment and excludes the 1,792-byte thread stack and 640-byte interrupt stack. Free SRAM is the space below the reserved DFU words after both stack reservations.
+The M0 images in this table used the retained reset vector and the `instrument` feature. Flash is the span of file-backed load segments in bytes. Static SRAM includes alignment and excludes the 1,792-byte thread stack and 640-byte interrupt stack. Free SRAM is the space below the reserved DFU words after both stack reservations.
 
 | Reachable code added | Image commit | H flash | H static SRAM | H free SRAM | H4 flash | H4 static SRAM | H4 free SRAM |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -40,7 +55,7 @@ At `0eebaa8`, Unicorn executed both reset vectors, board initialization, USB sta
 
 ## Ordered instrument links
 
-Both boards use the normal release linker regions, 1,792 bytes of thread stack and 640 bytes of interrupt stack. Each row gives bytes of flash, aligned static SRAM and free SRAM below the DFU reservation, in that order. Each build uses the pinned C snapshot listed above. The label is the directory under `~/.cache/build/nanovna-rust-port/rp-t13/` containing each target's map and each successful link's ELF.
+These historical increments used the normal release linker regions, 1,792 bytes of thread stack and 640 bytes of interrupt stack on both boards. Each row gives bytes of flash, aligned static SRAM and free SRAM below the DFU reservation, in that order. Each build uses the pinned C snapshot listed above. The label is the directory under `~/.cache/build/nanovna-rust-port/rp-t13/` containing each target's map and each successful link's ELF.
 
 | Stage | Source | Label | H flash | H static | H free | H4 flash | H4 static | H4 free |
 |---|---|---|---:|---:|---:|---:|---:|---:|
