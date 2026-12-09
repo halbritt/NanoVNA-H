@@ -459,6 +459,16 @@ struct Aligned([u8; CELL_BYTES]);
 /// leaves alone differs from C.
 const STALE: u8 = 0xa5;
 
+/// A bus fault of the port's display.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Fault {
+    /// Stops once this many cells arrived; the next one, if any was drawn, is
+    /// lost.
+    After(usize),
+    /// Every cell is drawn and sent, and the fault shows on the last one.
+    AtEnd,
+}
+
 /// The display and board services of the port, recording what oracle.c
 /// records for C.
 struct Env {
@@ -467,6 +477,8 @@ struct Env {
     slot: u16,
     /// Negative control: flip one bit of a pixel of this cell number.
     corrupt: Option<usize>,
+    /// How the display fails, if it does.
+    fault: Option<Fault>,
     cells: usize,
 }
 
@@ -487,15 +499,27 @@ impl Env {
 
 impl Screen for Env {
     /// As the driver does it: two buffers in turn.
-    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>) {
+    fn stream_cells(
+        &mut self,
+        next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>,
+    ) -> bool {
+        if self.fault == Some(Fault::After(0)) {
+            return false;
+        }
+        // The cells of the larger screen, 480 by 320; a pass draws each once.
+        const CELLS: usize = 15 * 10;
         let mut buffers = [Aligned([0; CELL_BYTES]), Aligned([0; CELL_BYTES])];
-        for turn in (0..2).cycle() {
+        for (arrived, turn) in (0..2).cycle().take(CELLS + 1).enumerate() {
             buffers[turn].0.fill(STALE);
             let Some(rect) = next(&mut buffers[turn].0) else {
-                return;
+                return self.fault != Some(Fault::AtEnd);
             };
+            if self.fault == Some(Fault::After(arrived)) {
+                return false;
+            }
             self.send_cell(rect, &buffers[turn].0);
         }
+        panic!("the plot drew more cells than the screen holds");
     }
     fn fill(&mut self, r: Rect, color: u16) {
         self.log.extend([OP_FILL, r.x, r.y, r.w, r.h, color]);
@@ -972,6 +996,7 @@ impl<Bd: Board, const B: usize, const N: usize> Rig<Bd, B, N> {
             battery: case.battery,
             slot: case.slot,
             corrupt: None,
+            fault: None,
             cells: 0,
         };
         Self {
@@ -1459,6 +1484,38 @@ fn only_a_live_trace_is_stored_or_searched() {
     assert_eq!(plot.stored_traces(), 1);
     plot.marker_search(&mut state);
     assert_eq!(state.props.markers[0].index, 0);
+}
+
+/// A pass that the display loses in part stays requested, and the next pass
+/// draws what C draws in one: after no cell, after two cells and after a fault
+/// on the last cell, for a full redraw and for the cells that new data moves.
+#[test]
+fn a_lost_pass_is_drawn_again() {
+    let _guard = lock(H_BOARD);
+    let faults = [Fault::After(0), Fault::After(2), Fault::AtEnd];
+    for step in [Step::Redraw(redraw::ALL), Step::Data(9)] {
+        for fault in faults {
+            let mut rng = Rng(5);
+            let mut rig = Rig::<H, H_BOARD, 101>::new(default_case(H_BOARD, &mut rng));
+            rig.apply(Step::Boot);
+            rig.compare().unwrap();
+            rig.env.fault = Some(fault);
+            rig.apply(step);
+            let arrived = std::mem::take(&mut rig.env.log).len();
+            let requests = rig.case.state.redraw_requests();
+            assert_ne!(
+                requests & redraw::CELLS,
+                0,
+                "{step:?} {fault:?}: not requested"
+            );
+            rig.env.fault = None;
+            rig.plot
+                .draw_all(&mut rig.case.state, &mut rig.env, &mut NoOverlay);
+            assert!(rig.env.log.len() > arrived || fault == Fault::AtEnd);
+            rig.compare()
+                .unwrap_or_else(|e| panic!("{step:?} {fault:?}: {e}"));
+        }
+    }
 }
 
 /// The comparison must see one flipped bit of one pixel, and a state that
