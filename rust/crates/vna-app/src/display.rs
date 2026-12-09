@@ -15,6 +15,8 @@ pub(crate) enum UiDraw<'a> {
     Digit(u8),
     Character(u8, u8),
     ScaledText(&'a [u8], u8),
+    Print(&'a [u8], &'a [fmt::Arg<'a>], fmt::Decimal),
+    Line(i16, i16),
 }
 
 pub struct Platform<const N: usize>;
@@ -205,6 +207,20 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
                 self.ui_fg = gfx.colors.foreground;
                 self.ui_bg = gfx.colors.background;
             }
+            UiDraw::Print(pattern, args, decimal) => {
+                gfx.set_font(self.ui_font);
+                gfx.decimal = decimal;
+                gfx.draw_printf(&mut ctx, x, y, pattern, args);
+                self.ui_fg = gfx.colors.foreground;
+                self.ui_bg = gfx.colors.background;
+            }
+            UiDraw::Line(x1, y1) => gfx.draw_line(
+                &mut ctx,
+                i32::from(x as i16),
+                i32::from(y as i16),
+                x1.into(),
+                y1.into(),
+            ),
             UiDraw::Bitmap(width, height, bits) => {
                 gfx.blit_bitmap(&mut ctx, x, y, width.into(), height.into(), bits)
             }
@@ -219,6 +235,9 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
     /// Draw the pending plot requests on the instrument thread.
     #[inline(never)]
     pub fn draw(&mut self, app: &mut AppState<N>) {
+        self.draw_plot(app, None);
+    }
+    pub(crate) fn draw_plot(&mut self, app: &mut AppState<N>, marker: Option<i8>) {
         let mut mirror = NoRemote;
         let display = LcdDisplay::new(
             &mut self.panel,
@@ -233,6 +252,11 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
             slot: self.storage.last_slot().unwrap_or(u16::MAX),
             battery: self.last_battery,
         };
-        self.graph.draw_all(app, &mut out, self.measurements);
+        match marker {
+            Some(marker) => self
+                .graph
+                .redraw_marker(app, &mut out, self.measurements, marker),
+            None => self.graph.draw_all(app, &mut out, self.measurements),
+        }
     }
 }

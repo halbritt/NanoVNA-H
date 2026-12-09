@@ -111,10 +111,10 @@ void vna_start_audio(void) {
   initI2S((void *)audio_dma, sizeof(audio_dma) / sizeof(int16_t));
 }
 
-bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
-
 /* The instrument calls this once its codec setup and I2S startup have finished. */
 void vna_i2c_working_timing(void) { i2c_set_timings(STM32_I2C_TIMINGR); }
+
+bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
 
 /* ChibiOS restarts its timeout when obtaining the next byte or USB buffer.
    Drain what is available immediately, then wait for one byte using only the

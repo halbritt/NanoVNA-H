@@ -71,12 +71,12 @@ fn copy_dump(block: &AudioBlock) {
     let count = usize::from(d.remaining).min(block.len());
     for (i, sample) in block.iter().take(count).enumerate() {
         unsafe {
-            (d.dest as *mut i16)
+            (d.dest as *mut [u8; 2])
                 .add(i)
-                .write(sample[usize::from(d.lane)])
+                .write(sample[usize::from(d.lane)].to_le_bytes())
         };
     }
-    d.dest += count * core::mem::size_of::<i16>();
+    d.dest += count * core::mem::size_of::<[u8; 2]>();
     d.remaining -= count as u16;
     critical_section::with(|cs| DUMP.borrow(cs).set(d));
 }
@@ -85,7 +85,7 @@ fn capture_audio(
     delay: u32,
     bandwidth: u16,
     lane: Option<bool>,
-    samples: &mut [i16; 192],
+    samples: &mut [[u8; 2]; 192],
     system: &mut impl SystemControl,
 ) {
     let count = samples.len();
@@ -133,7 +133,7 @@ impl vna_app::Audio for BoardAudio {
         delay: u32,
         bandwidth: u16,
         lane: Option<bool>,
-        samples: &mut [i16; 192],
+        samples: &mut [[u8; 2]; 192],
         system: &mut impl SystemControl,
     ) {
         capture_audio(now, delay, bandwidth, lane, samples, system);

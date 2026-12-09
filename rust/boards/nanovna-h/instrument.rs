@@ -49,6 +49,15 @@ impl vna_app::Hal<POINTS> for TargetHal {
     }
     type Clock = crate::BoardClock;
     type Audio = audio::BoardAudio;
+    fn working_i2c(i2c: &mut Self::I2c) {
+        i2c.use_working_timing();
+    }
+    fn rtc_on_crystal() -> bool {
+        unsafe extern "C" {
+            fn vna_rtc_on_crystal() -> bool;
+        }
+        unsafe { vna_rtc_on_crystal() }
+    }
     fn start_console(_: &Self::Clock) {
         unsafe { crate::vna_start_console() }
     }

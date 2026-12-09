@@ -91,10 +91,10 @@ impl Audio for Model {
         _: u32,
         _: u16,
         _: Option<bool>,
-        samples: &mut [i16; 192],
+        samples: &mut [[u8; 2]; 192],
         _: &mut impl SystemControl,
     ) {
-        samples.fill(17);
+        samples.fill(17_i16.to_le_bytes());
     }
 }
 impl I2c for Model {
