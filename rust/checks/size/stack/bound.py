@@ -45,9 +45,18 @@ conservatively as a stack write. Any instruction the tool cannot classify, or an
 write of `sp` or `pc`, stops the tool (exit 2).
 
 Calls. A call (bl) or a jump out of the function (b, b<cond>, cbz, cbnz) adds the callee's chain at the
-depth of the instruction. A branch past the start of another function (libgcc's divide-by-zero
-paths) counts as a call of that whole function; a branch to no function stops the tool. A
-computed jump through pc or `tbb`/`tbh` is a jump table, and every entry is read: an entry
+depth of the instruction. LLVM machine-outlined fragments (`OUTLINED_FUNCTION_*`) are never treated as
+AAPCS calls: each is validated as straight-line code (no internal branch, IT block, nested bl/blx,
+pc-relative load, or forbidden sp change) and inlined into every caller (`bl` clobbers lr and rewrites
+a trailing `b target`/`bx rN` to `bl target`/`blx rN`; `b` inlines an outlined tail/epilogue verbatim);
+any outlined function violating those conditions or entered indirectly stops the tool. GCC Thumb-1
+switch helpers (`__gnu_thumb1_case_{uqi,sqi,uhi,shi}`) are modeled as computed jumps over their inline
+tables (preserving r0-r12, clobbering lr, and counting the helper's own frame); any other
+`__gnu_thumb1_case_*` stops the tool. A `pop`/`ldmia sp!`/`ldr pc, [sp], #N` whose pc slot was
+explicitly overwritten with a non-lr value (such as libgcc's Thumb-1 `__aeabi_uldivmod` divide-by-zero
+tail jump) is modeled as a tail call (constant target) or unresolved tail site (unknown target).
+A branch past the start of another function (libgcc's divide-by-zero paths) counts as a call of that
+whole function; a branch to no function stops the tool. A computed jump through pc or `tbb`/`tbh` is a jump table, and every entry is read: an entry
 inside the function is an edge of its graph, an entry elsewhere is a call at the depth of the
 jump. Thumb-2 inline tables (`tbb [pc, rI]` bytes and `tbh [pc, rI, lsl #1]` halfwords at
 addr + 4), LLVM's Thumb-1 inline tables (`add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1;
@@ -278,6 +287,12 @@ FN_TRAITS = ("core::ops::function::FnOnce<", "core::ops::function::FnMut<", "cor
 ARGS = ("r0", "r1", "r2", "r3")
 ENTRY_ARGS = tuple(f"entry {r}" for r in ARGS)
 METHOD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(::<.*>)?(::\{shim:[a-z]+#\d+\})?$")
+THUMB1_SWITCH = {
+    "__gnu_thumb1_case_uqi": (1, False),
+    "__gnu_thumb1_case_sqi": (1, True),
+    "__gnu_thumb1_case_uhi": (2, False),
+    "__gnu_thumb1_case_shi": (2, True),
+}
 
 
 class ToolError(Exception):
@@ -468,6 +483,8 @@ def modifies_flags(mn, ops):
 
 def writes(mn, ops, reg):
     """Whether the instruction writes core register reg (the registers a call clobbers are apart)."""
+    if mn == "clobber_lr":
+        return reg == "lr"
     if mn == "pop" or mn in LDM_MNS:
         return reg in reglist(ops) or (mn in LDM_MNS and "!" in ops and ops.split(",")[0].rstrip("!").strip() == reg)
     if mn in STM_MNS or mn in VSTM_MNS or mn in VLDM_MNS:
@@ -497,6 +514,8 @@ def validate_insn(label, insn):
     """Fail-closed classification check: every instruction must belong to an explicitly decoded
     or sound conservative-default class; unclassifiable mnemonics or unmodeled pc/sp forms stop."""
     addr, mn, ops = insn
+    if mn == "clobber_lr":
+        return
     if mn in ("push", "pop"):
         if mn == "pop" and "sp" in reglist(ops):
             raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled load into sp")
@@ -566,6 +585,31 @@ def validate_insn(label, insn):
             raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unmodeled 2-dest operand form")
         return
     raise ToolError(f"{label} {addr:#x}: {mn} {ops}: unclassifiable instruction")
+
+
+def sp_change_kind(mn, ops):
+    """Classify any sp modification as 'grow', 'release', 'other', or None (no sp change)."""
+    if mn in ("push", "vpush"):
+        return "grow"
+    if mn in ("pop", "vpop"):
+        return "release"
+    if mn in (LDM_MNS | STM_MNS | VLDM_MNS | VSTM_MNS) and ops.startswith("sp!,"):
+        if mn in ("stmdb", "stmfd", "vstmdb"):
+            return "grow"
+        if mn in ("ldmia", "ldm", "ldmfd", "vldmia"):
+            return "release"
+        return "other"
+    if re.match(r"^sp\b", ops) and mn not in SP_READS:
+        if mn in ("sub", "subs", "subw") and re.match(r"^sp, (?:sp, )?#\d+$", ops):
+            return "grow"
+        if mn in ("add", "adds", "addw") and re.match(r"^sp, (?:sp, )?#\d+$", ops):
+            return "release"
+        return "other"
+    if mn in (LOAD_SINGLE | STORE_SINGLE | STORE_EX | {"ldrd", "strd", "vldr", "vstr"}):
+        pm = parse_mem(ops)
+        if pm and pm[1] == "sp" and pm[2] in ("pre", "post"):
+            return "release" if pm[3] > 0 else "grow" if pm[3] < 0 else "other"
+    return None
 
 
 def close_angle(text, i):
@@ -706,10 +750,13 @@ class Image:
         self.it_blocks = defaultdict(dict)
         self.it_of = defaultdict(dict)
         self.fpu_funcs = set()
+        self.outlined = set()
+        self.outlined_stats = {"functions": 0, "bl_sites": 0, "b_sites": 0, "sites": 0, "refused": 0}
+        self.switch_helpers = {}
 
     def _normalize_code(self):
-        """Strip .n/.w, decode and validate IT blocks into base mnemonics + block metadata,
-        and mark functions that touch FPU state (any v* instruction or msr CONTROL)."""
+        """Strip .n/.w, decode and validate IT blocks, validate and inline OUTLINED_FUNCTION_*
+        bodies, validate Thumb-1 switch helpers, and mark functions that touch FPU state."""
         for f, ins in self.code.items():
             ins = [(a, re.sub(r"\.(n|w)$", "", mn), ops) for a, mn, ops in ins]
             i, n = 0, len(ins)
@@ -743,9 +790,160 @@ class Image:
             self.code[f] = ins
             if blocks:
                 self.it_blocks[f], self.it_of[f] = blocks, of
+        self._inline_outlined()
+        self._check_switch_helpers()
+        for f, ins in self.code.items():
             if any(mn.startswith("v") or (mn == "msr" and ops.lower().startswith("control,"))
                    for _, mn, ops in ins):
                 self.fpu_funcs.add(f)
+
+    @staticmethod
+    def _branch_target(mn, ops):
+        """Target address of a direct branch/call instruction, or None."""
+        if mn == "bl" and ops:
+            return int(ops.split()[0], 16)
+        if mn in ("cbz", "cbnz") and "," in ops:
+            return int(ops.split(",", 1)[1].split()[0], 16)
+        if COND_BRANCH.match(mn) and ops:
+            return int(ops.split()[0], 16)
+        return None
+
+    def _validate_outlined(self, f, used_bl):
+        """Validate straight-line conditions on an OUTLINED_FUNCTION_* body (fail closed);
+        return exit kind: 'ret_lr', 'tail_b', 'tail_bx', or 'ret_pop'."""
+        lbl, ins = self.label[f], self.code[f]
+        if not ins:
+            raise ToolError(f"{lbl}: empty outlined function")
+        if f in self.it_blocks:
+            raise ToolError(f"{lbl}: IT block in outlined function")
+        last = len(ins) - 1
+        for i, insn in enumerate(ins):
+            a, mn, ops = insn
+            validate_insn(lbl, insn)
+            is_ret_pop = ((mn == "pop" and "pc" in reglist(ops))
+                          or (mn in ("ldmia", "ldm", "ldmfd") and ops.startswith("sp!,") and "pc" in reglist(ops))
+                          or (mn == "ldr" and (pm := parse_mem(ops)) and pm[0] == ["pc"]
+                              and pm[1] == "sp" and pm[2] == "post"))
+            if mn == "adr" or (re.search(r"\bpc\b", ops) and not (i == last and is_ret_pop)):
+                raise ToolError(f"{lbl} {a:#x}: PC-relative instruction in outlined function: {mn} {ops}")
+            if i < last:
+                if mn in ("bl", "blx"):
+                    raise ToolError(f"{lbl} {a:#x}: nested call in outlined function: {mn} {ops}")
+                if (mn in ("bx", "cbz", "cbnz", "tbb", "tbh", "udf", "bkpt", "it") or COND_BRANCH.match(mn)
+                        or (mn in ("mov", "add") and ops.startswith("pc,")) or is_ret_pop
+                        or (mn in LDM_MNS and "pc" in reglist(ops)) or (mn == "ldr" and ops.startswith("pc,"))):
+                    raise ToolError(f"{lbl} {a:#x}: internal branch or early exit in outlined function: {mn} {ops}")
+            sp_kind = sp_change_kind(mn, ops)
+            if used_bl and sp_kind is not None:
+                raise ToolError(f"{lbl} {a:#x}: sp change in bl-called outlined function: {mn} {ops}")
+            if sp_kind in ("grow", "other"):
+                raise ToolError(f"{lbl} {a:#x}: sp growth or unmodeled sp change in outlined function: {mn} {ops}")
+        la, lmn, lops = ins[last]
+        if lmn in ("bl", "blx"):
+            raise ToolError(f"{lbl} {la:#x}: nested call in outlined function: {lmn} {lops}")
+        if lmn == "bx" and lops == "lr":
+            return "ret_lr"
+        if lmn == "bx" and CORE_RE.match(lops):
+            return "tail_bx"
+        if lmn in ("b", "bal") and lops:
+            t = int(lops.split()[0], 16)
+            c = enters(self, f, t, la)
+            if c is None:
+                raise ToolError(f"{lbl} {la:#x}: internal branch in outlined function: {lmn} {lops}")
+            if c in self.outlined:
+                raise ToolError(f"{lbl} {la:#x}: chained branch to outlined function {self.label[c]}")
+            return "tail_b"
+        if ((lmn == "pop" and "pc" in reglist(lops))
+                or (lmn in ("ldmia", "ldm", "ldmfd") and lops.startswith("sp!,") and "pc" in reglist(lops))
+                or (lmn == "ldr" and (pm := parse_mem(lops)) and pm[0] == ["pc"]
+                    and pm[1] == "sp" and pm[2] == "post")):
+            if used_bl:
+                raise ToolError(f"{lbl} {la:#x}: stack-popping return in bl-called outlined function: {lmn} {lops}")
+            return "ret_pop"
+        raise ToolError(f"{lbl} {la:#x}: outlined function ends with unmodeled instruction: {lmn} {lops}")
+
+    def _inline_outlined(self):
+        """Validate every OUTLINED_FUNCTION_* symbol and inline all bl/b sites into their callers."""
+        self.outlined = {f for f in self.starts if any(n.startswith("OUTLINED_FUNCTION_") for n in self.names[f])}
+        if not self.outlined:
+            return
+        used_bl = set()
+        for g, ins in self.code.items():
+            if g in self.outlined:
+                continue
+            for a, mn, ops in ins:
+                if mn == "bl":
+                    t = self._branch_target(mn, ops)
+                    if t is not None and (o := self.owner(t)) in self.outlined:
+                        used_bl.add(o)
+        exit_kinds = {o: self._validate_outlined(o, o in used_bl) for o in sorted(self.outlined)}
+        bl_sites = b_sites = 0
+        for g in self.starts:
+            if g in self.outlined:
+                continue
+            ins = self.code[g]
+            if not ins:
+                continue
+            new_ins, idx_map = [], {}
+            for i, (a, mn, ops) in enumerate(ins):
+                idx_map[i] = len(new_ins)
+                t = self._branch_target(mn, ops)
+                o = self.owner(t) if t is not None else None
+                if o not in self.outlined:
+                    new_ins.append((a, mn, ops))
+                    continue
+                if i in self.it_of.get(g, {}):
+                    raise ToolError(f"{self.label[g]} {a:#x}: branch/call to outlined function {self.label[o]} inside an IT block")
+                if t != o:
+                    raise ToolError(f"{self.label[g]} {a:#x}: mid-function branch to outlined function {self.label[o]}+{t - o:#x}")
+                body, ek = self.code[o], exit_kinds[o]
+                if mn == "bl":
+                    bl_sites += 1
+                    new_ins.append((a, "clobber_lr", ""))
+                    new_ins.extend((a, m, o2) for _, m, o2 in body[:-1])
+                    if ek == "tail_b":
+                        new_ins.append((a, "bl", body[-1][2]))
+                    elif ek == "tail_bx":
+                        new_ins.append((a, "blx", body[-1][2]))
+                elif mn in ("b", "bal"):
+                    b_sites += 1
+                    new_ins.extend((a, m, o2) for _, m, o2 in body)
+                else:
+                    raise ToolError(f"{self.label[g]} {a:#x}: conditional branch to outlined function {self.label[o]}: {mn} {ops}")
+            if len(new_ins) != len(ins) or any(x != y for x, y in zip(new_ins, ins)):
+                self.code[g] = new_ins
+                if g in self.it_blocks:
+                    self.it_blocks[g] = {idx_map[ii]: [(idx_map[sk], pol) for sk, pol in slots]
+                                         for ii, slots in self.it_blocks[g].items()}
+                    self.it_of[g] = {idx_map[sk]: (idx_map[ii], pol) for sk, (ii, pol) in self.it_of[g].items()}
+        for o in self.outlined:
+            self.code[o] = []
+        self.outlined_stats = {"functions": len(self.outlined), "bl_sites": bl_sites, "b_sites": b_sites,
+                               "sites": bl_sites + b_sites, "refused": 0}
+
+    def _check_switch_helpers(self):
+        """Validate all called GCC Thumb-1 switch helpers (__gnu_thumb1_case_*); refuse unmodeled ones."""
+        for f, ins in self.code.items():
+            for i, (a, mn, ops) in enumerate(ins):
+                t = self._branch_target(mn, ops)
+                o = self.owner(t) if t is not None else None
+                if o is None:
+                    continue
+                snames = sorted(n for n in self.names[o] if n.startswith("__gnu_thumb1_case_"))
+                if not snames:
+                    continue
+                hname = snames[0]
+                if mn != "bl" or t != o or i in self.it_of.get(f, {}):
+                    raise ToolError(f"{self.label[f]} {a:#x}: unsupported call/branch to compiler switch helper {hname}: {mn} {ops}")
+                if hname not in THUMB1_SWITCH:
+                    raise ToolError(f"{self.label[f]} {a:#x}: unmodeled compiler switch helper {hname}")
+                if o not in self.switch_helpers:
+                    hins = self.code[o]
+                    if (not hins or hins[-1][1:] != ("bx", "lr")
+                            or any(m in ("bl", "blx") for _, m, _ in hins)
+                            or any(writes(m, op, f"r{r}") for _, m, op in hins for r in range(4, 12))):
+                        raise ToolError(f"{hname}: unexpected body in compiler switch helper")
+                    self.switch_helpers[o] = (hname, *THUMB1_SWITCH[hname])
 
     def owner(self, addr):
         k = bisect.bisect_right(self.starts, addr) - 1
@@ -1045,9 +1243,19 @@ def step(img, insn, state):
             depth = max(0, depth - pm_sp[3])
 
     # ---- Calls
+    if mn == "clobber_lr":
+        consts.pop("lr", None)
+        sp.pop("lr", None)
+        may.pop("lr", None)
+        return depth, consts, sp, may, spw, out
     if mn in ("bl", "blx"):
         if mn == "bl":
             target = int(ops.split()[0], 16)
+            if target in img.switch_helpers:
+                consts.pop("lr", None)
+                sp.pop("lr", None)
+                may.pop("lr", None)
+                return depth, consts, sp, may, spw, out
         else:
             t = consts.get(ops.strip())
             target = (t & ~1) if t is not None and (t & ~1) in img.funcs else None
@@ -1457,6 +1665,51 @@ def touches_above(insn, state):
     return True
 
 
+def pc_tail_targets(img, flow, k):
+    """For a pop/ldmia-sp!/ldr-post-sp into pc at k, return (const_targets, indirect_sites) when
+    an explicit store wrote a non-lr value (not tracing back to entry lr) into the pc slot."""
+    _, mn, ops = flow.ins[k]
+    depth = flow.state[k][0]
+    if mn == "pop" and "pc" in reglist(ops):
+        pc_key = 4 * reglist(ops).index("pc") - depth
+    elif mn in ("ldmia", "ldm", "ldmfd") and ops.startswith("sp!,") and "pc" in reglist(ops):
+        pc_key = 4 * reglist(ops).index("pc") - depth
+    elif mn == "ldr" and ops.startswith("pc,"):
+        pm = parse_mem(ops)
+        if not (pm and pm[1] == "sp" and pm[2] == "post"):
+            return [], []
+        pc_key = -depth
+    else:
+        return [], []
+    seen, work = set(), [k]
+    while work:
+        j = work.pop()
+        if j in seen:
+            continue
+        seen.add(j)
+        for p in flow.preds[j]:
+            if p != ENTRY:
+                if flow.outs[p][0] != flow.state[j][0]:
+                    return [], []
+                work.append(p)
+    consts_out, ind_out = [], []
+    for x in flow.stores(k, pc_key):
+        if not isinstance(x, tuple):
+            continue
+        si, sreg = x
+        if sreg == "lr":
+            continue
+        origs = flow.origins(si, sreg)
+        if origs and all(j == "entry lr" and add == 0 for j, add, _ in origs):
+            continue
+        t = flow.state[si][1].get(sreg)
+        if t is not None and (t & 1) and (t & ~1) in img.funcs:
+            consts_out.append(t & ~1)
+        else:
+            ind_out.append((sreg, si))
+    return consts_out, ind_out
+
+
 def no_stack_args(img, flows):
     """The functions that read no stack argument, so that a bl (or direct blx) to one gives it the
     stack addresses in r0-r3 and FPU argument registers only (step): a function whose depth is the
@@ -1490,6 +1743,14 @@ def no_stack_args(img, flows):
                 ts.add(enters(img, f, t & ~1, a, call=True))
             if mn == "bl" and st[0] == 0:
                 ts.add(enters(img, f, int(ops.split()[0], 16), a, call=True))
+            if ((mn == "pop" and "pc" in reglist(ops))
+                    or (mn in ("ldmia", "ldm", "ldmfd") and ops.startswith("sp!,") and "pc" in reglist(ops))
+                    or (mn == "ldr" and ops.startswith("pc,"))):
+                pct, pind = pc_tail_targets(img, flow, k)
+                if pind:
+                    break
+                for pt in pct:
+                    ts.add(enters(img, f, pt, a, call=True))
         else:
             ok.add(f)
             tails[f] = ts
@@ -1510,7 +1771,9 @@ class Flow:
     def __init__(self, img, f, ins, targets):
         self.img, self.f, self.ins = img, f, ins
         n = len(ins)
-        at = {a: k for k, (a, _, _) in enumerate(ins)}
+        at = {}
+        for k, (a, _, _) in enumerate(ins):
+            at.setdefault(a, k)  # first instruction at a (inlined outlined bodies share a)
         it_blocks = img.it_blocks.get(f, {})
         it_of = img.it_of.get(f, {})
 
@@ -1552,7 +1815,8 @@ class Flow:
                     cont = it_next(it_i, k, pol)
             else:
                 cont = [k + 1] if k + 1 < n else []
-            if (mn in ("mov", "add") and ops.startswith("pc,")) or mn in ("tbb", "tbh"):
+            if ((mn in ("mov", "add") and ops.startswith("pc,")) or mn in ("tbb", "tbh")
+                    or (mn == "bl" and ops and int(ops.split()[0], 16) in img.switch_helpers)):
                 ts = targets.get(a)
                 if isinstance(ts, list):
                     s = sorted({j for t in ts for j in inside(t, a, "jump table entry")})
@@ -1631,7 +1895,7 @@ class Flow:
             for key, fl in spw.items():
                 held[key] = min(held.get(key, fl), fl)
             fls = []
-            if mn in ("bl", "blx"):
+            if mn in ("bl", "blx") and not (mn == "bl" and ops and int(ops.split()[0], 16) in self.img.switch_helpers):
                 fls += [may[r] for r in ARGS + VCLOBBER if r in may]
                 fls += [fl for key, fl in spw.items() if type(key) is tuple or key >= -st[0]]
             if is_store(mn) and stack_writes(self.ins[k], st) == []:
@@ -1676,6 +1940,8 @@ class Flow:
         function's entry without one, "call" when a call clobbers it."""
         def stop(i):
             mn, ops = self.ins[i][1], self.ins[i][2]
+            if mn == "bl" and ops and int(ops.split()[0], 16) in self.img.switch_helpers:
+                return "call" if reg == "lr" else None
             if mn in ("bl", "blx") and reg in CLOBBER:
                 return "call"
             return i if writes(mn, ops, reg) else None
@@ -1746,7 +2012,8 @@ class Flow:
                     if k2 == key:
                         return (i, reg) if whole else "a byte, halfword, unaligned, exclusive or FPU store"
             esc = self.escaped is not None and key >= self.escaped
-            if esc and mn in ("bl", "blx"):
+            if esc and mn in ("bl", "blx") and not (mn == "bl" and self.ins[i][2]
+                                                    and int(self.ins[i][2].split()[0], 16) in self.img.switch_helpers):
                 return "a call, after a stack address at or below the word escaped"
             if esc and w == [] and is_store(mn):
                 return "a store through a pointer, after a stack address at or below the word escaped"
@@ -1778,6 +2045,8 @@ class Flow:
 
     def origin_of(self, d, reg, hops):
         mn, ops = self.ins[d][1], self.ins[d][2]
+        if mn == "clobber_lr":
+            return {("lost: lr overwritten by bl to an outlined function", 0, None)}
         regs = [x.strip() for x in ops.split(",")]
         consts = self.consts[d]
         if mn in ("adds", "subs", "add", "sub", "addw", "subw") and re.match(rf"^{CORE}, (?:{CORE}, )?#", ops):
@@ -1910,22 +2179,42 @@ def analyse(img, flows, switches):
             elif mn == "bx":
                 if ops != "lr":
                     sites.append((f, addr, depth, ops, k, "tail"))
+            elif ((mn == "pop" and "pc" in reglist(ops))
+                  or (mn in ("ldmia", "ldm", "ldmfd") and ops.startswith("sp!,") and "pc" in reglist(ops))
+                  or (mn == "ldr" and ops.startswith("pc,"))):
+                pct, pind = pc_tail_targets(img, flow, k)
+                for pt in pct:
+                    if pt in img.outlined:
+                        raise ToolError(f"{img.label[f]} {addr:#x}: tail jump via {mn} into outlined function {img.label[pt]}")
+                    calls[f].append((outs[k][0], pt, addr))
+                for sreg, si in pind:
+                    sites.append((f, addr, outs[k][0], sreg, si, "tail"))
             elif mn == "bl":
                 c = enters(img, f, int(ops.split()[0], 16), addr, call=True)
+                if c in img.outlined:
+                    raise ToolError(f"{img.label[f]} {addr:#x}: uninlined call to outlined function {img.label[c]}")
                 if c is not None:
                     calls[f].append((depth, c, addr))
+                    if c in img.switch_helpers:
+                        jumps.append((f, addr, depth, k, img.switch_helpers[c][0], mn))
             elif mn == "blx":
                 t = consts.get(ops.strip())
                 if t is not None and (t & ~1) in img.funcs:
+                    if (t & ~1) in img.outlined:
+                        raise ToolError(f"{img.label[f]} {addr:#x}: indirect call to outlined function {img.label[t & ~1]}")
                     calls[f].append((depth, t & ~1, addr))
                 else:
                     sites.append((f, addr, depth, ops.strip(), k, "call"))
             elif mn in ("cbz", "cbnz") and "," in ops:
                 c = enters(img, f, int(ops.split(",", 1)[1].split()[0], 16), addr)
+                if c in img.outlined:
+                    raise ToolError(f"{img.label[f]} {addr:#x}: uninlined branch to outlined function {img.label[c]}")
                 if c is not None:
                     calls[f].append((depth, c, addr))
             elif COND_BRANCH.match(mn) and ops:
                 c = enters(img, f, int(ops.split()[0], 16), addr)
+                if c in img.outlined:
+                    raise ToolError(f"{img.label[f]} {addr:#x}: uninlined branch to outlined function {img.label[c]}")
                 if c is not None:
                     calls[f].append((depth, c, addr))
         frames[f] = frame
@@ -2136,14 +2425,15 @@ class Bound:
                     lits.add(((a + 4) & ~3) + imm(ops))
         self.literals = sorted(lits)
         self.jump_addrs = {a for ins in img.code.values() for a, mn, ops in ins
-                           if (mn in ("mov", "add") and ops.startswith("pc,")) or mn in ("tbb", "tbh")}
+                           if (mn in ("mov", "add") and ops.startswith("pc,")) or mn in ("tbb", "tbh")
+                           or (mn == "bl" and ops and int(ops.split()[0], 16) in img.switch_helpers)}
         self.jump_entries = {self.jump_key(k): v for k, v in assume.get("jump", {}).items()}
         self.switches = {self.switch_key(k) for k in assume.get("switch", {})}
         # The tables are read on the graph without their own edges, then again with them; they
         # must not change.
         targets = {}
         for _ in range(4):
-            self.flow = {f: Flow(img, f, ins, targets) for f, ins in img.code.items()}
+            self.flow = {f: Flow(img, f, ins, targets) for f, ins in img.code.items() if f not in img.outlined}
             new = {}
             for f, ins in img.code.items():
                 for k, (a, _, _) in enumerate(ins):
@@ -2180,6 +2470,8 @@ class Bound:
         self.resolved, self.unresolved = self.resolve(sites, by_site)
         for f, addr, depth, cands, _, _ in self.resolved:
             for c in cands:
+                if c in img.outlined:
+                    raise ToolError(f"{img.label[f]} {addr:#x}: resolved call targets outlined function {img.label[c]}")
                 self.calls[f].append((depth, c, addr))
         self.jumps = []
         for f, addr, depth, k, reg, _ in jumps:
@@ -2192,6 +2484,8 @@ class Bound:
                 if img.owner(t) is None:
                     raise ToolError(f"{img.label[f]} {addr:#x}: jump table entry {t:#x}, outside every function")
                 if (c := enters(img, f, t, addr)) is not None:
+                    if c in img.outlined:
+                        raise ToolError(f"{img.label[f]} {addr:#x}: jump table entry targets outlined function {img.label[c]}")
                     out.add(c)
             for c in sorted(out):
                 self.calls[f].append((depth, c, addr))
@@ -2231,13 +2525,18 @@ class Bound:
         for n in names:
             if not self.img.by_name.get(n):
                 raise ToolError(f"{what}: unknown function {n}")
-            out |= set(self.img.by_name[n])
+            fs = set(self.img.by_name[n])
+            if fs & self.img.outlined:
+                raise ToolError(f"{what}: {n} is an outlined function")
+            out |= fs
         return out
 
     def function(self, name, key):
         fs = sorted({f for f in self.img.starts if self.img.label[f] == name} | set(self.img.by_name.get(name, [])))
         if len(fs) != 1:
             raise ToolError(f"assume site {key}: {len(fs)} functions named {name!r}")
+        if fs[0] in self.img.outlined:
+            raise ToolError(f"assume site {key}: {name} is an outlined function")
         return fs[0]
 
     def check_dead(self):
@@ -2334,6 +2633,20 @@ class Bound:
         img, flow = self.img, self.flow[f]
         ins = flow.ins
         mn, ops_j = ins[k][1], ins[k][2]
+        if mn == "bl" and ops_j and (sw := img.switch_helpers.get(int(ops_j.split()[0], 16))):
+            hname, w, is_signed = sw
+            start = addr + 4
+            end = self.inline_end(f, k, start)
+            data = img.read(start, end - start) if end > start else None
+            if not data:
+                raise ToolError(f"{img.label[f]} {addr:#x}: inline switch table for {hname} is unreadable")
+            out = [addr + 4 + 2 * int.from_bytes(data[i:i + w], "little", signed=is_signed)
+                   for i in range(0, len(data) - w + 1, w)]
+            while out and len(out) * w >= len(data) - 3 + w and start <= out[-1] < end:
+                out.pop()
+            if not out:
+                raise ToolError(f"{img.label[f]} {addr:#x}: inline switch table for {hname} is empty")
+            return self.first_entries(addr, out)
         if mn in ("tbb", "tbh"):
             w = 1 if mn == "tbb" else 2
             m_pc = re.match(rf"^\[pc, {CORE}\]$", ops_j) if w == 1 else re.match(rf"^\[pc, {CORE}, lsl #1\]$", ops_j)
@@ -2596,6 +2909,7 @@ class Bound:
 
     def resolve(self, sites, by_site):
         img = self.img
+        # Last index per address: an inlined outlined bl->b/bx ends with its call instruction at addr.
         at_index = {x[0]: (g, k) for g, ins in img.code.items() for k, x in enumerate(ins)}
         self.callers = defaultdict(list)
         for g, lst in self.calls.items():
@@ -2780,6 +3094,8 @@ class Bound:
             if not img.by_name.get(r):
                 raise ToolError(f"roots: unknown function {r}")
             a = img.by_name[r][0]
+            if a in img.outlined:
+                raise ToolError(f"roots: {r} is an outlined function")
             roots[r] = {"depth": total(a), "chain": self.chain(a, best),
                         "depth_interruptible": total_int(a), "chain_interruptible": self.chain(a, best_int)}
         stacks = {}
@@ -3174,7 +3490,8 @@ CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_view
             "control_writeback", "control_writeback_count", "control_quiet_callee", "control_reading_callee",
             "control_it_block", "control_tb_jump", "control_t2_frames", "control_fpu_frame", "control_ldrd_strd",
             "control_t2_mem_wb", "control_t2_wide_ops", "control_conservative_default", "control_fpu_ext_frame",
-            "control_basepri_lock", "control_t2_writeback", "control_t2_quiet_callee")
+            "control_basepri_lock", "control_t2_writeback", "control_t2_quiet_callee",
+            "control_outlined_inline", "control_outlined_refuse", "control_compiler_helpers")
 
 
 def controls(check, raises, failures):
@@ -4047,6 +4364,182 @@ def control_t2_quiet_callee(check, raises):
           ([], 1))
     check("caller passes stack address in VFP s0 to quiet callee",
           run(q_ok, pre_call=[("add", "r4, sp, #8"), ("vmov", "s0, r4")]), ([], 1))
+
+
+def control_outlined_inline(check, raises):
+    """P1 / R46h finding 1: OUTLINED_FUNCTION_* inlining for all three forms:
+    (1) bl -> bx lr (R46h repro a: r4 overwrite; repro b: [sp, #4] overwrite; lr clobber; positive
+    r6 vtable write; FPU propagation), (2) bl -> b target and bl -> bx rN (call returning to next
+    insn in caller, direct self-recursion, caller DWARF traits), (3) b -> outlined epilogue/tail."""
+    LA, O1, O2 = 0x2A00, 0x3800, 0x3900
+    la_fn = {LA: ("la", [(LA, "bx", "lr")])}
+    lit = F + 0x60
+    # Case 1a (R46h repro a): bl OUTLINED_FUNCTION_16 writes callee-saved r4 -> blx r4 unresolved
+    o16 = {O1: ("OUTLINED_FUNCTION_16", [(O1, "ldrd", "r4, r6, [r5]"), (O1 + 4, "bx", "lr")])}
+    c1a = [(F, "push", "{r4, r5, r6, lr}"), (F + 2, "ldr", f"r4, [pc, #{lit - ((F + 6) & ~3)}]"),
+           (F + 4, "bl", f"{O1:x} <OUTLINED_FUNCTION_16>"), (F + 8, "blx", "r4"),
+           (F + 10, "pop", "{r4, r5, r6, pc}")]
+    check("bl->bx lr overwrites r4 (R46h repro a): unresolved",
+          len(one("_ZN1f", c1a, {**la_fn, **o16}, words={lit: LA | 1}).unresolved), 1)
+    # Positive: bl -> bx lr loads vtable into callee-saved r6 -> caller resolves through r6
+    ov = {O1: ("OUTLINED_FUNCTION_v", [(O1, "ldr", "r6, [r0, #4]"), (O1 + 2, "bx", "lr")])}
+    cv = [(F, "push", "{r4, r6, lr}"), (F + 2, "bl", f"{O1:x} <OUTLINED_FUNCTION_v>"),
+          (F + 6, "ldr", "r2, [r6, #12]"), (F + 8, "blx", "r2"), (F + 10, "pop", "{r4, r6, pc}")]
+    check("bl->bx lr writes r6 vtable: resolved in caller",
+          [r[3] for r in one("_ZN1f", cv, {**METHODS, **ov}, traits={F: {"T"}}, vtables=[VT_T]).resolved
+           if r[0] == F], [[M1]])
+    # Case 1b (R46h repro b): bl OUTLINED_FUNCTION_35 writes caller [sp, #4] -> spill killed
+    o35 = {O1: ("OUTLINED_FUNCTION_35", [(O1, "strd", "r2, r0, [sp, #4]"), (O1 + 4, "bx", "lr")])}
+    c1b = [(F, "push", "{r4, lr}"), (F + 2, "sub", "sp, #16"),
+           (F + 4, "ldr", f"r3, [pc, #{lit - ((F + 8) & ~3)}]"), (F + 6, "str", "r3, [sp, #4]"),
+           (F + 8, "bl", f"{O1:x} <OUTLINED_FUNCTION_35>"), (F + 12, "ldr", "r3, [sp, #4]"),
+           (F + 14, "blx", "r3"), (F + 16, "add", "sp, #16"), (F + 18, "pop", "{r4, pc}")]
+    check("bl->bx lr writes caller [sp, #4] (R46h repro b): unresolved",
+          len(one("_ZN1f", c1b, {**la_fn, **o35}, words={lit: LA | 1}).unresolved), 1)
+    # Case 1c: bl clobbers lr, so a function pointer kept in lr is lost
+    onop = {O1: ("OUTLINED_FUNCTION_n", [(O1, "movs", "r0, #1"), (O1 + 2, "bx", "lr")])}
+    c1c = [(F, "push", "{r4, lr}"), (F + 2, "ldr", f"r3, [pc, #{lit - ((F + 6) & ~3)}]"),
+           (F + 4, "mov", "lr, r3"), (F + 6, "bl", f"{O1:x} <OUTLINED_FUNCTION_n>"),
+           (F + 10, "blx", "lr"), (F + 12, "pop", "{r4, pc}")]
+    check("bl clobbers lr: value kept in lr is lost",
+          len(one("_ZN1f", c1c, {**la_fn, **onop}, words={lit: LA | 1}).unresolved), 1)
+    # Case 2a: bl -> b target becomes call returning to next insn (and direct self-recursion!)
+    ob = {O1: ("OUTLINED_FUNCTION_b", [(O1, "movs", "r0, #1"), (O1 + 2, "b", f"{C20:x} <c20>")])}
+    c2a = [(W, "push", "{r4, lr}"), (W + 2, "sub", "sp, #16"),
+           (W + 4, "bl", f"{O1:x} <OUTLINED_FUNCTION_b>"), (W + 8, "bl", f"{C20:x} <c20>"),
+           (W + 12, "add", "sp, #16"), (W + 14, "pop", "{r4, pc}")]
+    b2a = one("w", c2a, ob)
+    check("bl->b target calls at depth 24 and falls through to next bl",
+          ((24, C20, W + 4) in b2a.calls[W], (24, C20, W + 8) in b2a.calls[W], b2a.totals(set())[0](W)),
+          (True, True, 44))
+    oself = {O1: ("OUTLINED_FUNCTION_rec", [(O1, "movs", "r0, #0"), (O1 + 2, "b", f"{W:x} <w>")])}
+    crec = [(W, "push", "{r4, lr}"), (W + 2, "bl", f"{O1:x} <OUTLINED_FUNCTION_rec>"), (W + 6, "pop", "{r4, pc}")]
+    raises("bl->b self surfaces direct recursion",
+           lambda: one("w", crec, oself, assume={"roots": ["w"]}).run(), "calls itself")
+    # Case 2b: bl -> bx r1 resolves through caller DWARF traits, returns to next insn (call, not tail)
+    obx = {O1: ("OUTLINED_FUNCTION_bx", [(O1, "ldr", "r1, [r1, #12]"), (O1 + 2, "bx", "r1")])}
+    c2b = [(F, "push", "{r4, lr}"), (F + 2, "ldr", "r4, [r0, #4]"), (F + 4, "mov", "r1, r4"),
+           (F + 6, "bl", f"{O1:x} <OUTLINED_FUNCTION_bx>"), (F + 10, "ldr", "r2, [r4, #16]"),
+           (F + 12, "blx", "r2"), (F + 14, "pop", "{r4, pc}")]
+    b2b = one("_ZN1f", c2b, {**METHODS, **obx}, traits={F: {"T"}}, vtables=[VT_T])
+    check("bl->bx r1 resolves vtable in caller as call and reaches following vtable call",
+          [(r[3], r[5]) for r in b2b.resolved if r[0] == F], [([M1], "call"), ([M2], "call")])
+    # Case 3a & 3b: b -> outlined epilogue (return) and b -> outlined tail call
+    oep = {O1: ("OUTLINED_FUNCTION_ep", [(O1, "add", "sp, #16"), (O1 + 2, "pop", "{r4, pc}")])}
+    c3a = [(W, "push", "{r4, lr}"), (W + 2, "sub", "sp, #16"), (W + 4, "beq", f"{W + 10:x} <w+0xa>"),
+           (W + 6, "b", f"{O1:x} <OUTLINED_FUNCTION_ep>"),
+           (W + 10, "bl", f"{C20:x} <c20>"), (W + 14, "b", f"{O1:x} <OUTLINED_FUNCTION_ep>")]
+    b3a = one("w", c3a, oep)
+    check("b->outlined epilogue: exact depth, frame 24, no outlined call",
+          (b3a.flow[W].exact, b3a.frames[W], b3a.calls[W]), (True, 24, [(24, C20, W + 10)]))
+    otail = {O2: ("OUTLINED_FUNCTION_tl", [(O2, "add", "sp, #16"), (O2 + 2, "pop", "{r4, lr}"),
+                                           (O2 + 4, "b", f"{C20:x} <c20>")])}
+    c3b = [(W, "push", "{r4, lr}"), (W + 2, "sub", "sp, #16"), (W + 4, "b", f"{O2:x} <OUTLINED_FUNCTION_tl>")]
+    b3b = one("w", c3b, otail)
+    check("b->outlined tail call runs at depth 0",
+          (b3b.frames[W], b3b.calls[W], b3b.totals(set())[0](W)), (24, [(0, C20, W + 4)], 24))
+    # FPU propagation through inlined outlined body
+    ofpu = {O1: ("OUTLINED_FUNCTION_fpu", [(O1, "vadd.f32", "s0, s0, s1"), (O1 + 4, "bx", "lr")])}
+    cfpu = [(W, "push", "{r4, lr}"), (W + 2, "bl", f"{O1:x} <OUTLINED_FUNCTION_fpu>"), (W + 6, "pop", "{r4, pc}")]
+    check("inlined FPU outlined marks caller in fpu_funcs", W in one("w", cfpu, ofpu).img.fpu_funcs, True)
+
+
+def control_outlined_refuse(check, raises):
+    """P1 D1a/D1c: fail closed (ToolError) on every OUTLINED_FUNCTION_* form that breaks the
+    straight-line conditions or attempts an AAPCS/indirect call to an outlined symbol."""
+    O1, O2 = 0x3800, 0x3900
+
+    def bl_to(body, extra=None):
+        ins = [(W, "push", "{r4, lr}"), (W + 2, "bl", f"{O1:x} <OUTLINED_FUNCTION_bad>"), (W + 6, "pop", "{r4, pc}")]
+        return lambda: one("w", ins, {O1: ("OUTLINED_FUNCTION_bad", body), **(extra or {})})
+
+    def b_to(body, extra=None):
+        ins = [(W, "push", "{r4, lr}"), (W + 2, "b", f"{O1:x} <OUTLINED_FUNCTION_bad>")]
+        return lambda: one("w", ins, {O1: ("OUTLINED_FUNCTION_bad", body), **(extra or {})})
+
+    raises("outlined internal conditional branch",
+           bl_to([(O1, "beq", f"{O1 + 4:x}"), (O1 + 2, "movs", "r0, #1"), (O1 + 4, "bx", "lr")]), "internal branch")
+    raises("outlined internal self-loop branch",
+           bl_to([(O1, "movs", "r0, #1"), (O1 + 2, "b", f"{O1:x}")]), "internal branch")
+    raises("outlined nested bl",
+           bl_to([(O1, "bl", f"{C20:x} <c20>"), (O1 + 4, "bx", "lr")]), "nested call")
+    raises("outlined nested blx",
+           bl_to([(O1, "blx", "r3"), (O1 + 2, "bx", "lr")]), "nested call")
+    raises("outlined PC-relative ldr",
+           bl_to([(O1, "ldr", "r0, [pc, #4]"), (O1 + 2, "bx", "lr")]), "PC-relative")
+    raises("outlined PC-relative adr",
+           bl_to([(O1, "adr", "r0, #4"), (O1 + 2, "bx", "lr")]), "PC-relative")
+    raises("outlined sp change under bl (sub sp)",
+           bl_to([(O1, "sub", "sp, #8"), (O1 + 2, "add", "sp, #8"), (O1 + 4, "bx", "lr")]), "sp change")
+    raises("outlined sp release under bl (pop pc)",
+           bl_to([(O1, "pop", "{r4, pc}")]), "sp change")
+    raises("outlined sp growth under b (push)",
+           b_to([(O1, "push", "{r4}"), (O1 + 2, "pop", "{r4, pc}")]), "sp growth")
+    raises("outlined unmodeled sp change under b (mov sp)",
+           b_to([(O1, "mov", "sp, r7"), (O1 + 2, "pop", "{r4, pc}")]), "unmodeled sp change")
+    raises("outlined IT block inside body",
+           bl_to([(O1, "it", "eq"), (O1 + 2, "moveq", "r0, #1"), (O1 + 4, "bx", "lr")]), "IT block")
+    raises("outlined non-terminating exit",
+           bl_to([(O1, "movs", "r0, #1")]), "unmodeled instruction")
+    raises("outlined chained tail to outlined",
+           b_to([(O1, "b", f"{O2:x} <OUTLINED_FUNCTION_2>")],
+                {O2: ("OUTLINED_FUNCTION_2", [(O2, "pop", "{r4, pc}")])}), "chained branch")
+    raises("outlined called inside caller IT block",
+           lambda: one("w", [(W, "push", "{r4, lr}"), (W + 2, "it", "eq"),
+                             (W + 4, "bleq", f"{O1:x} <OUTLINED_FUNCTION_bad>"), (W + 8, "pop", "{r4, pc}")],
+                       {O1: ("OUTLINED_FUNCTION_bad", [(O1, "movs", "r0, #1"), (O1 + 2, "bx", "lr")])}),
+           "inside an IT block")
+    raises("conditional branch to outlined",
+           lambda: one("w", [(W, "push", "{r4, lr}"), (W + 2, "beq", f"{O1:x} <OUTLINED_FUNCTION_bad>"),
+                             (W + 4, "pop", "{r4, pc}")],
+                       {O1: ("OUTLINED_FUNCTION_bad", [(O1, "pop", "{r4, pc}")])}), "conditional branch")
+    raises("mid-function branch into outlined",
+           lambda: one("w", [(W, "push", "{r4, lr}"), (W + 2, "bl", f"{O1 + 2:x}")],
+                       {O1: ("OUTLINED_FUNCTION_bad", [(O1, "movs", "r0, #1"), (O1 + 2, "bx", "lr")])}),
+           "mid-function branch")
+    raises("indirect constant blx to outlined refused",
+           lambda: one("w", [(W, "push", "{r4, lr}"), (W + 2, "movw", f"r3, #{O1 | 1}"),
+                             (W + 6, "blx", "r3"), (W + 8, "pop", "{r4, pc}")],
+                       {O1: ("OUTLINED_FUNCTION_bad", [(O1, "movs", "r0, #1"), (O1 + 2, "bx", "lr")])}),
+           "outlined function")
+
+
+def control_compiler_helpers(check, raises):
+    """P1 D1d: GCC Thumb-1 switch helpers (__gnu_thumb1_case_*) and pop-pc computed tail jumps
+    (__aeabi_uldivmod): modeled switch table reaches all arms with live may taint and counts the
+    helper frame + external targets; unmodeled switch helpers raise ToolError; str+pop pc tail
+    jumps add constant targets and flag unknown ones as unresolved."""
+    LA, SW, SWSI, E = 0x2A00, 0x3A00, 0x3A20, 0x2460
+    lit = F + 0x50
+    uqi = {SW: ("__gnu_thumb1_case_uqi", [(SW, "push", "{r1}"), (SW + 2, "pop", "{r1}"), (SW + 4, "bx", "lr")])}
+    # bl __gnu_thumb1_case_uqi at F+10 -> table at F+14: [2, 4, (E-(F+14))//2, 0] -> F+18, F+22, E
+    # Arm 0 (F+18): nop -> F+24; Arm 1 (F+22): str r1, [r4] kills spill at [sp, #4] (r4 = sp+4!)
+    sw_ins = [(F, "push", "{r4, lr}"), (F + 2, "sub", "sp, #8"),
+              (F + 4, "ldr", f"r3, [pc, #{lit - ((F + 8) & ~3)}]"), (F + 6, "str", "r3, [sp, #4]"),
+              (F + 8, "add", "r4, sp, #4"), (F + 10, "bl", f"{SW:x} <__gnu_thumb1_case_uqi>"),
+              (F + 18, "b", f"{F + 24:x} <f+0x18>"), (F + 22, "str", "r1, [r4, #0]"),
+              (F + 24, "ldr", "r3, [sp, #4]"), (F + 26, "blx", "r3"),
+              (F + 28, "add", "sp, #8"), (F + 30, "pop", "{r4, pc}")]
+    sw_mem = {F + 14: 2, F + 15: 4, F + 16: (E - (F + 14)) // 2, F + 17: 0}
+    extra = {LA: ("la", [(LA, "bx", "lr")]),
+             E: ("ext", [(E, "push", "{r4, r5, lr}"), (E + 2, "pop", "{r4, r5, pc}")]), **uqi}
+    bs = one("_ZN1f", sw_ins, extra, words={lit: LA | 1}, mem=sw_mem)
+    check("thumb1_case_uqi: arm 1 kills spill via live r4 (unresolved)", len(bs.unresolved), 1)
+    check("thumb1_case_uqi: counts helper 4 B call and external arm target",
+          ((16, SW, F + 10) in bs.calls[F], (16, E, F + 10) in bs.calls[F],
+           [(n, out) for fn, _, n, out in bs.jumps if fn == F]),
+          (True, True, [(3, [E])]))
+    raises("unmodeled __gnu_thumb1_case_si refused",
+           lambda: one("w", [(W, "push", "{lr}"), (W + 2, "bl", f"{SWSI:x} <__gnu_thumb1_case_si>"),
+                             (W + 6, "pop", "{pc}")],
+                       {SWSI: ("__gnu_thumb1_case_si", [(SWSI, "bx", "lr")])}), "unmodeled compiler switch helper")
+    # str + pop {r0, r1, pc} computed tail jump (as in Thumb-1 __aeabi_uldivmod)
+    pop_c = [(W, "push", "{r0, r1, r2}"), (W + 2, "ldr", f"r0, [pc, #{(W + 0x40) - ((W + 6) & ~3)}]"),
+             (W + 4, "str", "r0, [sp, #8]"), (W + 6, "pop", "{r0, r1, pc}")]
+    bp = one("w", pop_c, words={W + 0x40: C20 | 1})
+    check("str+pop pc constant tail jump adds callee at depth 0", (0, C20, W + 6) in bp.calls[W], True)
+    pop_u = [(W, "push", "{r0, r1, r2}"), (W + 2, "str", "r3, [sp, #8]"), (W + 4, "pop", "{r0, r1, pc}")]
+    check("str+pop pc unknown target is unresolved tail site", len(one("w", pop_u).unresolved), 1)
 
 
 def run_controls(other=None):
