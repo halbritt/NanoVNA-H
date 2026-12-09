@@ -37,7 +37,11 @@
 //!    programmed to zero again. A cut inside that halfword can leave cells
 //!    that read as programmed now and as erased later; after the second
 //!    program they are firm, or the page is not current and the other page is
-//!    still there (review R24, M2).
+//!    still there (review R24, M2). For this the flash port must execute a
+//!    program of 0x0000 on a word that already reads 0x0000. A port that
+//!    leaves out each halfword whose cell reads the new value does not
+//!    program the weak word again, and a second cut in the erase of the spare
+//!    page can then lose a record that no operation touched (review R24c).
 //! 3. A slot is readable only when the transaction of its entry is that of
 //!    its tag. A save erases the spare metadata page first, then the two slot
 //!    pages. From there to the metadata commit the slot reads as empty.
@@ -157,7 +161,9 @@ fn put<F: Flash>(
     Ok(())
 }
 
-/// Program a commit word. It may read zero already (rule 4).
+/// Program a commit word. It may read zero already (rule 4), and the port
+/// must program it all the same (rule 2): `Flash::program` of the board may
+/// leave out an equal halfword of any other value, but not 0x0000.
 fn commit<F: Flash>(flash: &mut F, address: u32) -> Result<(), Error<F::Error>> {
     put(flash, &mut 0, address, &[0])
 }
