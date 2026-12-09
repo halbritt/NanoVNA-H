@@ -13,8 +13,17 @@ roots = ["Reset_Handler", "_port_switch_from_isr", "NMI_Handler", "_unhandled_ex
 [recursion]
 # send_cmd sends CMD55 ahead of an ACMD by calling itself once (vna_drivers sd/wire.rs).
 "vna_drivers::sd::wire::send_cmd::<nanovna_h::spi::Selection, nanovna_h::BoardClock, false: bool>" = 2
+# FatFs's pattern_match calls itself with recur - 1 for each wildcard term (ff.c:2864-2868) and
+# returns before that call when recur is 0 (ff.c:2863); f_findnext, its only other caller, passes
+# FIND_RECURS = 4 (ff.c:2807, :4763). recur is 4, 3, 2, 1, 0: five frames. In the image (the
+# same code at 4cf0ba8 and 58405c5): f_findnext+0x20 movs r3, #4 before bl pattern_match (+0x26);
+# pattern_match keeps recur in r6 (+0x04), returns 0 when it is 0 (cmp r6, #0; beq at +0x4a, +0x4c)
+# and passes subs r3, r6, #1 (+0x68) to the call at +0x6c.
+pattern_match = 5
 
 # ---- crt0 and ChibiOS
+[switch."_port_switch+0x12"]
+why = "ChibiOS's thread switch (chcoreasm_v6m.S): push {r4-r7, lr} and push of r8-r11 (+0x00..+0x0a, 36 B); mov r3, sp; str r3, [r1, #12] stores the outgoing thread's sp in otp->ctx (+0x0c, +0x0e); ldr r3, [r0, #12] loads the incoming thread's (+0x10); mov sp, r3 (+0x12). The incoming stack holds the same 36 B frame (pushed by that thread's own _port_switch, or laid out by PORT_SETUP_CONTEXT for a new thread, whose saved pc is _port_thread_start), which the pops at +0x14..+0x1e release"
 [site."Reset_Handler+0x6e"]
 targets = ["nanovna_h::plain::load_config"]
 why = "crt0 init_array loop; the 4 B xtors section holds LOAD_CONFIG = load_config only"
@@ -131,13 +140,28 @@ calls = 1
 trait = "vna_core::plot::seam::CellText"
 why = "Cell::print takes text: &mut dyn CellText (measure/cell.rs)"
 
+# ---- dyn traits that no type implements in the image: calls through them cannot run. bound.py
+# checks that a function refers to each, that the image has no vtable of it (with its Output
+# binding) and no vtable holds its methods, and, for a trait other than an Fn trait, that no
+# function of the image implements it.
+[dead_trait."vna_core::console::backend::ScreenRead"]
+why = "capture's view: &mut dyn ScreenRead (console handlers, inlined compressed_capture) comes only from DisplayRead::capture (backend.rs:201-203); Device's capture returns Err(FrameError) (vna-app commands.rs:459-462; 0x800ba44: movs r0, #0, the Err niche), the image's one DisplayRead implementation (the DisplayRead vtable at Backend's supertrait pointer +260)"
+[dead_trait."core::ops::function::FnMut<(&mut [u8; 2048]), Output=core::option::Option<vna_core::gfx::text::Rect>>"]
+why = "the cell callback `next` of gfx::text::Screen::stream_cells (gfx/text.rs:94); its one implementation in the image, the LCD adapter's (vna-drivers lcd/adapter.rs:213), is inlined into Output's seam::Screen::stream_cells and so into Port::draw, which calls the closure it receives directly (bl stream_cells::{closure#0} at 0x80093d0); no value of this trait object is made"
+
 # ---- console command handlers
 [site."vna_core::console::run"]
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
 except = ["vna_core::console::handlers::touchcal", "vna_core::console::handlers::touchtest", "vna_core::console::handlers::msg", "vna_core::console::handlers::capture", "vna_core::console::handlers::transform"]
+except_rows = [16, 17, 20, 28, 41]
 callers = ["<vna_app::sweep_port::Port<nanovna_h::plain::TargetHal, 101: usize>>::service", "<vna_core::console::Console>::poll"]
-why = "console::run (console/mod.rs:219-235) calls the handler of its command (CommandSpec::run inlined, dispatch.rs:131-137); every CommandSpec is a COMMANDS row (dispatch.rs:33, lookup at :102-106). Its callers: Console::dispatch (mod.rs:128, inlined into service) and Console::admit (mod.rs:178, inlined into Console::poll). except: CommandSpec::run calls the handler only when backend.supports_command(command) (dispatch.rs:132); console::run calls Device's supports_command directly (bl at 0x800fb78) and writes `err: unavailable` instead when it returns 0 (0x800fb8e). Device's supports_command (vna-app commands.rs:31-40; 0x800a8e0) returns 0 exactly for commands 16, 17, 20, 28 and 41 (mask 0x01ffefec over command - 16, all others 1). In the image's COMMANDS (47 rows, command = row index) those rows are touchcal, touchtest, msg, capture and transform, and no other row has those five handlers. Re-establish this list when supports_command changes"
+why = "console::run (console/mod.rs:219-235) calls the handler of its command (CommandSpec::run inlined, dispatch.rs:131-137); every CommandSpec is a COMMANDS row (dispatch.rs:33, lookup at :102-106). Its callers: Console::dispatch (mod.rs:128, inlined into service) and Console::admit (mod.rs:178, inlined into Console::poll). except: CommandSpec::run calls the handler only when backend.supports_command(command) (dispatch.rs:132); console::run calls Device's supports_command directly (bl at 0x800fb78) and writes `err: unavailable` instead when it returns 0 (0x800fb8e). Device's supports_command (vna-app commands.rs:31-40; 0x800a8e0) returns 0 exactly for commands 16, 17, 20, 28 and 41 (mask 0x01ffefec over command - 16, all others 1). In the image's COMMANDS (47 rows, command = row index) those rows are touchcal, touchtest, msg, capture and transform, and no other row has those five handlers. The [pin] below stops the tool when supports_command changes, and except_rows when the rows of the five handlers move: re-establish this list then"
+
+[pin."<vna_app::commands::Device<nanovna_h::plain::TargetHal, 101: usize> as vna_core::console::backend::DispatchControl>::supports_command"]
+sha256 = "acfdfacdcbb412b845b68b4244a1f9331a83cc18ff66f67d77390d060e09acda"
+why = "the predicate behind the except list of [site.\"vna_core::console::run\"]: 32 B with its literal 0x01ffefec (subs r1, #16; uxtb; cmp r2, #25; bhi; lsrs the mask by the index; orrs the out-of-range flag; ands #1), the same bytes at 4cf0ba8 (0x800a8e0) and 58405c5 (0x800abac)"
+
 [interrupts]
 # Functions entered with interrupts disabled: no exception frame is pushed while they or their
 # callees run. ChibiOS S-class and I-class functions of the kernel and the HAL (the suffix rule;

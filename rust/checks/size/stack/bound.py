@@ -2,50 +2,83 @@
 """Static stack bound of a linked ARMv6-M (Thumb) image, from its disassembly.
 
 usage: bound.py IMAGE --assume FILE [--dwarf ELF] [--dis FILE] [--json OUT]
-                [--without LABEL]... [--through LABEL]...
+                [--without LABEL]... [--frame LABEL=BYTES]... [--through LABEL]...
        bound.py selftest
+       bound.py controls [OTHER_BOUND_PY]   the R46 controls, against this tool or another version
 
 Exit status: 0 when every stack in the assumption file's [stacks] is within its size;
 1 when one is not; 2 when the analysis cannot finish (an unresolved register call or jump,
-a stale assumption, recursion, a failure of the tool). A run with --without is a what-if,
-never a bound: it prints its figures and exits 3 (2 when a call is unresolved).
+a stale assumption, recursion, a failure of the tool). A run with --without or --frame is a
+what-if, never a bound: it prints its figures and exits 3 (2 when a call is unresolved).
 
-Frames. The frame of a function is what its pushes and stack pointer subtractions take,
-tracked in address order. After a return or a tail jump the depth returns to the deepest
-depth seen so far in the function (code after it runs inside the frame), so a
-shrink-wrapped prologue is never undercounted. `add/sub sp, rN` reads rN from a literal
-load or an immediate move; any other value of rN stops the tool. `mov sp, rN` and `msr`
-never deepen a frame: they restore the stack pointer or switch stacks (startup and thread
-switch code).
+Control flow. The instructions of each function form a graph: an instruction is followed by
+the next one, except after an unconditional branch, a return (`bx`, `pop {.., pc}`), a computed
+jump or a trap (`udf`, `bkpt`); a branch inside the function also leads to its target, and a
+computed jump to each entry of its table that lies inside the function. A branch or a table
+entry to an address inside the function that is not an instruction stops the tool.
 
-Calls. A call (bl) or a jump out of the function (b, b<cond>) adds the callee's chain at
-the depth of the instruction. A branch past the start of another function (libgcc's
-divide-by-zero paths) counts as a call of that whole function; a branch to no function stops
-the tool. A computed jump through pc is a jump table, and every entry is read: an entry
-inside the function adds nothing, an entry elsewhere is a call at the depth of the jump.
-LLVM's inline table (`add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1; add pc, rN`) and
-its inline table of addresses (`adr rT, TABLE; ...; ldr rN, [rT, rI]; mov pc, rN`) are read
-up to the first instruction at or after the table or the first later constant that a
-pc-relative load reads. A table of addresses elsewhere (`ldr rT, [pc, #X]; ...;
-ldr rN, [rT, rI]; ...; mov pc, rN`) needs its number of entries from the assumption file. A
-jump of another form is unresolved.
+Frames. The stack depth at an instruction is the deepest over the paths from the function's
+entry (a worklist over the graph): pushes and stack pointer subtractions deepen it, pops and
+additions return it. `add/sub sp, rN` reads rN as a constant (a literal load or an immediate
+move, the same on every path). `mov sp, rN` takes the depth that rN holds when rN is derived
+from the stack pointer on every path (`mov rN, sp` or `add rN, sp, #imm`, then register moves
+and constant additions: LLVM's frame pointer epilogue); at a [switch] site (thread switch code)
+it keeps the depth; any other `mov sp, rN` stops the tool. `msr` never changes a frame. An
+instruction that no path reaches takes the function's deepest depth. The frame of a function
+is its deepest depth.
+
+Calls. A call (bl) or a jump out of the function (b, b<cond>) adds the callee's chain at the
+depth of the instruction. A branch past the start of another function (libgcc's divide-by-zero
+paths) counts as a call of that whole function; a branch to no function stops the tool. A
+computed jump through pc is a jump table, and every entry is read: an entry inside the function
+is an edge of its graph, an entry elsewhere is a call at the depth of the jump. LLVM's inline
+table (`add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1; add pc, rN`) and its inline table
+of addresses (`adr rT, TABLE; ...; ldr rN, [rT, rI]; mov pc, rN`) are read up to the first
+instruction at or after the table or the first later constant that a pc-relative load reads. A
+table of addresses elsewhere (`ldr rT, [pc, #X]; ...; ldr rN, [rT, rI]; ...; mov pc, rN`) needs
+its number of entries from the assumption file. A jump of another form is unresolved.
+
+Register values. Constants and values derived from the stack pointer are carried forward along
+the graph; where paths join, a register keeps a value only when every path gives it the same.
+A query for the instruction that defines a register follows every path back from the
+instruction that reads it; when several instructions define it, the candidates of each are
+taken. A stack spill is followed to its store: `ldr rY, [sp, #O]` reads the word that
+`str rX, [sp, #O']` wrote when the two offsets name the same word at the depths of the two
+instructions, and only when every path into the function's joins agrees on the depth.
+
 A register call (blx rN, or bx rN other than lr) is resolved, in order:
-  1. rN holds a literal-pool function address (through register moves);
+  1. rN holds a literal-pool function address;
   2. the site is listed in the assumption file (see below);
-  3. rN was loaded from slot OFF of a vtable (`ldr rN, [rV, #OFF]`, through register moves
-     and stack spills): the candidates are the methods at OFF of every vtable whose trait is
-     one of the `dyn` traits that the function's DWARF variables and parameters, inlined
-     ones included, refer to (DWARF `<T as Trait>::{vtable}` of the DWARF build); when that
-     leaves several traits, the call's own source line (system addr2line on the DWARF build,
-     for a function at the same address and size there) keeps the candidates whose method
-     name it contains;
+  3. rN was loaded from slot OFF of a vtable (`ldr rN, [rV, #OFF]`): the candidates are the
+     methods at OFF of every vtable of each `dyn` trait (with its Output binding) that the
+     function's DWARF variables and parameters, inlined ones included, refer to; and, when rV was
+     loaded from a supertrait pointer of one of those vtables, the methods at OFF of the vtable
+     that the pointer holds. The call is unresolved when a trait of the function has no vtable in
+     the image (unless [dead_trait] lists it), when a vtable holds methods of one of the traits
+     outside a vtable of it that the tool verified (a gap, below), or when the supertrait pointer
+     it follows holds a vtable that the tool cannot verify. Where the receiver's trait cannot be
+     told, the union over the function's traits is taken: a larger set of candidates, never a
+     smaller one;
   4. rN is an argument of a Rust function: the values its callers pass (three levels).
 Otherwise the call is unresolved and the run exits 2.
 
-The DWARF build is a build of the same commit with full debug information
-(CARGO_PROFILE_RELEASE_DEBUG=full). It may link some functions at other addresses: vtable
-words are read there and every function is carried over to IMAGE by its demangled name,
-which has no crate hash. IMAGE itself serves when it has full DWARF.
+Vtables. The DWARF build is a build of the same commit with full debug information
+(CARGO_PROFILE_RELEASE_DEBUG=full). It names each vtable `<T as Trait>::{vtable}` with its
+entries; some functions may be linked at other addresses there, so vtable words are read there
+and every function is carried over to IMAGE by its demangled names, which have no crate hash.
+IMAGE itself serves when it has full DWARF. An entry named `__super_trait_ptrN` holds the vtable
+of a supertrait S of Trait for T (trait upcasting). It is taken as S's vtable when its size and
+alignment are those of the parent, its methods are the entries of the parent just before the
+pointer (after the previous pointer), every one named `<_ as S>::_` by a symbol at its address
+(a closure inside a method, `<_ as S>::_::{closure#N}`, is no method of S), and the word after
+them is not another method of S; otherwise the pointer is not verified. rustc lays the vtable of
+the first supertrait (and of its own first supertrait) at the start of a vtable: a trait S whose
+methods all lie before the segment of the first supertrait pointer has the view of the vtable up
+to its last method of S (none when the first pointer is not verified). Any other entry that holds
+a method of a trait S, outside the segment of a verified pointer, is a gap of S: the vtables of S
+that the tool knows may not be all, and a call through S is unresolved. A vtable of an Fn trait
+matches a `dyn` trait whose Output binding is the DWARF return type of the vtable's methods,
+written with the namespaces that hold it.
 
 Assumption file (TOML; every entry states its evidence in `why`):
   roots = [...]                 functions entered by hardware or by the scheduler
@@ -58,13 +91,23 @@ Assumption file (TOML; every entry states its evidence in `why`):
                                 or removed stops the tool
       targets = [LABEL...]      the called functions, or
       tables = [OBJECT...]      every function address stored in these data objects
-                                (demangled names), less `except = [LABEL...]`, or
+                                (demangled names), less `except = [LABEL...]`
+                                (`except_rows = [N...]`: the tool checks that they are the
+                                functions at these indexes of the one table), or
       trait = "PATH"            the vtable slot rule (3) for this one trait
       callers = [LABEL...]      every function that calls the function holding the site; the
                                 tool checks it, and an `except` list requires it
   [jump."FUNCTION+0xOFFSET"]    entries = N: the size of the table of addresses that the
                                 computed jump at the key reads (the guard compare, or the
                                 values the index can take)
+  [switch."FUNCTION+0xOFFSET"]  a `mov sp, rN` that switches stacks (thread switch code): the
+                                depth is kept
+  [dead_trait."PATH"]           a `dyn` trait that no type implements in the image: calls
+                                through its vtable cannot run. The tool checks that a function
+                                refers to it and that the image has no vtable and no method of it
+  [pin."FUNCTION"]              sha256 = HEX: the function's bytes (its symbol's extent) hash to
+                                this value; the code that another entry's evidence reads (such
+                                as the predicate behind an except list) has not changed
   [interrupts] locked = [REGEX...]
                                 functions entered with interrupts disabled: no exception
                                 frame is stacked while they or their callees run
@@ -84,7 +127,10 @@ A stale key, a target that the image does not have, a changed call count or an u
 function in a rule stops the tool: the file must then be updated with its evidence.
 """
 import argparse
+import ast
 import bisect
+import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -102,24 +148,39 @@ import size  # noqa: E402  rust/checks/size/size.py: ELF, demangler and DWARF re
 LINE = re.compile(r"^\s*([0-9a-f]+):\t(\S+)(?:\s+(.*))?$")
 REGS = re.compile(r"\{([^}]*)\}")
 CLOBBER = ("r0", "r1", "r2", "r3", "ip", "r12", "lr")
-WRITES_NOT = ("str", "strb", "strh", "cmp", "cmn", "tst", "push", "b", "bx", "bl", "blx")
+WRITES_NOT = ("str", "strb", "strh", "cmp", "cmn", "tst", "push", "b", "bx", "bl", "blx", "stmia",
+              "msr", "cpsid", "cpsie")
 COND_BRANCH = re.compile(r"^b(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?$")
+SPILL = re.compile(r"(r\d+), \[sp(?:, #(\d+))?\]$")
+ENTRY = -1
+MASK = 0xFFFFFFFF
+FN_TRAITS = ("core::ops::function::FnOnce<", "core::ops::function::FnMut<", "core::ops::function::Fn<")
+ARGS = ("r0", "r1", "r2", "r3")
+METHOD = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(::<.*>)?(::\{shim:[a-z]+#\d+\})?$")
 
 
 class ToolError(Exception):
     """The analysis cannot finish: exit 2."""
 
 
-def nregs(ops):
-    n = 0
+class Unattributed(Exception):
+    """A vtable call that the evidence does not attribute: an unresolved call (exit 2)."""
+
+
+def reglist(ops):
+    out = []
     for part in REGS.search(ops).group(1).split(","):
         part = part.strip()
         if "-" in part:
             a, b = part.split("-")
-            n += int(b.lstrip("r")) - int(a.lstrip("r")) + 1
+            out += [f"r{i}" for i in range(int(a.lstrip("r")), int(b.lstrip("r")) + 1)]
         elif part:
-            n += 1
-    return n
+            out.append(part)
+    return out
+
+
+def nregs(ops):
+    return len(reglist(ops))
 
 
 def imm(text):
@@ -127,36 +188,96 @@ def imm(text):
     return int(m.group(1), 0) if m else None
 
 
-def trait_key(text):
-    """Trait with its generic arguments, without an associated `Output=..` binding."""
-    text = text.strip()
+def is_move(mn, ops):
+    return mn in ("mov", "movs") and re.match(r"r\d+, r\d+$", ops) is not None
+
+
+def writes(mn, ops, reg):
+    """Whether the instruction writes reg (the registers a call clobbers are apart)."""
+    if mn in ("pop", "ldmia"):
+        return reg in reglist(ops) or (mn == "ldmia" and "!" in ops and ops.split(",")[0].rstrip("!").strip() == reg)
+    if mn == "stmia":
+        return "!" in ops and ops.split(",")[0].rstrip("!").strip() == reg
+    if mn in WRITES_NOT or not ops:
+        return False
+    return ops.split(",")[0].strip() == reg
+
+
+def close_angle(text, i):
+    """Index of the '>' that closes the '<' at text[i] (an arrow '->' closes nothing), or -1."""
+    depth = 0
+    for j in range(i, len(text)):
+        if text[j] == "<":
+            depth += 1
+        elif text[j] == ">" and text[j - 1:j] != "-":
+            depth -= 1
+            if depth == 0:
+                return j
+    return -1
+
+
+def top_find(text, sep):
+    """Index of sep in text outside angle brackets, or -1."""
+    depth = 0
+    for i, ch in enumerate(text):
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and text[i - 1:i] != "-":
+            depth -= 1
+        elif depth == 0 and text.startswith(sep, i):
+            return i
+    return -1
+
+
+def norm_trait(text):
+    """A trait as the DWARF writes it: the demangler's `101: usize` const arguments and `(T,)`
+    one-tuples are `101` and `(T)` there."""
+    text = re.sub(r"\b(\d+): [iu](?:8|16|32|64|128|size)\b", r"\1", text.strip())
+    return text.replace(",)", ")")
+
+
+def split_output(text):
+    """'Trait<A, Output=O>' -> ('Trait<A>', 'O'); a trait without that binding -> (text, None)."""
+    text = norm_trait(text)
     i = text.find(", Output=")
     if i < 0:
-        return text
+        return text, None
     depth, j = 0, i + 9
     while j < len(text):
         if text[j] == "<":
             depth += 1
-        elif text[j] == ">":
+        elif text[j] == ">" and text[j - 1] != "-":
             if depth == 0:
                 break
             depth -= 1
         j += 1
-    return text[:i] + text[j:]
+    return text[:i] + text[j:], text[i + 9:j]
+
+
+def trait_key(text):
+    """Trait with its generic arguments, without an associated `Output=..` binding."""
+    return split_output(text)[0]
 
 
 def split_vtable_name(name):
     """'<T as Trait>::{vtable}' -> (T, Trait)."""
     inner = name[1:name.rindex(">::{vtable}")]
-    depth = 0
-    for i, ch in enumerate(inner):
-        if ch == "<":
-            depth += 1
-        elif ch == ">":
-            depth -= 1
-        elif depth == 0 and inner.startswith(" as ", i):
-            return inner[:i], inner[i + 4:]
-    return inner, ""
+    i = top_find(inner, " as ")
+    return (inner[:i], inner[i + 4:]) if i >= 0 else (inner, "")
+
+
+def impl_trait(name):
+    """The trait of a method named '<T as Trait>::name' (normalized), with its generic arguments
+    and a vtable shim; None for another name, such as a closure in a method
+    ('<T as Trait>::name::{closure#0}'), which is no method of the trait."""
+    if not name.startswith("<"):
+        return None
+    j = close_angle(name, 0)
+    if j < 0 or not name.startswith("::", j + 1) or "{closure" in name[j:] or not METHOD.match(name[j + 3:]):
+        return None
+    inner = name[1:j]
+    i = top_find(inner, " as ")
+    return norm_trait(inner[i + 4:]) if i >= 0 else None
 
 
 class Image:
@@ -165,10 +286,11 @@ class Image:
     def __init__(self, elf_path, dis_path):
         self.elf = size.Elf(Path(elf_path).read_bytes(), str(elf_path))
         self.sections = [s for s in self.elf.sections if s.loadable and s.type != 8]
-        funcs = {}
+        funcs, alias = {}, defaultdict(set)
         for sym in self.elf.symbols:
             if sym.type == 2 and sym.value < 0x20000000:
                 start = sym.value & ~1
+                alias[start].add(sym.name)
                 if sym.size and (start not in funcs or funcs[start][1] < sym.size):
                     funcs[start] = (sym.name, sym.size)
                 elif not sym.size and start not in funcs:
@@ -178,8 +300,9 @@ class Image:
             name, n = funcs[a]
             if not n:
                 funcs[a] = (name, (starts[k + 1] if k + 1 < len(starts) else a + 2) - a)
-        dem = size.Demangler(None).demangle([funcs[a][0] for a in starts])
-        self._index(funcs, {a: (dem.get(funcs[a][0]) or funcs[a][0]) for a in starts})
+        dem = size.Demangler(None).demangle(sorted({n for a in starts for n in alias[a]}))
+        self._index(funcs, {a: (dem.get(funcs[a][0]) or funcs[a][0]) for a in starts},
+                    {a: {dem.get(n) or n for n in alias[a]} for a in starts})
         for line in Path(dis_path).read_text().splitlines():
             m = LINE.match(line)
             if not m or m.group(2).startswith("."):
@@ -190,8 +313,9 @@ class Image:
                 self.code[f].append((addr, re.sub(r"\.(n|w)$", "", m.group(2)),
                                      (m.group(3) or "").split(";")[0].strip()))
 
-    def _index(self, funcs, labels):
+    def _index(self, funcs, labels, names=None):
         self.funcs, self.starts, self.label = funcs, sorted(funcs), labels
+        self.names = names or {a: {labels[a]} for a in funcs}  # every symbol's demangled name
         self.by_name = defaultdict(list)
         for a in self.starts:
             self.by_name[labels[a]].append(a)
@@ -241,225 +365,427 @@ class Image:
         return out
 
 
-def enters(img, f, t, addr):
-    """The function that a branch of f to t enters: t itself, None for a branch inside f, or the
-    function holding t (an entry past its start, bounded by that function's whole chain)."""
-    if t in img.funcs:
-        return t
-    if f <= t < f + img.funcs[f][1]:
-        return None
+def enters(img, f, t, addr, call=False):
+    """The function that a branch (call: a bl) of f to t enters: t for the start of another
+    function (or of f, for a bl: recursion), None for f's own code (a branch to f's start is a
+    loop), or the function holding t (an entry past its start, bounded by that function's whole
+    chain). A symbol's size can reach past the next function's start (libgcc's assembly): an
+    address belongs to the function that starts last before it."""
     o = img.owner(t)
     if o is None:
         raise ToolError(f"{img.label[f]} {addr:#x}: branch to {t:#x}, outside every function")
-    return o
+    if t in img.funcs and (t != f or call):
+        return t
+    return None if o == f else o
 
 
-def analyse(img):
+def step(img, insn, state):
+    """The state (depth, constants, stack-derived registers) after one instruction. A register
+    derived from the stack pointer is kept as the depth that its value names."""
+    addr, mn, ops = insn
+    depth, consts, sp = state
+    consts, sp = dict(consts), dict(sp)
+    if mn == "push":
+        depth += 4 * nregs(ops)
+    elif mn in ("add", "sub") and re.match(r"sp, (sp, )?#", ops):
+        depth = depth + imm(ops) if mn == "sub" else max(0, depth - imm(ops))
+    elif mn in ("add", "sub") and re.match(r"sp, (sp, )?r\d+$", ops):
+        v = consts.get(ops.split()[-1])
+        if v is not None:
+            v = v - (1 << 32) if v >= 1 << 31 else v
+            depth = max(0, depth - v) if mn == "add" else depth + v
+    elif mn == "mov" and ops.startswith("sp,"):
+        depth = sp.get(ops.split(",")[1].strip(), depth)
+    elif mn == "pop":
+        depth = max(0, depth - 4 * nregs(ops))
+    if mn in ("bl", "blx"):
+        for r in CLOBBER:
+            consts.pop(r, None)
+            sp.pop(r, None)
+        return depth, consts, sp
+    if mn in ("pop", "ldmia", "stmia"):
+        for r in [r for r in reglist(ops) if mn != "stmia"] + \
+                 ([ops.split(",")[0].rstrip("!").strip()] if "!" in ops else []):
+            consts.pop(r, None)
+            sp.pop(r, None)
+        return depth, consts, sp
+    dest = ops.split(",")[0].strip() if ops else ""
+    if not re.match(r"r\d+$", dest) or mn in WRITES_NOT:
+        return depth, consts, sp
+    src = ops.split(",")[1].strip() if "," in ops else ""
+    c = s = None
+    if mn == "ldr" and "[pc, #" in ops:
+        c = img.word(((addr + 4) & ~3) + imm(ops.split("[pc,")[1]))
+    elif mn in ("movs", "mov") and re.match(r"r\d+, #", ops):
+        c = imm(ops) & MASK
+    elif is_move(mn, ops):
+        c, s = consts.get(src), sp.get(src)
+    elif mn == "mov" and src == "sp":
+        s = depth
+    elif mn == "add" and re.match(r"r\d+, sp, #", ops):
+        s = depth - imm(ops)
+    elif mn in ("negs", "rsbs") and re.match(r"r\d+, r\d+", ops):
+        c = (-consts[src]) & MASK if src in consts else None
+    elif mn in ("adds", "subs", "add", "sub") and re.match(r"r\d+, (r\d+, )?#", ops):
+        k = 1 if mn.startswith("add") else -1
+        frm = src if re.match(r"r\d+, r\d+, #", ops) else dest
+        c = (consts[frm] + k * imm(ops)) & MASK if frm in consts else None
+        s = sp[frm] - k * imm(ops) if frm in sp else None
+    consts.pop(dest, None)
+    sp.pop(dest, None)
+    if c is not None:
+        consts[dest] = c
+    if s is not None:
+        sp[dest] = s
+    return depth, consts, sp
+
+
+def join(a, b):
+    """Two states where paths meet: the deeper depth, the values both agree on."""
+    return (max(a[0], b[0]), {r: v for r, v in a[1].items() if b[1].get(r) == v},
+            {r: v for r, v in a[2].items() if b[2].get(r) == v})
+
+
+class Flow:
+    """The control flow graph of one function, the state at each instruction, and the queries
+    that follow every path back from an instruction (module docstring)."""
+
+    def __init__(self, img, f, ins, targets):
+        self.img, self.f, self.ins = img, f, ins
+        n = len(ins)
+        at = {a: k for k, (a, _, _) in enumerate(ins)}
+
+        def inside(t, a, what):
+            if enters(img, f, t, a) is not None:
+                return []
+            if t not in at:
+                raise ToolError(f"{img.label[f]} {a:#x}: {what} {t:#x}, not an instruction of the function")
+            return [at[t]]
+        self.succ = []
+        for k, (a, mn, ops) in enumerate(ins):
+            nxt = [k + 1] if k + 1 < n else []
+            if mn in ("mov", "add") and ops.startswith("pc,"):
+                ts = targets.get(a)
+                s = sorted({j for t in ts for j in inside(t, a, "jump table entry")}) if isinstance(ts, list) else []
+            elif mn in ("bx", "udf", "bkpt") or (mn == "pop" and "pc" in ops):
+                s = []
+            elif COND_BRANCH.match(mn) and ops:
+                tk = inside(int(ops.split()[0], 16), a, "branch to")
+                s = tk if mn in ("b", "bal") else nxt + tk
+            else:
+                s = nxt
+            self.succ.append(s)
+        self.preds = [[] for _ in range(n)]
+        if n:
+            self.preds[0].append(ENTRY)
+        for k, s in enumerate(self.succ):
+            for j in s:
+                self.preds[j].append(k)
+        self.state = self.depth = self.consts = None
+        self.exact = False
+
+    def forward(self):
+        """The state before every instruction (module docstring) and after it."""
+        img, ins, succ, n = self.img, self.ins, self.succ, len(self.ins)
+        st = [None] * n
+
+        def run(work):
+            while work:
+                k = work.pop()
+                out = step(img, ins[k], st[k])
+                for s in succ[k]:
+                    new = out if st[s] is None else join(st[s], out)
+                    if new != st[s]:
+                        if new[0] > 0x10000:
+                            raise ToolError(f"{img.label[self.f]} {ins[s][0]:#x}: the frame grows without bound")
+                        st[s] = new
+                        work.append(s)
+        if n:
+            st[0] = (0, {}, {})
+            run([0])
+            dead = [k for k in range(n) if st[k] is None]
+            if dead:
+                top = max(max(s[0], step(img, ins[k], s)[0]) for k, s in enumerate(st) if s)
+                for k in dead:
+                    st[k] = (top, {}, {})
+                run(dead)
+        outs = [step(img, ins[k], st[k]) for k in range(n)]
+        self.state, self.depth, self.consts = st, [s[0] for s in st], [s[1] for s in st]
+        self.exact = all(outs[k][0] == st[s][0] for k in range(n) for s in succ[k])
+        return outs
+
+    def back(self, k, stop):
+        """What `stop` returns at the first instruction where it returns a value on each path back
+        from k; "entry" for a path that reaches the function's entry."""
+        out, seen, work = set(), set(), list(self.preds[k])
+        while work:
+            i = work.pop()
+            if i == ENTRY:
+                out.add("entry")
+                continue
+            if i in seen:
+                continue
+            seen.add(i)
+            r = stop(i)
+            if r is None:
+                work.extend(self.preds[i])
+            else:
+                out.add(r)
+        return out
+
+    def defs(self, k, reg):
+        """The instructions that define reg on the paths into k; "entry" when a path reaches the
+        function's entry without one, "call" when a call clobbers it."""
+        def stop(i):
+            mn, ops = self.ins[i][1], self.ins[i][2]
+            if mn in ("bl", "blx") and reg in CLOBBER:
+                return "call"
+            return i if writes(mn, ops, reg) else None
+        return self.back(k, stop)
+
+    def def_index(self, k, reg):
+        """The one instruction that defines reg on every path into k, or None."""
+        d = self.defs(k, reg)
+        x = next(iter(d)) if len(d) == 1 else None
+        return x if isinstance(x, int) else None
+
+    def spill_store(self, j, off):
+        """The one store that wrote the stack word that the load at j reads ([sp, #off]) on every
+        path into j, and the register it stored; (None, None) otherwise."""
+        if not self.exact:
+            return None, None
+        word = off - self.depth[j]
+
+        def stop(i):
+            mn, ops = self.ins[i][1], self.ins[i][2]
+            m = SPILL.match(ops)
+            if mn in ("str", "strb", "strh") and m and int(m.group(2) or 0) - self.depth[i] == word:
+                return i if mn == "str" else "part"
+            return None
+        d = self.back(j, stop)
+        x = next(iter(d)) if len(d) == 1 else None
+        return (x, SPILL.match(self.ins[x][2]).group(1)) if isinstance(x, int) else (None, None)
+
+    def origins(self, k, reg, hops=0):
+        """Where the pointer in reg before k comes from: pairs (j, add), j the instruction that
+        loaded or computed it (None: the entry, a call, or a chain too long) and add the constant
+        added to it since (through register moves, constant additions and stack spills)."""
+        out = set()
+        for d in self.defs(k, reg):
+            if not isinstance(d, int) or hops > 8:
+                out.add((None, 0))
+                continue
+            mn, ops = self.ins[d][1], self.ins[d][2]
+            m3 = re.match(r"r\d+, (r\d+), #(\d+)$", ops)
+            if mn in ("adds", "subs", "add", "sub") and re.match(r"r\d+, #", ops):
+                sign = 1 if mn.startswith("add") else -1
+                out |= {(j, a + sign * imm(ops)) for j, a in self.origins(d, reg, hops + 1)}
+            elif mn in ("adds", "subs") and m3:
+                sign = 1 if mn == "adds" else -1
+                out |= {(j, a + sign * int(m3.group(2))) for j, a in self.origins(d, m3.group(1), hops + 1)}
+            elif is_move(mn, ops):
+                out |= self.origins(d, ops.split(",")[1].strip(), hops + 1)
+            elif mn == "ldr" and (m := SPILL.match(ops)):
+                i, r = self.spill_store(d, int(m.group(2) or 0))
+                out |= self.origins(i, r, hops + 1) if i is not None else {(None, 0)}
+            else:
+                out.add((d, 0))
+        return out
+
+    def load_of(self, j):
+        """(rB, OFF) of the load at j, `ldr rN, [rB, #OFF]` or `ldr rN, [rB, rI]` with rI a
+        constant; None for another instruction."""
+        if j is None or self.ins[j][1] != "ldr":
+            return None
+        ops = self.ins[j][2]
+        m = re.match(r"r\d+, \[(r\d+)(?:, #(\d+))?\]$", ops)
+        if m:
+            return m.group(1), int(m.group(2) or 0)
+        m = re.match(r"r\d+, \[(r\d+), (r\d+)\]$", ops)
+        if m and self.consts is not None and (c := self.consts[j].get(m.group(2))) is not None:
+            return m.group(1), c
+        return None
+
+
+def analyse(img, flows, switches):
     """Frame, direct calls, register-call sites and computed jumps of every function."""
     frames, calls, sites, jumps = {}, defaultdict(list), [], []
     for f in img.starts:
-        ins = img.code.get(f, [])
-        depth = body = maxd = 0
-        regval = {}
-        end = f + img.funcs[f][1]
-        for k, (addr, mn, ops) in enumerate(ins):
+        flow = flows.get(f)
+        if flow is None or not flow.ins:
+            frames[f] = 0
+            continue
+        outs = flow.forward()
+        frame = 0
+        for k, (addr, mn, ops) in enumerate(flow.ins):
+            depth, consts, sp = flow.state[k]
+            frame = max(frame, depth, outs[k][0])
             if mn in ("mov", "add") and ops.startswith("pc,"):
                 jumps.append((f, addr, depth, k, ops.split(",")[1].strip(), mn))
-                depth = body
-            elif mn == "push":
-                depth += 4 * nregs(ops)
-            elif mn == "sub" and ops.startswith("sp, #"):
-                depth += imm(ops)
-            elif mn == "add" and ops.startswith("sp, #"):
-                depth = max(0, depth - imm(ops))
             elif mn in ("add", "sub") and re.match(r"sp, (sp, )?r\d+$", ops):
-                val = regval.get(ops.split()[-1])
-                if val is None:
+                if consts.get(ops.split()[-1]) is None:
                     raise ToolError(f"{img.label[f]} {addr:#x}: {mn} {ops}: register value unknown")
-                v = val - (1 << 32) if val >= 1 << 31 else val
-                depth = max(0, depth - (v if mn == "add" else -v))
             elif mn == "mov" and ops.startswith("sp,"):
-                pass  # restores the stack pointer: never deeper
-            elif mn == "pop":
-                depth = body if "pc" in ops else max(0, depth - 4 * nregs(ops))
+                r = ops.split(",")[1].strip()
+                if r not in sp and addr not in switches:
+                    raise ToolError(f"{img.label[f]} {addr:#x}: mov {ops}: {r} is not derived from the stack "
+                                    "pointer on every path, and the site is not a [switch] entry")
             elif mn == "bx":
                 if ops != "lr":
                     sites.append((f, addr, depth, ops, k, "tail"))
-                depth = body
             elif mn == "bl":
-                c = enters(img, f, int(ops.split()[0], 16), addr)
+                c = enters(img, f, int(ops.split()[0], 16), addr, call=True)
                 if c is not None:
                     calls[f].append((depth, c, addr))
             elif mn == "blx":
-                t = regval.get(ops.strip())
+                t = consts.get(ops.strip())
                 if t is not None and (t & ~1) in img.funcs:
                     calls[f].append((depth, t & ~1, addr))
                 else:
                     sites.append((f, addr, depth, ops.strip(), k, "call"))
             elif COND_BRANCH.match(mn) and ops:
-                t = int(ops.split()[0], 16)
-                if not (f <= t < end):
-                    calls[f].append((depth, enters(img, f, t, addr), addr))
-                    if mn == "b":
-                        depth = body
-            dest = ops.split(",")[0].strip() if ops else ""
-            if mn == "ldr" and "[pc, #" in ops:
-                regval[dest] = img.word(((addr + 4) & ~3) + imm(ops.split("[pc,")[1]))
-            elif mn in ("movs", "mov") and re.match(r"r\d+, #", ops):
-                regval[dest] = imm(ops)
-            elif mn == "mov" and re.match(r"r\d+, r\d+$", ops):
-                regval[dest] = regval.get(ops.split(",")[1].strip())
-            elif mn in ("negs", "rsbs") and re.match(r"r\d+, r\d+", ops):
-                v = regval.get(ops.split(",")[1].strip())
-                regval[dest] = (-v) & 0xFFFFFFFF if v is not None else None
-            elif mn in ("bl", "blx"):
-                for r in CLOBBER:
-                    regval.pop(r, None)
-            elif dest.startswith("r") and mn not in WRITES_NOT:
-                regval[dest] = None
-            maxd = max(maxd, depth)
-            body = max(body, depth)
-        frames[f] = maxd
+                c = enters(img, f, int(ops.split()[0], 16), addr)
+                if c is not None:
+                    calls[f].append((depth, c, addr))
+        frames[f] = frame
     return frames, calls, sites, jumps
 
 
-def def_index(ins, k, reg):
-    """Index of the last instruction before k that writes reg, or None (a call clobbers r0-r3)."""
-    for j in range(k - 1, -1, -1):
-        mn, ops = ins[j][1], ins[j][2]
-        if mn in ("bl", "blx") and reg in CLOBBER:
-            return None
-        if mn == "ldmia" and reg in [r.strip() for r in REGS.search(ops).group(1).split(",")]:
-            return j
-        if mn == "ldmia" and ops.split(",")[0].rstrip("!").strip() == reg and "!" in ops:
-            return j
-        if mn == "pop" and "pc" in ops:
-            continue  # a return: the next instruction is reached by a branch
-        if mn == "pop" and reg in ops:
-            return j
-        if mn in WRITES_NOT or not ops:
-            continue
-        if ops.split(",")[0].strip() == reg:
-            return j
-    return None
-
-
-def spill_store(ins, j, off):
-    """Index of the `str rX, [sp, #off]` before j, and rX."""
-    for i in range(j - 1, -1, -1):
-        s2 = re.match(r"(r\d+), \[sp(?:, #(\d+))?\]$", ins[i][2])
-        if ins[i][1] == "str" and s2 and int(s2.group(2) or 0) == off:
-            return i, s2.group(1)
-    return None, None
-
-
-def base_add(ins, k, reg, hops=0):
-    """Constant added to the pointer in reg since it was loaded (through moves and spills)."""
-    j = def_index(ins, k, reg)
-    if j is None or hops > 8:
-        return 0
-    mn, ops = ins[j][1], ins[j][2]
-    if mn in ("adds", "add") and re.match(r"r\d+, #", ops):
-        return base_add(ins, j, reg, hops + 1) + imm(ops)
-    if mn in ("adds", "add") and re.match(r"r\d+, r\d+, #", ops):
-        return base_add(ins, j, ops.split(",")[1].strip(), hops + 1) + imm(ops)
-    if mn == "mov" and re.match(r"r\d+, r\d+$", ops):
-        return base_add(ins, j, ops.split(",")[1].strip(), hops + 1)
-    m = re.match(r"r\d+, \[sp(?:, #(\d+))?\]$", ops)
-    if mn == "ldr" and m:  # a spilled pointer: follow the store
-        i, r = spill_store(ins, j, int(m.group(1) or 0))
-        return base_add(ins, i, r, hops + 1) if i is not None else 0
-    return 0  # the vtable pointer as loaded from memory (a fat pointer, a static, a supertrait slot)
-
-
-def slot_of(ins, k, reg, hops=0):
-    """Slot offset of the vtable load that defined reg before instruction k, or None."""
-    if hops > 8:
+def super_vtable(words, prev, i, dword, traits_at):
+    """(S, n): the supertrait pointer at entry i of a vtable (entries `words`, previous pointer at
+    entry prev) holds the vtable of S, whose n methods are the entries i-n..i-1; None when the
+    evidence does not show it (module docstring)."""
+    w = words[i]
+    if not w or w & 3:
         return None
-    j = def_index(ins, k, reg)
-    if j is None:
+    head = [dword(w + 4 * j) for j in range(3)]
+    if None in head or head[1] != words[1] or head[2] != words[2]:
         return None
-    mn, ops = ins[j][1], ins[j][2]
-    if mn == "mov" and re.match(r"r\d+, r\d+$", ops):
-        return slot_of(ins, j, ops.split(",")[1].strip(), hops + 1)
-    m = re.match(r"r\d+, \[(r\d+|sp)(?:, #(\d+))?\]$", ops)
-    if mn == "ldr" and m and m.group(1) == "sp":
-        i, r = spill_store(ins, j, int(m.group(2) or 0))
-        return slot_of(ins, i, r, hops + 1) if i is not None else None
-    if mn == "ldr" and m:
-        return int(m.group(2) or 0) + base_add(ins, j, m.group(1))
-    m = re.match(r"r\d+, \[(r\d+), (r\d+)\]$", ops)
-    if mn == "ldr" and m:
-        j2 = def_index(ins, j, m.group(2))
-        c = imm(ins[j2][2]) if j2 is not None and ins[j2][1] in ("movs", "mov") and \
-            re.match(r"r\d+, #", ins[j2][2]) else None
-        if c is None:
-            return None
-        return c + base_add(ins, j, m.group(1))
-    return None
+    found = []
+    for s in traits_at(dword(w + 12)):
+        for n in range(i - prev - 1, 0, -1):
+            sw = [dword(w + 12 + 4 * j) for j in range(n + 1)]
+            if sw[:n] != words[i - n:i] or not all(x == 0 or s in traits_at(x) for x in sw[:n]):
+                continue
+            if not (sw[n] and s in traits_at(sw[n])):  # the vtable ends with the segment
+                found.append((s, n))
+            break
+    return found[0] if len(found) == 1 else None
 
 
-def entry_param(ins, k, reg, hops=0):
-    """The argument register (r0-r3 at entry) that reg holds before instruction k, through
-    register moves and stack spills; None when reg is computed or a call clobbers it."""
-    if hops > 8:
-        return None
-    for j in range(k - 1, -1, -1):
-        mn, ops = ins[j][1], ins[j][2]
-        if mn in ("bl", "blx") and reg in CLOBBER:
-            return None
-        if mn == "pop" and "pc" in ops:
-            continue
-        if mn in ("ldmia", "pop") and reg in ops:
-            return None
-        if mn in WRITES_NOT or not ops or ops.split(",")[0].strip() != reg:
-            continue
-        if mn in ("mov", "movs") and re.match(r"r\d+, r\d+$", ops):
-            return entry_param(ins, j, ops.split(",")[1].strip(), hops + 1)
-        m = re.match(r"r\d+, \[sp(?:, #(\d+))?\]$", ops)
-        if mn == "ldr" and m:
-            i, r = spill_store(ins, j, int(m.group(1) or 0))
-            return entry_param(ins, i, r, hops + 1) if i is not None else None
-        return None
-    return reg if reg in ("r0", "r1", "r2", "r3") else None
+def expand_vtables(raw, dword, names_at, carry, ret_of=lambda a: None):
+    """Vtable views of the DWARF vtables `raw` (addr, type, trait, n entries, supers: the byte
+    offsets of the `__super_trait_ptrN` entries): each vtable, the vtable that each supertrait
+    pointer holds when it is verified, and the vtable of each supertrait laid at the start of a
+    vtable. A view's `gaps` maps a trait to the entries that hold its methods outside a verified
+    vtable of it: the tool cannot attribute a call through that trait."""
+    def traits_at(w):
+        return {t for n in names_at(w & ~1) if (t := impl_trait(n))} if w else set()
+
+    def view(addr, typ, trait, words, how):
+        key, out = split_output(trait)
+        if out is None and key.startswith(FN_TRAITS):
+            rs = {r for w in words[3:] if w and (r := ret_of(w & ~1)) is not None}
+            out = rs.pop() if len(rs) == 1 else None
+        return {"addr": addr, "type": typ, "trait": trait, "base": key, "output": out,
+                "size": words[1] if len(words) > 1 else None, "words": words[3:],
+                "methods": [carry(w & ~1) if w else [] for w in words[3:]],
+                "drop": carry(words[0] & ~1) if words and words[0] else [], "how": how, "subs": {}, "gaps": {}}
+    views = []
+
+    def account(v, words, ptrs):
+        """The supertraits laid at the start of v (its entries before the first supertrait
+        pointer's segment: rustc lays the first supertrait's vtable there) and v's gaps. ptrs:
+        (entry, number of methods of its verified segment, or None) of each supertrait pointer."""
+        segs = [(i - n, i) for i, n in ptrs if n is not None]
+        lead = len(words) if not ptrs else (ptrs[0][0] - ptrs[0][1] if ptrs[0][1] is not None else 3)
+        at = defaultdict(list)
+        for j in range(3, len(words)):
+            if j in {i for i, _ in ptrs} or any(a <= j < b for a, b in segs):
+                continue
+            for t in traits_at(words[j]) - {v["base"]}:
+                at[t].append(j)
+        for t, js in sorted(at.items()):
+            if max(js) < lead:
+                views.append(view(v["addr"], v["type"], t, words[:max(js) + 1], f"supertrait at the start of {v['trait']}"))
+            else:
+                v["gaps"][t] = js
+    for r in raw:
+        words = [dword(r["addr"] + 4 * i) for i in range(r["n"])]
+        v = view(r["addr"], r["type"], r["trait"], words, "DWARF")
+        views.append(v)
+        prev, ptrs, subs = 2, [], []
+        for o in r["supers"]:
+            i = o // 4
+            sub = super_vtable(words, prev, i, dword, traits_at)
+            if sub is None:
+                v["subs"][o] = None
+                ptrs.append((i, None))
+            else:
+                trait, n = sub
+                sw = [dword(words[i] + 4 * j) for j in range(3 + n)]
+                s = view(words[i], r["type"], trait, sw, f"supertrait pointer +{o} of {r['trait']}")
+                v["subs"][o] = s
+                views.append(s)
+                subs.append((s, sw))
+                ptrs.append((i, n))
+            prev = i
+        account(v, words, ptrs)
+        for s, sw in subs:
+            account(s, sw, [])
+    return views
 
 
 def dwarf_info(dwarf_elf, img, readelf):
-    """Vtables (address, type, trait, methods) and the dyn traits of each function of img."""
+    """Vtable views (expand_vtables) and the dyn traits of each function of img."""
     d = size.Dwarf(Path(dwarf_elf), readelf)
     dimg = size.Elf(Path(dwarf_elf).read_bytes(), str(dwarf_elf))
     dsecs = [s for s in dimg.sections if s.loadable and s.type != 8]
-    dfun = {}
+    dsyms = defaultdict(set)
     for sym in dimg.symbols:
         if sym.type == 2 and sym.value < 0x20000000:
-            dfun.setdefault(sym.value & ~1, sym.name)
-    ddem = size.Demangler(None).demangle(list(dfun.values()))
+            dsyms[sym.value & ~1].add(sym.name)
+    ddem = size.Demangler(None).demangle(sorted({n for s in dsyms.values() for n in s}))
+
+    def names_at(addr):
+        return {ddem.get(n) or n for n in dsyms.get(addr & ~1, ())}
 
     def carry(addr):
-        name = dfun.get(addr)
-        return [] if name is None else sorted(set(img.by_name.get(ddem.get(name) or name, [])))
+        return sorted({a for n in names_at(addr) for a in img.by_name.get(n, [])})
 
     def dword(addr):
         for sec in dsecs:
-            if sec.addr <= addr <= sec.addr + sec.size - 4:
+            if addr is not None and sec.addr <= addr <= sec.addr + sec.size - 4:
                 return struct.unpack_from("<I", dimg.data, sec.offset + addr - sec.addr)[0]
         return None
-    vtables = []
+    def qualname(off):
+        """A type's name with the namespaces that hold it, as a `dyn` type's name writes it."""
+        parts, up = [d.name(off)], d.dies[off]["parent"]
+        while up is not None and d.dies[up]["tag"] in ("DW_TAG_namespace", "DW_TAG_structure_type",
+                                                       "DW_TAG_union_type", "DW_TAG_enumeration_type"):
+            parts.append(d.name(up))
+            up = d.dies[up]["parent"]
+        return "::".join(reversed(parts))
+    rets = {}
+    for off, die in d.dies.items():
+        if die["tag"] == "DW_TAG_subprogram" and "DW_AT_low_pc" in die:
+            low = int(re.match(r"(0x[0-9a-f]+)", die["DW_AT_low_pc"]).group(1), 16) & ~1
+            t = d.ref(off)
+            rets.setdefault(low, qualname(t) if t is not None else "()")
+    raw = []
     for off, die in d.dies.items():
         if die["tag"] != "DW_TAG_variable" or not d.name(off).endswith("::{vtable}"):
             continue
         m = re.search(r"DW_OP_addr: ([0-9a-f]+)", die.get("DW_AT_location", ""))
         if not m:
             continue
-        addr = int(m.group(1), 16)
         t = d.ref(off)
-        n = len(d.members(t)) if t is not None else 0
+        members = d.members(t) if t is not None else []
+        n = max([o // 4 + 1 for _, o, _, _ in members] + [d.size(t) // 4 if t is not None else 0, 3])
         typ, trait = split_vtable_name(d.name(off))
-        words = [dword(addr + 4 * i) for i in range(max(n, 3))]
-        vtables.append({"addr": addr, "type": typ, "trait": trait, "base": trait_key(trait),
-                        "size": words[1] if n > 1 else None, "words": words[3:],
-                        "methods": [carry(w & ~1) if w else [] for w in words[3:]],
-                        "drop": carry(words[0] & ~1) if words[0] else []})
+        raw.append({"addr": int(m.group(1), 16), "type": typ, "trait": trait, "n": n,
+                    "supers": sorted(o for nm, o, _, _ in members if nm.startswith("__super_trait_ptr"))})
+    vtables = expand_vtables(raw, dword, names_at, carry, rets.get)
     traits = defaultdict(set)
     dyn = re.compile(r"^(?:&mut |&|\*mut |\*const )?dyn (.+)$")
     for off, die in d.dies.items():
@@ -483,82 +809,88 @@ def dwarf_info(dwarf_elf, img, readelf):
                     break
                 if (mm := dyn.match(d.name(t))):
                     for low in lows:
-                        traits[low].add(trait_key(mm.group(1)))
+                        traits[low].add(norm_trait(mm.group(1)))
                     break
                 if d.dies[t]["tag"] == "DW_TAG_structure_type":
                     # a struct holding a fat pointer: look at its members once
                     for _, _, _, mt in d.members(t):
                         if mt is not None and (mm := dyn.match(d.name(mt))):
                             for low in lows:
-                                traits[low].add(trait_key(mm.group(1)))
+                                traits[low].add(norm_trait(mm.group(1)))
                     break
                 t = d.ref(t)
-    dsizes = {sym.value & ~1: sym.size for sym in dimg.symbols if sym.type == 2}
-    return vtables, traits, dsizes
-
-
-def narrow_by_source(resolved, img, dwarf_elf, dsizes):
-    """A slot shared by several traits: keep the candidates whose method name the call's own
-    source line names (system addr2line: binutils 2.4x reads Rust DWARF 5, the gcc 8 one does
-    not). Only for functions at the same address and size in the DWARF build."""
-    multi = [r for r in resolved if r[4] and r[4].startswith("vtable slot") and r[4].count("'") > 2
-             and dsizes.get(r[0]) == img.funcs[r[0]][1]]
-    if not multi:
-        return
-    out = subprocess.run(["addr2line", "-e", str(dwarf_elf)], input="".join(f"{r[1]:#x}\n" for r in multi),
-                         capture_output=True, text=True).stdout
-    for r, loc in zip(multi, out.splitlines()):
-        m = re.match(r"^(.*\.rs):(\d+)", loc)
-        if not m or not Path(m.group(1)).exists():
-            continue
-        text = Path(m.group(1)).read_text().splitlines()[int(m.group(2)) - 1]
-        keep = [c for c in r[3] if re.search(r"\b" + re.escape(img.label[c].rsplit("::", 1)[-1]) + r"\b", text)]
-        if keep and len(keep) < len(r[3]):
-            r[3] = keep
-            r[4] += f"; narrowed by {Path(m.group(1)).name}:{m.group(2)} `{text.strip()[:60]}`"
+    return vtables, traits
 
 
 class Bound:
     """Call graph with the register calls resolved, and the depth queries over it."""
 
-    def __init__(self, img, assume, vtables=(), traits=None, tables=None, narrow=None):
+    def __init__(self, img, assume, vtables=(), traits=None, tables=None):
         self.img, self.assume = img, assume
         self.vtables, self.traits = list(vtables), traits or {}
-        self.frames, self.calls, sites, jumps = analyse(img)
+        self.by_base, self.gaps = defaultdict(list), defaultdict(list)
+        for v in self.vtables:
+            self.by_base[v.get("base") or trait_key(v["trait"])].append(v)
+            for t, js in v.get("gaps", {}).items():
+                self.gaps[t].append((v["addr"], js))
+        self.dead = {norm_trait(k): v for k, v in assume.get("dead_trait", {}).items()}
+        self.check_dead()
         self.tables = img.data_tables() if tables is None else tables
         self.recursion = assume.get("recursion", {})
+        # Words that pc-relative loads and address computations read: a constant pool, never a table.
+        self.literals = sorted({((a + 4) & ~3) + imm(ops.split("pc,")[1]) for ins in img.code.values()
+                                for a, mn, ops in ins if (mn == "ldr" and "[pc, #" in ops)
+                                or (mn == "add" and re.match(r"r\d+, pc, #", ops))})
+        self.jump_addrs = {a for ins in img.code.values() for a, mn, ops in ins
+                           if mn in ("mov", "add") and ops.startswith("pc,")}
+        self.jump_entries = {self.jump_key(k): v for k, v in assume.get("jump", {}).items()}
+        self.switches = {self.switch_key(k) for k in assume.get("switch", {})}
+        # The tables are read on the graph without their own edges, then again with them; they
+        # must not change.
+        targets = {}
+        for _ in range(4):
+            self.flow = {f: Flow(img, f, ins, targets) for f, ins in img.code.items()}
+            new = {}
+            for f, ins in img.code.items():
+                for k, (a, _, _) in enumerate(ins):
+                    if a in self.jump_addrs:
+                        try:
+                            new[a] = self.jump_targets(f, k, a)
+                        except ToolError as e:
+                            new[a] = str(e)
+            if new == targets:
+                break
+            targets = new
+        else:
+            raise ToolError("computed jumps: their tables change with the edges they add")
+        for a, t in targets.items():
+            if isinstance(t, str):
+                raise ToolError(t)
+        self.frames, self.calls, sites, jumps = analyse(img, self.flow, self.switches)
         self.site_addrs = {a for _, a, *_ in sites}
         self.sites_of = defaultdict(list)
         for f, a, *_ in sites:
             self.sites_of[f].append(a)
         by_site = {a: v for k, v in assume.get("site", {}).items() for a in self.site_keys(k, v)}
         self.resolved, self.unresolved = self.resolve(sites, by_site)
-        if narrow:
-            narrow(self.resolved)
         for f, addr, depth, cands, _, _ in self.resolved:
             for c in cands:
                 self.calls[f].append((depth, c, addr))
-        self.jump_addrs = {a for _, a, *_ in jumps}
-        # Words that pc-relative loads and address computations read: a constant pool, never a table.
-        self.literals = sorted({((a + 4) & ~3) + imm(ops.split("pc,")[1]) for ins in img.code.values()
-                                for a, mn, ops in ins if (mn == "ldr" and "[pc, #" in ops)
-                                or (mn == "add" and re.match(r"r\d+, pc, #", ops))})
-        self.jump_entries = {self.jump_key(k): v for k, v in assume.get("jump", {}).items()}
         self.jumps = []
         for f, addr, depth, k, reg, _ in jumps:
-            targets = self.jump_targets(f, k, addr)
-            if targets is None:
-                self.unresolved.append((img.label[f], hex(addr), depth, reg, "jump", []))
+            ts = targets.get(addr)
+            if ts is None:
+                self.unresolved.append((img.label[f], hex(addr), depth, reg, "jump", [], "table unknown"))
                 continue
             out = set()
-            for t in targets:
-                if not (f <= t < f + img.funcs[f][1]):
-                    if img.owner(t) is None:
-                        raise ToolError(f"{img.label[f]} {addr:#x}: jump table entry {t:#x}, outside every function")
-                    out.add(enters(img, f, t, addr))
+            for t in ts:
+                if img.owner(t) is None:
+                    raise ToolError(f"{img.label[f]} {addr:#x}: jump table entry {t:#x}, outside every function")
+                if (c := enters(img, f, t, addr)) is not None:
+                    out.add(c)
             for c in sorted(out):
                 self.calls[f].append((depth, c, addr))
-            self.jumps.append((f, addr, len(targets), sorted(out)))
+            self.jumps.append((f, addr, len(ts), sorted(out)))
         locked_re = [re.compile(x) for x in assume.get("interrupts", {}).get("locked", [])]
         self.locked = {a for a in img.funcs if any(r.search(img.label[a]) for r in locked_re)}
         self.rules = []
@@ -577,6 +909,17 @@ class Bound:
                                {a for x in r.get("exclude_sites", []) for a in self.site_keys(x)},
                                edges))
         self.check_callers(assume)
+        self.check_pins(assume)
+
+    def check_pins(self, assume):
+        """A [pin] entry: the function's bytes (its symbol's extent, literals included) hash to
+        the stated sha256, so the code that another entry's evidence describes has not changed."""
+        for name, entry in assume.get("pin", {}).items():
+            f = self.function(name, f"pin {name}")
+            data = self.img.read(f, self.img.funcs[f][1])
+            h = hashlib.sha256(data or b"").hexdigest()
+            if h != entry.get("sha256"):
+                raise ToolError(f"pin {name}: its code changed (sha256 {h}); re-establish the entries that depend on it")
 
     def functions(self, names, what):
         out = set()
@@ -591,6 +934,27 @@ class Bound:
         if len(fs) != 1:
             raise ToolError(f"assume site {key}: {len(fs)} functions named {name!r}")
         return fs[0]
+
+    def check_dead(self):
+        """A [dead_trait] entry: a function refers to the trait (with its Output binding), the
+        image has no vtable of it and no vtable holds methods of it; a trait other than an Fn
+        trait has no method in the image either (closures implement the Fn traits unnamed)."""
+        used = {t for ts in self.traits.values() for t in ts}
+        for t in self.dead:
+            if t not in used:
+                raise ToolError(f"dead_trait {t}: no function refers to it (stale assumption)")
+            key, output = split_output(t)
+            if any(output is None or v.get("output") in (None, output) for v in self.by_base.get(key, [])):
+                raise ToolError(f"dead_trait {t}: the image has a vtable of it (stale assumption)")
+            if key in self.gaps:
+                raise ToolError(f"dead_trait {t}: the vtable at {self.gaps[key][0][0]:#x} holds methods of it")
+            if key.startswith(FN_TRAITS):
+                continue
+            path = key.split("<")[0]
+            impl = sorted({self.img.label[a] for a, ns in self.img.names.items() for n in ns
+                           if (it := impl_trait(n)) and it.split("<")[0] == path})
+            if impl:
+                raise ToolError(f"dead_trait {t}: {impl[0]} implements it (stale assumption)")
 
     def check_callers(self, assume):
         """A site entry's `callers`: every function that calls the function holding the site,
@@ -612,17 +976,28 @@ class Bound:
                 if extra:
                     raise ToolError(f"assume site {key}: {img.label[holder]} is also called by {extra} (stale callers)")
 
-    def jump_key(self, key):
-        """The computed jump named by a [jump] key: FUNCTION+0xOFFSET or an address."""
+    def address_key(self, key, what):
+        """The address named by a key FUNCTION+0xOFFSET or 0xADDRESS."""
         if key.startswith("0x"):
-            a = int(key, 16)
-        elif re.search(r"\+0x[0-9a-f]+$", key):
+            return int(key, 16)
+        if re.search(r"\+0x[0-9a-f]+$", key):
             name, _, off = key.rpartition("+")
-            a = self.function(name, key) + int(off, 16)
-        else:
-            raise ToolError(f"assume jump {key}: name it FUNCTION+0xOFFSET or by its address")
+            return self.function(name, key) + int(off, 16)
+        raise ToolError(f"assume {what} {key}: name it FUNCTION+0xOFFSET or by its address")
+
+    def jump_key(self, key):
+        """The computed jump named by a [jump] key."""
+        a = self.address_key(key, "jump")
         if a not in self.jump_addrs:
             raise ToolError(f"assume jump {key}: no computed jump at {a:#x} (stale assumption)")
+        return a
+
+    def switch_key(self, key):
+        """The `mov sp, rN` named by a [switch] key."""
+        a = self.address_key(key, "switch")
+        f = self.img.owner(a)
+        if f is None or not any(x == a and mn == "mov" and ops.startswith("sp,") for x, mn, ops in self.img.code[f]):
+            raise ToolError(f"assume switch {key}: no mov sp, rN at {a:#x} (stale assumption)")
         return a
 
     def inline_end(self, f, k, start):
@@ -640,13 +1015,14 @@ class Bound:
 
     def jump_targets(self, f, k, addr):
         """Targets of the computed jump at instruction k of f, or None when its table is unknown."""
-        img, ins = self.img, self.img.code[f]
+        img, flow = self.img, self.flow[f]
+        ins = flow.ins
         mn, reg = ins[k][1], ins[k][2].split(",")[1].strip()
         if mn == "add":
             # LLVM's Thumb-1 jump table: add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1;
-            # add pc, rN; then the table, inline, as far as inline_end allows (the next
-            # instruction, or the constant pool that may follow the table).
-            if k < 3:
+            # add pc, rN (no other path into them); then the table, inline, as far as inline_end
+            # allows (the next instruction, or the constant pool that may follow the table).
+            if k < 3 or any(flow.preds[i] != [i - 1] for i in (k - 2, k - 1, k)):
                 return None
             (a0, m0, o0), (_, m1, o1), (_, m2, o2) = ins[k - 3], ins[k - 2], ins[k - 1]
             ma = re.match(r"(r\d+), pc$", o0)
@@ -660,10 +1036,15 @@ class Bound:
             data = img.read(start, end - start) if end > start else None
             if not data:
                 return None
-            return [addr + 4 + 2 * int.from_bytes(data[i:i + w], "little") for i in range(0, len(data) - w + 1, w)]
-        j = def_index(ins, k, reg)
+            out = [addr + 4 + 2 * int.from_bytes(data[i:i + w], "little") for i in range(0, len(data) - w + 1, w)]
+            # Alignment padding after the last entry (up to 3 bytes, before an instruction or a
+            # constant) reads as entries that jump into the table itself, which no entry does.
+            while out and len(out) * w >= len(data) - 3 + w and start <= out[-1] < end:
+                out.pop()
+            return out
+        j = flow.def_index(k, reg)
         m = re.match(r"r\d+, \[(r\d+), r\d+\]$", ins[j][2]) if j is not None and ins[j][1] == "ldr" else None
-        jt = def_index(ins, j, m.group(1)) if m else None
+        jt = flow.def_index(j, m.group(1)) if m else None
         ma = re.match(r"r\d+, pc, #(\d+)$", ins[jt][2]) if jt is not None and ins[jt][1] == "add" else None
         if ma and addr not in self.jump_entries:
             # LLVM's inline table of addresses: adr rT, TABLE; ...; ldr rN, [rT, rI]; mov pc, rN;
@@ -686,11 +1067,8 @@ class Bound:
 
     def site_keys(self, key, entry=None):
         """Register-call sites named by an assumption key (module docstring)."""
-        if key.startswith("0x"):
-            out = [int(key, 16)]
-        elif re.search(r"\+0x[0-9a-f]+$", key):
-            name, _, off = key.rpartition("+")
-            out = [self.function(name, key) + int(off, 16)]
+        if key.startswith("0x") or re.search(r"\+0x[0-9a-f]+$", key):
+            out = [self.address_key(key, "site")]
         else:
             out = sorted(self.sites_of.get(self.function(key, key), []))
             want = (entry or self.assume.get("site", {}).get(key, {})).get("calls")
@@ -701,80 +1079,150 @@ class Bound:
                 raise ToolError(f"assume site {key}: no register call at {a:#x} (stale assumption)")
         return out
 
-    def slot_cands(self, off, tset):
-        """Methods at slot off of the vtables of the traits tset and of the vtables they hold."""
-        own = [v for v in self.vtables if v["base"] in tset]
-        linked = {id(w) for v in own for w in self.vtables if w["addr"] in v["words"]}
-        vts = own + [w for w in self.vtables if id(w) in linked]
-        if off >= 12 and vts:
-            c = sorted({a for v in vts if (off - 12) // 4 < len(v["methods"]) for a in v["methods"][(off - 12) // 4]})
-            return (c, f"vtable slot {off} of {sorted(tset)}") if c else None
-        if off == 0 and vts:
-            c = sorted({a for v in vts for a in v["drop"]})
-            return (c, f"drop slot of {sorted(tset)}") if c else None
-        return None
+    def trait_vtables(self, f, tset):
+        """The vtables of the dyn traits tset of f (each with its Output binding); Unattributed when
+        one has none and is not a [dead_trait]."""
+        out = []
+        for t in sorted(tset):
+            key, output = split_output(t)
+            if key in self.gaps:
+                a, js = self.gaps[key][0]
+                raise Unattributed(f"{self.img.label[f]} refers to dyn {t}; the vtable at {a:#x} holds its methods "
+                                   f"(entries {js}) outside a verified vtable of it")
+            vs = [v for v in self.by_base.get(key, [])
+                  if output is None or v.get("output") is None or v["output"] == output]
+            if vs:
+                out += vs
+            elif norm_trait(t) not in self.dead:
+                raise Unattributed(f"{self.img.label[f]} refers to dyn {t}, which has no vtable in the image")
+        return out
 
-    def resolve(self, sites, by_site):
-        img = self.img
-        at_index = {x[0]: (g, k) for g, ins in img.code.items() for k, x in enumerate(ins)}
-        callers = defaultdict(list)
-        for g, lst in self.calls.items():
-            for _, callee, at in lst:
-                callers[callee].append(at_index[at])
+    def vt_sources(self, f, k, reg, tset, hops=0):
+        """(vtable, add) pairs that the vtable pointer in reg before instruction k of f can be,
+        add being the constant added to it: every vtable of the traits tset, and the vtable that
+        a supertrait pointer of one of them holds when reg was loaded from that pointer."""
+        flow, base, out = self.flow[f], self.trait_vtables(f, tset), {}
+        for j, add in flow.origins(k, reg):
+            for v in base:
+                out[(id(v), add)] = (v, add)
+            lo = flow.load_of(j) if hops < 8 else None
+            if lo is None:
+                continue
+            for v, add2 in self.vt_sources(f, j, lo[0], tset, hops + 1):
+                at = lo[1] + add2
+                if at in v.get("subs", {}):
+                    s = v["subs"][at]
+                    if s is None:
+                        raise Unattributed(f"{self.img.label[f]} loads the supertrait pointer +{at} of "
+                                           f"{v['trait']}, whose vtable the tool cannot verify")
+                    out[(id(s), add)] = (s, add)
+        return list(out.values())
 
-        def value(f, k, reg, budget):
-            """Candidate functions that reg holds before instruction k of f, or None."""
-            ins = img.code[f]
-            j = def_index(ins, k, reg)
-            if j is not None and ins[j][1] == "ldr" and "[pc, #" in ins[j][2]:
-                w = img.word(((ins[j][0] + 4) & ~3) + imm(ins[j][2].split("[pc,")[1]))
-                return ([w & ~1], "literal function address") if w and (w & ~1) in img.funcs else None
-            s = slot_of(ins, k, reg)
-            if s is not None and self.traits.get(f):
-                return self.slot_cands(s, self.traits[f])
-            p = entry_param(ins, k, reg)
-            if p is None or budget == 0 or not callers.get(f):
+    def value(self, f, k, reg, budget, tset=None, hops=0):
+        """Candidate functions that reg holds before instruction k of f, and how; None when the
+        tool cannot tell. tset replaces the function's dyn traits (a `trait` site entry)."""
+        out, hows = set(), set()
+        for d in self.flow[f].defs(k, reg):
+            r = self.value_of(f, d, reg, budget, tset, hops)
+            if r is None:
+                return None
+            out.update(r[0])
+            hows.add(r[1])
+        return sorted(out), "; ".join(sorted(hows))
+
+    def value_of(self, f, d, reg, budget, tset, hops):
+        """value() for one definition d of reg (an instruction index, "entry" or "call")."""
+        img, flow = self.img, self.flow[f]
+        if hops > 8 or d == "call":
+            return None
+        if d == "entry":
+            sites = self.callers.get(f)
+            if reg not in ARGS or budget == 0 or not sites or tset is not None:
                 return None
             out, hows = set(), set()
-            for g, kc in callers[f]:
-                r = value(g, kc, p, budget - 1)
+            for g, kc in sites:
+                r = self.value(g, kc, reg, budget - 1)
                 if r is None:
                     return None
                 out.update(r[0])
                 hows.add(r[1])
-            return sorted(out), f"argument {p}, from {len(callers[f])} call sites: " + "; ".join(sorted(hows))
+            return sorted(out), f"argument {reg}, from {len(sites)} call sites: " + "; ".join(sorted(hows))
+        a, mn, ops = flow.ins[d]
+        if mn == "ldr" and "[pc, #" in ops:
+            w = img.word(((a + 4) & ~3) + imm(ops.split("[pc,")[1]))
+            return ([w & ~1], "literal function address") if w and (w & ~1) in img.funcs else None
+        if is_move(mn, ops):
+            return self.value(f, d, ops.split(",")[1].strip(), budget, tset, hops + 1)
+        if mn == "ldr" and (m := SPILL.match(ops)):
+            i, r = flow.spill_store(d, int(m.group(2) or 0))
+            return self.value(f, i, r, budget, tset, hops + 1) if i is not None else None
+        lo = flow.load_of(d)
+        ts = self.traits.get(f, set()) if tset is None else tset
+        if lo is None or not ts:
+            return None
+        out, used = set(), set()
+        for v, add in self.vt_sources(f, d, lo[0], ts):
+            s = lo[1] + add
+            if s >= 12 and (s - 12) % 4 == 0 and (s - 12) // 4 < len(v["methods"]):
+                m = v["methods"][(s - 12) // 4]
+            else:
+                m = v["drop"] if s == 0 else []
+            if m:
+                out.update(m)
+                used.add(f"slot {s} of {v['trait']}" + ("" if v.get("how", "DWARF") == "DWARF" else f" ({v['how']})"))
+        if not out:
+            return None
+        return sorted(out), "vtable " + ", ".join(sorted(used)) + f"; traits {sorted(ts)}"
 
+    def resolve(self, sites, by_site):
+        img = self.img
+        at_index = {x[0]: (g, k) for g, ins in img.code.items() for k, x in enumerate(ins)}
+        self.callers = defaultdict(list)
+        for g, lst in self.calls.items():
+            for _, callee, at in lst:
+                self.callers[callee].append(at_index[at])
         resolved, unresolved = [], []
         for f, addr, depth, reg, k, kind in sites:
             cands, how = None, None
             entry = by_site.get(addr)
-            if entry and "trait" in entry:
-                s = slot_of(img.code[f], k, reg)
-                r = self.slot_cands(s, {entry["trait"]}) if s is not None else None
-                if r is None:
-                    raise ToolError(f"assume site {addr:#x}: no slot of {entry['trait']}")
-                cands, how = r[0], f"assumed trait {entry['trait']}: {entry.get('why', '')}; {r[1]}"
-            elif entry:
-                names = list(entry.get("targets", []))
-                for table in entry.get("tables", []):
-                    if table not in self.tables:
-                        raise ToolError(f"assume site {addr:#x}: no data object {table} holds functions")
-                    names += self.tables[table]
-                for n in entry.get("except", []):
-                    if n not in names:
-                        raise ToolError(f"assume site {addr:#x}: except {n} is not a target")
-                names = [n for n in names if n not in entry.get("except", [])]
-                if any(not img.by_name.get(n) for n in names):
-                    raise ToolError(f"assume site {addr:#x}: unknown target among {names}")
-                cands = sorted({a for n in names for a in img.by_name[n]})
-                how = "assumed: " + entry.get("why", "")
-            else:
-                rust = img.funcs[f][0].startswith(("_ZN", "_R")) or bool(self.traits.get(f))
-                r = value(f, k, reg, 3) if rust else None
-                if r:
-                    cands, how = r
+            try:
+                if entry and "trait" in entry:
+                    try:
+                        r = self.value(f, k, reg, 0, {entry["trait"]})
+                    except Unattributed:
+                        r = None
+                    if r is None:
+                        raise ToolError(f"assume site {addr:#x}: no slot of {entry['trait']}")
+                    cands, how = r[0], f"assumed trait {entry['trait']}: {entry.get('why', '')}; {r[1]}"
+                elif entry:
+                    names = list(entry.get("targets", []))
+                    for table in entry.get("tables", []):
+                        if table not in self.tables:
+                            raise ToolError(f"assume site {addr:#x}: no data object {table} holds functions")
+                        names += self.tables[table]
+                    for n in entry.get("except", []):
+                        if n not in names:
+                            raise ToolError(f"assume site {addr:#x}: except {n} is not a target")
+                    if "except_rows" in entry:
+                        tabs = entry.get("tables", [])
+                        rows = self.tables.get(tabs[0], []) if len(tabs) == 1 else []
+                        held = [rows[i] if i < len(rows) else None for i in entry["except_rows"]]
+                        if len(tabs) != 1 or sorted(map(str, held)) != sorted(entry.get("except", [])):
+                            raise ToolError(f"assume site {addr:#x}: rows {entry['except_rows']} of {tabs} hold {held}, "
+                                            "not the except list (stale assumption)")
+                    names = [n for n in names if n not in entry.get("except", [])]
+                    if any(not img.by_name.get(n) for n in names):
+                        raise ToolError(f"assume site {addr:#x}: unknown target among {names}")
+                    cands = sorted({a for n in names for a in img.by_name[n]})
+                    how = "assumed: " + entry.get("why", "")
+                elif img.funcs[f][0].startswith(("_ZN", "_R")) or self.traits.get(f):
+                    r = self.value(f, k, reg, 3)
+                    if r:
+                        cands, how = r
+            except Unattributed as e:
+                cands, how = None, str(e)
             if cands is None or (not cands and not (how or "").startswith("assumed")):
-                unresolved.append((img.label[f], hex(addr), depth, reg, kind, sorted(self.traits.get(f, set()))))
+                unresolved.append((img.label[f], hex(addr), depth, reg, kind, sorted(self.traits.get(f, set())), how or ""))
                 continue
             resolved.append([f, addr, depth, cands, how, kind])
         return resolved, unresolved
@@ -791,6 +1239,13 @@ class Bound:
                                        and (f, c[1]) not in ex_e]
         return own, sub
 
+    def selfdepth(self, f, own):
+        """The deepest depth at which f calls itself, or None; a call needs a [recursion] entry."""
+        d = max((d for d, c, _ in own if c == f), default=None)
+        if d is not None and self.img.label[f] not in self.recursion:
+            raise ToolError(f"recursion: {self.img.label[f]} calls itself; bound it in [recursion]")
+        return d
+
     def totals(self, skip):
         """Deepest chain below each (function, context); calls into `skip` are not taken."""
         img, memo, state, best = self.img, {}, {}, {}
@@ -805,9 +1260,7 @@ class Bound:
             state[key] = 1
             own, sub = self.own_calls(f, ctx)
             t, arg = self.frames.get(f, 0), None
-            selfdepth = max((d for d, c, _ in own if c == f), default=None)
-            if selfdepth is not None and img.label[f] not in self.recursion:
-                raise ToolError(f"recursion: {img.label[f]} calls itself; bound it in [recursion]")
+            selfdepth = self.selfdepth(f, own)
             for depth, callee, at in own:
                 if callee not in img.funcs or callee == f or callee in skip:
                     continue
@@ -834,12 +1287,16 @@ class Bound:
             memo[key] = neg  # a cycle is bounded by total_all; it adds no chain here
             own, sub = self.own_calls(f, ctx)
             t, arg = neg, None
+            selfdepth = self.selfdepth(f, own)
             for depth, callee, at in own:
                 if callee not in self.img.funcs or callee == f or callee in skip:
                     continue
                 v = depth + tt(callee, sub)
                 if v > t:
                     t, arg = v, (callee, depth, at, sub)
+            if selfdepth is not None and t > neg:
+                # the chain can pass through the recursion's deepest call first
+                t += (self.recursion[self.img.label[f]] - 1) * selfdepth
             memo[key], best[key] = t, arg
             return t
 
@@ -864,9 +1321,20 @@ class Bound:
             f, ctx = (arg[0], arg[3]) if arg else (None, None)
         return out
 
-    def run(self, without=(), through=()):
+    def cut_frames(self, frames):
+        """What-if: each function named in frames (LABEL -> bytes) takes that frame, and each of
+        its calls is made at most that deep (an upper bound of the depth after a cut)."""
+        for name, n in frames.items():
+            for f in self.functions([name], "--frame"):
+                if n > self.frames.get(f, 0):
+                    raise ToolError(f"--frame {name}={n}: larger than its frame {self.frames.get(f, 0)} B")
+                self.frames[f] = n
+                self.calls[f] = [(min(d, n), c, a) for d, c, a in self.calls.get(f, [])]
+
+    def run(self, without=(), through=(), frames=None):
         """The report: stacks, root chains, through queries and the resolved graph."""
         img, assume = self.img, self.assume
+        self.cut_frames(frames or {})
         gone = self.functions(without, "--without")
         total, best = self.totals(gone)
         total_int, best_int = self.totals(self.locked | gone)
@@ -903,14 +1371,16 @@ class Bound:
             allow = st["psp"]["interrupt"] if best_root in st.get("psp", {}).get("roots", []) else 0
             queries[n] = {"root": best_root, "locked_path": lk, "interruptible_path": it,
                           "bound": max(lk, it + allow) if lk > 0 else None, "chain": ch(a), "chain_interruptible": chi(a)}
-        return {"stacks": stacks, "what_if_without": list(without), "through": queries,
+        return {"stacks": stacks, "what_if_without": list(without), "what_if_frames": dict(frames or {}), "through": queries,
                 "locked": sorted(img.label[a] for a in self.locked), "roots": roots,
                 "resolved": [(img.label[f], hex(a), d, [img.label[c] for c in cs], how, kind)
                              for f, a, d, cs, how, kind in self.resolved],
                 "unresolved": self.unresolved,
                 "jumps": [(img.label[f], hex(a), n, [img.label[c] for c in out]) for f, a, n, out in self.jumps],
                 "vtables": [{**v, "methods": [[img.label.get(a) for a in m] for m in v["methods"]],
-                             "drop": [img.label.get(a) for a in v["drop"]]} for v in self.vtables],
+                             "drop": [img.label.get(a) for a in v["drop"]],
+                             "subs": {str(o): (hex(s["addr"]) if s else None) for o, s in v.get("subs", {}).items()}}
+                            for v in self.vtables],
                 "graph": {img.label[f]: [(d, img.label.get(c, hex(c)), hex(a)) for d, c, a in lst]
                           for f, lst in self.calls.items()},
                 "frames_top": sorted(((img.label[f], n) for f, n in self.frames.items()), key=lambda x: -x[1])[:40]}
@@ -929,7 +1399,15 @@ def main(argv):
     p.add_argument("--json", help="write the report here")
     p.add_argument("--without", action="append", default=[], help="what-if: leave out calls into LABEL")
     p.add_argument("--through", action="append", default=[], help="also report the deepest chain through LABEL")
+    p.add_argument("--frame", action="append", default=[], metavar="LABEL=BYTES",
+                   help="what-if: LABEL's frame cut to BYTES, its calls made at most that deep")
     args = p.parse_args(argv)
+    frames = {}
+    for x in args.frame:
+        name, _, n = x.rpartition("=")
+        if not name or not n.isdigit():
+            raise ToolError(f"--frame {x}: give LABEL=BYTES")
+        frames[name] = int(n)
     dwarf = args.dwarf or args.image
     with tempfile.TemporaryDirectory() as tmp:
         dis = args.dis
@@ -939,11 +1417,11 @@ def main(argv):
                 subprocess.run([arm_tool("objdump"), "-d", "--no-show-raw-insn", args.image], stdout=out, check=True)
         img = Image(args.image, dis)
     assume = tomllib.loads(Path(args.assume).read_text())
-    vtables, traits, dsizes = dwarf_info(dwarf, img, arm_tool("readelf"))
+    vtables, traits = dwarf_info(dwarf, img, arm_tool("readelf"))
     if not vtables:
         raise ToolError(f"{dwarf}: no vtable in its DWARF; pass a full-DWARF build of the same commit as --dwarf")
-    b = Bound(img, assume, vtables, traits, narrow=lambda res: narrow_by_source(res, img, dwarf, dsizes))
-    report = b.run(args.without, args.through)
+    b = Bound(img, assume, vtables, traits)
+    report = b.run(args.without, args.through, frames)
     report.update(image=str(args.image), dwarf=str(dwarf), assume=str(args.assume))
     if args.json:
         Path(args.json).write_text(json.dumps(report, indent=1))
@@ -964,13 +1442,15 @@ def main(argv):
         print(f"{k}: bound {v['bound']} B of {v['size']} B ({detail}): {state}")
         if v["bound"] > v["size"]:
             over.append(k)
+    named = sum(1 for v in vtables if v.get("how") == "DWARF")
     print(f"{len(b.resolved)} register calls resolved, {len(b.unresolved)} unresolved, {len(b.jumps)} jump "
-          f"tables read, {len(vtables)} vtables")
-    if args.without:
-        print(f"what-if without {', '.join(args.without)}: not a bound")
+          f"tables read, {len(vtables)} vtables ({named} named in DWARF)")
+    if args.without or frames:
+        print("what-if" + (f" without {', '.join(args.without)}" if args.without else "")
+              + (f" frames {', '.join(f'{k}={v}' for k, v in frames.items())}" if frames else "") + ": not a bound")
     if b.unresolved:
         return 2
-    if args.without:
+    if args.without or frames:
         return 3
     return 1 if over else 0
 
@@ -1093,8 +1573,21 @@ def selftest():
           "callers": ["root"]}}}, tab).resolved[0][3], [C])
     raises("stale callers", lambda: bound({**base, "site": {"b": {"calls": 1, "tables": ["T"], "except": ["leaf"],
            "callers": ["a"]}}}, tab), "also called by ['root']")
+    exc = {"calls": 1, "tables": ["T"], "except": ["leaf"], "callers": ["root"]}
+    check("except at its rows", bound({**base, "site": {"b": {**exc, "except_rows": [1]}}}, tab).resolved[0][3], [C])
+    raises("except at other rows", lambda: bound({**base, "site": {"b": {**exc, "except_rows": [0]}}}, tab),
+           "not the except list")
+    # a pin: the function's bytes hash to the stated value
+    pmem = {L + i: x for i, x in enumerate(range(16))}
+    pimg = FakeImage(funcs, code, words, mem=pmem)
+    digest = hashlib.sha256(bytes(range(16))).hexdigest()
+    check("pin", bound({**base, "pin": {"leaf": {"sha256": digest}}}, pimg).frames[L], 8)
+    raises("pin of changed code", lambda: bound({**base, "pin": {"leaf": {"sha256": "0" * 64}}}, pimg), "its code changed")
     # what-if, roots, the main stack
     check("what-if without", bound(base).run(without=["locked_I"])["roots"]["root"]["depth"], 8 + 28 + 8 + 8)
+    # root 8 -> b (24 cut to 12; its calls at most 12 deep) -> locked_I 64
+    check("what-if frame", bound(base).run(frames={"b": 12})["roots"]["root"]["depth"], 8 + 12 + 64)
+    raises("what-if frame larger than the frame", lambda: bound(base).run(frames={"b": 40}), "larger than its frame")
     raises("unknown root", lambda: bound({**base, "roots": ["nope"]}).run(), "unknown function")
     msp = bound({**base, "roots": ["root", "c"], "stacks": {"msp": {"size": 200, "levels": [["root"], ["c"]], "nest": 36}}})
     check("msp bound = sum of the levels + nest", msp.run()["stacks"]["msp"]["bound"], 96 + 16 + 36)
@@ -1135,14 +1628,14 @@ def selftest():
     table = 0x9100
     jwords = {**words, ((G + 2 + 4) & ~3) + 8: table, table: (G + 10) | 1, table + 4: (G + 2) | 1}
 
-    def jb(assume, inline=(0, 1, 2, 4), extra=None):
+    def jb(assume, inline=(1, 2, 1, 2), extra=None):
         mem = {J + 10 + i: e for i, e in enumerate(inline)}
         return Bound(FakeImage(jfuncs, jcode, {**jwords, **(extra or {})}, mem=mem), assume)
     with_g = {**base, "jump": {"g+0x8": {"entries": 2, "why": "test"}}}
     b = jb(with_g)
     check("jump tables read", [(hex(a), n, out) for _, a, n, out in b.jumps], [(hex(J + 8), 4, []), (hex(G + 8), 2, [])])
     check("jump tables: no unresolved", [u[1] for u in b.unresolved], [])
-    b = jb(with_g, inline=(0, 1, 2, (K - J - 12) // 2))
+    b = jb(with_g, inline=(1, 2, 1, (K - J - 12) // 2))
     check("inline table entry outside: a call", (8, K, J + 8) in b.calls[J], True)
     b = jb({**base, "jump": {"g+0x8": {"entries": 3}}}, extra={table + 8: K | 1})
     check("address table entry outside: a call", (8, K, G + 8) in b.calls[G], True)
@@ -1150,10 +1643,12 @@ def selftest():
     raises("stale jump key", lambda: jb({**base, "jump": {"g+0x6": {"entries": 2}}}), "stale assumption")
     raises("jump entry outside every function", lambda: jb({**base, "jump": {"g+0x8": {"entries": 3}}}, extra={table + 8: 0x7001}),
            "outside every function")
+    raises("jump entry inside an instruction", lambda: jb({**base, "jump": {"g+0x8": {"entries": 3}}}, extra={table + 8: (G + 12) | 1}),
+           "not an instruction")
     check("entry past a function's start: a call of that function", (8, C, M + 2) in jb(with_g).calls[M], True)
     Z = 0x18F0  # its constant at J + 12 ends J's inline table there
     zb = Bound(FakeImage({**jfuncs, Z: ("z", 0x10)}, {**jcode, Z: [(Z, "ldr", f"r0, [pc, #{J + 12 - ((Z + 4) & ~3)}]"),
-               (Z + 2, "bx", "lr")]}, jwords, mem={J + 10 + i: e for i, e in enumerate((0, 1, 2, (K - J - 12) // 2))}), with_g)
+               (Z + 2, "bx", "lr")]}, jwords, mem={J + 10 + i: e for i, e in enumerate((1, 2, 1, (K - J - 12) // 2))}), with_g)
     check("inline table ends at a constant", [(hex(a), n, out) for _, a, n, out in zb.jumps][0], (hex(J + 8), 2, []))
     T = 0x1E00  # LLVM's inline table of addresses after adr
     tb = Bound(FakeImage({**jfuncs, T: ("t", 0x30)}, {**jcode, T: [
@@ -1166,16 +1661,225 @@ def selftest():
     check("inline table of addresses: padding before it", [a for _, a, _, _ in tb.jumps if a == T + 8], [T + 8])
     nowhere = {**jcode, M: [(M, "push", "{r7, lr}"), (M + 2, "bl", "7000 <x>"), (M + 6, "pop", "{r7, pc}")]}
     raises("branch outside every function", lambda: Bound(FakeImage(jfuncs, nowhere, jwords), with_g), "outside every function")
+    controls(check, raises, failures)
     for f in failures:
         print("selftest:", f)
     print(f"selftest: {'FAILED' if failures else 'passed'} ({len(failures)} failures)")
     return 1 if failures else 0
 
 
+CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_views", "control_join", "control_through")
+
+
+def controls(check, raises, failures):
+    """R46 controls. Each control_* but control_views (a function a0cf718 lacks) fails on a0cf718,
+    the defect it shows, and passes here."""
+    for name in CONTROLS:
+        globals()[name](check, raises)
+
+
+C20, ROOT, W, F = 0x2000, 0x2100, 0x2200, 0x2400
+
+
+def one(name, ins, extra=None, assume=None, words=None, traits=None, vtables=()):
+    """A Bound of one function `name` (code ins), the 20 B leaf c20, and extra functions
+    {address: (name, code)}."""
+    leaf = [(C20, "push", "{r4, r5, r6, r7, lr}"), (C20 + 2, "pop", "{r4, r5, r6, r7, pc}")]
+    fs = {C20: ("c20", 0x10), ins[0][0]: (name, 0x80), **{a: (n, 0x10) for a, (n, _) in (extra or {}).items()}}
+    code = {C20: leaf, ins[0][0]: ins, **{a: c for a, (_, c) in (extra or {}).items()}}
+    return Bound(FakeImage(fs, code, words or {}), {"roots": [], **(assume or {})}, vtables, traits)
+
+
+def control_branch(check, raises):
+    """Finding 2: an internal branch after the frame is released; the cold block it skips runs
+    at the full depth (a0cf718: 208 instead of 228)."""
+    cold = [(W, "push", "{r7, lr}"), (W + 2, "sub", "sp, #200"), (W + 4, "beq", f"{W + 12:x} <w+0xc>"),
+            (W + 6, "add", "sp, #200"), (W + 8, "b", f"{W + 18:x} <w+0x12>"), (W + 10, "nop", ""),
+            (W + 12, "bl", f"{C20:x} <c20>"), (W + 16, "add", "sp, #200"), (W + 18, "pop", "{r7, pc}")]
+    b = one("w", cold)
+    check("internal branch: the cold call runs at 208", (208, C20, W + 12) in b.calls[W], True)
+    check("internal branch: chain 208 + 20", b.totals(set())[0](W), 228)
+
+
+def control_mov_sp(check, raises):
+    """Finding 3: mov sp, rN takes a value derived from sp on every path, or keeps the depth at a
+    [switch] site; any other value stops the tool (a0cf718: passes with 8 B)."""
+    raises("mov sp from a computed value", lambda: one("w", [
+        (W, "push", "{r7, lr}"), (W + 2, "mov", "r3, sp"), (W + 4, "subs", "r3, r3, r0"), (W + 6, "mov", "sp, r3"),
+        (W + 8, "pop", "{r7, pc}")]), "not derived from the stack pointer")
+    fp = one("w", [(W, "push", "{r4, r5, r6, r7, lr}"), (W + 2, "add", "r7, sp, #12"), (W + 4, "sub", "sp, #508"),
+                   (W + 6, "sub", "sp, #100"), (W + 8, "subs", "r6, r7, #7"), (W + 10, "subs", "r6, #5"),
+                   (W + 12, "mov", "sp, r6"), (W + 14, "bl", f"{C20:x} <c20>"), (W + 18, "pop", "{r4, r5, r6, r7, pc}")])
+    check("mov sp from the frame pointer: the depth after the push", (20, C20, W + 14) in fp.calls[W], True)
+    check("mov sp from the frame pointer: frame", fp.frames[W], 628)
+    sw = [(W, "push", "{r4, r5, r6, r7, lr}"), (W + 2, "mov", "r3, sp"), (W + 4, "str", "r3, [r1, #12]"),
+          (W + 6, "ldr", "r3, [r0, #12]"), (W + 8, "mov", "sp, r3"), (W + 10, "pop", "{r4, r5, r6, r7, pc}")]
+    raises("stack switch without an entry", lambda: one("w", sw), "not a [switch] entry")
+    check("stack switch with its entry", one("w", sw, assume={"switch": {"w+0x8": {"why": "test"}}}).frames[W], 20)
+    raises("stale switch", lambda: one("w", sw, assume={"switch": {"w+0x6": {"why": "test"}}}), "stale assumption")
+
+
+M1, M2, M3, SM = 0x2500, 0x2600, 0x2700, 0x2800
+METHODS = {M1: ("<X as T>::m1", [(M1, "bx", "lr")]), M2: ("<X as T>::m2", [(M2, "bx", "lr")]),
+           M3: ("<X as T>::m3", [(M3, "bx", "lr")]),
+           SM: ("<X as S>::s", [(SM, "push", "{r4, lr}"), (SM + 2, "bl", f"{C20:x} <c20>"), (SM + 6, "pop", "{r4, pc}")])}
+VT_T = {"addr": 0x9000, "type": "X", "trait": "T", "base": "T", "size": 8,
+        "words": [M1 | 1, M2 | 1, 0x9100], "methods": [[M1], [M2], []], "drop": []}
+VT_S = {"addr": 0x9100, "type": "X", "trait": "S", "base": "S", "size": 8, "words": [SM | 1], "methods": [[SM]],
+        "drop": [], "how": "supertrait pointer +20 of T", "subs": {}}
+
+
+def control_vtables(check, raises):
+    """Finding 1: the call loads the supertrait pointer at +20 of T's vtable, then slot 12 of the
+    vtable it holds (S). It is never the method at slot 12 of T alone: without S's vtable the call
+    is unresolved (a0cf718: resolved to m1), with it the call takes S's method; a call through T's
+    own slot does not take the vtables T holds (a0cf718 merged them); a trait without a vtable
+    leaves the call unresolved unless [dead_trait] lists it, and that entry is checked."""
+    up = [(F, "push", "{r4, lr}"), (F + 2, "ldr", "r1, [r0, #4]"), (F + 4, "ldr", "r1, [r1, #20]"),
+          (F + 6, "ldr", "r2, [r1, #12]"), (F + 8, "blx", "r2"), (F + 10, "pop", "{r4, pc}")]
+    b = one("_ZN1f", up, METHODS, traits={F: {"T", "S"}}, vtables=[VT_T])
+    check("supertrait call without its vtable: unresolved", [u[1] for u in b.unresolved], [hex(F + 8)])
+    b = one("_ZN1f", up, METHODS, traits={F: {"T"}}, vtables=[{**VT_T, "subs": {20: None}}])
+    check("supertrait pointer not verified: unresolved", [u[1] for u in b.unresolved], [hex(F + 8)])
+    b = one("_ZN1f", up, METHODS, traits={F: {"T"}}, vtables=[{**VT_T, "subs": {20: VT_S}}, VT_S])
+    check("supertrait call follows the pointer", [r[3] for r in b.resolved if r[0] == F], [[M1, SM]])
+    direct = [(F, "push", "{r4, lr}"), (F + 2, "ldr", "r1, [r0, #4]"), (F + 4, "ldr", "r2, [r1, #12]"),
+              (F + 6, "blx", "r2"), (F + 8, "pop", "{r4, pc}")]
+    b = one("_ZN1f", direct, METHODS, traits={F: {"T"}}, vtables=[{**VT_T, "subs": {20: VT_S}}, VT_S])
+    check("a slot of T is not merged with the vtables T holds", [r[3] for r in b.resolved if r[0] == F], [[M1]])
+    b = one("_ZN1f", direct, METHODS, traits={F: {"T", "D"}}, vtables=[VT_T])
+    check("a trait without a vtable leaves the call unresolved", [u[1] for u in b.unresolved], [hex(F + 6)])
+    b = one("_ZN1f", direct, METHODS, assume={"dead_trait": {"D": {"why": "test"}}}, traits={F: {"T", "D"}}, vtables=[VT_T])
+    check("a dead trait adds no candidate", [r[3] for r in b.resolved if r[0] == F], [[M1]])
+    raises("dead trait with a vtable", lambda: one("_ZN1f", direct, METHODS, assume={"dead_trait": {"T": {}}},
+           traits={F: {"T"}}, vtables=[VT_T]), "has a vtable")
+    raises("dead trait implemented", lambda: one("_ZN1f", direct, METHODS, assume={"dead_trait": {"S": {}}},
+           traits={F: {"T", "S"}}, vtables=[VT_T]), "implements it")
+    raises("dead trait nobody refers to", lambda: one("_ZN1f", direct, METHODS, assume={"dead_trait": {"E": {}}},
+           traits={F: {"T"}}, vtables=[VT_T]), "no function refers")
+
+
+def control_views(check, raises):
+    """Finding 1, the vtables: <X as T> with first supertrait P (m0, m1) and supertrait S (s, then
+    the pointer at entry 6) gives T's vtable, S's and P's; a pointer whose vtable has another size
+    or goes on past the segment is not verified; an Fn vtable takes its methods' return type."""
+    mem = {0x9000: 0, 0x9004: 8, 0x9008: 4, 0x900C: 0x2901, 0x9010: M1 | 1, 0x9014: SM | 1, 0x9018: 0x9100,
+           0x9100: 0, 0x9104: 8, 0x9108: 4, 0x910C: SM | 1, 0x9110: 0}
+    names = {0x2900: {"<X as P>::m0"}, M1: {"<X as P>::m1"}, SM: {"<X as S>::s"}}
+    raw = [{"addr": 0x9000, "type": "X", "trait": "T", "n": 7, "supers": [24]}]
+
+    def views(m):
+        return expand_vtables(raw, m.get, lambda a: names.get(a, set()), lambda a: [a])
+    check("vtable views", [(v["trait"], v["addr"], v["words"]) for v in views(mem)],
+          [("T", 0x9000, [0x2901, M1 | 1, SM | 1, 0x9100]), ("S", 0x9100, [SM | 1]), ("P", 0x9000, [0x2901, M1 | 1])])
+    check("supertrait vtable of another size: not verified", [v["trait"] for v in views({**mem, 0x9104: 12})], ["T"])
+    check("supertrait vtable longer than its segment: not verified", views({**mem, 0x9110: SM | 1})[0]["subs"], {24: None})
+    fn = expand_vtables([{"addr": 0x9000, "type": "c", "trait": "core::ops::function::FnMut<(&[u8])>", "n": 5, "supers": []}],
+                        {0x900C: M1 | 1, 0x9010: M2 | 1}.get, lambda a: set(), lambda a: [a], {M1: "bool", M2: "bool"}.get)
+    check("Fn vtable output", fn[0]["output"], "bool")
+    # a method of S after the pointer, outside S's verified segment: a gap of S; a call through
+    # dyn S is unresolved, while a call through T is not
+    gap = {**mem, 0x901C: SM | 1}
+    raw8 = [{"addr": 0x9000, "type": "X", "trait": "T", "n": 8, "supers": [24]}]
+    gv = expand_vtables(raw8, gap.get, lambda a: names.get(a, set()), lambda a: [a])
+    check("gap: a method of S outside its segment", gv[0]["gaps"], {"S": [7]})
+    b = one("_ZN1f", [(F, "push", "{r4, lr}"), (F + 2, "ldr", "r1, [r0, #4]"), (F + 4, "ldr", "r2, [r1, #12]"),
+                      (F + 6, "blx", "r2"), (F + 8, "pop", "{r4, pc}")], METHODS, traits={F: {"S"}}, vtables=gv)
+    check("gap: a call through S is unresolved", [u[1] for u in b.unresolved], [hex(F + 6)])
+    b = one("_ZN1f", [(F, "push", "{r4, lr}"), (F + 2, "ldr", "r1, [r0, #4]"), (F + 4, "ldr", "r2, [r1, #12]"),
+                      (F + 6, "blx", "r2"), (F + 8, "pop", "{r4, pc}")], METHODS, traits={F: {"T"}}, vtables=gv)
+    check("gap: a call through T is resolved", [r[3] for r in b.resolved if r[0] == F], [[0x2900]])
+    # a dead Fn trait: no vtable with its Output
+    fv = [{**fn[0], "methods": [[M1], [M2]]}]
+    direct = [(F, "push", "{r4, lr}"), (F + 2, "ldr", "r1, [r0, #4]"), (F + 4, "ldr", "r2, [r1, #16]"),
+              (F + 6, "blx", "r2"), (F + 8, "pop", "{r4, pc}")]
+    other = "core::ops::function::FnMut<(&[u8]), Output=u16>"
+    same = "core::ops::function::FnMut<(&[u8],), Output=bool>"
+    b = one("_ZN1f", direct, METHODS, assume={"dead_trait": {other: {}}}, traits={F: {norm_trait(same), other}}, vtables=fv)
+    check("dead Fn trait of another Output", [r[3] for r in b.resolved if r[0] == F], [[M2]])
+    raises("dead Fn trait with a vtable of its Output", lambda: one("_ZN1f", direct, METHODS,
+           assume={"dead_trait": {same: {}}}, traits={F: {norm_trait(same)}}, vtables=fv), "has a vtable")
+
+
+def control_join(check, raises):
+    """Non-blocking 2: register values where paths join. Two literals reach the call, and two
+    vtable slots (a0cf718 took the last one in address order)."""
+    LA, LB = 0x2A00, 0x2B00
+    lit = [(F, "push", "{r4, lr}"), (F + 2, "beq", f"{F + 10:x} <f+0xa>"), (F + 4, "ldr", "r3, [pc, #12]"),
+           (F + 6, "b", f"{F + 12:x} <f+0xc>"), (F + 8, "nop", ""), (F + 10, "ldr", "r3, [pc, #12]"),
+           (F + 12, "blx", "r3"), (F + 14, "pop", "{r4, pc}")]
+    b = one("_ZN1f", lit, {LA: ("la", [(LA, "bx", "lr")]), LB: ("lb", [(LB, "bx", "lr")])},
+            words={F + 20: LA | 1, F + 24: LB | 1})
+    check("literals on two paths: both", [r[3] for r in b.resolved if r[0] == F], [[LA, LB]])
+    two = [(F, "push", "{r4, lr}"), (F + 2, "ldr", "r1, [r0, #4]"), (F + 4, "beq", f"{F + 10:x} <f+0xa>"),
+           (F + 6, "ldr", "r2, [r1, #16]"), (F + 8, "b", f"{F + 12:x} <f+0xc>"), (F + 10, "ldr", "r2, [r1, #12]"),
+           (F + 12, "blx", "r2"), (F + 14, "pop", "{r4, pc}")]
+    b = one("_ZN1f", two, METHODS, traits={F: {"T"}}, vtables=[VT_T])
+    check("vtable slots on two paths: both", [r[3] for r in b.resolved if r[0] == F], [[M1, M2]])
+
+
+def control_through(check, raises):
+    """Non-blocking 3: --through below a recursive function adds its recursion (a0cf718: 36)."""
+    RC, LF = 0x2C00, 0x2D00
+    extra = {RC: ("rec", [(RC, "push", "{r4, r5, r6, r7, lr}"), (RC + 2, "bl", f"{RC:x} <rec>"),
+                          (RC + 6, "bl", f"{LF:x} <lf>"), (RC + 10, "pop", "{r4, r5, r6, r7, pc}")]),
+             LF: ("lf", [(LF, "push", "{r7, lr}"), (LF + 2, "pop", "{r7, pc}")])}
+    b = one("root", [(ROOT, "push", "{r7, lr}"), (ROOT + 2, "bl", f"{RC:x} <rec>"), (ROOT + 6, "pop", "{r7, pc}")], extra,
+            assume={"roots": ["root"], "recursion": {"rec": 5}, "stacks": {"psp": {"size": 200, "roots": ["root"], "interrupt": 0}}})
+    r = b.run(through=["lf"])
+    check("recursion: root bound", r["roots"]["root"]["depth"], 8 + 28 + 4 * 20)
+    check("through below a recursion", r["through"]["lf"]["locked_path"], 8 + 28 + 4 * 20)
+
+
+def run_controls(other=None):
+    """The R46 controls against this tool, or against the version of bound.py at `other`: there,
+    each control that fails shows the defect it was written for."""
+    ns = globals()
+    if other:
+        spec = importlib.util.spec_from_file_location("bound_other", other)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ns = dict(vars(mod))
+        names = {"C20", "ROOT", "W", "F", "M1", "M2", "M3", "SM", "METHODS", "VT_T", "VT_S", "CONTROLS"}
+
+        def assigned(node):
+            ts = [e for t in node.targets for e in (t.elts if isinstance(t, ast.Tuple) else [t])]
+            return any(isinstance(t, ast.Name) and t.id in names for t in ts)
+        body = [n for n in ast.parse(Path(__file__).read_text()).body
+                if (isinstance(n, ast.FunctionDef) and (n.name == "one" or n.name.startswith("control_")))
+                or (isinstance(n, ast.Assign) and assigned(n))]
+        exec(compile(ast.Module(body=body, type_ignores=[]), __file__, "exec"), ns)
+    status = 0
+    for name in ns["CONTROLS"]:
+        failures = []
+
+        def check(what, got, want):
+            if got != want:
+                failures.append(f"{what}: got {got!r}, want {want!r}")
+
+        def raises(what, fn, text):
+            try:
+                fn()
+            except ns["ToolError"] as e:
+                if text not in str(e):
+                    failures.append(f"{what}: error {e} lacks {text!r}")
+                return
+            failures.append(f"{what}: no error")
+        try:
+            ns[name](check, raises)
+        except Exception as e:  # a control that the other version cannot even run
+            failures.append(f"cannot run: {type(e).__name__}: {e}")
+        print(f"{name}: {'FAILS' if failures else 'passes'}" + "".join(f"\n    {x}" for x in failures))
+        status |= bool(failures)
+    return int(status)
+
+
 if __name__ == "__main__":
     try:
         if sys.argv[1:2] == ["selftest"]:
             sys.exit(selftest())
+        if sys.argv[1:2] == ["controls"]:
+            sys.exit(run_controls(sys.argv[2] if len(sys.argv) > 2 else None))
         sys.exit(main(sys.argv[1:]))
     except (ToolError, size.ToolError) as e:
         print(f"bound.py: {e}", file=sys.stderr)
