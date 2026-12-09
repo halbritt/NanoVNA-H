@@ -573,7 +573,13 @@ The self-test covers:
   `control_ldrd_strd`, `control_t2_mem_wb`, `control_t2_wide_ops`,
   `control_conservative_default`, `control_fpu_ext_frame`,
   `control_basepri_lock`, `control_t2_writeback`, `control_t2_quiet_callee`),
-  each passing on the current tool and failing on `91d052b`.
+  each passing on the current tool and failing on `91d052b`;
+- the P1 soundness controls (`control_outlined_inline`, `control_outlined_refuse`,
+  `control_compiler_helpers`): LLVM `OUTLINED_FUNCTION_*` inlining (all three
+  forms, lr clobber, callee-saved and caller-frame writes, fail-closed refusal
+  of every non-straight-line or indirect form), GCC Thumb-1 switch helpers
+  (`__gnu_thumb1_case_{uqi,sqi,uhi,shi}` modeled as inline jump tables, unknown
+  helpers refused), and `str + pop pc` computed tail jumps.
 
 Limits:
 - The bound is as good as `h.toml`: a wrong target set, table size, interrupt
