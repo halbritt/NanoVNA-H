@@ -78,11 +78,14 @@ struct SerialPort {
     output: Vec<u8>,
     input: VecDeque<u8>,
     baud: u32,
+    read_timeouts: Vec<Ticks>,
+    write_timeouts: Vec<Ticks>,
 }
 impl Uart for SerialPort {
     type Error = ();
 
-    fn read(&mut self, dst: &mut [u8], _: Ticks) -> usize {
+    fn read(&mut self, dst: &mut [u8], timeout: Ticks) -> usize {
+        self.read_timeouts.push(timeout);
         if let Some(byte) = self.input.pop_front() {
             dst[0] = byte;
             1
@@ -91,7 +94,8 @@ impl Uart for SerialPort {
         }
     }
 
-    fn write(&mut self, src: &[u8], _: Ticks) -> usize {
+    fn write(&mut self, src: &[u8], timeout: Ticks) -> usize {
+        self.write_timeouts.push(timeout);
         self.output.push(src[0]);
         1
     }
@@ -129,11 +133,13 @@ struct Fixture<'io> {
     trace_scale: f32,
     sweeping: bool,
     refresh_enabled: bool,
-    reset_requested: bool,
+    reset_requested: Option<bool>,
     touch_test_requested: bool,
     flash_written: bool,
     saved_slots: [Option<u8>; 8],
     uart_sent: Vec<u8>,
+    uart_read_timeouts: Vec<Ticks>,
+    uart_write_timeouts: Vec<Ticks>,
     oracle_info: Option<String>,
 }
 impl Fixture<'_> {
@@ -177,11 +183,13 @@ impl Fixture<'_> {
             trace_scale: 10.0,
             sweeping: false,
             refresh_enabled: false,
-            reset_requested: false,
+            reset_requested: None,
             touch_test_requested: false,
             flash_written: false,
             saved_slots: [None; 8],
             uart_sent: Vec::new(),
+            uart_read_timeouts: Vec::new(),
+            uart_write_timeouts: Vec::new(),
             oracle_info: None,
         }
     }
@@ -420,8 +428,8 @@ impl System for Fixture<'_> {
     fn configure(&mut self, _: u8, _: u32) {
         self.change();
     }
-    fn request_reset(&mut self, _: bool) {
-        self.reset_requested = true;
+    fn request_reset(&mut self, dfu: bool) {
+        self.reset_requested = Some(dfu);
         self.change();
     }
     fn version(&self) -> &[u8] {
@@ -602,6 +610,7 @@ fn c_oracle(target: &str) -> Oracle {
         main_include,
         r#"
 #define NVIC_SystemReset oracle_reset
+#define ui_enter_dfu oracle_enter_dfu
 #define ui_touch_cal_exec oracle_touchcal
 #define ui_touch_draw_test oracle_touchtest
 #define sdReadTimeout oracle_serial_read
@@ -615,6 +624,7 @@ fn c_oracle(target: &str) -> Oracle {
 #undef sdReadTimeout
 #undef ui_touch_draw_test
 #undef ui_touch_cal_exec
+#undef ui_enter_dfu
 #undef NVIC_SystemReset
 "#,
     );
@@ -771,6 +781,8 @@ fn run_command_with_fixture(
     }
     let result = poll_and_dispatch(&console, fixture, &wire, board);
     fixture.uart_sent = uart.output;
+    fixture.uart_read_timeouts = uart.read_timeouts;
+    fixture.uart_write_timeouts = uart.write_timeouts;
     let transcript = output.into_inner();
     // The C oracle returns only the handler bytes. Check the Rust framing too.
     let prefix = [console::wire::GREETING, console::wire::PROMPT, line, b"\r\n"].concat();
@@ -1012,11 +1024,32 @@ fn observe_effect(fixture: &Fixture<'_>, line: &[u8]) -> Option<Vec<u8>> {
     Some(match line {
         b"@resume" => vec![u8::from(fixture.sweeping)],
         b"@refresh" => vec![u8::from(fixture.refresh_enabled)],
-        b"@reset" => vec![u8::from(fixture.reset_requested)],
+        b"@reset" => fixture
+            .reset_requested
+            .map_or_else(|| vec![0], |dfu| vec![1, u8::from(dfu)]),
         b"@touchtest" => vec![u8::from(fixture.touch_test_requested)],
         b"@flash" => vec![u8::from(fixture.flash_written)],
         b"@slot1" => vec![u8::from(fixture.saved_slots[1].is_some())],
         b"@serial" => fixture.uart_sent.clone(),
+        b"@serial-timeouts" => {
+            // Rust's one-byte fixture I/O uses more calls than C's bulk I/O.
+            // Compare the timeout used by every call, separately by direction.
+            let mut observation = Vec::new();
+            for (direction, calls) in [
+                ("read", &fixture.uart_read_timeouts),
+                ("write", &fixture.uart_write_timeouts),
+            ] {
+                let first = calls
+                    .first()
+                    .unwrap_or_else(|| panic!("no UART {direction}"));
+                assert!(
+                    calls.iter().all(|timeout| timeout == first),
+                    "inconsistent UART {direction} timeouts: {calls:?}"
+                );
+                observation.extend_from_slice(&first.0.to_le_bytes());
+            }
+            observation
+        }
         _ => return None,
     })
 }
@@ -1028,24 +1061,50 @@ fn report_saturated_trace(
     result: Result<(), WireError>,
 ) -> bool {
     const PREFIX: &[u8] = b"0 LOGMAG S11 ";
-    const SCALE: &[u8] = b"4294967040.000000000";
-    const SUFFIX: &[u8] = b" 0.000000000\r\n";
+    const SCALE_INTEGER: &[u8] = b"4294967040";
+    const SUFFIX: &[u8] = b".000000000 0.000000000\r\n";
 
-    if expected.len() != 47 || !expected.starts_with(PREFIX) || !expected.ends_with(SUFFIX) {
+    let Some(c_scale_integer) = expected
+        .strip_prefix(PREFIX)
+        .and_then(|fields| fields.strip_suffix(SUFFIX))
+        .filter(|field| !field.is_empty() && field.iter().all(u8::is_ascii_digit))
+    else {
         eprintln!("{target} trace: unexpected C readback layout: {expected:?}");
         return false;
-    }
-    let scale_field = PREFIX.len()..expected.len() - SUFFIX.len();
-    if &expected[scale_field.clone()] == SCALE {
+    };
+    if c_scale_integer == SCALE_INTEGER {
         eprintln!(
             "{target} trace: C now prints the saturated scale. Recheck the COMPAT.md decision."
         );
         return false;
     }
 
-    let mut expected_rust = expected.to_vec();
-    expected_rust[scale_field].copy_from_slice(SCALE);
+    let expected_rust = [PREFIX, SCALE_INTEGER, SUFFIX].concat();
     report_transcript(target, b"trace", &expected_rust, actual, result)
+}
+
+#[test]
+fn saturated_trace_comparison_allows_a_different_integer_width() {
+    let saturated = b"0 LOGMAG S11 4294967040.000000000 0.000000000\r\n";
+    let short_c = b"0 LOGMAG S11 0.000000000 0.000000000\r\n";
+    assert!(report_saturated_trace(
+        "fixture",
+        short_c,
+        saturated,
+        Ok(())
+    ));
+    let empty_integer = b"0 LOGMAG S11 .000000000 0.000000000\r\n";
+    let changed_fraction = b"0 LOGMAG S11 0.000000001 0.000000000\r\n";
+    let changed_position = b"0 LOGMAG S11 0.000000000 1.000000000\r\n";
+    for malformed in [empty_integer.as_slice(), changed_fraction, changed_position] {
+        assert!(!report_saturated_trace(
+            "fixture",
+            malformed,
+            saturated,
+            Ok(())
+        ));
+    }
+    assert!(!report_saturated_trace("fixture", short_c, short_c, Ok(())));
 }
 
 #[test]
@@ -1066,9 +1125,19 @@ fn extended_command_replies_match_c() {
         &[b"power 2", b"save 1", b"power 3", b"recall 1", b"power"],
         &[b"edelay 1500", b"edelay"],
         &[b"s21offset 1.5", b"s21offset"],
-        &[b"refresh on", b"@refresh"],
+        &[
+            b"refresh on",
+            b"@refresh",
+            b"refresh invalid",
+            b"@refresh",
+            b"refresh off",
+            b"@refresh",
+            b"refresh invalid",
+            b"@refresh",
+        ],
         &[b"reset", b"@reset"],
-        &[b"usart ping 5", b"@serial"],
+        &[b"reset dfu", b"@reset"],
+        &[b"usart ping 5", b"@serial", b"@serial-timeouts"],
         &[b"info"],
         trace_saturation,
     ];
