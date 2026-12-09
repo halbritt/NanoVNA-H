@@ -95,8 +95,11 @@ pub trait Screen {
     /// renders into the buffer it is given and returns that cell's screen
     /// rectangle, its rows packed to the rectangle's width. The driver calls it
     /// while the previous cell is on the wire (`lcd_bulk_continue`), may stop
-    /// calling after a bus fault, and returns when the display is idle.
-    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>);
+    /// calling after a bus fault, and returns when the display is idle: true if
+    /// it called `next` to the end, sent every cell and saw no fault, the last
+    /// cell included.
+    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>)
+    -> bool;
     /// `lcd_fill`.
     fn fill(&mut self, rect: Rect, color: u16);
     /// `lcd_drawstring` in the small font.

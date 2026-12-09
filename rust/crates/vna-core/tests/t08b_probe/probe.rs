@@ -117,13 +117,14 @@ struct Hardware {
 
 impl Screen for Hardware {
     #[inline(never)]
-    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>) {
+    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>) -> bool {
         // Opaque, so that the cell walk stays a function called through the
         // trait object, as with a driver that has other callers too.
         let next = black_box(next);
         while let Some(rect) = next(&mut self.cell) {
             black_box((rect, &self.cell));
         }
+        black_box(true)
     }
     #[inline(never)]
     fn fill(&mut self, rect: Rect, color: u16) {
