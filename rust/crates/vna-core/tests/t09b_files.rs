@@ -723,7 +723,8 @@ fn compare_touchstone(
     limit: Option<usize>,
     change: Option<(usize, u8)>,
     expected: Option<&[u8]>,
-) {
+    max_ulp: u32,
+) -> Capture {
     let c_trace = Trace::with_data(&oracle.run_with(format, Some(bytes), limit, change));
     let ports = if format == "s1p" {
         touchstone::Ports::One
@@ -757,9 +758,24 @@ fn compare_touchstone(
     let (c_metadata, c_samples) = c_state.split_at(32);
     let (rust_metadata, rust_samples) = rust_state.split_at(32);
     assert_eq!(rust_metadata, c_metadata);
-    // The C host oracle disables contraction and reassociation to model the
-    // F072 instruction order. Both Rust targets use that same order.
-    assert_eq!(rust_samples, c_samples, "{format} S-parameter bits");
+    if max_ulp == 0 {
+        assert_eq!(rust_samples, c_samples, "{format} S-parameter bits");
+    } else {
+        assert_eq!(rust_samples.len(), c_samples.len());
+        for (idx, (r, c)) in rust_samples
+            .chunks_exact(4)
+            .zip(c_samples.chunks_exact(4))
+            .enumerate()
+        {
+            let rb = u32::from_le_bytes(r.try_into().unwrap());
+            let cb = u32::from_le_bytes(c.try_into().unwrap());
+            assert!(
+                rb.abs_diff(cb) <= max_ulp,
+                "{format} sample {idx}: rust 0x{rb:08x} vs cb6427c 0x{cb:08x} (> {max_ulp} ULP)"
+            );
+        }
+    }
+    capture
 }
 
 #[test]
@@ -788,30 +804,69 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 String::from_utf8_lossy(&file[..90])
             );
             assert_eq!(fs.log, c_save);
-            compare_touchstone(&oracle, format, &file, points, None, None, Some(b""));
+            compare_touchstone(&oracle, format, &file, points, None, None, Some(b""), 0);
 
-            let mut alternate = String::from("# kHZ s ri r 50.0\r\n");
+            // Baseline divergence control: cb6427c accepted permissive my_atof
+            // tokens (`++1`, `1,5`) and extra trailing S1P columns; Rust adopts
+            // caf53b4 and rejects them on pass 1 before rewind or installation.
+            let mut permissive_cb6427c = String::from("# kHZ s ri r 50.0\r\n");
             for i in 0..21 {
-                alternate.push_str(&format!("{}.0 ++1 .5 -1 1,5 ! comment\n", 1000 + i));
+                permissive_cb6427c.push_str(&format!("{}.0 ++1 .5 -1 1,5 ! comment\n", 1000 + i));
             }
-            compare_touchstone(
-                &oracle,
-                format,
-                alternate.as_bytes(),
-                points,
-                None,
-                None,
-                Some(b""),
-            );
+            let c_permissive =
+                Trace::with_data(&oracle.run(format, Some(permissive_cb6427c.as_bytes())));
+            assert_eq!(c_permissive.one(b'A'), b"", "{chip} {format} cb6427c oracle");
+            let mut fs = Mock {
+                file: permissive_cb6427c.into_bytes(),
+                ..Default::default()
+            };
+            let mut capture = Capture::new(points);
+            let result = read_result(&mut fs, &mut |file, size| {
+                touchstone::load(
+                    file,
+                    size,
+                    ports,
+                    points,
+                    &mut [0; files::SCRATCH_BYTES],
+                    &mut capture,
+                )
+            });
+            assert_eq!(result, Err(Error::Format), "{chip} {format}");
+            assert!(!capture.begin && capture.end.is_none());
+            assert_eq!(capture.channels, Capture::new(points).channels);
+            assert!(!fs.log.chunks_exact(5).any(|e| e[0] == b'L'));
 
+            // Valid alternate header case, fractional integer Hz, and comments
+            // (including quotes and control bytes inside `!` comments) still
+            // match pinned C bit-for-bit on both boards.
+            let mut alternate = Vec::from(&b"# kHZ s ri r 50.0\r\n"[..]);
+            for i in 0..21 {
+                let row = if ports == touchstone::Ports::One {
+                    format!("{}.0 0.5 -0.25 ! \"comment\"", 1000 + i)
+                } else {
+                    format!("{}.0 0.5 -0.25 1 -0.5 ! \"comment\"", 1000 + i)
+                };
+                alternate.extend_from_slice(row.as_bytes());
+                alternate.push(0x00);
+                alternate.push(b'\n');
+            }
+            compare_touchstone(&oracle, format, &alternate, points, None, None, Some(b""), 0);
+
+            // Non-dyadic decimals follow caf53b4's snp_parse_ri scaling (within
+            // 2 ULP of cb6427c's my_atof) while matching status, FatFs trace,
+            // and metadata against the pinned C oracle.
             let mut decimals = String::new();
             for row in 0..21u32 {
                 let frequency = START + STEP * row;
-                decimals.push_str(&format!(
-                    "{frequency} 0.123456 -0.815679 0.050001 -0.999999\n"
-                ));
+                if ports == touchstone::Ports::One {
+                    decimals.push_str(&format!("{frequency} 0.123456 -0.815679\n"));
+                } else {
+                    decimals.push_str(&format!(
+                        "{frequency} 0.123456 -0.815679 0.050001 -0.999999\n"
+                    ));
+                }
             }
-            compare_touchstone(
+            let loaded_decimals = compare_touchstone(
                 &oracle,
                 format,
                 decimals.as_bytes(),
@@ -819,13 +874,25 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 None,
                 None,
                 Some(b""),
+                2,
             );
+            let expected_s11 = [f32::from_bits(0x3dfc_d682), f32::from_bits(0xbf50_d058)];
+            let expected_s21 = if ports == touchstone::Ports::Two {
+                [f32::from_bits(0x3d4c_cddb), f32::from_bits(0xbf7f_fff0)]
+            } else {
+                [0.0, 0.0]
+            };
+            assert_eq!(loaded_decimals.channels[20], [expected_s11, expected_s21]);
 
             let mut rounded = String::new();
             for row in 0..21u32 {
                 let nominal = START + (20_039 * row + 10) / 20;
                 let stored = nominal + u32::from(row == 9);
-                rounded.push_str(&format!("{stored} 0.5 -0.25 1 -0.5\n"));
+                if ports == touchstone::Ports::One {
+                    rounded.push_str(&format!("{stored} 0.5 -0.25\n"));
+                } else {
+                    rounded.push_str(&format!("{stored} 0.5 -0.25 1 -0.5\n"));
+                }
             }
             compare_touchstone(
                 &oracle,
@@ -835,6 +902,7 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 None,
                 None,
                 Some(b""),
+                0,
             );
 
             let row = file.windows(7).position(|b| b == b"1001000").unwrap();
@@ -848,6 +916,7 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 None,
                 None,
                 Some(b"Format err"),
+                0,
             );
             compare_touchstone(
                 &oracle,
@@ -857,6 +926,7 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 None,
                 Some((row + 6, 7)),
                 Some(b"Partial SD import"),
+                0,
             );
             compare_touchstone(
                 &oracle,
@@ -866,6 +936,7 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 Some(row),
                 None,
                 Some(b"Partial SD import"),
+                0,
             );
             compare_touchstone(
                 &oracle,
@@ -875,6 +946,7 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 None,
                 None,
                 Some(b"Format err"),
+                0,
             );
             for rejected in [
                 b"# Hz S DB R 50\n".to_vec(),
@@ -889,10 +961,17 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                     None,
                     None,
                     Some(b"Format err"),
+                    0,
                 );
             }
             let oversize = (0..=u32::from(points))
-                .map(|i| format!("{} 0 0 0 0\n", START + STEP * i))
+                .map(|i| {
+                    if ports == touchstone::Ports::One {
+                        format!("{} 0 0\n", START + STEP * i)
+                    } else {
+                        format!("{} 0 0 0 0\n", START + STEP * i)
+                    }
+                })
                 .collect::<String>();
             compare_touchstone(
                 &oracle,
@@ -902,8 +981,209 @@ fn touchstone_save_load_wrong_grid_and_partial_import_match_c() {
                 None,
                 None,
                 Some(b"Format err"),
+                0,
             );
         }
+    }
+}
+
+fn load_touchstone(
+    ports: touchstone::Ports,
+    points: u16,
+    bytes: Vec<u8>,
+    change: Option<(usize, u8)>,
+) -> (Result<(), Error>, Capture, Vec<u8>) {
+    let mut fs = Mock {
+        file: bytes,
+        change_on_rewind: change,
+        ..Default::default()
+    };
+    let mut capture = Capture::new(points);
+    let result = read_result(&mut fs, &mut |file, size| {
+        touchstone::load(
+            file,
+            size,
+            ports,
+            points,
+            &mut [0; files::SCRATCH_BYTES],
+            &mut capture,
+        )
+    });
+    (result, capture, fs.log)
+}
+
+#[test]
+fn touchstone_ri_validation_matches_caf53b4_on_both_boards() {
+    for (chip, points) in BOARDS {
+        let initial = Capture::new(points).channels;
+        // Valid caf53b4 S2P 5-, 7-, and 9-column rows with exponents, near-FLT_MAX,
+        // and extreme underflow (S12/S22 validated and ignored).
+        for (cols, suffix) in [
+            (5, ""),
+            (7, " 0.25 -0.75"),
+            (9, " 0.25 -0.75 340282356779733661637539395458142568447 -1e-99999999999999"),
+        ] {
+            let mut body = String::new();
+            for i in 0..21u32 {
+                body.push_str(&format!(
+                    "{} +.125 -2.e-1 12345678901234567890e-19 -1E+2{suffix}\n",
+                    1_000_000 + i * 1_000_000
+                ));
+            }
+            let (res, cap, _) = load_touchstone(touchstone::Ports::Two, points, body.into_bytes(), None);
+            assert_eq!(res, Ok(()), "{chip} s2p {cols}-col");
+            assert_eq!(cap.end, Some((1_000_000, 21_000_000, 21)));
+            assert!((cap.channels[20][0][0] - 0.125).abs() < 1e-6);
+            assert!((cap.channels[20][0][1] + 0.2).abs() < 1e-6);
+            assert!((cap.channels[20][1][0] - 1.2345679).abs() < 1e-6);
+            assert_eq!(cap.channels[20][1][1], -100.0);
+        }
+
+        // Valid S1P 3-column with near-FLT_MAX, underflow, tabs, CRLF/CR/no-EOF, and 127-byte line.
+        let mut s1p_valid = String::new();
+        for i in 0..20u32 {
+            s1p_valid.push_str(&format!(
+                "{}\t340282356779733661637539395458142568447\t-1e-99999999999999\r\n",
+                600 + i * 100
+            ));
+        }
+        let padded = format!("{: <113}2600 0.5 -0.25! comment\x00\"ok\"", "");
+        assert_eq!(padded.find('!').unwrap(), 127);
+        s1p_valid.push_str(&padded);
+        let (res, cap, _) = load_touchstone(touchstone::Ports::One, points, s1p_valid.into_bytes(), None);
+        assert_eq!(res, Ok(()), "{chip} s1p boundary");
+        assert_eq!(cap.end, Some((600, 2600, 21)));
+        assert_eq!(cap.channels[0][0], [f32::MAX, -0.0]);
+        assert_eq!(cap.channels[0][1], [0.0, 0.0]);
+        assert_eq!(cap.channels[20][0], [0.5, -0.25]);
+
+        // All caf53b4 malformed RI tokens, quotes, widths, and S12/S22 faults on the
+        // final row must reject on pass 1 (no seek, no begin, prior samples untouched).
+        let bad_cases: &[(touchstone::Ports, &str)] = &[
+            (touchstone::Ports::One, "1junk 0"),
+            (touchstone::Ports::One, "1e 0"),
+            (touchstone::Ports::One, "0 -2e+"),
+            (touchstone::Ports::One, "0 ."),
+            (touchstone::Ports::One, "+ 0"),
+            (touchstone::Ports::One, "0 1.2.3"),
+            (touchstone::Ports::One, "1k 0"),
+            (touchstone::Ports::One, "0 -Inf"),
+            (touchstone::Ports::One, "NaN 0"),
+            (touchstone::Ports::One, "4e38 0"),
+            (touchstone::Ports::One, "0 -1e99999999999999999999999"),
+            (touchstone::Ports::One, "3.4028236e38 0"),
+            (touchstone::Ports::One, "340282356779733661637539395458142568448 0"),
+            (touchstone::Ports::One, "-340282356779733661637539395458142568448 0"),
+            (touchstone::Ports::One, "3402823567797336616375393954581425684480e-1 0"),
+            (touchstone::Ports::One, "\"1\" 0"),
+            (touchstone::Ports::One, "++1 0"),
+            (touchstone::Ports::One, "0 1,5"),
+            (touchstone::Ports::One, "0 1e2x"),
+            // S1P row widths: only 3 tokens allowed (1, 2, 4, 5, 7, 9 rejected).
+            (touchstone::Ports::One, ""),
+            (touchstone::Ports::One, "1"),
+            (touchstone::Ports::One, "1 2 3"),
+            (touchstone::Ports::One, "1 2 3 4"),
+            (touchstone::Ports::One, "1 2 3 4 5 6"),
+            (touchstone::Ports::One, "1 2 3 4 5 6 7 8"),
+            // S2P malformed tokens including S12 and S22, and invalid widths (3, 4, 6, 8, 10).
+            (touchstone::Ports::Two, "1 2 3 4junk"),
+            (touchstone::Ports::Two, "1 2 3 4 1junk 0"),
+            (touchstone::Ports::Two, "1 2 3 4 0 NaN"),
+            (touchstone::Ports::Two, "1 2 3 4 0 0 4e38 0"),
+            (touchstone::Ports::Two, "1 2 3 4 0 0 0 1e-"),
+            (touchstone::Ports::Two, "1 2 3 4 0 0 0 \"0\""),
+            (touchstone::Ports::Two, "1 2"),
+            (touchstone::Ports::Two, "1 2 3"),
+            (touchstone::Ports::Two, "1 2 3 4 5"),
+            (touchstone::Ports::Two, "1 2 3 4 5 6 7"),
+            (touchstone::Ports::Two, "1 2 3 4 5 6 7 8 9"),
+        ];
+        for &(ports, bad) in bad_cases {
+            let mut body = String::new();
+            for i in 0..21u32 {
+                let fields = if i == 20 {
+                    bad
+                } else if ports == touchstone::Ports::Two {
+                    "2 3 4 5"
+                } else {
+                    "2 3"
+                };
+                body.push_str(&format!("{} {fields}\n", 2_000_000 + i * 1_000_000));
+            }
+            let (res, cap, log) = load_touchstone(ports, points, body.into_bytes(), None);
+            assert_eq!(res, Err(Error::Format), "{chip} {ports:?} bad={bad:?}");
+            assert!(!cap.begin && cap.end.is_none());
+            assert_eq!(cap.channels, initial);
+            assert!(!log.chunks_exact(5).any(|e| e[0] == b'L'));
+        }
+
+        // Control bytes outside comments (embedded NUL, VT, FF, ESC, US, DEL, 0x80) and quoted headers.
+        for ctrl in [0x00u8, 0x01, 0x08, 0x0b, 0x0c, 0x1b, 0x1f, 0x7f, 0x80] {
+            let mut body = Vec::new();
+            for i in 0..20u32 {
+                body.extend_from_slice(format!("{} 2 3\n", 2_000_000 + i * 1_000_000).as_bytes());
+            }
+            body.extend_from_slice(b"22000000 1");
+            body.push(ctrl);
+            body.extend_from_slice(b"2 3\n");
+            let (res, cap, log) = load_touchstone(touchstone::Ports::One, points, body, None);
+            assert_eq!(res, Err(Error::Format), "{chip} ctrl=0x{ctrl:02x}");
+            assert!(!cap.begin && cap.end.is_none());
+            assert_eq!(cap.channels, initial);
+            assert!(!log.chunks_exact(5).any(|e| e[0] == b'L'));
+        }
+        for header in ["# \"Hz\" S RI\n", "# Hz S RI \"R\" 50\n"] {
+            let mut body = String::from(header);
+            for i in 0..21u32 {
+                body.push_str(&format!("{} 0 0\n", 1_000_000 + i * 1_000));
+            }
+            let (res, cap, log) = load_touchstone(touchstone::Ports::One, points, body.into_bytes(), None);
+            assert_eq!(res, Err(Error::Format), "{chip} header={header:?}");
+            assert!(!cap.begin && cap.end.is_none() && !log.chunks_exact(5).any(|e| e[0] == b'L'));
+        }
+
+        // Board-specific point count and frequency bounds (H: 21..=101, H4: 21..=401; 600..=2_000_000_000 Hz).
+        for (count, ok) in [(20u16, false), (points, true), (points + 1, false)] {
+            let body: String = (0..u32::from(count))
+                .map(|i| format!("{} 0.5 -0.25\n", 1_000_000 + i * 1_000))
+                .collect();
+            let (res, cap, _) = load_touchstone(touchstone::Ports::One, points, body.into_bytes(), None);
+            assert_eq!(res.is_ok(), ok, "{chip} points={count}");
+            assert_eq!(cap.end.map(|(_, _, n)| n), ok.then_some(count));
+        }
+        for (start, stop, ok) in [
+            (599u32, 20_599u32, false),
+            (600, 20_600, true),
+            (1_999_980_000, 2_000_000_000, true),
+            (1_999_980_001, 2_000_000_001, false),
+        ] {
+            let body: String = (0..21u32)
+                .map(|i| format!("{} 0.5 -0.25\n", start + i * 1_000))
+                .collect();
+            let (res, cap, _) = load_touchstone(touchstone::Ports::One, points, body.into_bytes(), None);
+            assert_eq!(res.is_ok(), ok, "{chip} {start}..={stop}");
+            if ok {
+                assert_eq!(cap.end, Some((start, stop, 21)));
+            } else {
+                assert!(!cap.begin && cap.end.is_none());
+            }
+        }
+
+        // Pass-2 mutation in an S22 field on the last row triggers PartialImport.
+        let mut s2p_9 = String::new();
+        for i in 0..21u32 {
+            s2p_9.push_str(&format!("{} 1 2 3 4 5 6 7 8\n", 1_000_000 + i * 1_000));
+        }
+        let s22_pos = s2p_9.len() - 2; // '8' in S22i on row 20
+        let (res, cap, _) = load_touchstone(
+            touchstone::Ports::Two,
+            points,
+            s2p_9.into_bytes(),
+            Some((s22_pos, b'x')),
+        );
+        assert_eq!(res, Err(Error::PartialImport), "{chip} pass-2 S22 mutation");
+        assert!(cap.begin && cap.end.is_none());
     }
 }
 
@@ -1290,9 +1570,21 @@ fn read_only_device_backups_match_the_c_loader() {
         PathBuf::from(std::env::var_os("T09B_DEVICE_FIXTURES").expect("device backup directory"));
     for (chip, points) in BOARDS {
         let oracle = Oracle::new(chip);
-        for (name, expected) in [("TEST1.S1P", &b""[..]), ("BADSNP.S1P", b"Format err")] {
+        for (name, expected, max_ulp) in [
+            ("TEST1.S1P", &b""[..], 1),
+            ("BADSNP.S1P", b"Format err", 0),
+        ] {
             let data = fs::read(base.join(name)).unwrap();
-            compare_touchstone(&oracle, "s1p", &data, points, None, None, Some(expected));
+            compare_touchstone(
+                &oracle,
+                "s1p",
+                &data,
+                points,
+                None,
+                None,
+                Some(expected),
+                max_ulp,
+            );
         }
         let mut mock = Mock {
             file: fs::read(base.join("BADCAL.CAL")).unwrap(),

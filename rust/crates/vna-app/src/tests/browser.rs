@@ -290,3 +290,145 @@ fn screenshots_draw_the_flipped_plot_before_the_first_pixel_read() {
     check::<H, N>();
     check::<plot::H4, { storage::H4_POINTS }>();
 }
+
+#[test]
+fn h_and_h4_browser_touchstone_rejects_invalid_ri_and_preserves_capture() {
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |state, port, io| {
+                let mut disk = crate::fatfs_test::Fat12Disk::new();
+                let mut workspace = vna_hal::workspace::HWorkspace::new();
+                let valid_9col: Vec<u8> = (0..21u32)
+                    .flat_map(|i| {
+                        std::format!(
+                            "{} +.125 -2.e-1 12345678901234567890e-19 -1E+2 0.25 -0.75 340282356779733661637539395458142568447 -1e-99999999999999\n",
+                            1_000_000 + i * 1_000_000
+                        )
+                        .into_bytes()
+                    })
+                    .collect();
+                let make_bad = |s2p: bool, last: &[u8]| -> Vec<u8> {
+                    let mut body = Vec::new();
+                    for i in 0..20u32 {
+                        let fields = if s2p { "2 3 4 5" } else { "2 3" };
+                        body.extend_from_slice(
+                            std::format!("{} {fields}\n", 2_000_000 + i * 1_000_000).as_bytes(),
+                        );
+                    }
+                    body.extend_from_slice(b"22000000 ");
+                    body.extend_from_slice(last);
+                    body.push(b'\n');
+                    body
+                };
+                let valid_max: Vec<u8> = (0..P as u32)
+                    .flat_map(|i| std::format!("{} 0.5 -0.25\n", 1_000_000 + i * 1_000).into_bytes())
+                    .collect();
+                let over_max: Vec<u8> = (0..=P as u32)
+                    .flat_map(|i| std::format!("{} 0.5 -0.25\n", 1_000_000 + i * 1_000).into_bytes())
+                    .collect();
+                let bad_s1p: [(&[u8], Vec<u8>); 6] = [
+                    (b"B0TOK.S1P", make_bad(false, b"1junk 0")),
+                    (
+                        b"B1OVF.S1P",
+                        make_bad(false, b"340282356779733661637539395458142568448 0"),
+                    ),
+                    (b"B2QOT.S1P", make_bad(false, b"\"1\" 0")),
+                    (b"B3NUL.S1P", make_bad(false, b"1\x002 3")),
+                    (b"B4WID.S1P", make_bad(false, b"1 2 3 4")),
+                    (b"B5OVR.S1P", over_max),
+                ];
+                let bad_s2p: [(&[u8], Vec<u8>); 2] = [
+                    (b"C1S22.S2P", make_bad(true, b"1 2 3 4 0 0 0 1e-")),
+                    (b"C2WID.S2P", make_bad(true, b"1 2 3 4 5")),
+                ];
+                let write_all = |f: &mut dyn files::OpenFile, mut data: &[u8]| -> Result<(), files::Error> {
+                    while !data.is_empty() {
+                        let written = f.write(data)?;
+                        assert!(written > 0);
+                        data = &data[written..];
+                    }
+                    Ok(())
+                };
+                files::with_fatfs(&mut workspace.storage(), &mut disk, |fs, _| {
+                    files::create(fs, b"A0OK9.S2P", &mut |f| write_all(f, &valid_9col)).unwrap();
+                    for (fname, data) in &bad_s2p {
+                        files::create(fs, fname, &mut |f| write_all(f, data)).unwrap();
+                    }
+                    for (fname, data) in &bad_s1p {
+                        files::create(fs, fname, &mut |f| write_all(f, data)).unwrap();
+                    }
+                    files::create(fs, b"Z0MAX.S1P", &mut |f| write_all(f, &valid_max)).unwrap();
+                });
+                io.card.replace(Some(ImageSpiCard::new(disk.bytes)));
+
+                let mut dev = Device::new(state, port);
+                let mut name = [0; ui::FILE_NAME_BYTES];
+                assert!(matches!(
+                    dev.browser_file(format::S2P, 0, false, &mut name),
+                    BrowserFile::Loaded(FileLoaded {
+                        error: None,
+                        close_failed: false,
+                        ..
+                    })
+                ));
+                assert_eq!(dev.state.props.sweep_points, 21);
+                assert_eq!(dev.state.props.sweep_start, 1_000_000);
+                assert_eq!(dev.state.props.sweep_stop, 21_000_000);
+                assert_ne!(dev.state.capture_flags() & vna_core::app::capture::FROZEN, 0);
+                assert!((dev.state.measured[0][20][0] - 0.125).abs() < 1e-6);
+                assert!((dev.state.measured[0][20][1] + 0.2).abs() < 1e-6);
+                assert!((dev.state.measured[1][20][0] - 1.2345679).abs() < 1e-6);
+                assert_eq!(dev.state.measured[1][20][1], -100.0);
+
+                dev.state.props.electrical_delay = [12.5, -7.25];
+                let saved_s11 = dev.state.measured[0];
+                let saved_s21 = dev.state.measured[1];
+
+                // Every malformed S1P and S2P file fails with "Format err" before
+                // installing invalid data and leaves the prior frozen capture intact.
+                for (kind, count) in [(format::S1P, bad_s1p.len()), (format::S2P, bad_s2p.len())] {
+                    let start_ord = if kind == format::S2P { 1 } else { 0 };
+                    for ord in start_ord..start_ord + count {
+                        assert!(
+                            matches!(
+                                dev.browser_file(kind, ord as u16, false, &mut name),
+                                BrowserFile::Loaded(FileLoaded {
+                                    error: Some(b"Format err"),
+                                    close_failed: false,
+                                    ..
+                                })
+                            ),
+                            "kind={kind} ord={ord}"
+                        );
+                        assert_eq!(dev.state.props.sweep_points, 21);
+                        assert_eq!(dev.state.props.sweep_start, 1_000_000);
+                        assert_eq!(dev.state.props.sweep_stop, 21_000_000);
+                        assert_eq!(dev.state.props.electrical_delay, [12.5, -7.25]);
+                        assert_ne!(
+                            dev.state.capture_flags() & vna_core::app::capture::FROZEN,
+                            0
+                        );
+                        assert_eq!(dev.state.measured[0], saved_s11);
+                        assert_eq!(dev.state.measured[1], saved_s21);
+                    }
+                }
+
+                // Exact board-limit S1P (101 points on H, 401 on H4) still loads cleanly.
+                assert!(matches!(
+                    dev.browser_file(format::S1P, bad_s1p.len() as u16, false, &mut name),
+                    BrowserFile::Loaded(FileLoaded {
+                        error: None,
+                        close_failed: false,
+                        ..
+                    })
+                ));
+                assert_eq!(dev.state.props.sweep_points, P as u16);
+                assert_eq!(dev.state.measured[0][P - 1], [0.5, -0.25]);
+                assert_eq!(dev.state.measured[1][P - 1], [0.0, 0.0]);
+            },
+        );
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
