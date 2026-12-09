@@ -275,6 +275,7 @@ impl<const POINTS: usize> AppState<POINTS> {
     /// `resume_sweep`, main.c:372.
     pub fn resume_sweep(&mut self, plot: &mut impl PlotHooks) {
         self.restore_sweep_grid(plot);
+        self.resume_dma_grid();
         self.sweep_mode |= sweep_mode::ENABLE;
     }
 
@@ -283,6 +284,7 @@ impl<const POINTS: usize> AppState<POINTS> {
         self.sweep_mode ^= sweep_mode::ENABLE;
         if self.sweep_mode & sweep_mode::ENABLE != 0 {
             self.restore_sweep_grid(plot);
+            self.resume_dma_grid();
         }
     }
 

@@ -94,6 +94,7 @@ impl LoadStatus {
             Self::SlotRestored => Some(b"Read err: slot restored"),
             Self::Uncalibrated => Some(b"Read err: uncalibrated"),
             Self::Failed(Error::Format) => Some(b"Format err"),
+            Self::Failed(Error::TraceUnavailable) => Some(b"Trace unavailable"),
             Self::Failed(_) => Some(b"Read err"),
         }
     }

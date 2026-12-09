@@ -19,7 +19,12 @@ unsafe extern "C" {
     pub(super) fn vna_cdc_connected() -> bool;
     pub(super) fn vna_usb_generation() -> u32;
     fn vna_stream_read(uart: bool, dst: *mut u8, len: usize, timeout_ticks: u32) -> usize;
-    pub(super) fn vna_stream_write(uart: bool, src: *const u8, len: usize, timeout_ticks: u32) -> usize;
+    pub(super) fn vna_stream_write(
+        uart: bool,
+        src: *const u8,
+        len: usize,
+        timeout_ticks: u32,
+    ) -> usize;
     #[cfg(feature = "instrument")]
     pub(super) fn vna_uart_display_write(src: *const u8, len: usize) -> usize;
     fn vna_uart_baud(baud: u32);
@@ -432,5 +437,8 @@ impl SystemControl for System {
     }
     fn wait_for_interrupt(&mut self) {
         unsafe { vna_wait_for_interrupt() }
+    }
+    fn sleep_dma_ticks(&mut self, ticks: Ticks) {
+        BoardClock.delay(ticks);
     }
 }

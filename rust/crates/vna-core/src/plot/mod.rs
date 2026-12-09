@@ -146,6 +146,9 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     /// `toogleStoredTrace`: keeps a copy of the current trace on screen, or
     /// drops it.
     pub fn toggle_stored_trace(&mut self, state: &mut AppState<N>) {
+        if state.trace_unavailable() {
+            return;
+        }
         if self.stored {
             self.stored = false;
             state.request_to_redraw(redraw::AREA);
@@ -190,7 +193,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         if state.redraw_requests() & redraw::BACKUP != 0 {
             env.update_backup(state);
         }
-        if state.redraw_requests() & redraw::PLOT != 0 {
+        if state.redraw_requests() & redraw::PLOT != 0 && !state.trace_unavailable() {
             self.place_traces(state, overlay);
         }
         let requests = state.redraw_requests();
@@ -257,7 +260,9 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         screen: &mut S,
         overlay: &mut O,
     ) -> bool {
-        if let Some(area) = overlay.prepare(state, self) {
+        if !state.trace_unavailable()
+            && let Some(area) = overlay.prepare(state, self)
+        {
             self.map.invalidate(area.x0, area.y0, area.x1, area.y1);
             if area.markers {
                 self.mark_all_markers(state);

@@ -140,6 +140,8 @@ def measure_audio_wait_frames(uc, symbols, h4):
 def experiment(
     path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
 ):
+    dma_test = scenario == "dma-recovery"
+    assert h4 or not dma_test
     uc, symbols = run(path, h4, stop_at_instrument=True)
     modal = ModalConsole(h4, scenario) if scenario in ("script-busy", "save-wait", "script-display", "script-display-uart") else None
     saved_baud = None
@@ -238,6 +240,9 @@ def experiment(
         uc.hook_add(UC_HOOK_MEM_WRITE, rtc_write, begin=RTC, end=RTC + 7)
         uc.hook_add(UC_HOOK_MEM_READ, rtc_busy, begin=RTC + 0x0c, end=RTC + 0x0c)
     output = bytearray()
+    dma_phase = 0
+    late_wait_ticks = 0
+    dump_start_waits = 0
     queue_waits = []
     filling_queue = False
     unknown = b"no_such_cmd"
@@ -353,7 +358,7 @@ def experiment(
 
     def boundary(machine, pc, size, arg):
         nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
-        nonlocal button_pass
+        nonlocal button_pass, dma_phase, late_wait_ticks, dump_start_waits
         name = ports[pc]
         if name == "output queue":
             modal.queue = machine.reg_read(reg.UC_ARM_REG_R0)
@@ -383,6 +388,12 @@ def experiment(
             if modal:
                 modal.on_delay(ticks, usb_input)
             elapse_sleep(machine)
+            if dma_test and 0 < ticks <= 25:
+                if dma_phase == 4:
+                    late_wait_ticks += ticks
+                elif dma_phase == 6:
+                    scheduling = "sleep audio"
+                    machine.emu_stop()
         elif name == "vna_cdc_connected":
             finish(1)
         elif name == "vna_stream_read":
@@ -447,6 +458,10 @@ def experiment(
             armed = False
             timeouts += 1
         elif name == "handoff window":
+            if dma_test and dma_phase == 0 and waits >= 40:
+                raise AssertionError("H4 acquisition did not return within 40 timer alarms without DMA")
+            if dma_test and dma_phase == 8 and waits - dump_start_waits >= 40:
+                raise AssertionError("H4 dump did not return within 40 timer alarms without DMA")
             assert armed and pending_irq is None
             assert machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 1
             assert not h4 or machine.reg_read(reg.UC_ARM_REG_BASEPRI) == 0
@@ -455,7 +470,7 @@ def experiment(
             remaining = (deadline - word(TIMER + 0x24)) & 0xffffffff
             if waits == 0:
                 assert 0 < remaining <= 100
-            if waits == 0 or remaining <= 25 or remaining > 0x7fffffff:
+            if dma_test or waits == 0 or remaining <= 25 or remaining > 0x7fffffff:
                 # Deliver no audio. TIM2 becomes pending before WFI, including
                 # the first call which has no other wake source.
                 if remaining <= 100:
@@ -486,6 +501,49 @@ def experiment(
                     machine.emu_stop()
                 return
             passes = word(symbols["BOOT_HEARTBEAT"])
+            if dma_test:
+                if passes <= dma_phase:
+                    return
+                dma_phase = passes
+                if passes == 1:
+                    assert timeouts and not wakeups
+                    usb_input.extend(b"pause\r")
+                elif passes == 2:
+                    usb_input.extend(b"sweep 10000000 12000000 21\r")
+                elif passes == 3:
+                    usb_input.extend(b"data 0\r")
+                elif passes == 4:
+                    assert output.count(b"Trace unavailable\r\n") == 1, output
+                    scheduling = "idle audio"
+                    machine.emu_stop()
+                elif passes == 5:
+                    assert 2000 <= late_wait_ticks < 3000 and wakeups == 1
+                    usb_input.extend(b"data 0\r")
+                elif passes == 6:
+                    assert output.count(b"Trace unavailable\r\n") == 2, output
+                    scheduling = "idle audio"
+                    machine.emu_stop()
+                elif passes == 7:
+                    usb_input.extend(b"data 0\r")
+                elif passes == 8:
+                    reply = output.rsplit(b"data 0\r\n", 1)[-1]
+                    rows = reply.removesuffix(b"ch> ").splitlines()
+                    assert len(rows) == 21, reply
+                    assert all(len(row.split()) == 2 for row in rows), reply
+                    for row in rows:
+                        tuple(map(float, row.split()))
+                    dump_start_waits = waits
+                    usb_input.extend(b"dump\r")
+                elif passes == 9:
+                    assert output.endswith(b"dump\r\nAcquisition unavailable\r\nch> "), output
+                    assert waits > dump_start_waits
+                    usb_input.extend(b"data 0\r")
+                elif passes == 10:
+                    recovered, after_dump = output.rsplit(b"data 0\r\n", 2)[-2:]
+                    assert after_dump == recovered.split(b"dump\r\n")[0], output
+                    scheduling = "done"
+                    machine.emu_stop()
+                return
             # A query can yield at the first completed point. Accumulate the
             # required audio blocks before the button interrupts a later pass.
             minimum = 1 if scenario in ("capture", "sd-list") else 100
@@ -547,13 +605,14 @@ def experiment(
             interrupt("chSysTimerHandlerI", 0, 28 if h4 else 15)
             assert not armed
             write(TIMER + 0x10, word(TIMER + 0x10) & ~2)
-        elif scheduling == "audio":
+        elif scheduling in ("audio", "idle audio", "sleep audio"):
             wakeups += 1
             half = wakeups & 1
             write(0x40020048, 192 if half else 96)
-            write(TIMER + 0x24, word(TIMER + 0x24) + 25)
+            if scheduling != "sleep audio":
+                write(TIMER + 0x24, word(TIMER + 0x24) + 25)
             interrupt("i2s_lld_serve_rx_interrupt", 2 if half else 4, 14 if h4 else 11)
-            if not modal and scenario != "version" and not command_sent:
+            if not modal and not dma_test and scenario != "version" and not command_sent:
                 # The WFI was reached inside the instrument's audio acquisition wait.
                 if scenario == "queue-full":
                     filling_queue = True
@@ -580,7 +639,8 @@ def experiment(
             )
     else:
         raise AssertionError("interrupt budget expired")
-    assert timeouts and arms in (timeouts, timeouts + 1) and arms < waits
+    assert timeouts and arms in (timeouts, timeouts + 1)
+    assert dma_test or arms < waits
     print(f"Audio wait: {waits} waits, {arms} one-shots, {timeouts} timer IRQs")
     if saved_baud is not None:
         assert seen_bauds == [saved_baud], seen_bauds
@@ -617,6 +677,11 @@ def experiment(
         f"(stack low-water plus aligned exception {deepest_entry}, observed exception {observed_entry})"
     )
     print(f"PSP with exception: {required}/1744 B")
+    if dma_test:
+        assert scheduling == "done" and not usb_input and wakeups > 2 and display_cells
+        print(f"H4 missing DMA bounded; late retry waited {late_wait_ticks} ticks; restored DMA published 21 points")
+        print(f"H4 dump timed out after {waits - dump_start_waits} timer alarms; retained trace matched")
+        return
     if modal:
         assert scheduling == "done" and bus.sent and not usb_input
         irq = modal.serial
@@ -680,7 +745,7 @@ if __name__ == "__main__":
     args.add_argument("--h4", action="store_true", help="use the STM32F303 board model")
     args.add_argument(
         "--scenario",
-        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait", "script-display", "script-display-uart"),
+        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait", "script-display", "script-display-uart", "dma-recovery"),
         default="version",
     )
     args.add_argument(

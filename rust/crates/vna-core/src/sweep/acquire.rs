@@ -10,7 +10,7 @@
 
 use core::cell::Cell;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use core::sync::atomic::{AtomicU16, AtomicU32, compiler_fence};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, compiler_fence};
 
 use critical_section::Mutex;
 use vna_hal::AudioBlock;
@@ -44,6 +44,8 @@ pub struct Acquisition<A> {
     wait: AtomicU16,
     /// `dsp_wait_reset`: the block taken at this count clears the accumulators.
     reset_at: AtomicU16,
+    /// A real audio callback received while no acquisition was in flight.
+    idle_callback: AtomicBool,
     /// The sums of the last complete acquisition.
     result: Mutex<Cell<A>>,
 }
@@ -54,6 +56,7 @@ impl<A: Accumulator> Acquisition<A> {
             ready: AtomicU32::new(0),
             wait: AtomicU16::new(0),
             reset_at: AtomicU16::new(0),
+            idle_callback: AtomicBool::new(false),
             result: Mutex::new(Cell::new(empty)),
         }
     }
@@ -110,6 +113,32 @@ impl<A: Accumulator> Acquisition<A> {
         let wait = self.wait.load(Relaxed);
         compiler_fence(Acquire);
         wait
+    }
+
+    /// Called by H4 for a valid DMA callback while the gate is idle.
+    pub fn note_idle_callback(&self) {
+        self.idle_callback.store(true, Relaxed);
+    }
+
+    pub fn take_idle_callback(&self) -> bool {
+        critical_section::with(|_| {
+            let seen = self.idle_callback.load(Relaxed);
+            self.idle_callback.store(false, Relaxed);
+            seen
+        })
+    }
+
+    /// Cancel only if still pending after excluding the IRQ. A block arriving
+    /// after cancellation can request a new retry and cannot finish this one.
+    pub fn cancel_pending(&self) -> bool {
+        critical_section::with(|_| {
+            if self.pending() == 0 {
+                return false;
+            }
+            self.idle_callback.store(false, Relaxed);
+            self.wait.store(0, Relaxed);
+            true
+        })
     }
 
     /// `calculate_gamma` on the sums of the last acquisition. C reads the

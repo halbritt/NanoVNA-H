@@ -24,6 +24,7 @@ pub enum Capture {
     Ready,
     RestoreTime,
     MissingChannel,
+    Unavailable,
 }
 
 pub trait Export {
@@ -41,8 +42,10 @@ pub fn save(
     export: &mut dyn Export,
 ) -> Result<(), Error> {
     let capture = export.prepare(ports);
-    if capture == Capture::MissingChannel {
-        return Err(Error::MissingChannel);
+    match capture {
+        Capture::MissingChannel => return Err(Error::MissingChannel),
+        Capture::Unavailable => return Err(Error::TraceUnavailable),
+        _ => {}
     }
     let result = create(fs, name, &mut |file| {
         write_full(file, HEADER)?;

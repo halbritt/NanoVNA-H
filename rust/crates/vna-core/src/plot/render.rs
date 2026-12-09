@@ -665,9 +665,12 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             return None;
         }
         let palette = &state.config.palette;
+        let unavailable = state.trace_unavailable();
         P::clear(cell, palette[color::BACKGROUND]);
         self.draw_grid(cell, state, (x0, y0, w, h));
-        self.draw_traces(cell, state, (x0, y0, w));
+        if !unavailable {
+            self.draw_traces(cell, state, (x0, y0, w));
+        }
         let mut painter = Painter::<P> {
             cell,
             small: false,
@@ -680,15 +683,22 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         if state.vna_mode(vna_mode::SHOW_GRID) && x0 > Bd::GRID_TEXT_X - CELL {
             Self::draw_grid_values(&mut painter, state, origin);
         }
-        self.draw_marker_icons(&mut painter, state, origin);
-        if y0 <= Self::marker_area(state) {
-            Self::draw_marker_info(&mut painter, state, origin);
+        if unavailable {
+            if y0 < Bd::FONT_LINE {
+                painter.color = palette[color::FOREGROUND];
+                painter.print(MARGIN + 1 - x0, 1 - y0, b"Trace unavailable", &[]);
+            }
+        } else {
+            self.draw_marker_icons(&mut painter, state, origin);
+            if y0 <= Self::marker_area(state) {
+                Self::draw_marker_info(&mut painter, state, origin);
+            }
+            if measure_shown(state) {
+                painter.color = palette[color::MEASURE];
+                overlay.draw(state, &mut painter, x0, y0);
+            }
+            Self::draw_reference_marks(&mut painter, state, origin);
         }
-        if measure_shown(state) {
-            painter.color = palette[color::MEASURE];
-            overlay.draw(state, &mut painter, x0, y0);
-        }
-        Self::draw_reference_marks(&mut painter, state, origin);
         self.pen = painter.color;
         if w < CELL {
             pack_rows(painter.cell, w as usize, h as usize);

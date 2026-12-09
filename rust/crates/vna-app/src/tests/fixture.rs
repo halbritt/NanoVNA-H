@@ -37,7 +37,12 @@ pub struct FirstClear {
 
 pub struct Signals {
     now: Cell<u32>,
+    pub advance_on_clock_read: Cell<bool>,
     gate: sweep::Acquisition<Sums>,
+    pub dma_budget: Cell<Option<u32>>,
+    pub dma_callbacks: Cell<u32>,
+    pub dma_wait_ticks: Cell<u32>,
+    pub dma_waits: Cell<u32>,
     pub bus_down: Cell<bool>,
     bus_error: Cell<Option<I2cError>>,
     pub idles: Cell<u32>,
@@ -62,11 +67,38 @@ pub struct Signals {
     pub touch_events: RefCell<Vec<TouchEvent>>,
     pub touch_samples: RefCell<VecDeque<u16>>,
     pub card: RefCell<Option<super::image_spi::ImageSpiCard<Vec<u8>>>>,
+    pub sd_bytes: Cell<usize>,
     pub lcd_commands: RefCell<Vec<u8>>,
     pub input: RefCell<VecDeque<u8>>,
     pub output: RefCell<Vec<u8>>,
     pub usb_enabled: Cell<bool>,
     pub usb_generation: Cell<u32>,
+}
+
+impl Signals {
+    pub fn dma_callback(&self) {
+        self.dma_callbacks.set(self.dma_callbacks.get() + 1);
+        if self.gate.pending() == 0 {
+            self.gate.note_idle_callback();
+        } else {
+            self.gate
+                .block(&mut Sums, self.now.get(), &[[0; 2]; AUDIO_FRAMES]);
+        }
+    }
+
+    fn audio_wait(&self, ticks: u32) {
+        self.now.set(self.now.get().wrapping_add(ticks));
+        self.dma_wait_ticks.set(self.dma_wait_ticks.get() + ticks);
+        self.dma_waits.set(self.dma_waits.get() + 1);
+        match self.dma_budget.get() {
+            Some(0) => {}
+            Some(left) => {
+                self.dma_budget.set(Some(left - 1));
+                self.dma_callback();
+            }
+            None => self.dma_callback(),
+        }
+    }
 }
 #[derive(Clone)]
 pub struct Model(pub Rc<Signals>, Option<vna_core::ui::TouchLine>);
@@ -75,7 +107,12 @@ impl Model {
         Self(
             Rc::new(Signals {
                 now: Cell::new(0),
+                advance_on_clock_read: Cell::new(true),
                 gate: sweep::Acquisition::new(Sums),
+                dma_budget: Cell::new(None),
+                dma_callbacks: Cell::new(0),
+                dma_wait_ticks: Cell::new(0),
+                dma_waits: Cell::new(0),
                 bus_down: Cell::new(false),
                 bus_error: Cell::new(None),
                 idles: Cell::new(0),
@@ -100,6 +137,7 @@ impl Model {
                 touch_events: RefCell::default(),
                 touch_samples: RefCell::default(),
                 card: RefCell::new(None),
+                sd_bytes: Cell::new(0),
                 lcd_commands: RefCell::default(),
                 input: RefCell::default(),
                 output: RefCell::default(),
@@ -124,8 +162,12 @@ impl Audio for Model {
         _: Option<bool>,
         samples: &mut [[u8; 2]; 192],
         _: &mut impl SystemControl,
-    ) {
+    ) -> bool {
+        if self.0.dma_budget.get() == Some(0) {
+            return false;
+        }
         samples.fill(17_i16.to_le_bytes());
+        true
     }
 }
 impl I2c for Model {
@@ -165,6 +207,7 @@ impl SpiTransaction for Selected<'_> {
             SpiMode::SdInit | SpiMode::SdRead | SpiMode::SdWrite
         ) {
             if let Some(card) = io.card.borrow_mut().as_mut() {
+                io.sd_bytes.set(io.sd_bytes.get() + bytes.len());
                 for &byte in bytes {
                     card.xfer(byte);
                 }
@@ -245,7 +288,9 @@ impl SpiBus for Model {
 impl Monotonic for Model {
     fn now(&self) -> Ticks {
         let now = self.0.now.get();
-        self.0.now.set(now + 1);
+        if self.0.advance_on_clock_read.get() {
+            self.0.now.set(now.wrapping_add(1));
+        }
         Ticks(now)
     }
     fn delay(&self, duration: Ticks) {
@@ -376,10 +421,14 @@ impl SystemControl for Model {
         self.delay(Ticks::from_ms(1));
     }
     fn wait_for_interrupt(&mut self) {
-        self.delay(Ticks::from_us(250));
-        self.0
-            .gate
-            .block(&mut Sums, self.now().0, &[[0; 2]; AUDIO_FRAMES]);
+        self.0.audio_wait(if self.0.dma_budget.get() == Some(0) {
+            100
+        } else {
+            25
+        });
+    }
+    fn sleep_dma_ticks(&mut self, ticks: Ticks) {
+        self.0.audio_wait(ticks.0);
     }
 }
 impl Cdc for Model {

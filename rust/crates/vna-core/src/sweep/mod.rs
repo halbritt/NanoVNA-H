@@ -37,11 +37,25 @@ pub use acquire::{Accumulator, Acquisition};
 pub use domain::{remeasure_import_grid, restore_domain_mode, transform_domain};
 
 use crate::app::{
-    AppState, BANDWIDTH_100, PlotHooks, capture, props_mode, redraw, sweep_mask, sweep_mode,
+    AppState, BANDWIDTH_100, DmaRecovery, PlotHooks, capture, props_mode, redraw, sweep_mask,
+    sweep_mode,
 };
 use crate::cal::{self, ErrorTerms, Sample, Standard, TERM_COUNT};
 
 const MEASURE: u16 = sweep_mask::CH0_MEASURE | sweep_mask::CH1_MEASURE;
+/// 48 sample frames at 192 kHz, measured by the 100 kHz board clock.
+pub const H4_DMA_BUFFER_TICKS: u32 = 25;
+
+/// Later C starts the deadline after settling, with time for every requested
+/// buffer and another 20 ms for scheduling and delivery.
+pub fn dma_deadline(now: u32, delay: u32, blocks: u16) -> u32 {
+    now.wrapping_add(delay)
+        .wrapping_add(u32::from(blocks) * H4_DMA_BUFFER_TICKS + 2000)
+}
+
+pub fn deadline_reached(now: u32, deadline: u32) -> bool {
+    now.wrapping_sub(deadline) as i32 >= 0
+}
 
 /// What the sweep needs outside the application state: the synthesizer and
 /// codec drivers (T10), the board and the console input. One implementation per
@@ -54,6 +68,8 @@ pub trait Instrument<const POINTS: usize> {
     const CHANNEL_CHANGE_DELAY: u32;
     /// `WIDTH`, nanovna.h:558 and 613: 300 or 455 pixels.
     const PLOT_WIDTH: u16;
+    /// Only the H4 instrument adopts the later bounded acquisition path.
+    const BOUND_DMA: bool = false;
 
     /// The gate that the audio interrupt feeds.
     fn acquisition(&self) -> &Acquisition<Self::Accumulator>;
@@ -108,13 +124,12 @@ pub trait Instrument<const POINTS: usize> {
     /// not between sweeps. With the capture stopped there, the wait above
     /// would end only on its bound, up to 1 ms late.
     ///
-    /// The bound is for an audio clock that stops. The acquisition then stays
-    /// pending and the sweep waits, as the sweep thread of C does in
-    /// `DSP_WAIT`. The audio wait still reads the console every millisecond,
-    /// as the console thread of C still runs. A break request takes effect
-    /// when the point is complete (main.c:1360), so not before the audio is
-    /// back.
+    /// The F072 path retains C's original `DSP_WAIT` and services the console
+    /// between waits. The bounded H4 path sleeps on a scheduler alarm.
     fn wait_for_interrupt(&mut self);
+    fn sleep_dma_ticks(&mut self, _ticks: u32) {
+        self.wait_for_interrupt();
+    }
     /// The idle wait, `SystemControl::idle`: a thread sleep of `IDLE_WAIT`
     /// (1 ms). It ends on the kernel timer and never on an event, so it needs
     /// no interrupt and cannot lose one.
@@ -132,6 +147,34 @@ pub fn wait<const POINTS: usize, P: Instrument<POINTS>>(
 ) -> bool {
     port.idle();
     port.poll_console(app)
+}
+
+fn wait_acquisition<const POINTS: usize, P: Instrument<POINTS>>(
+    app: &mut AppState<POINTS>,
+    port: &mut P,
+    deadline: u32,
+    recovery_poll: bool,
+) -> bool {
+    loop {
+        port.poll_console(app);
+        if port.acquisition().pending() == 0 {
+            return true;
+        }
+        if P::BOUND_DMA {
+            let now = port.now();
+            if deadline_reached(now, deadline) {
+                return !port.acquisition().cancel_pending();
+            }
+            let remaining = deadline.wrapping_sub(now);
+            if recovery_poll || remaining <= 100 {
+                port.sleep_dma_ticks(remaining.min(H4_DMA_BUFFER_TICKS));
+            } else {
+                port.wait_for_interrupt();
+            }
+        } else {
+            port.wait_for_interrupt();
+        }
+    }
 }
 
 impl<const POINTS: usize> AppState<POINTS> {
@@ -239,6 +282,16 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
     break_on_operation: bool,
     mask: u16,
 ) -> bool {
+    sweep_with_wait(app, port, break_on_operation, mask, false)
+}
+
+fn sweep_with_wait<const POINTS: usize, P: Instrument<POINTS>>(
+    app: &mut AppState<POINTS>,
+    port: &mut P,
+    break_on_operation: bool,
+    mask: u16,
+    recovery_poll: bool,
+) -> bool {
     app.set_capture_flags(0);
     if app.sweep_point() >= app.props.sweep_points || !break_on_operation {
         app.set_sweep_point(0);
@@ -264,7 +317,8 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
     let mut start_delay = P::SWEEP_START_DELAY;
     let mut delay = 0;
     let mut bar_start = 0;
-    while app.sweep_point() < app.props.sweep_points {
+    let mut timed_out = false;
+    'points: while app.sweep_point() < app.props.sweep_points {
         let point = app.sweep_point();
         let frequency = app.frequency(point);
         if mask & MEASURE != 0 {
@@ -276,8 +330,9 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
             }
             port.select_channel(channel as u8);
             let bandwidth = app.config.bandwidth;
-            port.acquisition()
-                .start(port.now(), delay.wrapping_add(start_delay), bandwidth);
+            let now = port.now();
+            let settling = delay.wrapping_add(start_delay);
+            port.acquisition().start(now, settling, bandwidth);
             delay = P::CHANNEL_CHANGE_DELAY;
             // The error terms are fetched while the input settles, once per point.
             if calibrate && (channel == 0 || mask & sweep_mask::CH0_MEASURE == 0) {
@@ -306,12 +361,14 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
             // the poll while the last block arrives is not followed by a
             // sleep. The last step before the loop ends is a poll, so the
             // request test below sees a command that came with the last block.
-            loop {
-                port.poll_console(app);
-                if port.acquisition().pending() == 0 {
-                    break;
-                }
-                port.wait_for_interrupt();
+            let deadline = if P::BOUND_DMA {
+                dma_deadline(now, settling, bandwidth.wrapping_add(2))
+            } else {
+                0
+            };
+            if !wait_acquisition(app, port, deadline, recovery_poll) {
+                timed_out = true;
+                break 'points;
             }
             let mut sample = port.acquisition().gamma();
             if calibrate {
@@ -369,6 +426,10 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
         port.erase_progress(app, bar_start as u16);
     }
     port.scanning(false);
+    if timed_out {
+        app.defer_grid(app.sweep_mode() & sweep_mode::SCAN_GRID != 0);
+        return false;
+    }
     if app.sweep_point() != app.props.sweep_points {
         return false;
     }
@@ -398,6 +459,8 @@ pub enum TouchstoneCapture {
     RestoreTime,
     /// A frozen capture lacks a required channel. Nothing was measured.
     MissingChannel,
+    /// The requested data is unavailable while the audio clock is being recovered.
+    Unavailable,
 }
 
 /// `prepare_touchstone_export`, main.c:1547. `required_channels` are
@@ -407,6 +470,9 @@ pub fn prepare_touchstone_export<const POINTS: usize, P: Instrument<POINTS>>(
     port: &mut P,
     required_channels: u8,
 ) -> TouchstoneCapture {
+    if app.trace_unavailable() {
+        return TouchstoneCapture::Unavailable;
+    }
     let flags = app.capture_flags();
     let has_channels = flags & required_channels == required_channels;
     if flags & capture::FROZEN != 0 {
@@ -418,7 +484,13 @@ pub fn prepare_touchstone_export<const POINTS: usize, P: Instrument<POINTS>>(
     }
     let time_domain = app.props.mode & props_mode::DOMAIN_MODE == props_mode::DOMAIN_TIME;
     if time_domain || !has_channels {
+        if app.acquisition_unavailable() {
+            return TouchstoneCapture::Unavailable;
+        }
         reacquire_sweep(app, port);
+        if app.trace_unavailable() {
+            return TouchstoneCapture::Unavailable;
+        }
     }
     if time_domain {
         TouchstoneCapture::RestoreTime
@@ -438,12 +510,15 @@ pub fn scan<const POINTS: usize, P: Instrument<POINTS>>(
     channels: u16,
     outmask: u16,
 ) {
+    if app.acquisition_unavailable() {
+        return;
+    }
     let mask = app.scan_mask(grid.start, grid.stop, grid.points, channels, outmask);
     app.enter_scan_grid(grid.start, grid.stop, grid.points);
-    if mask & MEASURE != 0 {
-        sweep(app, port, false, mask);
+    let complete = mask & MEASURE == 0 || sweep(app, port, false, mask);
+    if complete {
+        app.freeze_sweep_capture();
     }
-    app.freeze_sweep_capture();
     app.pause_sweep();
 }
 
@@ -461,6 +536,9 @@ pub fn cal_collect<const POINTS: usize, P: Instrument<POINTS> + PlotHooks>(
     port: &mut P,
     standard: Standard,
 ) {
+    if app.acquisition_unavailable() {
+        return;
+    }
     app.restore_sweep_grid(port);
     let bandwidth = app.config.bandwidth;
     if bandwidth < BANDWIDTH_100 {
@@ -469,7 +547,11 @@ pub fn cal_collect<const POINTS: usize, P: Instrument<POINTS> + PlotHooks>(
     // Load, open and short are reflection standards; thru and isolation use the transmission input.
     let channel = usize::from(standard as u8 >= Standard::Thru as u8);
     let power = app.props.power;
-    sweep(app, port, false, sweep_mask::CH0_MEASURE << channel);
+    let complete = sweep(app, port, false, sweep_mask::CH0_MEASURE << channel);
+    app.config.bandwidth = bandwidth;
+    if !complete {
+        return;
+    }
     // The setters keep the sweep grid valid. With an invalid grid nothing of
     // the calibration changes.
     let grid = app.props.sweep();
@@ -483,7 +565,6 @@ pub fn cal_collect<const POINTS: usize, P: Instrument<POINTS> + PlotHooks>(
     }
     // A calibration standard is not a measurement of the device under test.
     app.invalidate_sweep_capture();
-    app.config.bandwidth = bandwidth;
     app.request_to_redraw(redraw::CAL_STATUS);
 }
 
@@ -528,7 +609,9 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
     port: &mut P,
 ) {
     let mask = app.sweep_mask();
-    if app.sweep_mode() & (sweep_mode::ENABLE | sweep_mode::ONCE) != 0 {
+    if P::BOUND_DMA && app.acquisition_unavailable() {
+        recover_dma(app, port);
+    } else if app.sweep_mode() & (sweep_mode::ENABLE | sweep_mode::ONCE) != 0 {
         let complete = sweep(app, port, true, mask);
         if complete {
             app.set_capture_flags(app.capture_flags() | capture::PENDING_DISPLAY);
@@ -555,4 +638,34 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
     }
     port.request_battery_redraw(app);
     port.draw_all(app);
+}
+
+fn recover_dma<const POINTS: usize, P: Frontend<POINTS>>(app: &mut AppState<POINTS>, port: &mut P) {
+    if !app.try_begin_measurement_io() {
+        wait(app, port);
+        return;
+    }
+    if !port.acquisition().take_idle_callback() {
+        app.end_measurement_io();
+        if !(port.poll_console(app) || port.operation_requested()) {
+            wait(app, port);
+        }
+        return;
+    }
+    if app.dma_recovery() == DmaRecovery::Verify {
+        let now = port.now();
+        let bandwidth = app.config.bandwidth;
+        port.acquisition().start(now, 0, bandwidth);
+        if wait_acquisition(
+            app,
+            port,
+            dma_deadline(now, 0, bandwidth.wrapping_add(2)),
+            true,
+        ) {
+            app.dma_recovered();
+        }
+    } else {
+        remeasure_import_grid(app, port, app.dma_recovery() == DmaRecovery::FrozenGrid);
+    }
+    app.end_measurement_io();
 }
