@@ -45,6 +45,7 @@ impl TraceState {
 
     fn xfer_byte(&mut self, tx: u8) -> u8 {
         if self.fault {
+            self.time_us += self.tick_per_rx_us;
             return 0xFF;
         }
         if let Some(left) = self.fail_after_bytes.as_mut() {
@@ -103,11 +104,15 @@ impl SpiTransaction for StubTx<'_> {
     fn read(&mut self, dst: &mut [u8]) {
         let mut s = self.0.borrow_mut();
         if s.fault {
+            s.time_us += s.tick_per_rx_us;
             dst.fill(0xFF);
             return;
         }
         for slot in dst.iter_mut() {
             *slot = s.xfer_byte(0xFF);
+            if s.fault {
+                break;
+            }
         }
     }
     fn fill(&mut self, _word: u16, _count: usize) {}
@@ -1075,15 +1080,16 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
     assert!(!st_m.borrow().cs_low);
     assert!(st_m.borrow().time_us - t_before < 10_000);
 
-    // 7. R08b Point b: fault inside ACMD41 retry loop and data-token wait terminates in 1 poll
-    //    via `tx.faulted()`, not after 1 s (100 x 10 ms) or 100 ms timeouts.
-    let mut acmd41_script = Vec::new();
+    // 7. R08b A2: fault inside the SDv2 ACMD41 exchange after a good CMD8/R7, and inside a
+    //    data-token wait, each terminating rapidly without hitting 1 s / 200 ms timeouts.
+    let mut acmd41_script = vec![0xFF; 10]; // 80 idle clocks
     acmd41_script.extend(cmd_reply(0x01, &[])); // CMD0 -> idle
     acmd41_script.extend(cmd_reply(0x01, &[0x00, 0x00, 0x01, 0xAA])); // CMD8 -> SDv2 2.7-3.6V
+    acmd41_script.extend(cmd_reply(0x01, &[])); // CMD55 -> R1=0x01 before ACMD41
     acmd41_script.extend(std::iter::repeat_n(0xFFu8, 64));
     let st_acmd = RefCell::new(TraceState::new(acmd41_script, 10));
-    // CMD0 + CMD8 consume ~16 bytes; latch fault on the first ACMD41 polling attempt.
-    st_acmd.borrow_mut().fail_after_bytes = Some(16);
+    // 10 idle + 8 CMD0 + 12 CMD8/R7 + 8 CMD55 = 38 bytes; latch fault inside ACMD41 itself.
+    st_acmd.borrow_mut().fail_after_bytes = Some(41);
     let mut bus_acmd = StubBus(&st_acmd);
     let clock_acmd = StubClock(&st_acmd);
     let mut card_acmd = SdCard::c_compat();
@@ -1092,6 +1098,26 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
         Err(vna_drivers::sd::BusFault)
     );
     assert!(!st_acmd.borrow().cs_low);
+    assert!(
+        st_acmd
+            .borrow()
+            .tx_bytes
+            .windows(6)
+            .any(|w| w == [0x48, 0x00, 0x00, 0x01, 0xAA, 0x87]),
+        "fault fired before good CMD8/R7 exchange"
+    );
+    assert!(
+        st_acmd
+            .borrow()
+            .tx_bytes
+            .windows(6)
+            .any(|w| w == [0x77, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        "fault fired before ACMD41 prefix (CMD55)"
+    );
+    assert!(
+        st_acmd.borrow().tx_bytes.contains(&0x69),
+        "fault fired before ACMD41 wire frame"
+    );
     assert!(
         st_acmd.borrow().time_us < 10_000,
         "ACMD41 loop spun after fault ({} us)",
@@ -1106,7 +1132,7 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
     let clock_tok = StubClock(&st_tok);
     let mut card_tok = SdCard::c_compat();
     assert_eq!(card_tok.initialize(&mut bus_tok, &clock_tok), Ok(0));
-    // CMD17 takes ~9 bytes; fault mid-way through `DATA_TOKEN_TIMEOUT` wait_byte loop.
+    // CMD17 consumes 8 bytes; fault mid-way through `DATA_TOKEN_TIMEOUT` wait_byte loop.
     st_tok.borrow_mut().fail_after_bytes = Some(11);
     let t_tok = st_tok.borrow().time_us;
     let mut sec = [0u8; 512];
@@ -1115,6 +1141,14 @@ fn parity_mutants_accept_polls_multi_busy_r1_wrap_cmd6_and_bus_errors() {
         Err(SdError::Bus)
     );
     assert!(!st_tok.borrow().cs_low);
+    assert!(
+        st_tok
+            .borrow()
+            .tx_bytes
+            .windows(6)
+            .any(|w| w == [0x51, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        "fault fired before CMD17 data-token wait"
+    );
     assert!(
         st_tok.borrow().time_us - t_tok < 5_000,
         "token wait spun after fault ({} us)",
