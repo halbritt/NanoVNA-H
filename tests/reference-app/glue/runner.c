@@ -69,6 +69,7 @@ static uint32_t save_base, save_size; /* the firmware's save area: the window fl
 static tone_dut dut;
 static uint64_t dut_samples;
 static si5351_decode synth; /* the Si5351 register file, as written at 0x60 */
+#define SI5351_REG_CLK_CONTROL 16 /* AN619: CLK0 to CLK7 control, registers 16 to 23 */
 static int pin_lcd_cs = 1, pin_lcd_dc = 1, pin_sd_cs = 1;
 
 /* ---------------- outputs ---------------- */
@@ -246,6 +247,7 @@ int32_t bus_flash_program(uint32_t addr, const uint16_t *src, uint32_t count) {
 #define D_EXPECT_FLASH_RECORD 10
 #define D_EXPECT_FLASH_ERASED 11
 #define D_DUT 12
+#define D_EXPECT_SYNTH 13
 
 typedef struct {
   int kind;
@@ -259,6 +261,9 @@ typedef struct {
   double s11, s21, s, tol; /* also dut: s11 = refl, s21 = trans */
   int cplx;                /* expect-complex: s11 + j s11_im, s21 + j s21_im */
   double s11_im, s21_im;
+  int tone;                /* expect-tone: the tone DUT's raw values at each row's frequency */
+  double rf, ifhz;         /* expect-synth */
+  int mul_tx, mul_lo, has_drive, drive_tx, drive_lo;
   long points;
   uint32_t at, size, magic; /* expect-flash */
 } directive;
@@ -376,15 +381,30 @@ static uint64_t duration(const char *s, int line) {
 }
 
 /* key=value with a strictly parsed decimal value. */
-static double keyval(const tokens *t, int i, const char *key, int line) {
+static double keynum(const tokens *t, int i, const char *key, int line, int negative_ok) {
   size_t k = strlen(key);
   if (i >= t->n || t->quoted[i] || strncmp(t->tok[i], key, k) || t->tok[i][k] != '=') bad(line, "expected %s=VALUE", key);
   const char *v = t->tok[i] + k + 1;
   char *end;
   errno = 0;
   double d = strtod(v, &end);
-  if (errno || end == v || *end || !isfinite(d) || d < 0) bad(line, "bad value in %s", t->tok[i]);
+  if (errno || end == v || *end || !isfinite(d) || (d < 0 && !negative_ok)) bad(line, "bad value in %s", t->tok[i]);
   return d;
+}
+static double keyval(const tokens *t, int i, const char *key, int line) { return keynum(t, i, key, line, 0); }
+
+/* key=A/B: two decimal integers from 1 to 255 and one slash, nothing else. */
+static void keypair(const tokens *t, int i, const char *key, int line, int *a, int *b) {
+  size_t k = strlen(key);
+  if (i >= t->n || t->quoted[i] || strncmp(t->tok[i], key, k) || t->tok[i][k] != '=') bad(line, "expected %s=A/B", key);
+  const char *v = t->tok[i] + k + 1;
+  size_t na = strspn(v, "0123456789");
+  if (!na || na > 3 || v[na] != '/') bad(line, "bad value in %s (expected A/B)", t->tok[i]);
+  size_t nb = strspn(v + na + 1, "0123456789");
+  if (!nb || nb > 3 || v[na + 1 + nb]) bad(line, "bad value in %s (expected A/B)", t->tok[i]);
+  *a = atoi(v);
+  *b = atoi(v + na + 1);
+  if (*a < 1 || *a > 255 || *b < 1 || *b > 255) bad(line, "bad value in %s (from 1 to 255)", t->tok[i]);
 }
 
 /* A DUT factor: a decimal from -1 to 1. The tone DUT is passive, and a short
@@ -554,6 +574,25 @@ static void parse_scenario(const char *path) {
       if (has_key(&t, i, "s11")) { d->has_s11 = 1; keycomplex(&t, i++, "s11", line, &d->s11, &d->s11_im); }
       if (has_key(&t, i, "s21")) { d->has_s21 = 1; keycomplex(&t, i++, "s21", line, &d->s21, &d->s21_im); }
       if (!d->has_s11 && !d->has_s21) bad(line, "expect-complex scan needs s11= or s21=");
+      d->tol = keyval(&t, i++, "tol", line);
+      if (i != t.n) bad(line, "unexpected text after tol=");
+    } else if (word(&t, 0, "expect-tone") && word(&t, 1, "scan") && t.n == 3) {
+      d->kind = D_EXPECT_SCAN;
+      d->tone = 1;
+      d->tol = keyval(&t, 2, "tol", line);
+    } else if (word(&t, 0, "expect-tone")) {
+      bad(line, "expected 'expect-tone scan tol=T'");
+    } else if (word(&t, 0, "expect-synth")) {
+      d->kind = D_EXPECT_SYNTH;
+      d->rf = keyval(&t, 1, "rf", line);
+      d->ifhz = keynum(&t, 2, "if", line, 1);
+      keypair(&t, 3, "harmonic", line, &d->mul_tx, &d->mul_lo);
+      int i = 4;
+      if (has_key(&t, i, "drive")) {
+        d->has_drive = 1;
+        keypair(&t, i++, "drive", line, &d->drive_tx, &d->drive_lo);
+        if (d->drive_tx % 2 || d->drive_tx > 8 || d->drive_lo % 2 || d->drive_lo > 8) bad(line, "drive= is in mA: 2, 4, 6 or 8 (AN619 CLKx_IDRV)");
+      }
       d->tol = keyval(&t, i++, "tol", line);
       if (i != t.n) bad(line, "unexpected text after tol=");
     } else if (word(&t, 0, "dut") && word(&t, 1, "tone") && t.n == 4) {
@@ -780,6 +819,24 @@ static int check_complex(const double *v, long nvals, int stride, int offset, do
   return ok;
 }
 
+/* The tone DUT's raw value at each row's frequency f (the row's first field):
+ * factor e^(+j f / scale), scale 1 MHz for S11 and 2 MHz for S21. tone_dut.h
+ * puts phi = -f / scale on the right channel; calculate_gamma (dsp.c:212)
+ * multiplies the (sum x cos, sum x sin) phasors as samp conj(ref), which turns
+ * cos(w n + phi) into e^(-j phi). The same holds for a negative IF, where the
+ * model turns the tone and the firmware's table (generate_DSP_Table) turns too. */
+static int check_tone(const double *v, long nvals, int stride, int offset, double scale, double factor, double tol,
+                      double *worst) {
+  int ok = 1;
+  for (long i = offset; i + 1 < nvals; i += stride) {
+    double f = v[i - offset];
+    double dev = hypot(v[i] - factor * cos(f / scale), v[i + 1] - factor * sin(f / scale));
+    if (dev > *worst) *worst = dev;
+    if (!(dev <= tol)) ok = 0;
+  }
+  return ok;
+}
+
 static int nchecks_failed;
 
 /* The tick a run directive may reach: now + ticks, but never past the tick
@@ -880,6 +937,7 @@ static void run_directives(void) {
       if (r && !scan_args(&points, &mask)) { snprintf(why, sizeof why, "the last send is not 'scan START STOP POINTS MASK\\r'"); r = NULL; }
       if (r && (mask & 0x80)) { snprintf(why, sizeof why, "binary scan output is not checked"); r = NULL; }
       if (r && ((d->has_s11 && !(mask & 2)) || (d->has_s21 && !(mask & 4)))) { snprintf(why, sizeof why, "a channel the outmask does not select"); r = NULL; }
+      if (r && d->tone && (!(mask & 1) || !(mask & 6))) { snprintf(why, sizeof why, "expect-tone needs the frequency and S11 or S21 in the outmask"); r = NULL; }
       if (r && (points < 1 || points > 100000)) { snprintf(why, sizeof why, "bad point count"); r = NULL; }
       if (!r) {
         event("%s -> FAIL %s", d->text, why);
@@ -900,7 +958,10 @@ static void run_directives(void) {
       double worst = 0;
       int ok = 1, base = (mask & 1) ? 1 : 0;
       int b21 = base + ((mask & 2) ? 2 : 0);
-      if (d->cplx) {
+      if (d->tone) {
+        if (mask & 2) ok &= check_tone(v, nv, nf, base, 1e6, dut.refl_mag, d->tol, &worst);
+        if (mask & 4) ok &= check_tone(v, nv, nf, b21, 2e6, dut.trans_mag, d->tol, &worst);
+      } else if (d->cplx) {
         if (d->has_s11) ok &= check_complex(v, nv, nf, base, d->s11, d->s11_im, d->tol, &worst);
         if (d->has_s21) ok &= check_complex(v, nv, nf, b21, d->s21, d->s21_im, d->tol, &worst);
       } else {
@@ -910,6 +971,25 @@ static void run_directives(void) {
       event("%s -> %s %ld rows, largest deviation %.3e", d->text, ok ? "pass" : "FAIL", points, worst);
       if (!ok) nchecks_failed++;
       free(v);
+      break;
+    }
+    case D_EXPECT_SYNTH: {
+      /* The synthesizer as its registers stand: si5351_decode of every write
+       * to 0x60. Drive: CLKx_IDRV, bits 1:0 of register 16 + x (AN619: 2, 4,
+       * 6, 8 mA); CLK1 is the stimulus (TX), CLK0 the LO. */
+      si5351_vna_state v;
+      si5351_decode_vna(&synth, &v);
+      double ifhz = v.valid ? (double)v.if_num / (double)v.if_den : 0.0;
+      int dtx = 2 + 2 * (si5351_decode_read_reg(&synth, SI5351_REG_CLK_CONTROL + 1) & 3);
+      int dlo = 2 + 2 * (si5351_decode_read_reg(&synth, SI5351_REG_CLK_CONTROL) & 3);
+      int ok = v.valid && fabs(v.rf_hz - d->rf) <= d->tol && fabs(ifhz - d->ifhz) <= d->tol && v.mul_tx == d->mul_tx &&
+               v.mul_lo == d->mul_lo && (!d->has_drive || (dtx == d->drive_tx && dlo == d->drive_lo));
+      if (v.valid)
+        event("%s -> %s rf %.3f if %.3f harmonic %u/%u drive %d/%d", d->text, ok ? "pass" : "FAIL", v.rf_hz, ifhz,
+              (unsigned)v.mul_tx, (unsigned)v.mul_lo, dtx, dlo);
+      else
+        event("%s -> FAIL no stimulus (CLK0 or CLK1 off, or no harmonic pair within 500 kHz)", d->text);
+      if (!ok) nchecks_failed++;
       break;
     }
     case D_DUT:

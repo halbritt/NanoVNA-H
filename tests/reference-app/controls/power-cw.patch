@@ -1,0 +1,20 @@
+Negative control (not a patch-list entry): a seeded fault in the power
+setter. main.c set_power applies a new drive strength at once when the sweep
+is paused (CW mode, si5351_set_power); the control drops that call, so the
+setting waits for the next frequency change. run.sh check builds S4 with this
+change at O2 and requires that events.log and i2c.trace differ from the clean
+run, and that the run exits 1: expect-synth reads the old drive bits after
+power 0 and power 3.
+# must-change: events.log i2c.trace
+# scenario: S4
+# must-exit: 1
+--- a/main.c
++++ b/main.c
+@@ -760,7 +760,6 @@
+   if (current_props._power == value) return;
+   current_props._power = value;
+   // Update power if pause, need for generation in CW mode
+-  if (!(sweep_mode&SWEEP_ENABLE)) si5351_set_power(value);
+ }
+ 
+ VNA_SHELL_FUNCTION(cmd_power)

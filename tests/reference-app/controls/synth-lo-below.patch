@@ -1,0 +1,23 @@
+Negative control (not a patch-list entry): a seeded fault in the stimulus.
+si5351.c si5351_set_frequency puts the LO (CLK0) at freq + IF_OFFSET; the
+control puts it at freq - IF_OFFSET, below the RF, while the firmware keeps
+its DSP table for +IF_OFFSET. The firmware's own state is unchanged, so with
+the old feed (the frequency the firmware believes it set) every scan would
+still have passed. run.sh check builds S4 with this change at O2 and requires
+that console.bin, events.log and i2c.trace differ from the clean run, and
+that the run exits 1: expect-synth decodes an IF of -12000 Hz from the
+registers, and expect-tone sees the conjugate of the DUT's raw values.
+# must-change: console.bin events.log i2c.trace
+# scenario: S4
+# must-exit: 1
+--- a/si5351.c
++++ b/si5351.c
+@@ -546,7 +546,7 @@
+   if (freq == 0) return 0;
+   uint32_t rdiv = 0;
+   uint32_t fdiv, pll_n;
+-  uint32_t ofreq = freq + IF_OFFSET;
++  uint32_t ofreq = freq - IF_OFFSET;
+ 
+   // Select optimal band for prepared freq
+   if (freq < band_s[1].freq) {

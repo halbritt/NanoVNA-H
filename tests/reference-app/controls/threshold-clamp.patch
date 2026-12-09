@@ -1,0 +1,20 @@
+Negative control (not a patch-list entry): a seeded fault in the threshold
+setter. main.c cmd_threshold clamps the value to 260,000,000-300,000,110 Hz
+(clamp_harmonic_threshold, INVENTORY ACQ-RANGE); the control stores it
+unclamped. run.sh check builds S4 with this change at O2 and requires that
+console.bin and events.log differ from the clean run, and that the run exits
+1: the query after threshold 100000000 replies 100000000, not 260000000.
+# must-change: console.bin events.log
+# scenario: S4
+# must-exit: 1
+--- a/main.c
++++ b/main.c
+@@ -828,7 +828,7 @@
+     shell_usage_current("threshold {frequency in harmonic mode}", config._harmonic_freq_threshold);
+     return;
+   }
+-  value = clamp_harmonic_threshold(my_atoui(argv[0]));
++  value = my_atoui(argv[0]);
+   config._harmonic_freq_threshold = value;
+ }
+ 

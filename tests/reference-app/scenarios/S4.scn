@@ -1,0 +1,194 @@
+nanovna-scenario 1
+scenario S4
+board F072
+dut tone refl=0.5 trans=0.8
+# S4: stimulus and settings through the console (T12a slice 2). The checks read
+# the synthesizer from its registers (expect-synth: si5351_decode of every I2C
+# write to 0x60) and the tone DUT through the firmware's own scan (expect-tone:
+# the DUT's raw values at each row's frequency). The expected values come from
+# the C source: the defaults (main.c:1040-1043 and config), the reply formats
+# (cmd_sweep, cmd_power, shell_usage_current, cmd_bandwidth), and the band
+# table this build selects: __ZEETK__ (nanovna.h:27) is band mode 2,
+# band_strategy_37H_SJWCH5351 in si5351.c, whose entries below 20 are
+# multiples of the harmonic threshold.
+run until console-wait
+
+# sweep: the default range (50 kHz to 900 MHz, POINTS_COUNT_DEFAULT 101), a
+# bad keyword, a new range, and its grid.
+send "sweep\r"
+run until console-wait
+expect-reply "50000 900000000 101\r\n"
+send "sweep foo 1\r"
+run until console-wait
+expect-reply "usage: sweep {start(Hz)} [stop(Hz)] [points]\r\n\tsweep {start|stop|center|span|cw|step|var} {freq(Hz)}\r\n"
+send "sweep 1000000 21000000 21\r"
+run until console-wait
+send "sweep\r"
+run until console-wait
+expect-reply "1000000 21000000 21\r\n"
+send "frequencies\r"
+run until console-wait
+expect-reply "1000000\r\n2000000\r\n3000000\r\n4000000\r\n5000000\r\n6000000\r\n7000000\r\n8000000\r\n9000000\r\n10000000\r\n11000000\r\n12000000\r\n13000000\r\n14000000\r\n15000000\r\n16000000\r\n17000000\r\n18000000\r\n19000000\r\n20000000\r\n21000000\r\n"
+
+# freq: CW at 10 MHz pauses the sweep, and the synthesizer stays there. Up to
+# 130 MHz it is band 2: harmonic 1/1, automatic drive TX 6 mA and LO 4 mA, and
+# the LO IF_OFFSET (12000 Hz, FREQUENCY_IF_K 12) above the RF.
+send "freq 10000000\r"
+run until console-wait
+expect-synth rf=10000000 if=12000 harmonic=1/1 drive=6/4 tol=0.001
+run for 100ms
+expect-synth rf=10000000 if=12000 harmonic=1/1 drive=6/4 tol=0.001
+
+# power: 0 to 3 set both outputs to 2, 4, 6 or 8 mA, at once while the sweep
+# is paused (set_power calls si5351_set_power); anything above 3 is automatic,
+# 255.
+send "power\r"
+run until console-wait
+expect-reply "usage: power {0-3}|{255 - auto}\r\npower: 255\r\n"
+send "power 0\r"
+run until console-wait
+expect-synth rf=10000000 if=12000 harmonic=1/1 drive=2/2 tol=0.001
+send "power 3\r"
+run until console-wait
+expect-synth rf=10000000 if=12000 harmonic=1/1 drive=8/8 tol=0.001
+send "power 7\r"
+run until console-wait
+send "power\r"
+run until console-wait
+expect-reply "usage: power {0-3}|{255 - auto}\r\npower: 255\r\n"
+expect-synth rf=10000000 if=12000 harmonic=1/1 drive=6/4 tol=0.001
+
+# The ends of the range (ACQ-RANGE: 600 Hz to 2 GHz). Below band 1's 32 kHz
+# the drive is always 2 mA; 2 GHz is on the 7/9 pair (up to 7 x threshold).
+send "freq 600\r"
+run until console-wait
+expect-synth rf=600 if=12000 harmonic=1/1 drive=2/2 tol=0.001
+send "freq 2000000000\r"
+run until console-wait
+expect-synth rf=2000000000 if=12000 harmonic=7/9 drive=8/8 tol=0.01
+
+# threshold: the fundamental up to the threshold, then 3/5 (band 4, to
+# 588 MHz, drive 6/6). The value is clamped to 260,000,000-300,000,110 Hz.
+# A new threshold applies at the next new frequency: the same frequency again
+# is not reprogrammed (si5351_set_frequency returns when freq == current_freq).
+send "threshold\r"
+run until console-wait
+expect-reply "usage: threshold {frequency in harmonic mode}\r\ncurrent: 300000110\r\n"
+send "freq 295000000\r"
+run until console-wait
+expect-synth rf=295000000 if=12000 harmonic=1/1 drive=6/4 tol=0.01
+send "threshold 100000000\r"
+run until console-wait
+send "threshold\r"
+run until console-wait
+expect-reply "usage: threshold {frequency in harmonic mode}\r\ncurrent: 260000000\r\n"
+send "freq 295000000\r"
+run until console-wait
+expect-synth rf=295000000 if=12000 harmonic=1/1 drive=6/4 tol=0.01
+send "freq 296000000\r"
+run until console-wait
+expect-synth rf=296000000 if=12000 harmonic=3/5 drive=6/6 tol=0.01
+send "threshold 300000110\r"
+run until console-wait
+# Across the threshold the DUT still reads right: 290 and 300 MHz on the
+# fundamental, 310 MHz on 3/5.
+send "scan 290000000 310000000 3 7\r"
+run until console-wait
+expect-tone scan tol=1e-4
+
+# offset: the IF follows, and so does the DSP table (generate_DSP_Table). A
+# negative offset puts the LO below the RF, and the raw values stay the same,
+# also on 3/5. The reply prints the offset with %u (shell_usage_current).
+send "offset\r"
+run until console-wait
+expect-reply "usage: offset {frequency offset(Hz)}\r\ncurrent: 12000\r\n"
+send "offset 8000\r"
+run until console-wait
+send "freq 10000000\r"
+run until console-wait
+expect-synth rf=10000000 if=8000 harmonic=1/1 drive=6/4 tol=0.001
+send "scan 1000000 21000000 21 7\r"
+run until console-wait
+expect-tone scan tol=1e-4
+send "offset -12000\r"
+run until console-wait
+send "offset\r"
+run until console-wait
+expect-reply "usage: offset {frequency offset(Hz)}\r\ncurrent: 4294955296\r\n"
+send "freq 10000000\r"
+run until console-wait
+expect-synth rf=10000000 if=-12000 harmonic=1/1 drive=6/4 tol=0.001
+send "scan 1000000 21000000 21 7\r"
+run until console-wait
+expect-tone scan tol=1e-4
+send "scan 290000000 310000000 3 7\r"
+run until console-wait
+expect-tone scan tol=1e-4
+send "offset 12000\r"
+run until console-wait
+
+# tcxo: the firmware computes its dividers for the crystal it is told. The
+# board's crystal stays 26 MHz, so with 27 MHz the RF and the IF come out
+# 26/27 of what was asked. Outside 24 to 28 MHz the firmware takes 26 MHz
+# (si5351_set_tcxo).
+send "tcxo\r"
+run until console-wait
+expect-reply "usage: tcxo {TCXO frequency(Hz)}\r\ncurrent: 26000000\r\n"
+send "tcxo 27000000\r"
+run until console-wait
+send "freq 10000000\r"
+run until console-wait
+expect-synth rf=9629629.63 if=11555.56 harmonic=1/1 drive=6/4 tol=0.01
+send "tcxo 30000000\r"
+run until console-wait
+send "tcxo\r"
+run until console-wait
+expect-reply "usage: tcxo {TCXO frequency(Hz)}\r\ncurrent: 26000000\r\n"
+send "freq 10000000\r"
+run until console-wait
+expect-synth rf=10000000 if=12000 harmonic=1/1 drive=6/4 tol=0.001
+
+# bandwidth: 1000 Hz by default (BANDWIDTH_1000, index 3); set in hertz, the
+# index is 4000 / 100 - 1 = 39 (cmd_bandwidth). The narrow filter reads the
+# DUT too.
+send "bandwidth\r"
+run until console-wait
+expect-reply "bandwidth 3 (1000Hz)\r\n"
+send "bandwidth 100 Hz\r"
+run until console-wait
+expect-reply "bandwidth 39 (100Hz)\r\n"
+send "scan 1000000 21000000 21 7\r"
+run until console-wait
+expect-tone scan tol=1e-4
+send "bandwidth 3\r"
+run until console-wait
+expect-reply "bandwidth 3 (1000Hz)\r\n"
+
+# resume and pause: the scans left the sweep paused, so a new DUT shows in the
+# data only after resume, on the sweep's own grid again; after pause it no
+# longer does.
+dut tone refl=0.3 trans=0.6
+run for 300ms
+send "data 0\r"
+run until console-wait
+expect-magnitude data s=0.5 points=21 tol=1e-4
+send "resume\r"
+run until console-wait
+run for 300ms
+send "data 0\r"
+run until console-wait
+expect-magnitude data s=0.3 points=21 tol=1e-4
+send "data 1\r"
+run until console-wait
+expect-magnitude data s=0.6 points=21 tol=1e-4
+send "sweep\r"
+run until console-wait
+expect-reply "1000000 21000000 21\r\n"
+send "pause\r"
+run until console-wait
+dut tone refl=0.2 trans=0.4
+run for 300ms
+send "data 0\r"
+run until console-wait
+expect-magnitude data s=0.3 points=21 tol=1e-4
+end

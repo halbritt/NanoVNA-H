@@ -427,6 +427,17 @@ scenario_controls() {
     "dut-no-trans|2|${head}"$'dut tone refl=0.5\nend\n'
     "complex-no-im|2|${head}"$'expect-complex scan s11=0.5 tol=1e-4\nend\n'
     "complex-raw-phase|1|${head}"$'run until console-wait\nsend "scan 1000000 10000000 21 7\\r"\nrun until console-wait\nexpect-complex scan s11=0.5,0 tol=1e-4\nend\n'
+    "synth-no-tol|2|${head}"$'expect-synth rf=10000000 if=12000 harmonic=1/1\nend\n'
+    "synth-bad-pair|2|${head}"$'expect-synth rf=10000000 if=12000 harmonic=3 tol=1\nend\n'
+    "synth-pair-range|2|${head}"$'expect-synth rf=10000000 if=12000 harmonic=0/1 tol=1\nend\n'
+    "synth-bad-drive|2|${head}"$'expect-synth rf=10000000 if=12000 harmonic=1/1 drive=3/4 tol=1\nend\n'
+    "synth-negative-rf|2|${head}"$'expect-synth rf=-10000000 if=12000 harmonic=1/1 tol=1\nend\n'
+    "tone-extra|2|${head}"$'expect-tone scan s11=0.5 tol=1e-4\nend\n'
+    "synth-off|1|${head}"$'expect-synth rf=26000000 if=12000 harmonic=1/1 tol=1\nend\n'
+    "synth-wrong-rf|1|${head}"$'run until console-wait\nsend "freq 10000000\\r"\nrun until console-wait\nexpect-synth rf=10000001 if=12000 harmonic=1/1 tol=0.5\nend\n'
+    "synth-wrong-drive|1|${head}"$'run until console-wait\nsend "freq 10000000\\r"\nrun until console-wait\nexpect-synth rf=10000000 if=12000 harmonic=1/1 drive=8/8 tol=0.5\nend\n'
+    "tone-no-freq|1|${head}"$'run until console-wait\nsend "scan 1000000 21000000 21 6\\r"\nrun until console-wait\nexpect-tone scan tol=1e-4\nend\n'
+    "tone-other-dut|1|${head}"$'run until console-wait\nsend "scan 1000000 21000000 21 7\\r"\nrun until console-wait\ndut tone refl=0.4 trans=0.8\nexpect-tone scan tol=1e-4\nend\n'
   )
   mkdir -p "$r/neg"
   for c in "${cases[@]}"; do

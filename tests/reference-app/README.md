@@ -2,9 +2,9 @@
 
 **Status: slice 1 accepted and landed (master `9a54b7e`); slice 2 in work.** Slice 2 adds
 scenarios one at a time (sections below): S2, the flash through the console, reviewed (R26d,
-R26e) and landed at master `658fa92`; S3, calibration through the console, not reviewed yet;
-the tone DUT fed from the Si5351 registers (`si5351_decode`), which changes no output of S1 to
-S3, not reviewed yet.
+R26e) and landed at master `658fa92`; S3, calibration through the console, reviewed (R49) and
+landed at master `4af2e8c`; S4, stimulus and settings, with the tone DUT fed from the Si5351
+registers (`si5351_decode`, which changes no output of S1 to S3), not reviewed yet.
 Slice 1: The layout and formats below follow the M0 proposal with the
 changes agent-3609 (acceptance owner) required in the M0 answer. Review R26b (agent-3613)
 approved `1b7af09`, and agent-3609 accepted it at `1b7af09`, reproduced in a separate build
@@ -34,12 +34,12 @@ tests/reference-app/run.sh arm
 |---|---|
 | `build` | Source farm from the pinned copy plus `patches/series`; macro rule, `bridge.h` rule, ABI probe, `CHPRINTF_USE_FLOAT`; builds `O0`, `O2` and `san`; dependency rule on every object; negative controls of the source rule |
 | `run VARIANT SCENARIO OUTDIR` | One scenario with one build; writes the outputs, `SHA256SUMS` and `manifest.json`; `OUTDIR.stderr` beside it |
-| `check` | `build`; the run scope check; the shared models' tests (`tests/sim-models/check.sh`, with the sanitizers); each scenario in `scenarios/` (S1, S2, S3) at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/NAME.SHA256SUMS`; 34 scenario controls; the limit controls; the 5 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
+| `check` | `build`; the run scope check; the shared models' tests (`tests/sim-models/check.sh`, with the sanitizers); each scenario in `scenarios/` (S1, S2, S3, S4) at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/NAME.SHA256SUMS`; 45 scenario controls; the limit controls; the 8 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
 | `arm` | The ARM object comparison of each patch entry |
 
 Build output: `~/.cache/build/nanovna-rust-port/reference-app/<worktree>/` (`REFAPP_BUILD`
 names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the repository or to
-`rust/fixtures`. `check` takes about 130 s on proximal.
+`rust/fixtures`. `check` takes about 150 s on proximal.
 
 ## Layout
 
@@ -269,6 +269,8 @@ directives after the header (see "Limits").
 | `expect-magnitude scan s11=X s21=Y tol=T` | The last send is `scan START STOP POINTS MASK\r` (text output); `s11` needs MASK bit 2, `s21` bit 4; the reply has exactly POINTS rows of strictly parsed decimals; every selected complex value has the magnitude within T |
 | `expect-magnitude data s=X points=N tol=T` | The last send is a `data` command; exactly N rows of two decimals; every magnitude within T |
 | `expect-complex scan s11=RE,IM s21=RE,IM tol=T` | As `expect-magnitude scan`, but every selected value lies within T of RE + j IM, as a distance in the complex plane: the phase is checked too |
+| `expect-tone scan tol=T` | As `expect-magnitude scan`, but MASK must select the frequency and S11 or S21, and every selected value lies within T of the tone DUT's raw value at its row's frequency f, for the DUT set now: refl e^(+j f/1 MHz) and trans e^(+j f/2 MHz). The sign is the conjugate of `tone_dut.h`'s phi: `calculate_gamma` (`dsp.c:212`) forms samp × conj(ref) from (sum x cos, sum x sin) phasors |
+| `expect-synth rf=HZ if=HZ harmonic=M/O [drive=T/L] tol=HZ` | The synthesizer as its registers stand now (`si5351_decode` of every write to 0x60, the board's 26 MHz crystal): the stimulus RF and the IF (negative when the LO is below the RF) each within T Hz, the harmonic pair (TX on harmonic M, LO on harmonic O), and with `drive=` the drive of CLK1 (TX) and CLK0 (LO) in mA (AN619 CLKx_IDRV: 2, 4, 6 or 8). Fails when CLK0 or CLK1 is off or no pair is within 500 kHz |
 | `expect-reply "BYTES"` | The reply to the last send, anchored as below, is exactly BYTES; `""` for a command that prints nothing |
 | `expect-flash record at=A size=N magic=M` | The N bytes at A lie in the save area; the first word is M, and the last word is the checksum of the words before it by the INVENTORY P-CHECKSUM rule (from zero: rotate left by one, add each little-endian word). A, N and M are decimal or `0x` hex; A and N whole words, N at least 8 |
 | `expect-flash erased at=A size=N` | The N bytes at A lie in the save area and are all 0xFF |
@@ -367,6 +369,69 @@ Er and Et keep magnitude 1, so the `data` checks still pass and only `expect-com
 errors. Scenario control `complex-raw-phase` shows the same check failing on an uncalibrated scan
 (deviation 0.9985).
 
+## S4: stimulus and settings through the console
+
+`scenarios/S4.scn`, from the erased flash, with the tone DUT at 0.5 and 0.8 until the last
+part. The checks read the synthesizer from its registers (`expect-synth`) and the DUT through
+the firmware's own scans (`expect-tone`). The expected values come from the C source: the
+defaults (`main.c:1040-1043`, `config`), the reply formats, and the band table this build
+selects (`__ZEETK__`, `nanovna.h:27`: band mode 2, `band_strategy_37H_SJWCH5351` in
+`si5351.c`). The scenario runs:
+1. `sweep`: the default range (50 kHz to 900 MHz, 101 points), a bad keyword (the usage text),
+   a new range (1 MHz to 21 MHz, 21 points), and `frequencies`.
+2. `freq 10000000`: CW pauses the sweep, and the synthesizer is still at 10 MHz 100 ms later.
+3. `power`: the query; 0 and 3 set both outputs to 2 mA and 8 mA at once while paused; 7 means
+   automatic (255), the table's 6 mA and 4 mA.
+4. The ends of the range (ACQ-RANGE): 600 Hz, and 2 GHz on the 7/9 harmonic pair.
+5. `threshold`: the query; 100 MHz is clamped to 260 MHz; 295 MHz stays on the fundamental and
+   296 MHz goes to 3/5; then a scan across the default threshold (290, 300 and 310 MHz).
+6. `offset`: 8000 Hz, then -12000 Hz (the LO below the RF), each with scans; then 12000 Hz.
+7. `tcxo 27000000`: the firmware computes its dividers for a 27 MHz crystal while the board's
+   is 26 MHz; then 30 MHz, which the firmware replaces with 26 MHz.
+8. `bandwidth`: the query, then 100 Hz with a scan.
+9. A new DUT (0.3 and 0.6) while the sweep is paused: `data` keeps the old values until
+   `resume`, measures the new ones after it, and keeps them after `pause` and a third DUT.
+
+Result (`run.sh run O2`):
+- All 39 checks pass: 16 replies, 14 synthesizer states, 5 tone scans and 4 `data` arrays.
+- Every decoded RF and IF equals the request to the millihertz the event prints, for example
+  `rf 10000000.000 if 12000.000`. The pairs and drives follow the table: 1/1 with 6 mA and 4 mA
+  up to 130 MHz, 3/5 with 6 mA and 6 mA at 296 MHz, 7/9 with 8 mA and 8 mA at 2 GHz.
+- The raw values follow the DUT's formula within 4.4e-05 at every IF tried: 12000, 8000 and
+  -12000 Hz, on the fundamental and on 3/5, and at 100 Hz bandwidth. S4's two scans of 290 MHz
+  to 310 MHz, at +12000 Hz and at -12000 Hz, agree to 1.3e-7, 310 MHz on 3/5 included: the
+  firmware's table turns with the sign of the offset (`generate_DSP_Table`), as the model's
+  tone does.
+- With `tcxo 27000000` the RF and IF are 9629629.630 Hz and 11555.556 Hz: 26/27 of the request.
+
+C behaviour that S4 checks, which a port must keep:
+- `offset` prints a negative offset with `%u`: `current: 4294955296` for -12000.
+- A new threshold applies only at the next new frequency: `si5351_set_frequency` writes nothing
+  when the frequency is already set, so 295 MHz stays on 1/1 after `threshold 100000000`.
+- `power` above 3 is automatic, and below band 1's 32 kHz the drive is 2 mA, not the table's.
+
+C evidence for the MATRIX rows CMD-sweep, CMD-frequencies, CMD-freq, CMD-power, CMD-offset,
+CMD-tcxo, CMD-threshold, CMD-bandwidth, CMD-pause, CMD-resume, CMD-scan, CMD-data, ACQ-SWEEP
+(the synthesizer settings and the restored grid after `resume`), ACQ-RANGE (the range ends and
+the threshold clamp), ACQ-DSP (the IF table follows the offset, a negative one too) and RET-I2C
+(the register writes, decoded).
+
+Controls on S4, each with exit 1:
+- `synth-lo-below`: `si5351_set_frequency` puts the LO below the RF, while the DSP table stays
+  at +12 kHz. The firmware's own state does not change, so the feed this oracle used before S4
+  would have passed every scan. Now all 14 `expect-synth` checks fail (an IF of -12000 Hz
+  decoded) and so do all 5 `expect-tone` checks (deviations up to 1.6: the conjugate of the
+  DUT's raw values). Changed: `console.bin`, `events.log`, `i2c.trace`.
+- `power-cw`: `set_power` no longer applies a new drive while the sweep is paused. Changed:
+  `events.log`, `i2c.trace`.
+- `threshold-clamp`: `cmd_threshold` stores the value unclamped. Changed: `console.bin`,
+  `events.log`.
+
+Eleven scenario controls cover the two new checks: six refusals (no `tol=`, a pair without a
+slash, a pair member of 0, a drive of 3 mA, a negative RF, an extra key on `expect-tone`) and
+five failures (the synthesizer before boot, an RF 1 Hz off, a wrong drive, a scan without the
+frequency column, a DUT changed after its scan).
+
 ## Acceptance points (judged by agent-3609)
 
 | Point | M1 result (`run.sh check`, 2026-12-08) |
@@ -410,16 +475,17 @@ oracle (review R26, Low notes; not fixed in slice 1):
   model's tests check that framebuffer against the ILI9341 datasheet; nothing here compares it
   with a real panel.
 
-## Line counts (S3)
+## Line counts (S4)
 
-`shim/` 434 (with `override/`), `glue/` 1848 (`runner.c` 1080, `app.c` 376, `os.c` 279, the
-rest 113), `run.sh` 525, `tools/checks.py` 264. The shared models in `tests/sim-models/`: 942
-with T11's `si5351_decode`, their tests 722, `check.sh` 39.
+`shim/` 434 (with `override/`), `glue/` 1935 (`runner.c` 1169, `app.c` 375, `os.c` 279, the
+rest 112), `run.sh` 536, `tools/checks.py` 264. The shared models in `tests/sim-models/`: 980
+with T11's `si5351_decode`, their tests 766, `check.sh` 39.
 
 ## Slice 2 plan (lead agent-3639, 2026-12-08)
 
 In this order: S2 and S3 (above; S3 is for agent-3609's calibration milestone); S4 stimulus and
-settings once `tone_dut` takes its frequency from `si5351_decode` (agreed with T11 for R33 F4);
-S5 the SD card only on the lead's word (the SD path has its own oracles, T09a and T09b). Later:
+settings (above), with `tone_dut` fed from `si5351_decode` (agreed with T11 for R33 F4); S5 the
+SD card only on the lead's word (agent-3642 since 19:51; the SD path has its own oracles, T09a
+and T09b). Later:
 conditions on firmware events ("one sweep done"), touch and buttons, F303, an RTC that advances
 with virtual time.
