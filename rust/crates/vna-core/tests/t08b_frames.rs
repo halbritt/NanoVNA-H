@@ -279,13 +279,68 @@ fn format_key(pattern: &[u8], args: &[Arg<'_>], decimal: Decimal) -> String {
             Arg::Char(v) => format!(" i{v:08x}"),
             Arg::Float(v) => format!(" f{:08x}", v.to_bits()),
             Arg::Str(v) => format!(" s{}", hex(v.split(|&b| b == 0).next().unwrap_or(v))),
+            Arg::NullStr => unreachable!("the plot passes no null string"),
         };
     }
     key
 }
 
-/// The C formatter: the formatted bytes and the count that C returns.
+/// How `vna_core::fmt` answered the formatter calls of the port.
+#[derive(Default)]
+struct Landed {
+    served: usize,
+    /// Refused as out of range: a finite float whose integer part does not fit
+    /// 32 bits, which C converts undefined.
+    refused: usize,
+    /// The calls whose text or count differs from the reference, each with what
+    /// `vna_core::fmt` printed.
+    differing: std::collections::BTreeSet<String>,
+}
+
+thread_local! {
+    /// When set, every formatter call of the port is also made with
+    /// `vna_core::fmt` and compared with the reference.
+    static LANDED: std::cell::RefCell<Option<Landed>> = const { std::cell::RefCell::new(None) };
+}
+
+fn compare_landed(
+    pattern: &[u8],
+    args: &[Arg<'_>],
+    decimal: Decimal,
+    reference: &(Vec<u8>, usize),
+) {
+    LANDED.with_borrow_mut(|report| {
+        let Some(report) = report else { return };
+        let mut text = [0; 256];
+        match vna_core::fmt::format_buf(&mut text, pattern, args, decimal) {
+            Err(vna_core::fmt::Error::NumberOutOfRange) => report.refused += 1,
+            result => {
+                let length = result.expect("a pattern the formatter takes");
+                report.served += 1;
+                if text[..length] != reference.0[..] || length != reference.1 {
+                    let printed = String::from_utf8_lossy(&text[..length]);
+                    let key = format_key(pattern, args, decimal);
+                    report.differing.insert(format!("{key} {printed:?}"));
+                }
+            }
+        }
+    });
+}
+
+/// One formatter call of the port: the formatted bytes and the count returned.
 fn c_format(board: usize, pattern: &[u8], args: &[Arg<'_>], decimal: Decimal) -> (Vec<u8>, usize) {
+    let result = reference_format(board, pattern, args, decimal);
+    compare_landed(pattern, args, decimal, &result);
+    result
+}
+
+/// The C formatter, or the F072 image's result when those are loaded.
+fn reference_format(
+    board: usize,
+    pattern: &[u8],
+    args: &[Arg<'_>],
+    decimal: Decimal,
+) -> (Vec<u8>, usize) {
     let dumping = FORMAT_CALLS.with(|calls| calls.borrow().is_some());
     if dumping {
         let key = format_key(pattern, args, decimal);
@@ -324,6 +379,7 @@ fn c_format(board: usize, pattern: &[u8], args: &[Arg<'_>], decimal: Decimal) ->
                     c.kind = b's';
                     c.string = strings.last().unwrap().as_ptr();
                 }
+                Arg::NullStr => unreachable!("the plot passes no null string"),
             }
             c
         })
@@ -1418,6 +1474,40 @@ fn h4_random_states() {
     println!("{} cases", random_states::<H4, H4_BOARD, 401>());
 }
 
+/// `vna_core::fmt` takes every call the plot makes over every trace type and the
+/// random states of both boards, and prints what the C formatter prints. The two
+/// exceptions are where the host build of C differs from the device: the F072
+/// image prints 885499.9375 as "886k" and 2.5e31 as "25000008Y", as
+/// `vna_core::fmt` does.
+#[test]
+fn the_landed_formatter_prints_what_c_prints() {
+    LANDED.set(Some(Landed::default()));
+    {
+        let _guard = lock(H_BOARD);
+        every_type::<H, H_BOARD, 101>();
+        random_states::<H, H_BOARD, 101>();
+    }
+    {
+        let _guard = lock(H4_BOARD);
+        every_type::<H4, H4_BOARD, 401>();
+        random_states::<H4, H4_BOARD, 401>();
+    }
+    let report = LANDED.take().unwrap();
+    println!(
+        "{} formatter calls, {} refused as out of range",
+        report.served, report.refused
+    );
+    assert!(report.served > 1000 && report.refused * 100 < report.served);
+    let differing: Vec<String> = report.differing.into_iter().collect();
+    assert_eq!(
+        differing,
+        [
+            r#"0 2520362e3346 f49582fbf "  886k""#,
+            r#"0 252e33462573 f739dc5ae s1e "25000008Y\u{1e}""#,
+        ]
+    );
+}
+
 /// The oracle's formatter must be the firmware's: with float support, which
 /// the F072 image shows as "-5.20dB". Without it both sides would print "f"
 /// and agree on nothing.
@@ -1719,6 +1809,8 @@ fn dump_frames() {
             .collect();
         eprintln!("{} image formatter results loaded", formats.len());
         IMAGE_FORMATS.set(formats);
+        // The image is then the reference of `vna_core::fmt` as well.
+        LANDED.set(Some(Landed::default()));
     }
     FORMAT_CALLS.set(Some(Default::default()));
     let mut rng = Rng(0x5eed);
@@ -1753,4 +1845,13 @@ fn dump_frames() {
     std::fs::write(&path, out).unwrap();
     let calls: Vec<String> = FORMAT_CALLS.take().unwrap().into_iter().collect();
     std::fs::write(format!("{path}.calls"), calls.join("\n")).unwrap();
+    if let Some(report) = LANDED.take() {
+        eprintln!(
+            "landed formatter against the image: {} calls, {} refused, {} differ",
+            report.served,
+            report.refused,
+            report.differing.len()
+        );
+        assert!(report.differing.is_empty(), "{:#?}", report.differing);
+    }
 }
