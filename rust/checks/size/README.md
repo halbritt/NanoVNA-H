@@ -311,7 +311,7 @@ rust/checks/size/stack/bound.py IMAGE --assume ... --through vna_core::console::
 rust/checks/size/stack/bound.py IMAGE --assume ... --without vna_core::console::handlers::capture
 rust/checks/size/stack/bound.py IMAGE --assume ... --frame 'LABEL=296'
 
-# The tool's own checks on synthetic images (no ELF needed), and the R46
+# The tool's own checks on synthetic images (no ELF needed), and the review
 # controls, here or against another version of the tool.
 rust/checks/size/stack/bound.py selftest
 rust/checks/size/stack/bound.py controls [OTHER/bound.py]
@@ -330,6 +330,8 @@ so that chain carries no allowance. The main stack bound adds the deepest
 handler of each preempting priority level and the nested frame.
 
 How it reads the code (details in the docstring):
+- It reads Thumb-1 code only: an image whose Arm attributes do not name
+  ARMv6-M (`Tag_CPU_arch` v6-M or v6S-M; the H4's is v7E-M) stops it.
 - Frames come from each function's control flow graph: the depth at an
   instruction is the deepest over every path from the entry, so a block that
   a branch skips past an early `add sp` is counted at its own depth.
@@ -466,9 +468,31 @@ interrupt), through `draw_page` 2,172 B (delete or page turn: 1,980 B,
 calibration: about 1,672 B), through `Export::prepare` 2,116 B and
 `remeasure_import_grid` 2,012 B (reacquisition: 1,712 B), through
 `handlers::usart` 2,148 B (about 1,680 B) and through `chThdSleep` 2,052 B.
-38 register calls take the methods of more than one trait at their slot (the
-tool does not tell which field of a struct holds the vtable); that is an
-overestimate, not a hole.
+36 register calls take the methods of more than one trait at their slot (the
+tool does not tell which field of a struct holds the vtable; 38 before the
+`trait` entry of `usb_session_active`); that is an overestimate, not a hole.
+
+agent-3613's closing check of that tool (R46c, verdict c6197e65) reproduced
+every figure at 5cd5427 and found five defects, none of which moves them.
+The repair: `h.toml` names both virtual timer callbacks (`chVTDoSetI` has two
+callers; the second, `vna_wait_for_interrupt`, passes `vna_audio_timeout`, a
+`bx lr`), and the other C and ChibiOS entries that rest on callers or a
+registration were read again (thread creation, the queue and buffer queue
+notifications, the USB configuration and endpoint callbacks, `ep0endcb`, the
+init and fini arrays, `pattern_match`'s callers). In the tool, the base of a
+load that may read a supertrait pointer stops it when the tool cannot follow
+its origin (a lost spill, a chain too long, a load at an offset it does not
+know); a callee is also given the stack addresses held in stack arguments,
+and once a stack address was stored through a pointer, a word loaded through
+a pointer may be it; a register offset that is a known negative constant
+lowers the floor of the address; and an image that is not ARMv6-M (by its Arm
+attributes; the H4 is v7E-M) stops the tool. agent-3611 found that the nop
+after an inline jump table reads as one more entry; a `[jump]` entry now takes
+the first N entries of an inline table. The `controls` verb runs one control
+for each (`control_lost_base`, `control_escape`, `control_negative_offset`,
+`control_arch`, `control_jump_entries`): each fails on a4c865f and passes now,
+and each fix reverted alone fails its control. At 5cd5427 the output is the
+same as a4c865f's, every through query included.
 
 The self-test covers:
 - frames over the control flow graph, including a shrink-wrapped return and
@@ -515,5 +539,6 @@ Limits:
 - An inline jump table ends at the first instruction at or after its start
   or at the first later constant that a pc-relative load reads; padding after
   it (up to 3 bytes) whose entries jump into the table is dropped. Other
-  padding is read as an entry: its target adds a call (a larger bound) or
-  stops the tool.
+  padding (LLVM's nop 0x46c0) is read as an entry: its target adds a call (a
+  larger bound) or stops the tool, unless a `[jump]` entry gives the number of
+  entries that the guard compare before the table allows.
