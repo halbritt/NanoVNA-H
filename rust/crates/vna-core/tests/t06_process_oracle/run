@@ -8,8 +8,8 @@
 #
 # Builds F072 and F303 from the pinned copies of the C baseline and its ChibiOS
 # (rust/checks/c-baseline): the F072 image as shipped, the F303 image with
-# -ffp-contract=off, and the F303 image as shipped to report where its fused
-# arithmetic differs. Output goes under ~/.cache. At most three build jobs
+# -ffp-contract=off, and the F303 image as shipped (used directly for H4
+# offset/smoothing and compared against unfused delay/transform). Output goes under ~/.cache. At most three build jobs
 # (JOBS); on a shared host also bound the memory, e.g.
 #   systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- .../run vectors
 set -euo pipefail

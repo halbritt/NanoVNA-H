@@ -12,12 +12,20 @@ every one of them depends on those entries.
 
 One line is one case, words in hexadecimal:
 
-    sweep     points start stop delay11 delay21 offset mask  samples | results
-    smooth    points factor arithmetic                       samples | results
-    transform board points mode mask seed                    | hash11 hash21
+    sweep          points start stop delay11 delay21 offset mask samples | results
+    sweep-h4-delay points start stop delay11 delay21 offset mask samples | unfused | shipped
+    sweep-h4-offset points start stop offset mask                samples | shipped
+    smooth         points factor arithmetic                      samples | results
+    smooth-h4      points factor arithmetic                      samples | shipped
+    transform      board points mode mask seed                           | hash11 hash21
 
-`samples` and `results` are four words a point: S11 and S21, real and
-imaginary. A channel that the mask does not measure stays 0 in the results.
+`samples`, `results`, `unfused`, and `shipped` are four words a point: S11 and
+S21, real and imaginary. A channel that the mask does not measure stays 0 in the
+results. H `sweep`/`smooth` lines and `H` transforms come from `F072` (bit
+reversal corrected in `fft` for transforms). `sweep-h4-delay` records both
+`F303-unfused` (`-ffp-contract=off`) and shipped `F303`; `sweep-h4-offset` and
+`smooth-h4` verify that `F303` and `F303-unfused` agree bit for bit and record
+shipped `F303`.
 
 A transform's input is `generated(seed)`, all entries of both arrays; its
 results are the FNV-1a hashes of the two whole arrays after the transform.
@@ -246,6 +254,62 @@ def smooth_cases(rng):
         yield [points, factor, arithmetic], samples
 
 
+def h4_delay_cases(rng):
+    """H4 electrical delay cases (with optional S21 offset), including H4 point counts > 101."""
+    points_cycle = [2, 3, 5, 11, 102, 201, 256, 301, 401]
+    masks = [7, 11, 15, 23, 26, 29, 30, 31]  # all apply EDELAY_S11 and/or EDELAY_S21
+    for number in range(30):
+        points = points_cycle[number] if number < len(points_cycle) else rng.choice([2, 5, 11, 102, 201, 401])
+        start = rng.randrange(10_000, 2_000_000_000)
+        stop = start if number % 10 == 0 else rng.randrange(start, 2_700_000_000)
+        delay11 = bits(rng.choice([rng.uniform(-2e-8, 2e-8), rng.uniform(-1e-6, 1e-6), 1e-3]))
+        delay21 = bits(rng.choice([rng.uniform(-2e-8, 2e-8), rng.uniform(-1e-6, 1e-6), -1e-3]))
+        if number == 1:
+            delay21 = 0
+        if number == 2:
+            delay11 = 0
+        offset = bits(rng.choice([0.0, rng.uniform(-60, 60), rng.uniform(-1, 1), 200.0, -200.0]))
+        mask = 31 if number == 8 else masks[number % len(masks)]
+        samples = [value(rng) for _ in range(4 * points)]
+        yield [points, start, stop, delay11, delay21, offset, mask], samples
+
+
+def h4_offset_cases(rng):
+    """H4 S21-offset-only cases (delay11 = delay21 = 0), including H4 point counts > 101."""
+    points_cycle = [2, 5, 11, 102, 201, 256, 301, 401]
+    for number in range(20):
+        points = points_cycle[number] if number < len(points_cycle) else rng.choice([2, 11, 102, 201, 401])
+        start = rng.randrange(10_000, 2_000_000_000)
+        stop = start if number % 10 == 0 else rng.randrange(start, 2_700_000_000)
+        offset = bits(rng.choice([rng.uniform(-60, 60), rng.uniform(-1, 1), 200.0, -200.0]))
+        mask = (CH1 | S21_OFFSET) if number % 2 == 0 else (CH0 | CH1 | S21_OFFSET)
+        samples = [value(rng) for _ in range(4 * points)]
+        yield [points, start, stop, offset, mask], samples
+
+
+def h4_smooth_cases(rng):
+    """H4 smoothing cases: crafted triples plus point counts up to 401 and factors 1..=8."""
+    crafted = [(-1.0, 1e8, -1e8), (1.0, -1e8, 1e8), (-1e8, 1.0, 1e8), (1e8, -1e8, -1.0),
+               (1.0, 2.0 ** -24, 2.0 ** -24), (3e-15, 3e-15, 3e-15), (1e20, 1e20, -1e20)]
+    for arithmetic in (0, 1):
+        for triple in crafted:
+            samples = [bits(triple[i]) for i in range(3) for _ in range(4)]
+            yield [3, 1, arithmetic], samples
+    specs = [
+        (1, 1, 0), (2, 2, 1), (3, 8, 0), (3, 8, 1),
+        (102, 1, 0), (102, 2, 1), (102, 8, 0), (102, 8, 1),
+        (201, 1, 1), (201, 3, 0), (201, 5, 1),
+        (256, 2, 0), (256, 4, 1),
+        (301, 1, 0), (301, 3, 1),
+        (401, 1, 0), (401, 1, 1), (401, 2, 0), (401, 2, 1), (401, 4, 0),
+    ]
+    while len(specs) < 26:
+        specs.append((rng.choice([5, 16, 102, 201, 401]), rng.choice([1, 2, 3, 4]), len(specs) % 2))
+    for points, factor, arithmetic in specs:
+        samples = [value(rng) for _ in range(4 * points)]
+        yield [points, factor, arithmetic], samples
+
+
 def generated(seed, count):
     """The input of a transform case: the words of both arrays, S11 first.
     Every value is a multiple of 2**-23 in [-1, 1). The seed z stands for -0.0 in
@@ -351,7 +415,7 @@ def main():
         "# Written by t06_process_oracle/run vectors from the firmware images; do not edit.",
         "# C baseline " + os.environ["BASELINE_COMMIT"],
     ]
-    for firmware in (f072, f303):
+    for firmware in (f072, f303, fused):
         code = b"".join(firmware.img.read(*firmware.img.symbols[name]) for name in RUN)
         lines.append("# %s code sha256 %s (%s)" % (firmware.name, hashlib.sha256(code).hexdigest(), " ".join(RUN)))
     rng = random.Random(0x7061636B)
@@ -417,6 +481,37 @@ def main():
                         + [(*case, True) for case in negative_zero_cases(zeros)],
                         "further transform cases")
     print("shipped F303, transform: %d of %d result words differ" % (fused_words, fused_total))
+
+    h4_rng = random.Random(0x48347631)
+    h4_delay_diff = h4_delay_total = 0
+    for head, samples in h4_delay_cases(h4_rng):
+        unfused = f303.sweep(*head, samples)
+        shipped = fused.sweep(*head, samples)
+        h4_delay_total += len(unfused)
+        h4_delay_diff += sum(not same([a], [b]) for a, b in zip(unfused, shipped))
+        text = [("%08x" % v) if i in (3, 4, 5) else str(v) for i, v in enumerate(head)]
+        lines.append(" ".join(["sweep-h4-delay"] + text + ["%08x" % v for v in samples] + ["|"]
+                              + ["%08x" % v for v in unfused] + ["|"] + ["%08x" % v for v in shipped]))
+    print("H4 sweep-delay: %d of %d result words differ between unfused and shipped F303" % (h4_delay_diff, h4_delay_total))
+
+    for head, samples in h4_offset_cases(h4_rng):
+        points, start, stop, offset, mask = head
+        unfused = f303.sweep(points, start, stop, 0, 0, offset, mask, samples)
+        shipped = fused.sweep(points, start, stop, 0, 0, offset, mask, samples)
+        assert same(shipped, unfused), ("sweep-h4-offset", head, "shipped F303 and F303-unfused differ")
+        text = [("%08x" % v) if i == 3 else str(v) for i, v in enumerate(head)]
+        lines.append(" ".join(["sweep-h4-offset"] + text + ["%08x" % v for v in samples] + ["|"]
+                              + ["%08x" % v for v in shipped]))
+    print("H4 sweep-offset: shipped F303 and F303-unfused give the same words.")
+
+    for head, samples in h4_smooth_cases(h4_rng):
+        unfused = f303.smooth(*head, samples)
+        shipped = fused.smooth(*head, samples)
+        assert same(shipped, unfused), ("smooth-h4", head, "shipped F303 and F303-unfused differ")
+        lines.append(" ".join(["smooth-h4"] + [str(v) for v in head] + ["%08x" % v for v in samples] + ["|"]
+                              + ["%08x" % v for v in shipped]))
+    print("H4 smooth: shipped F303 and F303-unfused give the same words.")
+
     text = "\n".join(lines) + "\n"
     for kind in total:
         found = apart[kind]
