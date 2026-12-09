@@ -1,14 +1,14 @@
 # Rust port campaign index
 
-**Latest status page:** https://artifact.harm.org/qv38v1/index.html (public snapshot, 2026-12-08 22:02 PST)
+**Latest status page:** https://artifact.harm.org/4g5cze/index.html (public snapshot, 2026-12-08 23:40 PST)
 
 Cairn campaign: `nanovna-rust-port`. Lead: `role/nanovna-rust-port/root`.
 Assignments, blockers and decisions are tracked in the Cairn campaign ledger (`cairn ledger get --campaign nanovna-rust-port`).
 This file is the status record of the campaign. The documentarian keeps it current on `master`. It is not a reviewed scope.
 
-Snapshot: 2026-12-08 22:02 PST, covers `master` up to `cd51207`.
+Snapshot: 2026-12-08 23:40 PST, covers `master` up to `ffe8c9e`.
 
-- Owner decision pending: how to fit the NanoVNA-H. The lead recommends A24, a pinned nightly, four calibration slots and no TIFF screenshots. Reserve: BMP, then measurement.
+- Owner decision pending: how to fit the NanoVNA-H. Measured `FIT2` table (`5cd5427`): stable fits no feature-drop set; nightly (115,992 B) + A24 (103,782 B) + 4 slots is still 9,674 B over with every feature kept. Lead recommends A24 and nightly, with size cuts before choosing any feature drops.
 - Architecture: [DECISION.md](DECISION.md) revision 5 is approved (R09b) and on `master` as `3aadba7`: one thread, blocking calls, no executor.
 - Process: a different model reviews a change at a pinned commit before it lands. Commits that landed earlier are reviewed on `master` and fixed forward.
 - Baseline C source: `cb6427c9c20002ebe26efd55808e50daee837bce`, pinned (`baseline-rule`). `master` has fourteen newer C commits that are not ported (see C changes after the baseline).
@@ -16,43 +16,34 @@ Snapshot: 2026-12-08 22:02 PST, covers `master` up to `cd51207`.
 
 ## Owner decision: how to fit the NanoVNA-H (F072)
 
-The full feature set does not fit the NanoVNA-H, even with storage layout A24. The table shows which drops make it fit. Each result is against the 103,782 B limit with A24. A dropped calibration slot counts as 4,096 B. The decision is open since 16:05.
+Measured whole-instrument builds by `agent-3622` (`FIT2`, at `5cd5427`): the full NanoVNA-H image is 121,200 B with stable (22,896 B over 98,304 B; C firmware is 96,404 B) and 115,992 B with nightly. H4 links at 120,428 B. Limit with storage layout A24 is 103,782 B. With the stable compiler, no set of removed features fits. The earlier drop recommendation is withdrawn.
 
-| Drop from the NanoVNA-H | Compiler | Low estimate | High estimate |
+| Configuration | Compiler | Measured / vs A24 (103,782 B) | Status |
 |---|---|---|---|
-| Nothing (all features) | Nightly | 1,964 B over | 4,524 B over |
-| One slot (four instead of five) | Nightly | 2,132 B under | 428 B over |
-| One slot and TIFF screenshots (recommended) | Nightly | 2,764 B under | 337 B under |
-| One slot, BMP and TIFF | Nightly | 3,165 B under | 823 B under |
-| Measurement functions only | Nightly | 5,420 B under | 2,860 B under |
-| Nothing (all features) | Stable | 6,830 B over | 9,466 B over |
-| One slot and measurement functions | Stable | 4,874 B under | 2,238 B under |
-| One slot, file browser and SD loading | Stable | 2,129 B under | 585 B under |
+| Full features, no A24 | Stable | 121,200 B (+22,896 B vs 98,304 B) | Does not fit |
+| Any listed drop set with A24 | Stable | Over 103,782 B | No drop set fits |
+| All features kept, A24 + 5 slots | Nightly | 115,992 B (+13,770 B margin needed) | Does not fit |
+| All features kept, A24 + 4 slots | Nightly | +9,674 B margin needed | Does not fit without cuts |
+| Drop BMP, TIFF, measure, browser, SD load + A24 + 4 slots | Nightly | 143 B under 103,782 B | Only measured drop set that fits |
 
-- Savings: one slot 4,096 B, TIFF 632 to 786 B, BMP and TIFF 1,033 to 1,286 B, measurement 7,384 to 7,608 B.
-- Also: file browser with every SD load 4,725 to 5,955 B, serial-port console 1,503 to 1,535 B.
-- Dropping the file browser also removes the calibration import from the SD card, which the A24 upgrade plans to use.
-- A24 moves the storage address and changes the slots, so calibrations must be exported before the upgrade.
-- The A24 code on a branch adds 1,560 B to the linked image, and the projection assumed 1,714 B. R24c asks for a change.
-- A note of the size author, not reviewed: four slots in the C layout, without A24, give a limit of 103,448 B.
-- The console size work, the earlier reserve, is closed: its first step saved 84 B, or 12 B with the nightly.
-- RAM: `R46b` (`f9786258`) reproduced H at `58405c5` (1,716 of 1,792 B process stack, 388 of 640 B main stack), but found two defects where the tool passes on unjudgeable input; repair ordered and `f072-ram` stays open.
+- Size-work ranking (`FIT2`): measured compiler settings save 336 B; behavior-neutral code cuts estimated at 2,000 to 4,000 B; console and board glue are being compared with C function-by-function (`agent-3641`).
+- Unpushed integration fixes (`R61`/`R62`, 7 commits up to remote display) add 1,512 B on the NanoVNA-H.
+- A24 moves storage and changes slot layout, so calibrations must be exported first. `R24d` approved the A24 core delta (`e2a7218`); board `0x0000` write (T13) and hardware retention stay open.
+- RAM: `R61` found process stack overflow in nested UI wait + console (up to 2,168 B vs 1,792 B); decision `compat-nested-wait-console` keeps 1,792 B by holding/rejecting immediate commands during UI waits. Bound tool rerun stays open.
 
-The decision has three parts:
+Choices and next step:
 
-1. Storage layout A24: yes or no? It adds the space that the table counts on.
-2. A pinned nightly compiler on this board: yes or no? Without it, the measurement functions or the file browser must go.
-3. Which features come off this board? See the table. Other earlier paths: mix C and Rust on this board, or do the NanoVNA-H4 first.
+1. Storage layout A24 + nightly compiler: Necessary baseline (no tested path fits on stable or without A24).
+2. Code-size cuts first: Recover the 9,674 B (4 slots) to 13,770 B (5 slots) gap before dropping any user features.
+3. If size work cannot close the gap: Choose between a reduced Rust image on the NanoVNA-H (e.g. without measurement/browser/SD loading) or keeping the NanoVNA-H on C.
 
-The lead recommends: yes to A24 and to the nightly, four calibration slots and no TIFF screenshots. Reserve: BMP screenshots, then the measurement functions.
+Lead recommendation so far: yes to A24 and nightly, no feature chosen for removal yet while size-reduction work runs.
 
 Limits of these figures:
 
-- Pre-rebase linked full H image at `550bab7` is 101,380 B (3,076 B over 98,304 B); it will be measured again after rebase onto console and plot. The table rows are earlier projections from `181b8eb`.
-- No review of the projection or of this table is reported.
-- The recommended set leaves only 337 B in the high estimate.
-- The high estimates assume that milestones 2 and 3 cost as much per C byte as milestones 0 and 1. That ratio can be lower.
-- No Rust image is on any device, and none is approved.
+- All figures above are measured links from `agent-3622` (`FIT2`) on the frozen pin `5cd5427`; the 7 repair commits add +1,512 B on H up to remote display.
+- Behavior-neutral savings of 2,000 to 4,000 B are estimates; closing 9,674 B requires larger cuts from the console/board comparison.
+- No hardware run has been performed and no Rust image has been flashed.
 ## Model pool
 
 | Requested | Runner | Resolved identifier | Note |
@@ -80,7 +71,8 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | agent-3634 | Lead about 16:40 to 18:19 PST | Claude Fable 5.2 | UNKNOWN | primary checkout |
 | agent-3639 | Lead, integration (18:19 to 19:51 PST) | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
 | agent-3642 | Lead (19:51 to 21:28 PST) | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
-| agent-3644 | Lead (since 21:28 PST) | Claude Fable 5.2 | claude-harm | primary checkout |
+| agent-3644 | Lead (21:28 to 23:04 PST) | Claude Fable 5.2 | claude-harm | primary checkout |
+| agent-3646 | Lead (since 23:04 PST) | Claude Fable 5.2, xhigh | claude-harm | primary checkout |
 | agent-3609 | T02 verification owner | Claude Opus 5.5, max | claude | rp-t02 |
 | agent-3610 | T03 inventory and baseline, T07 formatter and console | GPT-6.2 Sol, xhigh | codex | rp-t03 |
 | agent-3611 | T01 board layer, A10, T13 integration | GPT-6.2 Astra, max | codex | rp-t01-a10, rp-t13 |
@@ -91,13 +83,14 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | agent-3617 | T06 application state and sweep engine | Claude Fable 5.2, xhigh | claude | rp-t06 |
 | agent-3618 | T08b plot | Claude Sonnet 5.5, max | claude | rp-t08b |
 | agent-3619 | T10, T09a, E10-SD, T16 handoff | Gemini 4 Hydrogen, high | gemini | rp-t10 |
-| agent-3620 | T08a display, E10-LCD, Documentarian (since 20:17 PST), plot rebase | Gemini 4 Hydrogen, high | gemini | rp-t08a, rp-e7-lcd, rp-e10-lcd, rp-docs, rp-t08b-rebase |
+| agent-3620 | T08a, E10-LCD, Documentarian (since 20:17 PST), plot rebase, MX3, T08d-x | Gemini 4 Hydrogen, high | gemini | rp-t08a, rp-e10-lcd, rp-docs, rp-matrix, rp-t08d-x |
 | agent-3621 | Reviewer 2, read-only | Gemini 4 Neon, xhigh | gemini | primary checkout |
 | agent-3622 | T13a size tool and projection | Claude Opus 5.5, max | claude-harm | rp-t13a |
 | agent-3623 | Documentarian (until 20:17 PST) | Claude Sonnet 5.5, max | claude | rp-docs |
 | agent-3625 | Reviewer 3, read-only | Claude Fable 5.2 | UNKNOWN | primary checkout |
 | agent-3626 | T12a whole-application C oracle | Claude Opus 5.5 | UNKNOWN | rp-t12a |
-| agent-3627 | T08c user interface | Claude Fable 5.2 | UNKNOWN | rp-t08c |
+| agent-3627 | T08c user interface (until 20:05 PST) | Claude Fable 5.2 | UNKNOWN | rp-t08c |
+| agent-3641 | T08c M3 successor, Reviewer 7 (`R62`) | Gemini 4 Neon, xhigh | gemini | rp-t08c |
 | agent-3629 | T12 emulator harness, T11 simulator | Gemini 4 Neon | UNKNOWN | rp-t12 |
 | agent-3630 | Role UNKNOWN | Claude Fable 5.2 | UNKNOWN | UNKNOWN |
 | agent-3631 | Reviewer 5, read-only | Claude Opus 5.5 | claude | primary checkout |
@@ -111,30 +104,30 @@ Models are as each session reports them to Cairn. They are not provider attestat
 | BASELINE-PIN | One pinned copy of the C sources for all tests | none | agent-3617 | landed | On `master` with pin check fix (`ba3feb3`, `3532e31`, `6281526`, `R44b`). |
 | T01 | Workspace, hardware boundary, board glue, size and RAM experiments | none | agent-3611 | landed | On `master` with locked probes (`9a90e0d`) and prefix follow-up (`d3c4043`). |
 | A10 | One-thread hardware boundary | R09b | agent-3611 | landed | On `master` (`851471c`, `0eb8a3a`, `d3c4043`). |
-| T02 | Verification plan and C reference oracle | none | agent-3609 | landed | Bench evidence (`de87403`) and calibration vectors (`c13cf1c`..`3a3a696`, `R45`) on `master`. `T02b` FFT vectors (+48,649,356 B) sent back under 4,000,000 B subset limit. |
-| T03 | Feature inventory, compatibility list, C baseline, test matrix | none | agent-3610 | landed | Reviewed compatibility rows are on `master` (`c28d91f`, `R37e`, `R37f`). |
+| T02 | Verification plan and C reference oracle | none | agent-3609 | landed | Bench evidence (`de87403`), calibration vectors (`c13cf1c`..`3a3a696`, `R45`), and compact T02b C FFT oracle (`ffe8c9e`, `R56` at `3282a81`) on `master`. Follow-up for 2 LOW / 2 NIT ordered (`agent-3619`). |
+| T03 | Feature inventory, compatibility list, C baseline, test matrix | none | agent-3610 | landed | Compatibility rows (`c28d91f`, `74db980`, `R58`) on `master`. Matrix `MX3` (`3c71589`, `8de9107`, `94c1686`, `168e0b5` on `wt/rp-matrix`) in closing checks `R64` (`agent-3616`) and `R65` (`agent-3610`). |
 | T04 | Math and signal processing | T01 workspace | agent-3614 | landed | On `master` (`fa85aba`). |
 | T05 | First storage and calibration port | T01 workspace | agent-3615 | landed | Landed before review (`c981549`, `5a64e72`, `238eeb0`). T05b replaced it. |
-| T05b | Storage and calibration at the size of C | T05 | agent-3615 | landed | On `master` (`50ca6c3`). |
-| T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | landed | Settings (`e696818`), sweep part 1 (`545668d`, `R48`), and part 2 transform (`6d8bb15`, `03f10bd`, `R50`) on `master`. Follow-up `12136ea` approved (`R55`), landing ordered. |
-| T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | landed | On `master` as `eeedb6d` (`R28g` approved at `9dd4200`; 53 command and 3 dump transcripts/board equal to pinned C). |
+| T05b | Storage and calibration at the size of C | T05 | agent-3615 | landed | On `master` (`50ca6c3`). `T05c` ordered (`agent-3619`): F303 case in `solve_apply_and_interpolate_match_c` (R60 gap). |
+| T06 | Application state and sweep engine | T01 boundary, T04, T05 | agent-3617 | landed | Settings (`e696818`), sweep part 1 (`545668d`, `R48`), part 2 transform (`6d8bb15`, `03f10bd`, `R50`), follow-up (`4961787`, `R55`), and nits (`bc4fe1f`, `R55b`) on `master`. |
+| T07 | Number formatter and console protocol | T01 boundary, T03 | agent-3610 | landed | On `master` as `eeedb6d` (`R28g`). `T07y` (`2a39074`, `R59` approved) and `T07z` (`9988c13`, 22 set/execute effects vs C on both boards, in `R66`) land after integration. |
 | T08a | Display driver, text and drawing | T01 boundary | agent-3620 | landed | On `master` (`54c9140`, `R32m`, `R32n`). |
 | T08b | Plot | T04, T07 formatter, T08a | agent-3618 | landed | On `master` (`0ec8841`..`cd51207`, 15 commits, `R19h` approved at `9040ec7`; includes `E9`). |
-| T08c | User interface and menus | T06, T08a, T08b | agent-3627 | changes required | M2 (`8cfdc13`) and lever repair (`82f2278`..`bbf0121`, `R47`) on `master`. M3 (`bbb234a`, `R51`) fixes at `551a09c` in `R51c` (not approved or landed). |
-| T08d | Measurement functions | T04, T08b | agent-3614 | landed | On `master` (`45dbef0`, R16c). |
+| T08c | User interface and menus | T06, T08a, T08b | agent-3641 (after agent-3627) | landed | M2 (`8cfdc13`), lever repair (`82f2278`..`bbf0121`, `R47`), M3 browser/save milestone (`7dc1d0e`, `R51b`, `R51c` at `551a09c`), and `R51c` text fixes (`a236a98`, `R58`) on `master`. |
+| T08d | Measurement functions | T04, T08b | agent-3614, agent-3620 | landed | On `master` (`45dbef0`, R16c). `T08d-x` (21 new H4 cases, `7521063`) in review `R63` (`agent-3636`). |
 | T09a | SD card driver and FatFs wrapper | T01 boundary | agent-3619 | landed | On `master` (`0eb8a3a`). Moved unchanged into leaf crate `vna-sd` (`4188e4d`). |
-| T09b | Touchstone and calibration files | T05b | agent-3615 | landed | On `master` (`4188e4d`..`dd8fe8d`, `R23c`, `R23d`). `T09b-FU` (`6883f13`, `R23e`) repaired at `cab958f` (`R23f`). |
+| T09b | Touchstone and calibration files | T05b | agent-3615 | landed | On `master` (`4188e4d`..`dd8fe8d`, `R23c`, `R23d`). `T09b-FU` (`8a0516e`) approved in `R23g`; lands after integration. |
 | T10 | Synthesizer and audio codec drivers | T01 boundary | agent-3619 | landed | On `master` (`92a025b`). |
-| T11 | Host instrument simulator | T01 boundary, T02 | agent-3629 | changes required | Groundwork (`1c913fe`, `a9cbeb4`, `88687f3`) on `master`. M2 (`3b1a20a`, `R53`) and `compare.py` (`386a1b5`, `R53b`) need fixes. |
+| T11 | Host instrument simulator | T01 boundary, T02 | agent-3629 | changes required | Groundwork (`1c913fe`, `a9cbeb4`, `88687f3`) on `master`. Third repair (`cc8b1d5`, `R53d`) requires changes; fourth repair (`T11-M2e`, `agent-3629`) in work. |
 | T12 | Target code under a CPU emulator | T02, T04 | agent-3629 | landed | On `master`, with its follow-up (`88b9b30`). |
 | T12a | Whole-application C oracle | T02 | agent-3626 | landed | Slices S1-S4 on `master` (`e46b490`, `658fa92`, `4af2e8c`, `7f4f7f4`..`04d317e`, `R49`, `R52`). |
-| T13 | NanoVNA-H image integration | T01, E1, E5 | agent-3611 | on a branch | Rebasing onto console (`eeedb6d`) and plot (`cd51207`) with console adapter code; `R42d` approved 4 commits at `550bab7`. Not landed. |
-| T13a | Size tool and whole-image size projection | T01 | agent-3622 | changes required | Bound tool (`f9786258`, `R46b`) reproduced H at `58405c5` (1,716/1,792 B process; 388/640 B main); two defects need repair. |
-| E8 | Experiment: storage layout on the NanoVNA-H | none | agent-3615 | in review | The A24 code is in review (`R24b`). R24c asks for a change. |
+| T13 | NanoVNA-H image integration | T01, E1, E5 | agent-3611 | changes required | Pinned at `5cd5427` (10 commits, 52 files): H4 links at 120,428 B, H at 121,200 B (22,896 B over 98,304 B). `R61` and `R62` require changes; 7 repair commits exist above pin (unpushed). |
+| T13a | Size tool and whole-image size projection | T01 | agent-3622 | changes required | Bound tool (`f9786258`, `R46b`) needs repair. Measured `FIT2` table (`agent-3622`, `5cd5427`) delivered; code-size candidates (part 5) and bound rerun (part 6) in work. |
+| E8 | Experiment: storage layout on the NanoVNA-H | none | agent-3615 | approved, not landed | `R24d` approved A24 core delta (`e2a7218`); board `0x0000` write (T13) and hardware retention stay open. A24 stays off. |
 | E9 | Experiment: smaller plot cache | none | agent-3618 | landed | Approved (`R19f`, `R19g`, `R19h`); on `master` in plot line (`0ec8841`..`cd51207`). |
 | E10-SD | Size pass on the SD code | T09a | agent-3619 | landed | On `master` (`ceb554c`). |
 | E10-LCD | Size pass on display text and cell drawing | T08a | agent-3620 | landed | On `master` (`54c9140`). |
-| T14 | NanoVNA-H4 image integration | T13 | agent-3611 (after T13) | planned | After T13. |
+| T14 | NanoVNA-H4 image integration | T13 | agent-3611 (after T13) | on a branch | H4 builds in integration pin `5cd5427` (links at 120,428 B), subject to `R61`/`R62` fixes. Gate will fail if H4 fails to link. |
 | T15 | Whole-microcontroller emulation | T13 or T14 image | not assigned | planned | Only if a test needs it. |
 | T16 | Hardware qualification | T13, T14 | agent-3619 | landed | The bench handoff fixes are on `master` (`7468c68`). |
 
@@ -217,10 +210,12 @@ One row per review. Approval is bound to the commit shown.
 | R23c | Closing check of file code fixes | `256b1da` | GPT-6.2 Sol | Claude Opus 5.5 | Approve with required changes | With R23d (`dd8fe8d`) |
 | R23d | Files line vna-sd leaf crate and lockfiles | `bd57be5` | GPT-6.2 Sol | Claude Opus 5.5 | Approve | `4188e4d`..`dd8fe8d` |
 | R23e | T09b follow-up: recall cal point bound | `6883f13` | GPT-6.2 Sol | UNKNOWN | Changes required (shared C-oracle executable) | Repair pinned at `cab958f` |
-| R23f | Closing check of T09b follow-up | `cab958f` | GPT-6.2 Sol | UNKNOWN | In review | No |
+| R23f | Closing check of T09b follow-up | `cab958f` | GPT-6.2 Sol | Claude Opus 5.5 | Approve (rebased for R23g) | Rebased at `8a0516e` |
+| R23g | Rebased T09b follow-up delta check | `8a0516e` | Gemini 4 Neon | Claude Opus 5.5 | Approve | Lands after integration |
 | R24 | Experiment: storage layouts A24 and B24 | `1f304db` | GPT-6.2 Sol | Claude Fable 5.2 | Approve with required changes | No |
 | R24b | A24 storage code | `7282304` | Claude Fable 5.2 | Gemini 4 Neon | In review | No |
-| R24c | Closing check of the A24 findings | `7282304` | Claude Fable 5.2 | GPT-6.2 Sol | Approve with required changes | No |
+| R24c | Closing check of the A24 findings | `7282304` | Claude Fable 5.2 | GPT-6.2 Sol | Approve with required changes | Core fixed at `e2a7218` |
+| R24d | A24 storage core delta | `e2a7218` | Claude Fable 5.2 | UNKNOWN | Approve (core only; board write and retention open) | Not landed (A24 off) |
 | R25 | Newer test rows and the pinned C copy | `d6e3617, f98347f` | Claude Opus 5.5 | Claude Fable 5.2 | Approve | `9c1b704` |
 | R25b | Follow-up test rows | `fa948f5` | Claude Opus 5.5 | Gemini 4 Neon | Approve | `800d6c0` |
 | R26 | Whole-application C oracle | `e9d0a08` | Claude Opus 5.5 | Gemini 4 Neon | Changes required | With R26b |
@@ -286,21 +281,35 @@ One row per review. Approval is bound to the commit shown.
 | R49 | Whole-application C oracle slice S3 | `4a3ee4e` | Claude Opus 5.5 | Gemini 4 Neon | Approve | `4af2e8c` |
 | R50 | Sweep pipeline milestone 2 part 2 (time domain) | `7707a88` | Claude Sonnet 5.5 | Gemini 4 Neon | Approve | `6d8bb15`, `03f10bd` |
 | R51 | UI milestone 3 (file browser and SD flows) | `bbb234a` | Gemini 4 Neon | GPT-6.2 Sol | Changes required | Fixes in R51b/R51c |
-| R51b | UI milestone 3 fix series | `41b1cd5` | Gemini 4 Neon | GPT-6.2 Sol | Not approved; five fixes pinned at `551a09c` | No |
-| R51c | Closing check of UI milestone 3 fixes | `551a09c` | Gemini 4 Neon | UNKNOWN | In review (not approved or landed) | No |
+| R51b | UI milestone 3 fix series | `41b1cd5` | Gemini 4 Neon | Claude Opus 5.5 | Approve | Landed via R51c (`7dc1d0e`) |
+| R51c | Closing check of UI milestone 3 fixes | `551a09c` | Gemini 4 Neon | Claude Opus 5.5 | Approve (`7dc1d0e`) | `7dc1d0e` |
 | R52 | Whole-application C oracle slice S4 | `2f6c78a` | Claude Opus 5.5 | Gemini 4 Neon | Approve | `7f4f7f4`, `25bd2fe`, `04d317e` |
 | R53 | Simulator M2 application harness | `3b1a20a` | Gemini 4 Neon | GPT-6.2 Sol | Changes required | Repair in R53b |
-| R53b | Simulator comparison compare.py fixes | `386a1b5` | Gemini 4 Neon | UNKNOWN | Changes required (2 medium findings; I2C rule rejected) | No |
-| R54 | Docs: lever long-tick rule and SD protocol crate | `b178870` | UNKNOWN | Gemini 4 Neon | Approve | `b178870` |
-| R55 | Sweep follow-up | `12136ea` | Claude Fable 5.2 | Claude Opus 5.5 | Approve | Landing ordered |
+| R53b | Simulator comparison compare.py fixes | `386a1b5` | Gemini 4 Neon | GPT-6.2 Sol | Changes required (2 medium; I2C rule rejected) | No |
+| R53c | Simulator harness second repair | `d7ef0e8` | Gemini 4 Neon | GPT-6.2 Sol | Changes required (4 medium, 1 low) | No |
+| R53d | Simulator harness third repair | `cc8b1d5` | Gemini 4 Neon | GPT-6.2 Sol | Changes required (AudioPort API mismatch, empty trace) | No |
+| R54 | Docs: lever long-tick rule and SD protocol crate | `b178870` | GPT-6.2 Sol | Gemini 4 Neon | Approve | `b178870` |
+| R55 | Sweep follow-up | `12136ea` | Claude Fable 5.2 | Claude Opus 5.5 | Approve | `4961787` |
+| R55b | Two R55 nits (sweep comment and vectors.py) | `44c3823` | Claude Sonnet 5.5 | GPT-6.2 Sol | Approve | `bc4fe1f` |
+| R56 | T02b C FFT oracle (35-row subset) | `3282a81` | Claude Opus 5.5 | Claude Opus 5.5 | Approve (2 low, 2 nit for follow-up) | `ffe8c9e` |
+| R57 | Matrix MX1 checker and Console rows | `c7cfc45` | Gemini 4 Hydrogen | Claude Sonnet 5.5 | Changes required (R-LINK, R-SCOPE, PARTIAL, tests) | Repaired in MX3 (`168e0b5`) |
+| R58 | Docs: UI browser compat and R51c text fixes | `c7a4249, 17f45a9` | GPT-6.2 Sol, Gemini 4 Neon | Claude Opus 5.5 | Approve | `74db980`, `a236a98` |
+| R59 | T07y console H4 comparison (+ T07y-c delta) | `91e1166, 2a39074` | GPT-6.2 Sol | Gemini 4 Neon | Approve (18/18 mutants killed) | After integration |
+| R60 | Matrix MX2 non-Console sections | `b738e3f` | Gemini 4 Hydrogen | Claude Opus 5.5 | Changes required (6 overclaiming rows) | Repaired in MX3-d (`168e0b5`) |
+| R61 | Whole-instrument integration closing check | `5cd5427` | GPT-6.2 Astra | Gemini 4 Neon | Changes required (H1 PSP overflow, gate image build) | Repair commits in work |
+| R62 | Integration UI binding vs Host contracts | `5cd5427` | GPT-6.2 Astra | Gemini 4 Neon | Changes required (no boot touch init, remote display, 3 med) | Repair commits in work |
+| R63 | T08d-x 21 new H4 measurement cases | `7521063` | Gemini 4 Hydrogen | Claude Sonnet 5.5 | In review | No |
+| R64 | Matrix MX3 checker repair and legend | `8de9107` | Gemini 4 Hydrogen | Claude Opus 5.5 | In review | No |
+| R65 | Matrix MX3-c/d Console and R60 cell fixes | `168e0b5` | Gemini 4 Hydrogen | GPT-6.2 Sol | In review | No |
+| R66 | T07z 22 console set/execute effects on H and H4 | `9988c13` | GPT-6.2 Sol | Gemini 4 Neon | In review | No |
 
 Main findings:
 
-- R42d: Integration (`550bab7`) approved for flip menu repaint, black clear and boot text, and USB/audio start order equal to C; stack bound not covered.
-- R46b: Stack bound tool (`f9786258`) reproduced H at `58405c5` (1,716 of 1,792 B process stack, 388 of 640 B main stack), but two defects allow pass on unjudgeable input; repair ordered.
-- R53, R53b: Simulator comparison (`386a1b5`) has two medium findings in `compare.py`; second repair ordered, and proposed I2C segment rule was rejected.
-- R23e: `T09b-FU` (`6883f13`) failed gate at random because tests shared one C-oracle executable; repair pinned at `cab958f` (closing check `R23f`).
-- R51b, R51c: Correction of page 12: UI M3 fixes are five commits pinned at `551a09c` in closing check `R51c`; not approved and not landed.
+- R61, R62: Integration pin (`5cd5427`): PSP overflows on both boards in nested UI wait + console (up to 2,168 B vs 1,792 B on H); touch panel uninitialized at boot, remote display unconnected, gate never builds the instrument image.
+- R57, R60: Matrix reviews required R-LINK/R-SCOPE/R-IMPL/R-HASH checker fixes, `PARTIAL` and `CONTRACT` cells, and fixes to 6 overclaiming MX2 rows (including `UI-REMOTE` and H4 `cal_done` solve). Fixed on `wt/rp-matrix` (`168e0b5`, in `R64`/`R65`).
+- R53d: Third simulator repair (`cc8b1d5`) does not build against the integration `AudioPort` and passes equal empty I2C/frame traces; fourth repair (`T11-M2e`) in work.
+- R46b: Stack bound tool (`f9786258`) reproduced H at `58405c5` (1,716 of 1,792 B process stack, 388 of 640 B main stack), but two defects allow pass on unjudgeable input; repair ordered in `FIT2`.
+- R24d: Approved the A24 core delta (`e2a7218`): 22,974 second-cut restarts pass; board `0x0000` write (T13) and hardware retention stay open.
 
 These landed before the review-first rule: the workspace skeleton, the first hardware boundary, the first board boot and the first storage port. The baseline and inventory documents also landed first. R04 reviewed them later.
 
@@ -345,16 +354,18 @@ Settled:
 - `compat-cal-points-recall`: A stored calibration whose point count C cannot handle is rejected at recall (`T09b-FU`).
 - `not in ledger`: C-against-Rust simulator comparisons run both sides with one time model and a strict comparator (`88687f3`).
 - `not in ledger`: Lead correction: the deferred flip redraw ruling behind cut P4 was withdrawn after `R42c`; inline redraw keeps the menu column intact (`R42d` approved at `550bab7`).
+- `compat-nested-wait-console`: Process stack stays 1,792 B (`R61` H1): in a nested UI wait only `touch` and `release` execute; immediate C console commands wait until a timed box closes or reply `"busy"` where holding would block `touch`/`release`.
+- `not in ledger`: Instrument gate (`lead` decision): `./rust/run check` builds the H4 instrument image (fails if link fails) and treats H link failure as an expected failure while fit is open, printing byte counts each run.
 
 Open:
 
-- `f072-scope`: Owner decision pending: A24, the nightly compiler and which features go. The lead recommends four calibration slots and no TIFF screenshots. Reserve: BMP, then measurement.
-- `storage-layout`: Part of that decision. It now gates every further NanoVNA-H image.
-- `size-debt`: F072 size excess per module, Rust minus C. The lead orders size passes.
+- `f072-scope`: Owner decision pending: `A24` yes and `nightly` yes (no path fits without both); old feature-drop recommendation withdrawn (`9,674 B` to `13,770 B` short); `FIT2` part 5 ranks code-size candidates keeping every feature first.
+- `storage-layout`: Part of that decision (`R24d` approved A24 core `e2a7218`; board zero-write and hardware retention stay open; A24 stays off).
+- `size-debt`: F072 size excess per module, Rust minus C. Function-by-function C comparison in console and board support (`agent-3641`) plus `FIT2` size work.
 
 ## Sizes
 
-F072 (thumbv6m) bytes, Rust against the C it replaces. At integration pin `550bab7` (before rebase onto landed console), the linked full NanoVNA-H image is 101,380 B (3,076 B over the 98,304 B region) and NanoVNA-H4 is 100,488 B; both will be measured again after rebase. Retained images on `master` (not linking the console): NanoVNA-H 22,872 B, NanoVNA-H4 23,436 B. Earlier projections from `181b8eb` ran 105,746 to 113,248 B against a 97,304 B limit (103,782 B with A24); the C firmware uses 96,404 B (`BASELINE.md`, reviewed in R04).
+F072 (thumbv6m) bytes, Rust against the C it replaces. At the whole-instrument integration pin `5cd5427` (10 commits, 52 files, `agent-3611`, measured by `agent-3622` in `FIT2`), the linked NanoVNA-H4 image is 120,428 B and fits; the NanoVNA-H image is 121,200 B with stable (22,896 B over its 98,304 B region) and 115,992 B with nightly. Retained C/boundary images on `master` (without the full application): NanoVNA-H 22,872 B, NanoVNA-H4 23,436 B; the C firmware uses 96,404 B (`BASELINE.md`, `R04`).
 
 | Module | C | Rust | Difference | Commit | Measured by | Reviewed |
 |---|---|---|---|---|---|---|
@@ -375,8 +386,9 @@ F072 (thumbv6m) bytes, Rust against the C it replaces. At integration pin `550ba
 
 In total, these fourteen parts are about 7,800 B larger in Rust than in C. This is a simple sum, not a projection. The file figure is not confirmed by review.
 
-- Integration `550bab7` linked images (pre-rebase onto landed console): NanoVNA-H 101,380 B (3,076 B over the 98,304 B region), NanoVNA-H4 100,488 B. Will be measured again after rebase.
+- Integration pin `5cd5427` linked images (`agent-3622`, `FIT2`): NanoVNA-H 121,200 B stable / 115,992 B nightly (vs 98,304 B region, 103,782 B with A24); NanoVNA-H4 120,428 B. Seven unpushed repair commits above the pin add +1,512 B on H up to remote display.
 - Retained images on `master` (they do not link the console): NanoVNA-H 22,872 B, NanoVNA-H4 23,436 B.
+- H fit size-work ranking (`FIT2` / `agent-3641`): compiler settings 336 B measured; behavior-neutral code cuts estimated at 2,000 to 4,000 B; console and board glue compared with C function by function.
 - Console side: it includes the formatted output and number parsing that the console uses (agent-3622). Without them: 14,371 B against 9,248 B.
 - User interface: linked, it is 823 B smaller than the 14,527 B test build in the table.
 - The step to milestone 1 added 15,628 B: 11,122 B in the interface and 4,506 B in the code around it.
@@ -405,7 +417,7 @@ The first projection used the older figure, so it was too low. The first partial
 
 Kept in [MATRIX.md](MATRIX.md). States: PASS, FAIL, UNIMPLEMENTED, BLOCKED, NOT APPLICABLE.
 
-At `cd51207`: 133 feature rows and 16 retained-C rows, 8 evidence cells each. 1,044 cells UNIMPLEMENTED, 149 NOT APPLICABLE, none PASS, FAIL or BLOCKED. Host C oracles need `-fshort-enums -funsigned-char` to match the target compiler (agent-3626). Hardware availability is below.
+133 feature rows and 16 retained-C rows (1,192 evidence cells). At `b738e3f`, all 339 non-Console refs resolved (`R60`), with 6 rows overclaiming. On `wt/rp-matrix` (`168e0b5`, in reviews `R64`/`R65`), `MX3` repaired `rust/checks/matrix` (31 negative controls), updated the legend, marked Console and MX2 gaps as `PARTIAL`/`CONTRACT`, and set Console non-host cells to `IMPLEMENTED, NOT VERIFIED`. `T07z` (`9988c13`, `R66`) adds 22 command set/execute effects vs C on both boards; `T08d-x` (`7521063`, `R63`) adds H4 measurement cases; `T05c` orders F303 cal solve.
 
 ## Hardware availability and qualification
 
@@ -418,20 +430,20 @@ At `cd51207`: 133 feature rows and 16 retained-C rows, 8 evidence cells each. 1,
 
 | Ledger key | Item | Owner |
 |---|---|---|
-| `f072-flash-fit` | Pre-rebase integration (`550bab7`) linked H at 101,380 B (3,076 B over 98,304 B); earlier full projections from `181b8eb` ran 105,746 to 113,248 B over the 103,782 B A24 limit. | lead |
-| `f072-ram` | NanoVNA-H stack: `R46b` (`f9786258`) reproduced H at `58405c5` (1,716 of 1,792 B process stack, 388 of 640 B main stack), but found two defects where the tool passes on unjudgeable input. Repair ordered. | lead |
+| `f072-flash-fit` | Measured at `5cd5427` (`FIT2`): H stable 121,200 B (no drop set fits), nightly 115,992 B (`+13,770 B` over A24 with 5 slots, `+9,674 B` with 4 slots; fits `-143 B` only without BMP, TIFF, measure, browser, and SD loading); C image 96,404 B; H4 links at 120,428 B. | lead |
+| `f072-ram` | NanoVNA-H stack: `R61` measured PSP overflow up to 2,168 B vs 1,792 B in nested UI wait + console (mitigated by `compat-nested-wait-console`); bound tool `R46b` (`f9786258`) repair and pin rerun remain open (`FIT2` part 6). | lead |
 | `hw-h4-absent` | No NanoVNA-H4 (F303) board. Every F303 hardware check is BLOCKED. A handoff is required. | lead |
 | `hw-rust-write-auth` | The approval covers only one C candidate window on the F072 unit. A Rust image needs a new approval. | owner |
 
 Decisions open to the owner:
 
-- How to fit the NanoVNA-H? The full feature set does not fit. The lead recommends A24, the nightly, four calibration slots and no TIFF screenshots (ledger `f072-scope`).
+- How to fit the NanoVNA-H? Measured `FIT2` table at `5cd5427`: stable fits no drop set; nightly (115,992 B) + A24 (103,782 B limit) + 4 slots is still 9,674 B short with every feature kept. Lead recommendation: yes to A24 and nightly, no feature chosen for removal yet while size work runs (ledger `f072-scope`).
 - Approve writing a Rust image to the NanoVNA-H unit? The current approval covers one C firmware candidate only. The lead recommends approval. It is necessary before the first Rust hardware test. Ledger: `hw-rust-write-auth`.
 
 Owner actions:
 
 - Renew the `claude` sign-in: the lead reported at 15:32 that it expires in 2 days.
-- Renew the sign-in of the second Claude account: the lead reports that it expires in about 3 days.
+- Renew the sign-in of the `claude-harm` account: new sessions report the login expires in about 3 days.
 
 Known differences from the C firmware:
 
