@@ -5,6 +5,48 @@
 
 static TABLE: [u16; 8] = [1, 3, 7, 15, 31, 63, 127, 255];
 
+/// A module named `fmt` in a crate whose name ends in `core` (`selftest_core`):
+/// the core::fmt check must not take it for core::fmt.
+pub mod fmt {
+    /// Sum of the decimal digits.
+    #[inline(never)]
+    pub fn digit_sum(mut value: u32) -> u32 {
+        let mut sum = 0;
+        while value != 0 {
+            sum += value % 10;
+            value /= 10;
+        }
+        sum
+    }
+}
+
+/// The only caller of standard-library code here: core's UTF-8 validator, kept
+/// out of line by its two call sites, is charged to this module, which the
+/// selftest checks against the symbol table.
+pub mod alpha {
+    #[inline(never)]
+    pub fn valid_text(bytes: &[u8]) -> bool {
+        core::str::from_utf8(bytes).is_ok()
+    }
+
+    #[inline(never)]
+    pub fn valid_halves(bytes: &[u8]) -> bool {
+        let (head, tail) = bytes.split_at(bytes.len() / 2);
+        core::str::from_utf8(head).is_ok() && core::str::from_utf8(tail).is_ok()
+    }
+}
+
+/// Digit sum of the value, plus 1 when the bytes are UTF-8 and 2 when both
+/// halves are.
+///
+/// # Safety
+/// `bytes` must point to `count` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn st_check(value: u32, bytes: *const u8, count: usize) -> u32 {
+    let text = unsafe { core::slice::from_raw_parts(bytes, count) };
+    fmt::digit_sum(value) + u32::from(alpha::valid_text(text)) + 2 * u32::from(alpha::valid_halves(text))
+}
+
 /// Sums the table entries selected by the low three bits of each mask byte.
 #[unsafe(no_mangle)]
 pub extern "C" fn st_sum(masks: *const u8, count: usize) -> u32 {

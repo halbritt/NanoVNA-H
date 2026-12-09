@@ -7,6 +7,8 @@ edition = "2024"
 publish = false
 
 [lib]
+# The crate name ends in `core` on purpose (its module `fmt` is not core::fmt).
+name = "selftest_core"
 crate-type = ["staticlib"]
 path = "src/lib.rs"
 test = false
