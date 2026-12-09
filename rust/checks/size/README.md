@@ -439,6 +439,37 @@ six calls of 58405c5 unresolved (five in `capture`, whose vtable is the
 result of `DisplayRead::capture`, and the cell callback in `Port::draw`); the
 bound over the other calls is the same 1,716 B.
 
+At 5cd5427 (the integration pin) the tool reads the integrator's measurement
+ELF (sha256 a68b44fa...; a build of the commit here without full DWARF
+differs from it only in the 7 bytes of the build time) with the DWARF of a
+full-DWARF build of the commit (16 B longer, so its addresses differ; the
+tool carries functions over by name). `h.toml` was
+established again for this pin: the deferred handler call is back in
+`Port::service`, with rules for the three service entries that pass `false`;
+script commands are limited to the rows with `SCRIPT`; the file paths (the
+`OpenFile`, image `Screen`, codec and `DiskBackend` calls and the closures of
+`with_file` and `scan`) have entries; and `with_file`'s closure and
+`fmt::format`'s sink follow the direct caller (`direct = true` rules), as
+each caller passes one constant. Two tool changes came with it: LLVM's inline
+jump table after `adr` and a register-offset load, and the `direct` rules.
+All 180 register calls resolved and all 26 jump tables were read. The process
+stack bound is 2,340 B of 1,792 B (over by 548 B): the deepest chain is a
+`.cmd` script's `msg 0` message box waiting in `Host::wait` while the console
+runs `trace`, whose UART write sleeps on a full queue (down to the thread
+switch, with the lock held); the deepest interruptible chain is 2,248 B plus
+68 B. The main stack bound is 388 B. The tool finds the chains of agent-3613's
+R61 and acd830df without an entry for them: the deepest chain through
+`show_message` is 2,340 B (R61 1b: 2,276 B on sleep, 2,312 B with an
+interrupt), through `draw_page` 2,172 B (delete or page turn: 1,980 B,
+2,016 B), through `save_file` 2,116 B (named save: 1,812 B, 1,848 B), through
+`StorageControl::calibrate` 1,852 B (a console command below a menu
+calibration: about 1,672 B), through `Export::prepare` 2,116 B and
+`remeasure_import_grid` 2,012 B (reacquisition: 1,712 B), through
+`handlers::usart` 2,148 B (about 1,680 B) and through `chThdSleep` 2,052 B.
+38 register calls take the methods of more than one trait at their slot (the
+tool does not tell which field of a struct holds the vtable); that is an
+overestimate, not a hole.
+
 The self-test covers:
 - frames over the control flow graph, including a shrink-wrapped return and
   a cold block after an early `add sp`; the frame pointer epilogue, a
@@ -476,7 +507,8 @@ Limits:
   takes such a call: `Wire::usb_session_active` calls `connected` and
   `generation` on its `dyn Cdc` (wire.rs:158-160), and the tool adds the
   `Serial` and `Monotonic` methods at the same slots; without those three
-  edges the chain would be 1,692 B, not 1,716 B. A vtable that has no DWARF
+  edges the chain would be 1,692 B, not 1,716 B. At 5cd5427 a `trait` entry
+  for `usb_session_active` removes them. A vtable that has no DWARF
   variable is found only as a supertrait of one that has.
 - An `add` or `sub` of sp by a register that holds no known constant stops
   the tool; `msr` never changes a frame.
