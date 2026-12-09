@@ -360,7 +360,7 @@ pub fn menu<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mask: u32) {
     let left = board.lcd_width as i32 - width;
     let height = host.ui().menu_button_height as i32;
     let mut y = BUTTON_Y_OFFSET as i32;
-    let mut index = Some(host.ui().current_menu());
+    let mut index = menu::first_item(board.h4, host.ui().current_menu());
     let mut position = 0;
     while position < BUTTON_MAX as u32
         && let Some(at) = index

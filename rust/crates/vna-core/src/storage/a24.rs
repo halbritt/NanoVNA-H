@@ -72,7 +72,7 @@ use super::{CONFIG_MAGIC, Error, ImageError, MIN_SWEEP_POINTS, PAGE_SIZE, PROPER
 
 /// The slot count. This is the one place in this crate that sets it: the
 /// first slot, the metadata payload and its length word follow from it.
-pub const SLOTS: u16 = 5;
+pub const SLOTS: u16 = 4;
 /// Each slot has two pages.
 pub const SLOT_BYTES: u32 = 2 * PAGE_SIZE;
 /// The end of the flash of the STM32F072xB.
@@ -80,7 +80,7 @@ pub const END: u32 = 0x0802_0000;
 /// The first metadata page. The second one follows it.
 pub const METADATA: u32 = END - 2 * PAGE_SIZE;
 /// The first byte of slot 0. The firmware image ends below this address:
-/// 0x0801A000 with five slots.
+/// 0x0801B000 with four slots.
 pub const START: u32 = METADATA - SLOTS as u32 * SLOT_BYTES;
 
 /// Bytes of the C record before the coefficients.
@@ -124,7 +124,7 @@ const _: () = {
     // The two metadata pages differ in the address bit of the page size.
     assert!(METADATA & PAGE_SIZE == 0 && PAGE_SIZE.is_power_of_two());
     assert!(METADATA == 0x0801_f000);
-    assert!(SLOTS != 5 || START == 0x0801_a000);
+    assert!(SLOTS != 4 || START == 0x0801_b000);
 };
 
 /// CRC-32 as zlib computes it; `seed` is the CRC of the bytes before.

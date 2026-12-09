@@ -84,8 +84,8 @@ const fn rgb565_workspace(cell_count: usize) -> usize {
 /// The slot count of H with storage layout A24 (feature a24-storage, vna-core
 /// storage/a24.rs). Each slot has two pages; two metadata pages from
 /// 0x0801F000 follow the slots. This is the one place in this crate that sets
-/// the count; the first saved byte follows from it: 0x0801A000 with five.
-const H_SPLIT_SLOTS: u8 = 5;
+/// the count; the first saved byte follows from it: 0x0801B000 with four.
+const H_SPLIT_SLOTS: u8 = 4;
 
 pub const H: Capabilities = Capabilities {
     max_points: 101,

@@ -1007,19 +1007,19 @@ fn c_records_stay_valid_until_their_pages_are_erased() {
     };
     assert_eq!(c_valid(&flash), [true; 6]);
     assert!(observe(&flash).nothing());
-    // The first save writes the metadata page 0x0801F000, where C slot 4
-    // ends. The C configuration at 0x0801F800 stays.
+    // With 4 slots (0x0801B000..0x08020000), C slots 0 and 1 are below START.
+    // The first save writes metadata page 0x0801F000 (end of C slot 4).
     run(&mut flash, &Op::Config(config(&mut rng))).unwrap();
     assert_eq!(c_valid(&flash), [true, true, true, true, false, true]);
-    // The second save takes the page of the C configuration.
+    // The second save takes the page of the C configuration (0x0801F800).
     run(&mut flash, &Op::Config(config(&mut rng))).unwrap();
     assert_eq!(c_valid(&flash), [true, true, true, true, false, false]);
-    // A save of slot 1 erases 0x0801B000 and 0x0801B800: the start of C slot 2.
-    run(&mut flash, &Op::Slot(1, record(&mut rng))).unwrap();
+    // A save of slot 0 erases 0x0801B000 and 0x0801B800: the start of C slot 2.
+    run(&mut flash, &Op::Slot(0, record(&mut rng))).unwrap();
     assert_eq!(c_valid(&flash), [true, true, false, true, false, false]);
-    // A clear erases every slot page and the other metadata page.
+    // A clear erases every slot page (0x0801B000..0x0801F000) and the other metadata page.
     run(&mut flash, &Op::Clear).unwrap();
-    assert_eq!(c_valid(&flash), [true, false, false, false, false, false]);
+    assert_eq!(c_valid(&flash), [true, true, false, false, false, false]);
 }
 
 #[test]

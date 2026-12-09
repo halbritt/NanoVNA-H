@@ -2,7 +2,7 @@
 //! The tree is in [`menu_data`](super::menu_data).
 
 use super::input::{self, event};
-use super::menu_data::{ITEMS, LABELS};
+use super::menu_data::{ITEMS, LABELS, cb};
 use super::{Host, TICKS_PER_MS, mode, mode_normal};
 
 /// `menuitem_t.type`, ui.c:193-198.
@@ -92,13 +92,40 @@ pub fn item_at(index: u16) -> Item {
     )
 }
 
+fn item_visible(h4: bool, item: Item) -> bool {
+    if item.h4_only() && !h4 {
+        return false;
+    }
+    if !h4
+        && matches!(item.reference(), Some(cb::SAVE_ACB | cb::RECALL_ACB))
+        && u16::from(item.data()) >= crate::storage::H.slots()
+    {
+        return false;
+    }
+    true
+}
+
+/// First visible item starting at `start`.
+pub(crate) fn first_item(h4: bool, start: u16) -> Option<u16> {
+    let item = item_at(start);
+    if item_visible(h4, item) {
+        if item.kind() == NEXT {
+            item.reference()
+        } else {
+            Some(start)
+        }
+    } else {
+        next_item(h4, start)
+    }
+}
+
 /// `menu_next_item`, ui.c:2904: the item after `index` in its menu. A `NEXT`
 /// item continues in the menu it refers to, or ends the menu.
 pub fn next_item(h4: bool, mut index: u16) -> Option<u16> {
     loop {
         index += 1;
         let item = item_at(index);
-        if item.h4_only() && !h4 {
+        if !item_visible(h4, item) {
             continue;
         }
         return if item.kind() == NEXT {
@@ -114,7 +141,7 @@ pub fn current_item<const POINTS: usize, H: Host<POINTS>>(
     host: &mut H,
     position: i8,
 ) -> Option<u16> {
-    let mut index = Some(host.ui().current_menu());
+    let mut index = first_item(H::BOARD.h4, host.ui().current_menu());
     let mut position = position;
     while position != 0 {
         index = next_item(H::BOARD.h4, index?);
@@ -126,7 +153,7 @@ pub fn current_item<const POINTS: usize, H: Host<POINTS>>(
 /// `current_menu_get_count`, ui.c:2916.
 pub fn current_count<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u16 {
     let mut count = 0;
-    let mut index = Some(host.ui().current_menu());
+    let mut index = first_item(H::BOARD.h4, host.ui().current_menu());
     while let Some(item) = index {
         index = next_item(H::BOARD.h4, item);
         count += 1;

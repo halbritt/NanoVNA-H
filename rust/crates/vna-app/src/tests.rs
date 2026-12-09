@@ -1110,3 +1110,39 @@ fn console_info_matches_the_version_screen_and_transform_sets_the_live_mode() {
         },
     );
 }
+
+#[test]
+fn slot_labels_and_save_recall_menus_match_the_configured_h_slot_count() {
+    use vna_core::ui::{Host, menu, menu_data};
+    with_board::<H, N>(
+        |_, _| {},
+        |app, port, io| {
+            let slots = vna_hal::board::H.storage.slots;
+            if cfg!(feature = "a24-storage") {
+                assert_eq!(slots, 4);
+                assert_eq!(vna_hal::board::H.storage.start, 0x0801_b000);
+            } else {
+                assert_eq!(slots, 5);
+                assert_eq!(vna_hal::board::H.storage.start, 0x0801_8000);
+            }
+            app.set_sweep_frequency(port, vna_core::app::Stimulus::Start, 100_000);
+            app.set_sweep_frequency(port, vna_core::app::Stimulus::Stop, 200_000_000);
+            let mut device = Device::new(app, port);
+            let last = slots - 1;
+            assert!(Host::save_slot(&mut device, last));
+            assert_eq!(device.slot_range(last), Some((100_000, 200_000_000)));
+            assert!(!Host::save_slot(&mut device, slots));
+            assert_eq!(device.slot_range(slots), None);
+
+            menu::mode_menu(&mut device);
+            for submenu in [menu_data::menu::SAVE, menu_data::menu::RECALL] {
+                menu::set_submenu(&mut device, submenu);
+                assert_eq!(menu::current_count(&mut device), u16::from(slots) + 2);
+            }
+
+            let cmd = [b'r', b'e', b'c', b'a', b'l', b'l', b' ', b'0' + last];
+            let reply = shell(device.state, device.port, io, &cmd);
+            assert!(reply.ends_with(b"\r\nch> "));
+        },
+    );
+}

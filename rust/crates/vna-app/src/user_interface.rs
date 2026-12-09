@@ -8,12 +8,12 @@ use vna_core::{
     app::{self, AppState, vna_mode},
     console::backend::{StorageControl, SynthControl, System},
     fmt, gfx, plot,
-    storage::{self, Properties},
+    storage,
     ui::{self, Host, TouchAxis, TouchLine},
 };
 use vna_drivers::si5351::{BandMode, DriveStrength};
 use vna_hal::{
-    Adc, AdcWatchdog, Dac, EdgeEvent, Flash, GpioPin, InputEdges, Monotonic, PinMode, RtcControl,
+    Adc, AdcWatchdog, Dac, EdgeEvent, GpioPin, InputEdges, Monotonic, PinMode, RtcControl,
     Ticks,
 };
 
@@ -300,21 +300,8 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         StorageControl::clear_config_and_slots(self);
     }
     fn slot_range(&mut self, slot: u8) -> Option<(u32, u32)> {
-        let address = H::Board::LAYOUT.slot_address(slot.into())?;
-        let bytes = self.port.flash.view(address, Properties::<N>::SIZE).ok()?;
-        let (words, padding) = bytes.as_chunks::<4>();
-        let [magic, start, stop, rest @ .., checksum] = words else {
-            return None;
-        };
-        let magic = u32::from_le_bytes(*magic);
-        if !padding.is_empty() || magic != storage::PROPERTIES_MAGIC {
-            return None;
-        }
-        let sum = words[1..3].iter().chain(rest).fold(magic, |sum, word| {
-            storage::checksum_step(sum, &[u32::from_le_bytes(*word)])
-        });
-        (sum == u32::from_le_bytes(*checksum))
-            .then(|| (u32::from_le_bytes(*start), u32::from_le_bytes(*stop)))
+        let [start, stop] = self.port.storage.slot_label(&self.port.flash, slot.into())?;
+        Some((start, stop))
     }
     fn last_save_slot(&mut self) -> u16 {
         self.port

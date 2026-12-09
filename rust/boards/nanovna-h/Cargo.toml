@@ -14,7 +14,7 @@ bench = false
 
 [features]
 instrument = ["dep:vna-app"]
-a24-storage = []
+a24-storage = ["vna-core/a24-storage", "vna-hal/a24-storage", "vna-app?/a24-storage"]
 size-probe = []
 stack-probe = ["size-probe"]
 

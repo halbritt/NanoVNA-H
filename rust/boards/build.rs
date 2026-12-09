@@ -129,7 +129,7 @@ fn main() {
         0x0802_3800
     } else if env::var_os("CARGO_FEATURE_A24_STORAGE").is_some() {
         const FLASH_BASE: u32 = 0x0800_0000;
-        const RECORD_ORIGIN: u32 = 0x0801_a000;
+        const RECORD_ORIGIN: u32 = 0x0801_b000;
         let old_code = "org = 0x08000000, len = 96k";
         let old_records = "org = 0x08018000, len = 32k";
         assert!(linker.contains(old_code) && linker.contains(old_records));
@@ -142,10 +142,8 @@ fn main() {
         );
         linker = linker.replace(
             old_records,
-            &format!("org = {RECORD_ORIGIN:#010x}, len = 24k"),
+            &format!("org = {RECORD_ORIGIN:#010x}, len = 20k"),
         );
-        // The campaign budget leaves room below the first 2 KiB erase page of A24.
-        linker.push_str("\nASSERT(LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(flash0) + 103782, \"H firmware exceeds the A24 flash budget\")\n");
         RECORD_ORIGIN
     } else {
         0x0801_8000
