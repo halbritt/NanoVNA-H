@@ -1,0 +1,15 @@
+[package]
+name = "vna-target-emu-shim"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+default = []
+storage = []
+math-dsp = []
+
+[dependencies]
+vna-core = { path = "../crates/vna-core" }
+vna-hal = { path = "../crates/vna-hal" }

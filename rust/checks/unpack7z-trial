@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""Trials of rust/checks/unpack7z.
+
+    rust/checks/unpack7z-trial [7Z]
+
+Each case gives ChibiOS.7z of the C baseline (rust/checks/c-baseline), or a
+changed copy of it, to unpack7z in a process of its own. An accepted archive
+must give the same files as the baseline archive. A refused archive must end
+with status 1 and one line that starts with "unpack7z:", and must write no
+file. A changed copy has its header stored unpacked, so that a change is one
+of bytes; the first case shows that such a copy unpacks to the same files.
+
+After the cases, the reader gets the header with one byte changed, 2000
+times, and cut short, 300 times. Each result must be a refusal or a list of
+safe names.
+
+With the path of a 7-Zip program (7z, 7zz or 7za) as argument, archives that
+it makes from a small tree are tried too: the supported forms that the
+baseline archive does not have, and other methods, two coders, a password and
+a link, which must be refused.
+
+The files of the trial are made below the build cache, or below the directory
+that NANOVNA_TRIAL_DIR names, and are removed at the end.
+"""
+import collections
+import hashlib
+import importlib.machinery
+import importlib.util
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(HERE, "unpack7z")
+sys.dont_write_bytecode = True  # no __pycache__ beside the script
+loader = importlib.machinery.SourceFileLoader("unpack7z", SCRIPT)
+reader = importlib.util.module_from_spec(importlib.util.spec_from_loader("unpack7z", loader))
+loader.exec_module(reader)
+
+results = collections.Counter()
+
+
+def expect(name, good, detail=""):
+    results["passed" if good else "failed"] += 1
+    print(("ok   " if good else "FAIL ") + name + (" (" + detail + ")" if detail else ""))
+
+
+def tree(directory):
+    """One line for each directory and each file with its content."""
+    lines = []
+    for parent, directories, files in os.walk(directory):
+        below = os.path.relpath(parent, directory)
+        lines += ["d " + os.path.join(below, name) for name in directories]
+        for name in files:
+            with open(os.path.join(parent, name), "rb") as file:
+                lines.append("f %s %s" % (os.path.join(below, name),
+                                          hashlib.sha256(file.read()).hexdigest()))
+    return sorted(lines)
+
+
+def run(archive):
+    """Unpack in a new directory: (status, messages, output, the directory)."""
+    target = tempfile.mkdtemp(dir=ROOT, prefix="out.")
+    done = subprocess.run([sys.executable, "-I", SCRIPT, archive, target], timeout=300,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return done.returncode, done.stderr.decode(), done.stdout.decode(), target
+
+
+def stored(data):
+    file, path = tempfile.mkstemp(dir=ROOT, prefix="case.", suffix=".7z")
+    with os.fdopen(file, "wb") as file:
+        file.write(data)
+    return path
+
+
+def only_trial_files():
+    return all(name.startswith(("case.", "out.", "tree")) for name in os.listdir(ROOT))
+
+
+def accepted(name, archive, wanted):
+    status, messages, output, target = run(archive if isinstance(archive, str) else stored(archive))
+    good = status == 0 and messages == "" and output == "" and tree(target) == wanted
+    expect("accepted: " + name, good, "" if good else "status %d, %s" % (status, messages.strip()))
+    shutil.rmtree(target)
+
+
+def refused(name, archive, text="unpack7z: "):
+    status, messages, output, target = run(archive if isinstance(archive, str) else stored(archive))
+    good = (status == 1 and messages.startswith("unpack7z: ") and messages.count("\n") == 1
+            and text in messages and output == "" and os.listdir(target) == [] and only_trial_files())
+    expect("refused:  " + name, good, messages.strip()[:110] if good else
+           "status %d, %d entries written, said: %s" % (status, len(os.listdir(target)), messages.strip()[:200]))
+    shutil.rmtree(target)
+
+
+def plain(archive, change=None):
+    """The archive with its header stored unpacked, after a change of it."""
+    header = bytearray(reader.header(archive).data)
+    if change:
+        header = change(header) or header
+    offset = struct.unpack("<Q", archive[12:20])[0]
+    start = struct.pack("<QQI", offset, len(header), zlib.crc32(header))
+    return (archive[:8] + struct.pack("<I", zlib.crc32(start)) + start
+            + archive[32:32 + offset] + bytes(header))
+
+
+def swap(old, new):
+    def change(header):
+        assert len(old) == len(new) and old in header, old
+        return header.replace(old, new)
+    return change
+
+
+def poke(offset, value=None, flip=0):
+    def change(header):
+        header[offset] = (header[offset] ^ flip) if value is None else value
+    return change
+
+
+def word(offset, value):
+    def change(header):
+        header[offset:offset + 4] = struct.pack("<I", value)
+    return change
+
+
+def utf16(text):
+    return text.encode("utf-16-le")
+
+
+def layout(header):
+    """Where the parts of the plain header are: the end of the stream
+    information, and (offset, size) of each property of the file list."""
+    at = reader.Reader(header)
+    assert at.byte() == reader.HEADER and at.byte() == reader.MAIN_STREAMS
+    reader.streams(at)
+    streams_end = at.at
+    assert at.byte() == reader.FILES
+    at.count()
+    properties = {}
+    while True:
+        part = at.number()
+        if part == reader.END:
+            return streams_end, properties
+        size = at.number()
+        properties.setdefault(part, (at.at, size))
+        at.take(size)
+
+
+def baseline_cases(archive):
+    status, messages, _, target = run(ARCHIVE)
+    wanted = tree(target)
+    files = sum(line.startswith("f ") for line in wanted)
+    expect("accepted: the baseline archive", status == 0 and messages == "" and files > 1000,
+           "%d files, %d directories" % (files, len(wanted) - files))
+    shutil.rmtree(target)
+    accepted("the same with the header stored unpacked", plain(archive), wanted)
+
+    # A damaged or short file.
+    for cut in (1, 5000, len(archive) - 32, len(archive) - 31, len(archive) - 10, len(archive)):
+        refused("cut short by %d bytes, %d left" % (cut, len(archive) - cut), archive[:len(archive) - cut])
+    offset = struct.unpack("<Q", archive[12:20])[0]
+    for name, at in (("in the start header", 20), ("in the packed files", 1000000),
+                     ("in the packed header", 32 + offset - 100), ("in the last header", len(archive) - 20)):
+        changed = bytearray(archive)
+        changed[at] ^= 1
+        refused("one bit changed " + name, bytes(changed))
+    refused("another kind of file", b"PK\x03\x04" + bytes(100), "not a 7z archive")
+    refused("format version 1", archive[:6] + b"\x01" + archive[7:], "not a 7z archive")
+    refused("bytes after the header", plain(archive, lambda header: header + b"\0"), "after the end")
+
+    # Forms that the reader does not support.
+    header = bytearray(reader.header(archive).data)
+    streams_end, properties = layout(header)
+    coder = b"\x0b\x01\x00\x01\x21\x21\x01"  # one folder, inline, one coder, LZMA2
+    assert header.count(coder) == 1
+    for name, method in (("Delta", b"\x03"), ("Copy", b"\x00"), ("BCJ", b"\x04")):
+        refused("method " + name, plain(archive, swap(coder, coder[:5] + method + b"\x01")),
+                "is not supported")
+    refused("a coder with more streams", plain(archive, swap(coder, coder[:4] + b"\x31\x21\x01")),
+            "unknown form")
+    refused("two coders in a folder", plain(archive, swap(coder, b"\x0b\x01\x00\x02\x21\x21\x01")),
+            "more than one coder")
+    dummy = properties[reader.DUMMY][0] - 2
+    assert header[dummy] == reader.DUMMY
+    refused("a file property that is not known", plain(archive, poke(dummy, 0x18)), "property 24")
+    refused("anti items", plain(archive, poke(dummy, reader.ANTI)), "property 16")
+    refused("no file list", plain(archive, poke(streams_end, reader.ARCHIVE_PROPERTIES)), "no file list")
+
+    # Checksums and sizes of the header.
+    refused("the checksum of the last file changed", plain(archive, poke(streams_end - 3, flip=1)),
+            "wrong one")
+    refused("one file fewer in the list", plain(archive, poke(properties[reader.EMPTY_STREAM][0], flip=0x80)),
+            "differ in number")
+
+    # Names. Every replacement has the length of the name that it replaces.
+    _, listed = reader.contents(archive)
+    names = [path for path, directory, _ in listed if not directory]
+    first = names[1]  # the end of the name before it is part of what is replaced
+    for name, other in (("a name that leaves the directory", first[:-3] + "/.."),
+                        ("a name with a dot part", first[:-2] + "/."),
+                        ("a name with an empty part", first[:-3] + "//" + first[-1]),
+                        ("an absolute name", "/" + first[1:]),
+                        ("a name with a backslash", first[:-2] + "\\" + first[-1]),
+                        ("a name with a line end", first[:-2] + "\n" + first[-1])):
+        refused(name + " " + repr(other), plain(archive, swap(utf16("\0" + first + "\0"), utf16("\0" + other + "\0"))),
+                "unsafe name")
+    short = next(path for path, directory, _ in listed
+                 if directory and len(path.split(os.sep)[-1]) == 2)
+    refused("leaving the directory in the middle of a name " + repr(short[:-2] + "../"),
+            plain(archive, swap(utf16(short + "/"), utf16(short[:-2] + "../"))), "unsafe name")
+    twin = next(name for name in names[2:] if len(name) == len(first))
+    refused("two entries with one name", plain(archive, swap(utf16("\0" + twin + "\0"), utf16("\0" + first + "\0"))),
+            "one name")
+    below = next(name for name in names[2:] if len(name) == len(first) + 2)
+    refused("an entry below a file", plain(archive, swap(utf16("\0" + below + "\0"), utf16("\0" + first + "/x\0"))),
+            "below a file")
+
+    # Attributes: four bytes for each entry after two bytes that say so.
+    attributes = properties[reader.ATTRIBUTES][0]
+    assert header[attributes:attributes + 2] == b"\x01\x00"
+    file = attributes + 2 + 4 * next(i for i, entry in enumerate(listed) if not entry[1])
+    directory = attributes + 2 + 4 * next(i for i, entry in enumerate(listed) if entry[1])
+    assert header[file] == 0x20 and header[directory] == 0x10
+    refused("a link of Windows", plain(archive, word(file, 0x420)), "not a plain file")
+    refused("a link of Unix", plain(archive, word(file, 0xA1FF8020)), "not a plain file")
+    refused("a device of Unix", plain(archive, word(file, 0x21A48020)), "not a plain file")
+    refused("a file with the directory attribute", plain(archive, word(file, 0x30)), "not a plain file")
+    refused("a directory without the directory attribute", plain(archive, word(directory, 0x20)),
+            "not a plain file")
+    accepted("a file and a directory with Unix modes",
+             plain(archive, lambda header: (word(file, 0x81A48020)(header), word(directory, 0x41ED8010)(header))[0]),
+             wanted)
+
+    # The directory.
+    target = tempfile.mkdtemp(dir=ROOT, prefix="out.")
+    open(os.path.join(target, "present"), "w").close()
+    for name, arguments in (("a directory that is not empty", [ARCHIVE, target]),
+                            ("a directory that does not exist", [ARCHIVE, target + ".none"]),
+                            ("an archive that does not exist", [ARCHIVE + ".none", target + ".none"]),
+                            ("one argument", [ARCHIVE])):
+        done = subprocess.run([sys.executable, "-I", SCRIPT] + arguments, stderr=subprocess.PIPE)
+        expect("refused:  " + name, done.returncode == 1 and done.stderr.startswith(b"unpack7z: ")
+               and os.listdir(target) == ["present"], done.stderr.decode().strip()[:110])
+    shutil.rmtree(target)
+    return header, streams_end, listed
+
+
+def changed_headers(header, streams_end, listed):
+    """One byte changed or the end cut off: a refusal, or safe names."""
+    def read(changed):
+        start = struct.pack("<QQI", 0, len(changed), zlib.crc32(changed))
+        archive = reader.SIGNATURE + b"\0\4" + struct.pack("<I", zlib.crc32(start)) + start + changed
+        began = time.monotonic()
+        try:
+            _, found = reader.contents(archive)
+        except reader.Refused:
+            outcome = "refused"
+        except Exception as fault:  # the script reports these as refusals too
+            outcome = "refused by " + type(fault).__name__
+        else:
+            unsafe = any(os.path.isabs(path) or ".." in path.split(os.sep) for path, _, _ in found)
+            outcome = "UNSAFE" if unsafe else "read with the same entries" if found == listed \
+                else "read with other entries"
+        return outcome, time.monotonic() - began
+
+    assert read(bytes(header))[0] == "read with the same entries"
+    pick = random.Random(20261208)
+    for name, cases in (
+            ("2000 headers with one byte changed", 2000),
+            ("300 headers cut short", 300)):
+        outcomes, slowest = collections.Counter(), 0.0
+        for case in range(cases):
+            changed = bytearray(header)
+            if cases == 300:
+                changed = changed[:pick.randrange(len(changed))]
+            else:
+                # Half of the changes are in the stream information, which is
+                # 4% of the header and has most of its structure.
+                at = pick.randrange(streams_end + 400 if case % 2 else len(changed))
+                changed[at] ^= pick.randrange(1, 256)
+            outcome, seconds = read(bytes(changed))
+            outcomes[outcome] += 1
+            slowest = max(slowest, seconds)
+        expect(name, outcomes["UNSAFE"] == 0 and slowest < 5, "%s; slowest %.2f s" % (
+            ", ".join("%d %s" % (count, outcome) for outcome, count in sorted(outcomes.items())), slowest))
+
+
+def program_cases(program):
+    """Archives that a 7-Zip program makes from a small tree."""
+    source = os.path.join(ROOT, "tree")
+    os.makedirs(os.path.join(source, "d", "deep"))
+    os.makedirs(os.path.join(source, "empty-directory"))
+    pick = random.Random(1)
+    for name, data in (("a.txt", b"text\n" * 1000), ("b.bin", pick.randbytes(100000)),
+                       ("empty-file", b""), ("d/c.txt", b"c"), ("d/deep/e.bin", pick.randbytes(3000)),
+                       ("d/second-empty-file", b"")):
+        with open(os.path.join(source, name), "wb") as file:
+            file.write(data)
+    wanted = tree(source)
+
+    def make(options, link=False):
+        path = tempfile.mktemp(dir=ROOT, prefix="case.", suffix=".7z")
+        if link:
+            os.symlink("a.txt", os.path.join(source, "link"))
+        done = subprocess.run([program, "a", "-bd", "-y"] + options + [path, "tree"], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        if link:
+            os.remove(os.path.join(source, "link"))
+        assert done.returncode == 0, done.stdout.decode()
+        return path
+
+    def unpacked_as(name, options):
+        status, messages, _, target = run(make(options))
+        good = (status == 0 and messages == "" and os.listdir(target) == ["tree"]
+                and tree(os.path.join(target, "tree")) == wanted)
+        expect("accepted: 7-Zip archive, " + name, good, "" if good else "status %d, %s" % (status, messages.strip()))
+        shutil.rmtree(target)
+
+    unpacked_as("LZMA2, solid", ["-m0=lzma2"])
+    unpacked_as("LZMA", ["-m0=lzma"])
+    unpacked_as("LZMA2, one folder for each file", ["-m0=lzma2", "-ms=off"])
+    unpacked_as("header not packed", ["-m0=lzma2", "-mhc=off"])
+    for name, options in (("PPMd", ["-m0=ppmd"]), ("BZip2", ["-m0=bzip2"]), ("Deflate", ["-m0=deflate"]),
+                          ("Copy", ["-m0=copy"])):
+        refused("7-Zip archive, method " + name, make(options), "is not supported")
+    refused("7-Zip archive, a filter before LZMA2", make(["-m0=delta", "-m1=lzma2"]), "unpack7z: ")
+    refused("7-Zip archive, a password on files and header", make(["-psecret", "-mhe=on"]), "unpack7z: ")
+    refused("7-Zip archive, a link stored as a link", make(["-snl"], link=True), "not a plain file")
+
+
+if __name__ == "__main__":
+    cache = os.environ.get("NANOVNA_TRIAL_DIR") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "build", "nanovna-rust-port")
+    os.makedirs(cache, exist_ok=True)
+    ROOT = tempfile.mkdtemp(dir=cache, prefix="unpack7z-trial.")
+    try:
+        sources = subprocess.run([os.path.join(HERE, "c-baseline")], check=True,
+                                 stdout=subprocess.PIPE).stdout.decode().strip()
+        ARCHIVE = os.path.join(sources, "ChibiOS.7z")
+        with open(ARCHIVE, "rb") as file:
+            changed_headers(*baseline_cases(file.read()))
+        if len(sys.argv) > 1:
+            program_cases(sys.argv[1])
+        else:
+            print("skip the archives of a 7-Zip program: no program named")
+    finally:
+        shutil.rmtree(ROOT)
+    print("passed %(passed)d, failed %(failed)d" % results)
+    sys.exit(1 if results["failed"] or not results["passed"] else 0)

@@ -1,0 +1,52 @@
+# nanovna-fixture 1
+# subject: storage.device_fields
+# target: F072
+# oracle: device
+# seed: none
+# columns: region:str field:str offset:u32 size:u32 stored:str console:str
+# rows: 42
+# note: fields of device/F072/storage-area.bin slot 0 and config, decoded with the baseline layout (storage/layout-F072.vec); integers in decimal, binary32 as bits
+# note: console: the value the bench console reported at capture time (provenance.json console_state); every row has stored == console
+# note: a check that data written by the bench unit's 1.2.50 firmware reads consistently with the baseline layout
+slot0 _frequency0 4 4 50000 50000
+slot0 _frequency1 8 4 900000000 900000000
+slot0 _sweep_points 26 2 101 101
+slot0 _power 31 1 255 255
+slot0 _cal_status 36 2 497 497
+slot0 _trace[0].enabled 40 1 1 1
+slot0 _trace[0].type 41 1 0 0
+slot0 _trace[0].channel 42 1 0 0
+slot0 _trace[0].scale 44 4 0x41200000 0x41200000
+slot0 _trace[0].refpos 48 4 0x40e00000 0x40e00000
+slot0 _trace[1].enabled 52 1 1 1
+slot0 _trace[1].type 53 1 0 0
+slot0 _trace[1].channel 54 1 1 1
+slot0 _trace[1].scale 56 4 0x41200000 0x41200000
+slot0 _trace[1].refpos 60 4 0x40e00000 0x40e00000
+slot0 _trace[2].enabled 64 1 1 1
+slot0 _trace[2].type 65 1 3 3
+slot0 _trace[2].channel 66 1 0 0
+slot0 _trace[2].scale 68 4 0x3f800000 0x3f800000
+slot0 _trace[2].refpos 72 4 0x00000000 0x00000000
+slot0 _trace[3].enabled 76 1 1 1
+slot0 _trace[3].type 77 1 1 1
+slot0 _trace[3].channel 78 1 1 1
+slot0 _trace[3].scale 80 4 0x42b40000 0x42b40000
+slot0 _trace[3].refpos 84 4 0x40800000 0x40800000
+slot0 _markers[0].enabled 88 1 1 1
+slot0 _markers[1].enabled 96 1 0 0
+slot0 _markers[2].enabled 104 1 0 0
+slot0 _markers[3].enabled 112 1 0 0
+slot0 _markers[4].enabled 120 1 0 0
+slot0 _markers[5].enabled 128 1 0 0
+slot0 _markers[6].enabled 136 1 0 0
+slot0 _markers[7].enabled 144 1 0 0
+slot0 _markers[0].index 90 2 19 19
+slot0 _markers[0].frequency 92 4 171040500 171040500
+slot0 _electrical_delay[0] 156 4 0x00000000 0x00000000
+slot0 _electrical_delay[1] 160 4 0x00000000 0x00000000
+slot0 _s21_offset 168 4 0x00000000 0x00000000
+config _bandwidth 26 2 3 3
+config _xtal_freq 100 4 26000000 26000000
+config _harmonic_freq_threshold 4 4 300000110 300000110
+config _IF_freq 8 4 12000 12000

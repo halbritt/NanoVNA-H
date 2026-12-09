@@ -128,6 +128,8 @@ const uint8_t numfont16x22[20 * 11] = {0};
 
 static char g_shell_out[16384];
 static size_t g_shell_out_len = 0;
+static size_t g_write_limit = SIZE_MAX;
+static unsigned g_write_calls;
 static bool g_select_import_during_tx;
 static bool g_change_grid_during_write;
 static msg_t host_stream_put(void *ip, uint8_t b) {
@@ -146,6 +148,9 @@ static msg_t host_stream_put(void *ip, uint8_t b) {
   return MSG_OK;
 }
 static size_t host_stream_write(void *ip, const uint8_t *bp, size_t n) {
+  g_write_calls++;
+  if (g_shell_out_len >= g_write_limit) return 0;
+  if (n > g_write_limit - g_shell_out_len) n = g_write_limit - g_shell_out_len;
   for (size_t i = 0; i < n; i++)
     host_stream_put(ip, bp[i]);
   return n;
@@ -179,6 +184,7 @@ static FRESULT g_sd_close_res = FR_OK;
 static int     g_sd_short_write_on_call = -1;
 static int     g_sd_write_calls = 0;
 static int     g_sd_short_read_on_call = -1;
+static int     g_sd_error_read_on_call = -1;
 static int     g_sd_read_calls = 0;
 static int     g_media_limit = -1;
 static int     g_mounts, g_unmounts;
@@ -199,6 +205,7 @@ static void reset_sd_mock(void) {
   g_sd_short_write_on_call = -1;
   g_sd_write_calls = 0;
   g_sd_short_read_on_call = -1;
+  g_sd_error_read_on_call = -1;
   g_sd_read_calls = 0;
   g_media_limit = -1;
   g_mounts = g_unmounts = 0;
@@ -287,7 +294,7 @@ FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE opt) {
   return FR_OK;
 }
 FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) {
-  (void)fp; (void)path;
+  (void)path;
   if (g_sd_open_res != FR_OK) return g_sd_open_res;
   if (g_browser_fixture) g_import_file_open = true;
   if (mode & FA_CREATE_ALWAYS) {
@@ -296,11 +303,13 @@ FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) {
   } else {
     g_sd_pos = 0;
   }
+  fp->obj.objsize = g_sd_size;
   return FR_OK;
 }
 FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br) {
   (void)fp;
   if (g_sd_read_res != FR_OK) { if (br) *br = 0; return g_sd_read_res; }
+  if (g_sd_error_read_on_call == g_sd_read_calls) { *br = 0; return FR_DISK_ERR; }
   size_t rem = g_sd_pos < g_sd_size ? g_sd_size - g_sd_pos : 0;
   size_t n = btr < rem ? btr : rem;
   if (g_rewound && g_media_limit >= 0) {
@@ -383,7 +392,11 @@ static bool g_inject_sample = false;
 static float g_mock_s11[2] = {0.25f, -0.5f};
 static float g_mock_s21[2] = {0.125f, 0.375f};
 static uint8_t g_current_chan = 0;
+static int g_nack_channel = -1;
 static int g_sweep_sample_calls = 0;
+static int g_stall_after_samples = -1;
+static unsigned g_stall_wakes;
+static bool g_deliver_dma;
 static int g_fft_calls = 0;
 
 void palSetPadMode(GPIO_TypeDef *p, int b, uint32_t m) { (void)p; (void)b; (void)m; }
@@ -401,7 +414,10 @@ int16_t adc_vbat_read(void) { return 4000; }
 void i2c_set_timings(uint32_t t) { (void)t; }
 void i2c_start(void) {}
 void tlv320aic3204_init(void) {}
-void tlv320aic3204_select(uint8_t c) { g_current_chan = c; }
+void tlv320aic3204_select(uint8_t c) {
+  if (c == g_nack_channel) rf_i2c_failed = true;
+  else g_current_chan = c;
+}
 void si5351_init(void) {}
 void si5351_set_band_mode(uint16_t m) { (void)m; }
 int si5351_set_frequency(uint32_t f, uint8_t p) { (void)f; (void)p; return 0; }
@@ -442,6 +458,16 @@ void host_wfi_hook(void) {
   if (wait_count) {
     CHECK(!g_import_file_open);
     if (g_browser_fixture) CHECK(measurement_io_active);
+    if (g_stall_after_samples >= 0 && g_sweep_sample_calls >= g_stall_after_samples) {
+      CHECK(++g_stall_wakes < 2000); // catch a return to an unbounded WFI
+      return;
+    }
+    if (g_deliver_dma) {
+      // One real DMA interrupt per half-buffer, including callbacks before
+      // the synthesizer settling interval expires and all accumulation frames.
+      i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+      if (wait_count != 0) return;
+    }
     if (g_inject_sample) {
       g_sweep_sample_calls++;
       const float *src = (g_current_chan == 0) ? g_mock_s11 : g_mock_s21;
@@ -455,6 +481,8 @@ void host_wfi_hook(void) {
 }
 
 static void reset_shell(void) {
+  g_write_limit = SIZE_MAX;
+  g_write_calls = 0;
   shell_stream = (BaseSequentialStream *)&g_host_stream;
   g_shell_out_len = 0;
   g_shell_out[0] = '\0';
@@ -477,7 +505,9 @@ static void reset_host_state(void) {
   sweep_mode = 0;
   keyboard_temp = 0;
   ui_mode = UI_NORMAL;
-  g_inject_sample = false;
+  g_inject_sample = g_deliver_dma = false;
+  g_stall_after_samples = -1;
+  g_stall_wakes = 0;
   g_sweep_sample_calls = 0;
   g_fft_calls = 0;
   reset_dsp_accumerator();
@@ -1128,6 +1158,192 @@ static void test_frozen_grid_after_partial_snp(void) {
   }
 }
 
+static void run_queued_command(char *line) {
+  reset_shell();
+  VNAShell_executeLine(line);
+  CHECK(shell_function != NULL);
+  thread1_loop_step();
+  CHECK(shell_function == NULL);
+}
+
+static void test_stalled_import_acquisition(void) {
+  for (int fault = 0; fault < 3; fault++) {
+    bool cal_file = fault != 0;
+    bool partial_cal = fault == 2;
+    reset_host_state();
+    set_area_size(AREA_WIDTH_NORMAL, AREA_HEIGHT_NORMAL);
+    g_inject_sample = true;
+    props_mode |= DOMAIN_TIME;
+    if (cal_file) {
+      properties_t file = current_props;
+      file.magic = PROPERTIES_MAGIC;
+      file._frequency0 = 4000000;
+      file._sweep_points = 45;
+      file.checksum = properties_checksum(&file);
+      sd_load_bytes(&file, sizeof(file));
+      if (partial_cal) g_media_limit = 512;
+      sweep_mode |= SWEEP_ENABLE;
+    } else {
+      char *one_point[] = {"8000000", "8000000", "1", "7"};
+      cmd_scan(4, one_point);
+      char file[4096];
+      size_t len = build_snp_text(file, sizeof(file), 51, "\n", true, false, false);
+      sd_load_bytes(file, len);
+      g_media_limit = 256; // first rows have overwritten the paused capture
+    }
+    g_sweep_sample_calls = 0;
+    g_stall_after_samples = cal_file ? 7 : 0; // CH1 mid-grid, or the first wait
+    g_deliver_dma = true;
+    config._bandwidth = cal_file ? 0 : 511; // all 513 frames must fit when DMA returns
+    systime_t start = host_systime = UINT32_MAX - MS2ST(1);
+    int writes = g_flash_writes;
+    open_import(cal_file ? FMT_CAL_FILE : FMT_S1P_FILE, cal_file ? "NEW.CAL" : "BAD.S1P");
+    systime_t elapsed = host_systime - start;
+    CHECK(elapsed >= MS2ST(20) && elapsed < MS2ST(200));
+    if (!cal_file) CHECK(elapsed >= DELAY_SWEEP_START + 513 * DSP_BUFFER_TICKS + MS2ST(20));
+    CHECK(g_stall_wakes > 0 && g_sweep_sample_calls == g_stall_after_samples);
+    CHECK(sweep_capture_unavailable() && p_sweep == 0 && wait_count == 0);
+    if (partial_cal) {
+      CHECK(getFrequency(0) == 50000 && sweep_points == POINTS_COUNT_DEFAULT && lastsaveid == NO_SAVE_SLOT);
+      CHECK(strstr(g_lcd_log, "uncalibrated"));
+    } else {
+      CHECK(getFrequency(0) == (cal_file ? 4000000u : 8000000u));
+      CHECK(sweep_points == (cal_file ? 45 : 1));
+    }
+    CHECK(!!(sweep_mode & SWEEP_ENABLE) == cal_file);
+    CHECK(strstr(g_lcd_log, TRACE_UNAVAILABLE) && !strstr(g_lcd_log, "remeasured"));
+
+    // No DMA while unavailable. Run the normal loop for each queued command.
+    // It must still process input and return no sample bytes, including scan_bin.
+    unsigned waits = g_stall_wakes;
+    char queries[][48] = {"data 0", "data 1", "scan 1000000 3000000 21 7", "scan_bin 1000000 3000000 21 7", "dump"};
+    reset_lcd_capture();
+    request_to_redraw(REDRAW_PLOT | REDRAW_AREA);
+    trace_index[0][0].x = 123;
+    for (unsigned i = 0; i < ARRAY_COUNT(queries); i++) {
+      operation_requested = OP_CONSOLE;
+      run_queued_command(queries[i]);
+      CHECK(strcmp(g_shell_out, TRACE_UNAVAILABLE VNA_SHELL_NEWLINE_STR) == 0);
+      CHECK(operation_requested == OP_NONE && g_stall_wakes == waits);
+    }
+    CHECK(strstr(g_lcd_log, TRACE_UNAVAILABLE) && trace_index[0][0].x == 123);
+    char cal_query[] = "data 2"; // coherent calibration properties remain readable
+    run_queued_command(cal_query);
+    CHECK(g_shell_out_len > 0 && !strstr(g_shell_out, TRACE_UNAVAILABLE));
+    unsigned char existing[] = "previous export";
+    sd_load_bytes(existing, sizeof(existing));
+    for (int format = FMT_S1P_FILE; format <= FMT_S2P_FILE; format++) {
+      reset_lcd_capture();
+      ui_save_file("existing", format);
+      CHECK(strcmp(g_msgbox_txt, TRACE_UNAVAILABLE) == 0);
+      CHECK(g_mounts == 0 && g_sd_write_calls == 0 && g_flash_writes == writes);
+      CHECK(g_sd_size == sizeof(existing) && !memcmp(g_sd_buf, existing, sizeof(existing)));
+    }
+    i2s_lld_serve_rx_interrupt(0); // No half/full transfer: still unavailable.
+    thread1_loop_step();
+    CHECK(g_stall_wakes == waits);
+    // A single callback followed by another stall gives one bounded retry.
+    i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+    thread1_loop_step();
+    CHECK(sweep_capture_unavailable() && g_stall_wakes > waits && !measurement_io_active);
+    // Full DMA resumes. The paused one-point scan stays frozen in frequency
+    // domain, while the running CAL recovers its time-domain display.
+    g_stall_after_samples = -1;
+    // This fixture exercises the trace, independently of target-size marker bitmaps.
+    for (int m = 0; m < MARKERS_MAX; m++) markers[m].enabled = false;
+    g_sweep_sample_calls = 0;
+    g_mock_s11[0] = 0.625f;
+    g_mock_s21[1] = -0.5f;
+    i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+    thread1_loop_step();
+    CHECK(!sweep_capture_unavailable() && !measurement_io_active);
+    CHECK(g_sweep_sample_calls == 2 * sweep_points && p_sweep == sweep_points);
+    CHECK(!!(sweep_mode & SWEEP_ENABLE) == cal_file && g_flash_writes == writes);
+    if (cal_file) {
+      CHECK(g_fft_calls == 2 && measured[0][0][0] == 9.0f);
+      CHECK(!(capture_flags & CAPTURE_PENDING_DISPLAY));
+    } else {
+      CHECK(g_fft_calls == 0 && sweep_capture_is_frozen() && getFrequency(0) == 8000000u);
+      ui_save_file("restored", FMT_S2P_FILE);
+      g_sd_buf[g_sd_size] = '\0';
+      CHECK(strstr((char *)g_sd_buf, "8000000  0.625000000"));
+      CHECK(g_sweep_sample_calls == 2);
+    }
+  }
+}
+
+static void test_import_while_dma_remains_stopped(void) {
+  for (int resume = 0; resume <= 1; resume++) {
+    reset_host_state();
+    for (int m = 0; m < MARKERS_MAX; m++) markers[m].enabled = false;
+    g_inject_sample = true;
+    g_stall_after_samples = 0;
+    properties_t cal = current_props;
+    cal.magic = PROPERTIES_MAGIC;
+    cal.checksum = properties_checksum(&cal);
+    sd_load_bytes(&cal, sizeof(cal));
+    open_import(FMT_CAL_FILE, "TEST.CAL");
+    CHECK(sweep_capture_unavailable());
+    char file[4096];
+    size_t len = build_snp_text(file, sizeof(file), 21, "\n", true, true, false);
+    sd_load_bytes(file, len);
+    open_import(FMT_S2P_FILE, "TEST.S2P");
+    CHECK(!sweep_capture_unavailable() && sweep_capture_is_frozen() && g_sweep_sample_calls == 0);
+    unsigned wakes = g_stall_wakes;
+    float held[2][SWEEP_POINTS_MAX][2];
+    memcpy(held, measured, sizeof(held));
+    char data[] = "data 0";
+    run_queued_command(data);
+    float re, im;
+    CHECK(sscanf(g_shell_out, "%f %f", &re, &im) == 2);
+    CHECK(fabsf(re - .1f) < 1e-6f && fabsf(im + .2f) < 1e-6f);
+    reset_sd_mock();
+    ui_save_file("held", FMT_S2P_FILE);
+    CHECK(g_sd_write_calls > 0 && g_stall_wakes == wakes);
+    char gated[][48] = {"scan 1000000 21000000 21 7", "scan_bin 1000000 21000000 21 7",
+                         "dump", "cal load", "cal open", "cal short", "cal thru", "cal isoln"};
+    uint16_t prior_status = cal_status;
+    for (size_t i = 0; i < ARRAY_COUNT(gated); i++) {
+      run_queued_command(gated[i]);
+      CHECK(strcmp(g_shell_out, ACQUISITION_UNAVAILABLE VNA_SHELL_NEWLINE_STR) == 0);
+    }
+    selection = 0;
+    reset_lcd_capture();
+    menu_calop_acb(CAL_OPEN, NULL);
+    CHECK(selection == 0 && strstr(g_lcd_log, ACQUISITION_UNAVAILABLE));
+    CHECK(cal_status == prior_status && g_stall_wakes == wakes);
+    char status[] = "cal";
+    run_queued_command(status);
+    CHECK(!strstr(g_shell_out, "unavailable") && g_shell_out_len > 0);
+
+    if (resume) {
+      char command[] = "resume";
+      VNAShell_executeLine(command);
+      if (shell_function) thread1_loop_step();
+      thread1_loop_step();
+      CHECK(sweep_mode & SWEEP_ENABLE);
+      CHECK(g_stall_wakes == wakes && sweep_capture_unavailable());
+    }
+    // A real half-transfer alone cannot clear the fault. The entire bounded
+    // accumulation must succeed, and a verification probe preserves the file.
+    i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+    thread1_loop_step();
+    CHECK(g_stall_wakes > wakes && recovery_grid != RECOVERY_IDLE);
+    CHECK(memcmp(measured, held, sizeof(held)) == 0);
+    g_stall_after_samples = -1;
+    g_deliver_dma = true;
+    i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_TCIF);
+    thread1_loop_step();
+    CHECK(recovery_grid == RECOVERY_IDLE && !measurement_io_active);
+    if (!resume) {
+      CHECK(sweep_capture_is_frozen() && memcmp(measured, held, sizeof(held)) == 0);
+      CHECK(!(sweep_mode & SWEEP_ENABLE));
+    } else {
+      CHECK(g_sweep_sample_calls == 2 * sweep_points && p_sweep == sweep_points);
+    }
+  }
+}
+
 static void test_cal_media_error_recovery(void) {
   reset_host_state();
   properties_t file = current_props;
@@ -1198,6 +1414,65 @@ static void test_cal_media_error_recovery(void) {
     open_import(FMT_CAL_FILE, "TEST.CAL");
     CHECK(g_mounts == 2 && g_unmounts == (i != 0));
   }
+}
+
+static void test_touchstone_ri_fields(void) {
+  char file[2048];
+  FILINFO fno = {0};
+  const char *valid = "+.125 -2.e-1 12345678901234567890e-19 -1E+2";
+  size_t len = 0;
+  for (int i = 0; i < 21; i++)
+    len += (size_t)snprintf(file + len, sizeof(file) - len, "%u %s\n",
+                            1000000u + (unsigned)i * 1000000u, valid);
+  reset_host_state();
+  sd_load_bytes(file, len);
+  fno.fsize = len;
+  CHECK(load_snp(fs_file, &fno, FMT_S2P_FILE) == NULL);
+  CHECK(fabsf(measured[0][20][0] - 0.125f) < 1e-6f);
+  CHECK(fabsf(measured[0][20][1] + 0.2f) < 1e-6f);
+  CHECK(fabsf(measured[1][20][0] - 1.2345679f) < 1e-6f);
+  CHECK(measured[1][20][1] == -100.0f);
+
+  float value;
+  char near_limit[] = "340282356779733661637539395458142568447";
+  char underflow[] = "-1e-99999999999999";
+  CHECK(snp_parse_ri(near_limit, &value) && value == FLT_MAX);
+  CHECK(snp_parse_ri(underflow, &value) && value == 0.0f);
+
+  const char *bad_rows[] = {
+    "1junk 0", "1e 0", "0 -2e+", "0 .", "+ 0", "0 1.2.3", "1k 0", "0 -Inf",
+    "NaN 0", "4e38 0", "0 -1e99999999999999999999999", "3.4028236e38 0",
+    "340282356779733661637539395458142568448 0", "\"1\" 0",
+    "1 2 3 4junk", "1 2 3 4 0 0 0 1e-",
+  };
+  for (size_t test = 0; test < ARRAY_COUNT(bad_rows); test++) {
+    bool s2p = test >= ARRAY_COUNT(bad_rows) - 2;
+    len = 0;
+    for (int i = 0; i < 21; i++)
+      len += (size_t)snprintf(file + len, sizeof(file) - len, "%u %s\n",
+                              2000000u + (unsigned)i * 1000000u,
+                              i == 20 ? bad_rows[test] : (s2p ? "2 3 4 5" : "2 3"));
+    sd_load_bytes(file, len);
+    fno.fsize = len;
+    const char *error = load_snp(fs_file, &fno, s2p ? FMT_S2P_FILE : FMT_S1P_FILE);
+    CHECK(error && !strcmp(error, "Format err"));
+    CHECK(sweep_capture_is_frozen() && sweep_points == 21 && frequency0 == 1000000u);
+    CHECK(fabsf(measured[0][0][0] - 0.125f) < 1e-6f && measured[1][20][1] == -100.0f);
+  }
+
+  // An embedded NUL in the last RI token must not concatenate its two digits.
+  len = 0;
+  for (unsigned i = 0; i < 20; i++)
+    len += (size_t)snprintf(file + len, sizeof(file) - len, "%u 2 3\n", 2000000u + i * 1000000u);
+  static const char corrupt_row[] = "22000000 1\0" "2 3\n";
+  memcpy(file + len, corrupt_row, sizeof(corrupt_row) - 1);
+  len += sizeof(corrupt_row) - 1;
+  sd_load_bytes(file, len);
+  fno.fsize = len;
+  const char *error = load_snp(fs_file, &fno, FMT_S1P_FILE);
+  CHECK(error && !strcmp(error, "Format err"));
+  CHECK(sweep_capture_is_frozen() && sweep_points == 21 && frequency0 == 1000000u);
+  CHECK(fabsf(measured[0][0][0] - 0.125f) < 1e-6f && measured[1][20][1] == -100.0f);
 }
 
 static void test_syn27_line_readers_and_snp_validation(void) {
@@ -1345,7 +1620,164 @@ static void test_syn43_no_format_string_injection(void) {
   CHECK(strstr(g_lcd_log, "66%%") == NULL);
 }
 
+static void check_sd_read_frame(unsigned bytes, int fail_at, bool short_read, bool close_error) {
+  char *args[] = {"data.bin", "checked"};
+  for (int checked = 0; checked <= 1; checked++) {
+    reset_host_state();
+    g_sd_size = bytes;
+    g_browser_fixture = args[0]; // Track the lifetime of the file handle.
+    for (unsigned i = 0; i < bytes; i++) g_sd_buf[i] = (uint8_t)i;
+    if (bytes >= 17) memcpy(g_sd_buf, "ch> err: read\r\n\xff\xff", 17);
+    if (short_read) g_sd_short_read_on_call = fail_at;
+    else g_sd_error_read_on_call = fail_at;
+    if (close_error) g_sd_close_res = FR_DISK_ERR;
+
+    cmd_sd_read(checked ? 2 : 1, args);
+    shell_printf(VNA_SHELL_PROMPT_STR);
+    CHECK(!g_import_file_open);
+    CHECK(g_unmounts == (int)close_error);
+
+    const uint8_t *wire = (const uint8_t *)g_shell_out;
+    const unsigned good = fail_at < 0 ? bytes : (unsigned)fail_at * 512;
+    const bool failed = fail_at >= 0 || close_error;
+    unsigned pos = 0;
+    if (checked) {
+      for (unsigned read = 0; read < good;) {
+        CHECK(pos + 2 <= g_shell_out_len);
+        unsigned len = wire[pos] | ((unsigned)wire[pos + 1] << 8);
+        pos += 2;
+        CHECK(len && len <= 512 && len <= good - read && pos + len <= g_shell_out_len);
+        CHECK(!memcmp(wire + pos, g_sd_buf + read, len));
+        pos += len;
+        read += len;
+      }
+      CHECK(pos + 2 <= g_shell_out_len);
+      CHECK(wire[pos] == (failed ? 255 : 0) && wire[pos + 1] == wire[pos]);
+      pos += 2;
+    } else {
+      CHECK(g_shell_out_len >= 4 + bytes);
+      const uint8_t header[4] = {bytes & 255, bytes >> 8, 0, 0};
+      CHECK(!memcmp(wire, header, sizeof(header)));
+      CHECK(!memcmp(wire + 4, g_sd_buf, good));
+      for (unsigned i = good; i < bytes; i++) CHECK(wire[4 + i] == 0);
+      pos = 4 + bytes;
+      if (failed) {
+        static const char failure[] = "err: read\r\n";
+        CHECK(!memcmp(wire + pos, failure, sizeof(failure) - 1));
+        pos += sizeof(failure) - 1;
+      }
+    }
+    CHECK(pos + 4 == g_shell_out_len && !memcmp(wire + pos, "ch> ", 4));
+  }
+}
+
+static void test_sd_read_frames(void) {
+  check_sd_read_frame(0, -1, false, false);
+  check_sd_read_frame(1024, -1, false, false);
+  check_sd_read_frame(536, -1, false, false);
+  check_sd_read_frame(536, 0, false, false);
+  check_sd_read_frame(536, 1, false, false);
+  check_sd_read_frame(536, 1, true, false);
+  check_sd_read_frame(536, -1, false, true);
+  check_sd_read_frame(0, -1, false, true);
+
+  char *args[] = {"data.bin", "checked"};
+  for (int checked = 0; checked <= 1; checked++) {
+    reset_host_state();
+    g_sd_size = 65536;
+    g_browser_fixture = args[0];
+    g_write_limit = 24; // Transport disconnects in the first block.
+    cmd_sd_read(checked ? 2 : 1, args);
+    CHECK(!g_import_file_open && g_shell_out_len == g_write_limit);
+    CHECK(g_sd_read_calls == 1 && g_write_calls == 2);
+  }
+  reset_host_state();
+  g_sd_size = 65536;
+  g_browser_fixture = args[0];
+  g_sd_error_read_on_call = 0;
+  g_write_limit = 24; // Disconnect during legacy padding after a failed read.
+  cmd_sd_read(1, args);
+  CHECK(!g_import_file_open && g_write_calls == 2 && g_shell_out_len == 24);
+#if FF_FS_EXFAT
+  reset_host_state();
+  g_sd_size = UINT64_C(1) << 32;
+  g_browser_fixture = args[0];
+  cmd_sd_read(1, args);
+  CHECK(!strcmp(g_shell_out, "err: size\r\n") && !g_import_file_open);
+  reset_shell();
+  g_sd_error_read_on_call = 0;
+  cmd_sd_read(2, args);
+  CHECK(g_shell_out_len == 2 && !memcmp(g_shell_out, "\xff\xff", 2) && !g_import_file_open);
+#endif
+}
+
+static void test_i2c_measurement_fault(void) {
+  reset_host_state();
+  g_inject_sample = true;
+  g_nack_channel = 1;
+  char *scan_args[] = {"1000000", "21000000", "21", "7"};
+  cmd_scan_bin(4, scan_args);
+  CHECK(strcmp(g_shell_out, "err: i2c" VNA_SHELL_NEWLINE_STR) == 0);
+  CHECK(rf_i2c_failed && recovery_grid == RECOVERY_FROZEN_GRID);
+  CHECK(g_sweep_sample_calls == 1 && p_sweep == 0);
+  CHECK(prepare_touchstone_export(SWEEP_CH0_MEASURE) == TOUCHSTONE_UNAVAILABLE);
+  reset_shell();
+  cmd_data(0, NULL);
+  CHECK(strcmp(g_shell_out, TRACE_UNAVAILABLE VNA_SHELL_NEWLINE_STR) == 0);
+
+  // Retry initialization without DMA, then wait for a real sample interrupt.
+  g_nack_channel = -1;
+  thread1_loop_step();
+  CHECK(!rf_i2c_failed && sweep_capture_unavailable());
+  for (unsigned m = 0; m < MARKERS_MAX; ++m) markers[m].enabled = false;
+  i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+  thread1_loop_step();
+  CHECK(sweep_capture_is_frozen() && !sweep_capture_unavailable());
+  CHECK(p_sweep == sweep_points && g_sweep_sample_calls == 1 + 2 * sweep_points);
+
+  // A failed collection cannot change the prior calibration, even when the
+  // requested grid differs and collection would normally reset its flags.
+  g_nack_channel = 0;
+  cal_frequency0 = 1234567;
+  cal_status = CALSTAT_LOAD;
+  cal_data[CAL_OPEN][0][0] = 0.875f;
+  uint16_t saved_bandwidth = config._bandwidth;
+  CHECK(!cal_collect(CAL_OPEN));
+  CHECK(rf_i2c_failed && sweep_capture_unavailable());
+  CHECK(cal_frequency0 == 1234567 && cal_status == (CALSTAT_LOAD | CALSTAT_INTERPOLATED));
+  CHECK(cal_data[CAL_OPEN][0][0] == 0.875f && config._bandwidth == saved_bandwidth);
+  g_nack_channel = -1;
+  rf_i2c_failed = false;
+  recovery_grid = RECOVERY_IDLE;
+}
+
+static void test_paused_export_during_i2c_recovery(void) {
+  reset_host_state();
+  trace[0].enabled = true;
+  trace[0].channel = 0;
+  capture_flags = SWEEP_CH0_MEASURE; // only the reflection channel is coherent
+  recovery_grid = RECOVERY_IDLE;
+  rf_i2c_failed = true;
+  g_stall_after_samples = 0; // codec clock has not started
+  for (unsigned m = 0; m < MARKERS_MAX; ++m) markers[m].enabled = false;
+  thread1_loop_step();
+  CHECK(recovery_grid == RECOVERY_VERIFY_DMA && !rf_i2c_failed);
+  CHECK(prepare_touchstone_export(SWEEP_CH0_MEASURE) == TOUCHSTONE_READY);
+  const unsigned char existing[] = "existing measurement";
+  sd_load_bytes(existing, sizeof(existing));
+  ui_save_file("existing", FMT_S2P_FILE); // needs an unmeasured channel
+  CHECK(strcmp(g_msgbox_txt, TRACE_UNAVAILABLE) == 0);
+  props_mode |= DOMAIN_TIME;
+  ui_save_file("existing", FMT_S1P_FILE); // needs a fresh frequency-domain sweep
+  CHECK(strcmp(g_msgbox_txt, TRACE_UNAVAILABLE) == 0);
+  CHECK(!g_mounts && !g_sd_write_calls && !g_stall_wakes);
+  CHECK(g_sd_size == sizeof(existing) && !memcmp(g_sd_buf, existing, sizeof(existing)));
+  recovery_grid = RECOVERY_IDLE;
+}
 int main(void) {
+  test_i2c_measurement_fault();
+  test_sd_read_frames();
+  test_paused_export_during_i2c_recovery();
   test_syn22_data_and_snp_domain_time();
   test_scan_capture_channels();
   test_host_grid_td_export();
@@ -1357,7 +1789,10 @@ int main(void) {
   test_snp_media_error_recovery();
   test_frozen_grid_after_partial_snp();
   test_cal_media_error_recovery();
+  test_stalled_import_acquisition();
+  test_import_while_dma_remains_stopped();
   test_touchstone_units();
+  test_touchstone_ri_fields();
   test_syn27_line_readers_and_snp_validation();
   test_syn43_no_format_string_injection();
   printf("test_wi7_save_export_import: all checks passed\n");

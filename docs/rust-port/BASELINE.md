@@ -2,6 +2,26 @@
 
 Source revision `cb6427c9c20002ebe26efd55808e50daee837bce`, Git version string `1.2.50-37-gcb6427c`. Builds used GNU Arm Embedded 8-2018-q4-major, GCC 8.2.1 20181213 (revision 267074), and bundled `ChibiOS.7z` (SHA-256 `11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21cb`). Both builds used the Makefile defaults with link GC, no LTO, and `-Os` on designated objects. H4 uses the hard-float ABI. See `README.md:21–39` and `Makefile:12–91,246–263,295–305`.
 
+## C changes after the baseline
+
+The campaign keeps build inputs, tests, image hashes, section sizes and compiled-order citations at `cb6427c`. The lead will set a new baseline after the current candidates land and the C changes stabilize. Port the affected behavior and move the oracles, images and size tables together at that pin.
+
+| C commit | Change to carry forward | Affected tasks |
+|---|---|---|
+| `03571dd` | An idle UI poll can queue a workspace command. Beginning physical input cancels a queued workspace command, and a pending break command skips the next sweep or idle wait. Protected workspace and remote-modal claims still cancel pending work. | T02 dispatch oracle, T06 loop order, T07 console admission, T08c UI input ownership |
+| `f091a82` | Bound the DMA wait used during SD import recovery. Keep incomplete sweep samples out of shell output, export, plots and marker operations. Retry recovery when a DMA callback returns. | T02 recovery oracle, T06 sweep and publication state, T07 shell availability, T08b plot, T08c UI, T09b files |
+| `95247c4` | A successful file import can publish a valid frozen trace while codec recovery remains pending. Physical acquisition and calibration wait for a complete DMA accumulation. | T02 recovery oracle, T05b calibration, T06 sweep and recovery, T07 shell replies, T08c calibration UI, T09b files |
+| `6790ef3` | Map shell `span` and `cw` to their named stimulus modes and test the resulting grid. | T02 command oracle, T06 stimulus state, T07 shell dispatch |
+| `8933d67` | Validate the entire save/recall slot token, enforce the board's slot count and return defined usage text on rejection. | T02 slot oracle, T05b slot access, T07 shell arguments |
+| `d710a40` | Correct the F072 FFT nibble permutation and exercise it with nontrivial input. | T02 numerical oracle, T04 FFT, T08b time-domain plot |
+| `7d784e0` | Exercise save and recall at the slot boundaries for both board layouts. | T02 slot oracle, T05b slot coverage, T07 shell coverage |
+| `7f646b9` | On an SD read failure, legacy mode fills the advertised remainder with zeros and follows it with a status line. Optional `checked` mode sends length-prefixed blocks and a binary success or failure terminator. Check close and short writes. | T02 wire oracle, T07 framing, T09a file reads and close |
+| `c373b72` | Use a shared STM32 I2C driver with a 20 ms transaction bound. Propagate RF programming failure, withhold incomplete acquisitions and recover the RF devices. | T01 retained bus boundary, T02 fault oracle, T05b calibration, T06 RF recovery, T07 failure replies, T09b export, T10 RF drivers |
+| `d2bb172` | Compile F072 shell handlers with `-Os` while preserving the sweep and DSP optimization settings. | T03 flash attribution, T07 console size |
+| `caf53b4` | Require complete, finite RI decimal tokens, including present S12/S22 fields, before installing Touchstone samples. | T02 malformed-file oracle, T09b Touchstone parsing |
+| `0a0134a` | Preserve a paused display capture during RF recovery and replay generator power. Keep RF controller timing around reset. Ignore spurious master-mode bus faults within the existing transaction deadline. | T01 I2C recovery, T02 RF fault oracle, T06 paused generator, T07 `freq` and `power`, T10 RF timing |
+| `5e425ac` | Paused RF recovery can export an existing frequency-domain capture with all requested channels. Exports requiring acquisition stay gated. `power` and `port` request a sweep break in builds that expose them. | T02 dispatch and export oracles, T06 RF recovery, T07 command flags, T09b export |
+
 ## Images and linked sections
 
 | Target | Artifact | Bytes | SHA-256 |
@@ -29,7 +49,7 @@ Sources are `objdump -h`, GNU `size` and both map files. Berkeley `size` groups 
 
 ## Flash by linked input
 
-Counts are bytes after section GC, including per-input constant data and loadable initializers. The LCD and SD disk driver share `lcd.o`. Included UI and measurement sources inherit their containing translation unit (`ui.o` or `plot.o`). Button icons are counted with fonts and excluded from `ui.o`. The linker includes `-lm`, with zero retained `libm.a` input.
+Counts are bytes after section GC, including per-input constant data and loadable initializers. The LCD and SD disk driver share `lcd.o`. Included UI and measurement sources inherit their containing translation unit (`ui.o` or `plot.o`). The 132 B `button_icons` table belongs to `ui.o` on each board. The linker includes `-lm`, with zero retained `libm.a` input.
 
 | Map owner | H | H4 |
 |---|---:|---:|
@@ -39,23 +59,25 @@ Counts are bytes after section GC, including per-input constant data and loadabl
 | USB (CDC, generic and low-level USB, application descriptors) | 3,926 | 3,680 |
 | ChibiOS streams and formatter | 1,880 | 1,842 |
 | FatFs (`ff.o`, `ffunicode.o`) | 5,918 | 11,260 |
-| Font objects and UI button icons | 2,929 | 2,299 |
+| Font objects | 2,797 | 2,167 |
 | `libgcc.a` | 5,828 | 2,368 |
 | `libm.a` | 0 | 0 |
 | `libg_nano.a` (newlib) | 104 | 88 |
-| `main.o` | 18,183 | 17,111 |
+| `main.o` | 18,110 | 17,038 |
 | `common.o` | 857 | 795 |
 | `si5351.o` | 2,102 | 1,970 |
 | `tlv320aic3204.o` | 188 | 196 |
 | `dsp.o` | 576 | 488 |
 | `plot.o` | 18,453 | 17,093 |
-| `ui.o` (excluding button icons) | 22,558 | 22,525 |
+| `ui.o` (including button icons) | 22,569 | 22,534 |
 | `lcd.o` | 3,509 | 2,889 |
 | `data_storage.o` | 654 | 644 |
 | `hardware.o` | 2,158 | 2,202 |
 | `vna_math.o` | 1,984 | 1,576 |
-| Linker fill and alignment | 36 | 25 |
+| Linker fill and alignment | 230 | 221 |
 | **Total** | **96,404** | **93,924** |
+
+The T08c per-symbol report sums the map entries for `ui.o` to 22,690 B on H and 22,657 B on H4, including the icon table. The linked totals above count only the bytes that each entry contributes. R15b verified that the linker map lists seven merged strings that emit no additional bytes on each target. The corrected attribution counts each byte once and retains linker fill separately. For the T13a size projection, R15b measured 17,963 B of H constant data in the C implementation being replaced.
 
 ## Static RAM map
 
@@ -117,7 +139,7 @@ done
 
 `tests/host/run.sh` exited 0 with GCC 15.2.0, nonrecovering UBSan and the runner's F072 register stubs. All 11 suites passed, with zero failures or skips. The F303 image was cross-built. The host runner uses the F072 stub include path for every suite (`tests/host/run.sh:4–30`).
 
-To reproduce the linked-input breakdown, save the following as `map-flash.py` and run `python3 map-flash.py "$root/f072/H.map" "$root/f303/H4.map"`. It sums input contributions from the five loadable outputs, including RAM initialization. Remaining output bytes are alignment.
+To reproduce the linked-input breakdown, save the following as `map-flash.py` and run `python3 map-flash.py "$root/f072/H.map" "$root/f303/H4.map"`. It counts mapped input contributions across the five loadable outputs, including RAM initialization. Merged inputs contribute only bytes before the next input or fill. Explicit fill and remaining gaps count as alignment.
 
 ```python
 from collections import Counter
@@ -134,7 +156,7 @@ streams = {"chprintf", "memstreams", "nullstreams"}
 apps = {"main", "common", "si5351", "tlv320aic3204", "dsp", "plot", "ui",
         "lcd", "data_storage", "hardware", "vna_math"}
 
-def group(section, owner):
+def group(owner):
     if owner is None:
         return "Linker fill/alignment"
     archive = re.search(r"/(lib[^/]+)\.a\(", owner)
@@ -153,16 +175,16 @@ def group(section, owner):
         return "ChibiOS streams"
     if obj.startswith("ch") or obj == "osal":
         return "Kernel, port, OSAL"
-    if obj.startswith(("Font", "numfont")) or section == ".rodata.button_icons":
-        return "Fonts and button icons"
-    assert obj in apps, (section, owner)
+    if obj.startswith(("Font", "numfont")):
+        return "Font objects"
+    assert obj in apps, owner
     return obj
 
 for filename in sys.argv[1:]:
     counts = Counter()
     total = 0
     output = ""
-    pending = ""
+    inputs = []
     for line in Path(filename).read_text().splitlines():
         if line.startswith("Linker script and memory map"):
             output = "start"
@@ -174,16 +196,22 @@ for filename in sys.argv[1:]:
             if output in outputs:
                 total += int(cols[2], 16)
         elif output in outputs:
-            if match := re.fullmatch(r" (\.\S+)\s*", line):
-                pending = match[1]
-            elif match := re.fullmatch(
-                r"\s*(?:(\.[^ ]+|\*fill\*)\s+)?0x[0-9a-f]+\s+"
+            if match := re.fullmatch(
+                r"\s*(?:(\.[^ ]+|\*fill\*)\s+)?(0x[0-9a-f]+)\s+"
                 r"(0x[0-9a-f]+)(?:\s+(\S+))?\s*", line
             ):
-                section, size, owner = match.groups()
+                section, address, size, owner = match.groups()
                 if owner or section == "*fill*":
-                    counts[group(section or pending, owner)] += int(size, 16)
-                pending = ""
+                    inputs.append((output, int(address, 16), int(size, 16),
+                                   group(owner)))
+    for index, (section, address, size, owner) in enumerate(inputs):
+        if index + 1 < len(inputs):
+            next_section, next_address, _, _ = inputs[index + 1]
+            if next_section == section:
+                # A merged input can be listed with bytes already attributed
+                # to another input or fill at the same output location.
+                size = min(size, max(0, next_address - address))
+        counts[owner] += size
     counts["Linker fill/alignment"] += total - counts.total()
     print(filename, *sorted(counts.items()), ("Total", total), sep="\n")
 ```

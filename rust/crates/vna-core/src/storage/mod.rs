@@ -1,13 +1,14 @@
 //! NanoVNA flash layouts and verified save/recall operations.
 
 mod format;
+#[allow(unsafe_code)]
+mod raw;
 
 pub use format::{CONFIG_SIZE, Config, ImageError, Marker, Properties, Trace};
 pub use vna_hal::Flash;
 use vna_hal::board;
 
 use crate::cal::{APPLY, can_apply};
-use format::{advance_checksum, config_header, properties_header, wire_words};
 
 pub const FLASH_BASE: u32 = 0x0800_0000;
 pub const PAGE_SIZE: u32 = board::Storage::PAGE_BYTES;
@@ -25,37 +26,39 @@ pub type HStorage = Storage<H_POINTS>;
 pub type H4Storage = Storage<H4_POINTS>;
 
 #[derive(Clone, Copy)]
-pub struct Layout<const POINTS: usize> {
-    board: &'static board::Storage,
-}
+pub struct Layout<const POINTS: usize>(());
 
-pub const H: Layout<H_POINTS> = Layout {
-    board: &board::H.storage,
-};
-pub const H4: Layout<H4_POINTS> = Layout {
-    board: &board::H4.storage,
-};
+pub const H: Layout<H_POINTS> = Layout(());
+pub const H4: Layout<H4_POINTS> = Layout(());
 
 impl<const POINTS: usize> Layout<POINTS> {
+    const fn board(self) -> board::Storage {
+        if POINTS == H_POINTS {
+            board::H.storage
+        } else {
+            board::H4.storage
+        }
+    }
+
     pub const fn slots(self) -> u16 {
-        self.board.slots as u16
+        self.board().slots as u16
     }
 
     pub const fn slot_size(self) -> u32 {
-        self.board.slot_bytes
+        self.board().slot_bytes
     }
 
     pub const fn config_address(self) -> u32 {
-        self.board.config_start()
+        self.board().config_start()
     }
 
     pub const fn storage_start(self) -> u32 {
-        self.board.start
+        self.board().start
     }
 
     pub const fn slot_address(self, slot: u16) -> Option<u32> {
         if slot < self.slots() {
-            self.board.slot_start(slot as u8)
+            Some(self.storage_start() + slot as u32 * self.slot_size())
         } else {
             None
         }
@@ -81,7 +84,9 @@ const _: () = {
 /// Include the final word with its original padding bytes when the logical
 /// byte count ends partway through it. Convert external words from LE.
 pub fn checksum_step(initial: u32, words: &[u32]) -> u32 {
-    words.iter().copied().fold(initial, advance_checksum)
+    words
+        .iter()
+        .fold(initial, |sum, word| sum.rotate_left(1).wrapping_add(*word))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,7 +106,7 @@ pub enum Recall {
 /// The current flash slot selection and the immutable board layout.
 pub struct Storage<const POINTS: usize> {
     layout: Layout<POINTS>,
-    last_slot: Option<u16>,
+    last_slot: u16,
 }
 
 impl<const POINTS: usize> Storage<POINTS> {
@@ -109,39 +114,48 @@ impl<const POINTS: usize> Storage<POINTS> {
     pub const fn new(layout: Layout<POINTS>) -> Self {
         Self {
             layout,
-            last_slot: Some(0),
+            last_slot: 0,
         }
     }
 
     pub const fn last_slot(&self) -> Option<u16> {
-        self.last_slot
+        if self.last_slot == NO_SAVE_SLOT {
+            None
+        } else {
+            Some(self.last_slot)
+        }
     }
 
     pub fn detach(&mut self) {
-        self.last_slot = None;
+        self.last_slot = NO_SAVE_SLOT;
     }
 
     pub fn save_config<F: Flash>(
         &self,
         flash: &mut F,
-        config: &Config,
+        config: &mut Config,
     ) -> Result<(), Error<F::Error>> {
         save(
             flash,
             self.layout.config_address(),
-            &config_header(config),
-            core::iter::empty(),
-            CONFIG_SIZE,
+            raw::seal(config, CONFIG_MAGIC),
         )
     }
 
-    pub fn recall_config<F: Flash>(&self, flash: &F) -> Result<Config, Error<F::Error>> {
-        let bytes = flash
-            .view(self.layout.config_address(), CONFIG_SIZE)
-            .map_err(Error::Flash)?;
-        let mut config = Config::decode(bytes).map_err(Error::Image)?;
+    pub fn recall_config<F: Flash>(
+        &self,
+        flash: &F,
+        config: &mut Config,
+    ) -> Result<(), Error<F::Error>> {
+        recall(
+            flash,
+            self.layout.config_address(),
+            raw::record_bytes(config),
+            CONFIG_MAGIC,
+            0,
+        )?;
         config.harmonic_threshold = config.harmonic_threshold.clamp(260_000_000, 300_000_110);
-        Ok(config)
+        Ok(())
     }
 
     /// Save the configured sweep. A caller with a temporary host scan grid
@@ -150,19 +164,13 @@ impl<const POINTS: usize> Storage<POINTS> {
         &mut self,
         flash: &mut F,
         slot: u16,
-        properties: &Properties<POINTS>,
+        properties: &mut Properties<POINTS>,
     ) -> Result<(), Error<F::Error>> {
         let address = self.layout.slot_address(slot).ok_or(Error::InvalidSlot)?;
-        let result = save(
-            flash,
-            address,
-            &properties_header(properties),
-            properties.calibration_words(),
-            Properties::<POINTS>::SIZE,
-        );
+        let result = save(flash, address, raw::seal(properties, PROPERTIES_MAGIC));
         if result.is_ok() {
-            self.last_slot = Some(slot);
-        } else if self.last_slot == Some(slot) {
+            self.last_slot = slot;
+        } else if self.last_slot == slot {
             self.detach();
         }
         result
@@ -182,14 +190,17 @@ impl<const POINTS: usize> Storage<POINTS> {
             return Ok(Recall::Detached);
         }
         let address = self.layout.slot_address(slot).ok_or(Error::InvalidSlot)?;
-        let bytes = flash
-            .view(address, Properties::<POINTS>::SIZE)
-            .map_err(Error::Flash)?;
-        properties.recall_image(bytes).map_err(Error::Image)?;
-        if !can_apply(properties.calibration.status) {
-            properties.calibration.status &= !APPLY;
+        recall(
+            flash,
+            address,
+            raw::record_bytes(properties),
+            PROPERTIES_MAGIC,
+            POINTS as u16,
+        )?;
+        if !can_apply(properties.calibration_status) {
+            properties.calibration_status &= !APPLY;
         }
-        self.last_slot = Some(slot);
+        self.last_slot = slot;
         Ok(Recall::Loaded)
     }
 
@@ -201,44 +212,32 @@ impl<const POINTS: usize> Storage<POINTS> {
     }
 }
 
-fn erase<F: Flash>(flash: &mut F, start: u32, end: u32) -> Result<(), Error<F::Error>> {
-    for page in (start..end).step_by(PAGE_SIZE as usize) {
+fn recall<F: Flash>(
+    flash: &F,
+    address: u32,
+    record: &mut [u8],
+    magic: u32,
+    max_sweep_points: u16,
+) -> Result<(), Error<F::Error>> {
+    let bytes = flash.view(address, record.len()).map_err(Error::Flash)?;
+    raw::decode_bytes(bytes, record, magic, max_sweep_points).map_err(Error::Image)
+}
+
+fn erase<F: Flash>(flash: &mut F, mut page: u32, end: u32) -> Result<(), Error<F::Error>> {
+    while page < end {
         flash.erase_page(page).map_err(Error::Flash)?;
+        page += PAGE_SIZE;
     }
     Ok(())
 }
 
-fn save<F: Flash>(
-    flash: &mut F,
-    address: u32,
-    header: &[u8],
-    data: impl Iterator<Item = u32> + Clone,
-    size: usize,
-) -> Result<(), Error<F::Error>> {
-    let payload = wire_words(header).chain(data);
-    let checksum = payload.clone().fold(0, advance_checksum);
-    let expected = payload.chain(core::iter::once(checksum));
-
+fn save<F: Flash>(flash: &mut F, address: u32, halfwords: &[u16]) -> Result<(), Error<F::Error>> {
+    let size = core::mem::size_of_val(halfwords);
     erase(flash, address, address + size as u32)?;
-    let mut halfwords = expected
-        .clone()
-        .flat_map(|word| [word as u16, (word >> 16) as u16]);
-    let mut chunk = [0; 32];
-    for offset in (0..size / 2).step_by(chunk.len()) {
-        let chunk_len = chunk.len().min(size / 2 - offset);
-        for dest in &mut chunk[..chunk_len] {
-            *dest = halfwords.next().unwrap();
-        }
-        flash
-            .program(address + (offset * 2) as u32, &chunk[..chunk_len])
-            .map_err(Error::Flash)?;
-    }
-
+    flash.program(address, halfwords).map_err(Error::Flash)?;
     let stored = flash.view(address, size).map_err(Error::Flash)?;
-    if stored.len() != size || !wire_words(stored).eq(expected) {
+    if stored != raw::bytes(halfwords) {
         return Err(Error::Verify);
     }
-    // Equality covers all the programmed bytes, including the checksum that
-    // was calculated over those exact bytes.
     Ok(())
 }

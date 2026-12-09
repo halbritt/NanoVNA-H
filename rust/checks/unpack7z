@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""Unpack a 7z archive into an empty directory.
+
+    unpack7z ARCHIVE DIRECTORY
+
+rust/checks/c-baseline calls this for ChibiOS.7z of the C baseline. It uses
+the Python standard library only, so the first call on a host needs no other
+program and no network.
+
+The script reads what that archive needs: folders with one LZMA or LZMA2
+coder, a plain or a packed header, files and directories. It refuses every
+other form. It writes the first file after every checksum of the archive
+agreed and every name was found safe. When it fails later, the directory can
+hold a part of the files, and the caller removes it. The caller compares the
+result with a pinned listing in every case.
+
+The format is in DOC/7zFormat.txt of the LZMA SDK; the names of the parts
+below are the names of that text.
+"""
+import collections
+import lzma
+import os
+import struct
+import sys
+import zlib
+
+SIGNATURE = b"7z\xbc\xaf\x27\x1c"
+END, HEADER, ARCHIVE_PROPERTIES, ADDITIONAL_STREAMS, MAIN_STREAMS, FILES = range(6)
+PACK_INFO, UNPACK_INFO, SUBSTREAMS, SIZE, CRC, FOLDER, UNPACK_SIZE = range(6, 13)
+NUM_UNPACK_STREAM, EMPTY_STREAM, EMPTY_FILE, ANTI, NAMES = range(13, 18)
+CTIME, ATIME, MTIME, ATTRIBUTES = range(18, 22)
+ENCODED_HEADER, DUMMY = 0x17, 0x19
+
+MAX_BYTES = 1 << 28  # the archive, and the unpacked folders together
+MAX_ITEMS = 1 << 20  # folders, streams or entries
+
+Folder = collections.namedtuple("Folder", "offset packed packed_crc coder size crc files")
+
+
+class Refused(Exception):
+    pass
+
+
+class Reader:
+    def __init__(self, data):
+        self.data, self.at = data, 0
+
+    def take(self, count):
+        if self.at + count > len(self.data):
+            raise Refused("the header ends early")
+        self.at += count
+        return self.data[self.at - count:self.at]
+
+    def byte(self):
+        return self.take(1)[0]
+
+    def number(self):
+        """NUMBER: the count of leading one bits of the first byte is the count
+        of bytes that follow; the rest of the first byte is the high part."""
+        first, value, mask = self.byte(), 0, 0x80
+        for index in range(8):
+            if not first & mask:
+                return value | (first & (mask - 1)) << (8 * index)
+            value |= self.byte() << (8 * index)
+            mask >>= 1
+        return value
+
+    def count(self):
+        value = self.number()
+        if value > MAX_ITEMS:
+            raise Refused("a count above the limit")
+        return value
+
+    def bits(self, count):
+        raw = self.take((count + 7) // 8)
+        return [bool(raw[index // 8] & 0x80 >> index % 8) for index in range(count)]
+
+    def optional_bits(self, count):
+        return [True] * count if self.byte() else self.bits(count)
+
+    def digests(self, count):
+        return [struct.unpack("<I", self.take(4))[0] if defined else None
+                for defined in self.optional_bits(count)]
+
+    def expect(self, value, what):
+        if self.byte() != value:
+            raise Refused("the header has no " + what)
+
+
+def coder(reader):
+    """Folder: the filter that the lzma module needs to unpack it."""
+    if reader.number() != 1:
+        raise Refused("a folder with more than one coder")
+    flags = reader.byte()
+    method = bytes(reader.take(flags & 0x0F))
+    if flags & 0xD0:  # more than one stream in or out, or a bit without a meaning
+        raise Refused("a coder of an unknown form")
+    properties = reader.take(reader.number()) if flags & 0x20 else b""
+    if method == b"\x21" and len(properties) == 1 and properties[0] <= 40:
+        bits = properties[0]
+        size = 0xFFFFFFFF if bits == 40 else (2 | bits & 1) << bits // 2 + 11
+        return {"id": lzma.FILTER_LZMA2, "dict_size": size}
+    if method == b"\x03\x01\x01" and len(properties) == 5 and properties[0] < 225:
+        return {"id": lzma.FILTER_LZMA1, "dict_size": struct.unpack("<I", properties[1:])[0],
+                "lc": properties[0] % 9, "lp": properties[0] // 9 % 5, "pb": properties[0] // 45}
+    raise Refused("compression method " + method.hex() + " is not supported")
+
+
+def streams(reader):
+    """StreamsInfo: one Folder for each folder of the archive."""
+    position, packed, packed_crc, coders, sizes, folder_crc, files = 0, [], [], [], [], [], None
+    last = END
+    while True:
+        part = reader.byte()
+        if part == END:
+            break
+        if part <= last:
+            raise Refused("stream sections in an unknown order")
+        last = part
+        if part == PACK_INFO:
+            position, count = reader.number(), reader.count()
+            packed_crc = [None] * count
+            while True:
+                part = reader.byte()
+                if part == END:
+                    break
+                if part == SIZE:
+                    packed = [reader.number() for _ in range(count)]
+                elif part == CRC:
+                    packed_crc = reader.digests(count)
+                else:
+                    raise Refused("unknown pack information")
+        elif part == UNPACK_INFO:
+            reader.expect(FOLDER, "folder list")
+            count = reader.count()
+            reader.expect(0, "inline folder list")
+            coders = [coder(reader) for _ in range(count)]
+            reader.expect(UNPACK_SIZE, "unpacked sizes")
+            sizes = [reader.number() for _ in range(count)]
+            folder_crc = [None] * count
+            part = reader.byte()
+            if part == CRC:
+                folder_crc = reader.digests(count)
+                part = reader.byte()
+            if part != END:
+                raise Refused("unknown folder information")
+        elif part == SUBSTREAMS:
+            counts = [1] * len(coders)
+            part = reader.byte()
+            if part == NUM_UNPACK_STREAM:
+                counts = [reader.count() for _ in coders]
+                part = reader.byte()
+            if sum(counts) > MAX_ITEMS:
+                raise Refused("a count above the limit")
+            files = []
+            for index, count in enumerate(counts):
+                if count > 1 and part != SIZE:
+                    raise Refused("streams without sizes")
+                each = [reader.number() for _ in range(count - 1)] if part == SIZE else []
+                if count:
+                    each.append(sizes[index] - sum(each))
+                files.append(each)
+            if part == SIZE:
+                part = reader.byte()
+            # A folder with one stream and a checksum has no second checksum.
+            crcs = [[folder_crc[index]] if count == 1 else [None] * count
+                    for index, count in enumerate(counts)]
+            if part == CRC:
+                missing = [(index, stream) for index, row in enumerate(crcs)
+                           for stream, crc in enumerate(row) if crc is None]
+                for (index, stream), crc in zip(missing, reader.digests(len(missing))):
+                    crcs[index][stream] = crc
+                part = reader.byte()
+            if part != END:
+                raise Refused("unknown stream information")
+            files = [list(zip(*pair)) for pair in zip(files, crcs)]
+        else:
+            raise Refused("unknown stream section")
+    if files is None:
+        files = [[pair] for pair in zip(sizes, folder_crc)]
+    if not len(packed) == len(packed_crc) == len(coders) == len(files):
+        raise Refused("folders and packed streams differ in number")
+    if sum(sizes) > MAX_BYTES or any(size < 0 for row in files for size, _ in row):
+        raise Refused("a folder with a size that is wrong or above the limit")
+    folders, offset = [], 32 + position  # the packed streams follow the 32 bytes of the start
+    for index, row in enumerate(files):
+        folders.append(Folder(offset, packed[index], packed_crc[index], coders[index],
+                              sizes[index], folder_crc[index], row))
+        offset += packed[index]
+    return folders
+
+
+def unpack(archive, folder):
+    """The files of one folder. Every size and checksum of the folder agrees."""
+    packed = archive[folder.offset:folder.offset + folder.packed]
+    if len(packed) != folder.packed or folder.packed_crc not in (None, zlib.crc32(packed)):
+        raise Refused("a packed stream is short or has a wrong checksum")
+    data = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[folder.coder]).decompress(
+        packed, max_length=folder.size)
+    if (len(data) != folder.size or sum(size for size, _ in folder.files) != folder.size
+            or folder.crc not in (None, zlib.crc32(data))):
+        raise Refused("a folder unpacks to another size or checksum")
+    pieces, at = [], 0
+    for size, crc in folder.files:
+        pieces.append(data[at:at + size])
+        at += size
+        if crc != zlib.crc32(pieces[-1]):
+            raise Refused("a file without a checksum or with a wrong one")
+    return pieces
+
+
+def header(archive):
+    """A reader at the start of the plain header. A packed header is unpacked."""
+    if len(archive) < 32 or archive[:6] != SIGNATURE or archive[6] != 0:
+        raise Refused("not a 7z archive of format version 0")
+    if zlib.crc32(archive[12:32]) != struct.unpack("<I", archive[8:12])[0]:
+        raise Refused("the start header has a wrong checksum")
+    offset, size, crc = struct.unpack("<QQI", archive[12:32])
+    data = archive[32 + offset:32 + offset + size]
+    for _ in range(2):
+        if len(data) != size or zlib.crc32(data) != crc:
+            raise Refused("the header is short or has a wrong checksum")
+        reader = Reader(data)
+        kind = reader.byte()
+        if kind == HEADER:
+            return reader
+        if kind != ENCODED_HEADER:
+            raise Refused("unknown header")
+        folders = streams(reader)
+        if len(folders) != 1 or len(folders[0].files) != 1 or reader.at != len(data):
+            raise Refused("a packed header of an unknown form")
+        size, crc = folders[0].files[0]
+        data = unpack(archive, folders[0])[0]
+    raise Refused("a header that is packed more than once")
+
+
+def entries(reader, streams_in_folders):
+    """FilesInfo: (name, is a directory, has a stream) for each entry."""
+    count = reader.count()
+    names, no_stream, empty_file, attributes = None, [False] * count, None, [None] * count
+    while True:
+        part = reader.number()
+        if part == END:
+            break
+        body = Reader(reader.take(reader.number()))
+        if part == EMPTY_STREAM:
+            no_stream = body.bits(count)
+        elif part == EMPTY_FILE:
+            empty_file = body.bits(sum(no_stream))
+        elif part == NAMES:
+            body.expect(0, "inline names")
+            try:
+                names = bytes(body.take(len(body.data) - 1)).decode("utf-16-le").split("\0")
+            except UnicodeDecodeError:
+                raise Refused("names that are not UTF-16") from None
+            if names.pop() != "":
+                raise Refused("a name without an end")
+        elif part == ATTRIBUTES:
+            defined = body.optional_bits(count)
+            body.expect(0, "inline attributes")
+            attributes = [struct.unpack("<I", body.take(4))[0] if each else None
+                          for each in defined]
+        elif part not in (CTIME, ATIME, MTIME, DUMMY):
+            raise Refused("file property %d is not supported" % part)
+    if empty_file is None:
+        empty_file = [False] * sum(no_stream)
+    if names is None or len(names) != count or len(empty_file) != sum(no_stream):
+        raise Refused("names and entries differ in number")
+    if count - sum(no_stream) != streams_in_folders:
+        raise Refused("streams and files differ in number")
+    result, empty = [], iter(empty_file)
+    for name, absent, attribute in zip(names, no_stream, attributes):
+        directory = absent and not next(empty)
+        if attribute is not None:
+            # Bit 4: directory. Bit 10: a link of Windows. Bit 15: the high
+            # half is a Unix mode, whose file type is in its top four bits.
+            unix = attribute >> 28 if attribute & 0x8000 else (4 if directory else 8)
+            if attribute & 0x400 or bool(attribute & 0x10) != directory or unix != (4 if directory else 8):
+                raise Refused("an entry that is not a plain file or directory: " + repr(name))
+        result.append((name, directory, not absent))
+    return result
+
+
+def safe(name):
+    """The path of an entry below the directory. No name can leave it."""
+    parts = name.split("/")
+    if "\\" in name or min(name, default="\0") < " " or any(p in ("", ".", "..") for p in parts):
+        raise Refused("unsafe name " + repr(name))
+    name.encode("utf-8")
+    return os.path.join(*parts)
+
+
+def contents(archive):
+    """The folders and the entries (path, is a directory, has a stream) of an
+    archive, from its header alone."""
+    reader = header(archive)
+    part, folders = reader.byte(), []
+    if part == MAIN_STREAMS:
+        folders, part = streams(reader), reader.byte()
+    if part != FILES:
+        raise Refused("the header has no file list, or a part that is not supported")
+    listed = entries(reader, sum(len(folder.files) for folder in folders))
+    reader.expect(END, "end")
+    if reader.at != len(reader.data):
+        raise Refused("data after the end of the header")
+    listed = [(safe(name), directory, stream) for name, directory, stream in listed]
+    paths = [path for path, _, _ in listed]
+    files = {path for path, directory, _ in listed if not directory}
+    if len(set(paths)) != len(paths) or any(
+            parent in files for path in paths for parent in parents(path)):
+        raise Refused("two entries with one name, or an entry below a file")
+    return folders, listed
+
+
+def parents(path):
+    while os.sep in path:
+        path = os.path.dirname(path)
+        yield path
+
+
+def main(archive_path, target):
+    if os.listdir(target):
+        raise Refused("the directory is not empty")
+    if os.path.getsize(archive_path) > MAX_BYTES:
+        raise Refused("an archive above the limit")
+    with open(archive_path, "rb") as file:
+        archive = file.read()
+    folders, listed = contents(archive)
+    pieces = iter([piece for folder in folders for piece in unpack(archive, folder)])
+    # Nothing in the archive can fail from here on.
+    for path, directory, stream in listed:
+        path = os.path.join(target, path)
+        if directory:
+            os.makedirs(path, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "xb") as file:
+                file.write(next(pieces) if stream else b"")
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) != 3:
+            raise Refused("usage: unpack7z ARCHIVE DIRECTORY")
+        main(sys.argv[1], sys.argv[2])
+    except Refused as fault:
+        sys.exit("unpack7z: " + str(fault))
+    except Exception as fault:  # a damaged archive can also fail in a library
+        sys.exit("unpack7z: %s: %s" % (type(fault).__name__, fault))

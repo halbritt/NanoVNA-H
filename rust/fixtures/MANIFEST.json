@@ -1,0 +1,454 @@
+{
+ "bounds": {
+  "gamma_F072": {
+   "B": 6.001,
+   "domain": "integer-valued, |acc| <= 2^60"
+  },
+  "gamma_F303": {
+   "B": 10.001,
+   "B_extended": 11.001,
+   "domain_max": "2^60",
+   "extended_abs": "2^-149"
+  },
+  "sincos": {
+   "abs": "2^-149",
+   "form": "margin*u*(|exact| + |frac*d|) + abs",
+   "margin": "1001/1000"
+  },
+  "u": "2^-24"
+ },
+ "c_baseline": "cb6427c9c20002ebe26efd55808e50daee837bce",
+ "evidence": {
+  "device/F072": {
+   "bytes": 32768,
+   "capture": {
+    "file": "~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin",
+    "file_bytes": 131072,
+    "file_mtime": "2026-12-08 10:24:11 (local time)",
+    "file_sha256": "eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a",
+    "identical_copies": [
+     "~/.cache/build/NanoVNA-H/arch-bench-3602/archon/original-full.bin",
+     "~/.cache/build/NanoVNA-H/arch-bench-3602/archon/direct-default-read.bin"
+    ],
+    "log": "~/.cache/build/NanoVNA-H/arch-bench-3602/backup-dfu.log",
+    "log_sha256": "92ae70c6b78e6b0ae069688949389dee9412419fc71cbf78f75595ff25f1757a",
+    "running_firmware": "Version: 1.2.50 [p:101, IF:12k, ADC:192k, Lcd:320x240], Build Time: Dec  7 2026 - 11:25:00 (console 'info' recorded in original.json next to the backup, sha256 48d158429565b66af443753580d3bfe983a2e6f370258c501ed94045fa814d9e)",
+    "tool": "dfu-util 0.11, DfuSe alternate 0 'Internal Flash', 2048-byte transfers, 'Upload done.'"
+   },
+   "config_page_sha256": "d007a1421eb443b8d42bf5d4e7ff9afa6ff9f2ca22f5db097a607c6e4901a667",
+   "console_state": {
+    "replies": {
+     "bandwidth": "bandwidth 3 (1000Hz)",
+     "cal": "load isoln Es Er Et cal'ed",
+     "edelay s11": "0.000000000",
+     "edelay s21": "0.000000000",
+     "info": "Version: 1.2.50 [p:101, IF:12k, ADC:192k, Lcd:320x240]",
+     "marker": "1 19 171040500",
+     "power": "power: 255",
+     "s21offset": "0.000000000",
+     "sweep": "50000 900000000 101",
+     "tcxo": "current: 26000000",
+     "threshold": "current: 300000110",
+     "trace": [
+      "0 LOGMAG S11 10.000000000 7.000000000",
+      "1 LOGMAG S21 10.000000000 7.000000000",
+      "2 SMITH S11 1.000000000 0.000000000",
+      "3 PHASE S21 90.000000000 4.000000000"
+     ]
+    },
+    "source": "~/.cache/build/NanoVNA-H/arch-bench-3602/original.json (sha256 48d158429565b66af443753580d3bfe983a2e6f370258c501ed94045fa814d9e), console replies recorded with the backup; copied here because that directory is not durable"
+   },
+   "corroboration": {
+    "description": "Earlier 6144-byte readbacks of slot 0 equal bytes 0..6144 of this file",
+    "files": [
+     "~/.cache/build/NanoVNA-H/hw-batch/readback_slot0.bin (2026-12-06 17:35; device then ran 1.2.50 built Dec  6 2026 12:13:35 per hw-batch/phase_a_report.json)",
+     "~/.cache/build/NanoVNA-H/hw-batch/025899a0-readback/readback_slot0.bin (2026-12-06 22:00)",
+     "~/.cache/build/NanoVNA-H/wi-12/readback-slot0.bin (2026-12-07 13:09)"
+    ],
+    "sha256": "9677d0789d787c834f39ff68b739af5300252597432c8ed7a355304239639523"
+   },
+   "device": "NanoVNA-H, STM32F072xB, the campaign's bench unit (USB DFU 0483:df11)",
+   "expected_states": {
+    "config": "valid",
+    "slot0": "valid",
+    "slot1": "valid",
+    "slot2": "erased",
+    "slot3": "erased",
+    "slot4": "erased"
+   },
+   "file": "storage-area.bin",
+   "flash_address": 134316032,
+   "flash_range": "0x08018000-0x08020000 (5 property slots of 0x1800 bytes, then the 0x800-byte config area)",
+   "layout_check": {
+    "checks": [
+     "magic words equal the baseline PROPERTIES_MAGIC and CONFIG_MAGIC",
+     "checksums over the baseline sizeof - 4 equal the stored words (host oracle and F072 image)",
+     "bytes from the baseline sizeof to the end of each valid slot and of the config page are erased (0xFF)",
+     "fields decoded with the baseline layout equal the console replies recorded at capture time (console_state)"
+    ],
+    "purpose": "the slots and config were written by the bench unit's 1.2.50 firmware, not by the baseline build; gen.py checks that the baseline layout reads them consistently before they are used as fixtures"
+   },
+   "lead_notice": "lead notice T02-device-evidence (Cairn record d123a580-0a02-4a80-b634-b57ebc151ef9 v1): commit the storage region and the SD files, not the firmware region; config page sha256 d007a1421eb443b8d42bf5d4e7ff9afa6ff9f2ca22f5db097a607c6e4901a667 (checked by gen.py)",
+   "not_available": "No F303 (NanoVNA-H4) device evidence exists in the repository or the reproduction kits; none is invented.",
+   "sd_files": {
+    "description": "the five files on the bench unit's SD card when it was backed up. They are synthetic inputs that earlier work items wrote for SD tests (TEST1.S1P names WI-7 SYN-27; BADSNP.S1P and BADCAL.CAL are deliberately invalid; SYN23.CMD is a command script). They are not output of the device.",
+    "files": {
+     "BADCAL.CAL": [
+      21,
+      "afca0e30840fc6ed304ee85766cfb091364af75d55bb86ed383d542cf720fea5"
+     ],
+     "BADSNP.S1P": [
+      229,
+      "aecb4610591d45982633db14a93ab0b08317267686aa30e7fe9f00fc92e4d039"
+     ],
+     "HELLO.TXT": [
+      27,
+      "24f1580bb691c566addea026e9103df29f2992128fe941f72613e74d2af46aab"
+     ],
+     "SYN23.CMD": [
+      170,
+      "7e4d5256baa9abf7fa367f348c11aedc5295a092132e2619562bb93dd905c965"
+     ],
+     "TEST1.S1P": [
+      536,
+      "a36ea56bddcaa9b6d15718fbac9b9a56da8b1ad669f789c0ca71ae053a9dafb8"
+     ]
+    },
+    "hashes_from": "original.json sd entries (size, sha256)",
+    "source_dir": "~/.cache/build/NanoVNA-H/arch-bench-3602/original/"
+   },
+   "sha256": "16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2",
+   "source": "bytes 0x18000..0x20000 of a full 128 KiB internal-flash upload"
+  }
+ },
+ "files": [
+  {
+   "bytes": 21,
+   "oracle": "device",
+   "path": "device/F072/sd/BADCAL.CAL",
+   "seed": null,
+   "sha256": "afca0e30840fc6ed304ee85766cfb091364af75d55bb86ed383d542cf720fea5",
+   "source": "synthetic input from the bench unit's SD card (provenance.json sd_files)",
+   "subject": "device.sd",
+   "target": "F072"
+  },
+  {
+   "bytes": 229,
+   "oracle": "device",
+   "path": "device/F072/sd/BADSNP.S1P",
+   "seed": null,
+   "sha256": "aecb4610591d45982633db14a93ab0b08317267686aa30e7fe9f00fc92e4d039",
+   "source": "synthetic input from the bench unit's SD card (provenance.json sd_files)",
+   "subject": "device.sd",
+   "target": "F072"
+  },
+  {
+   "bytes": 27,
+   "oracle": "device",
+   "path": "device/F072/sd/HELLO.TXT",
+   "seed": null,
+   "sha256": "24f1580bb691c566addea026e9103df29f2992128fe941f72613e74d2af46aab",
+   "source": "synthetic input from the bench unit's SD card (provenance.json sd_files)",
+   "subject": "device.sd",
+   "target": "F072"
+  },
+  {
+   "bytes": 170,
+   "oracle": "device",
+   "path": "device/F072/sd/SYN23.CMD",
+   "seed": null,
+   "sha256": "7e4d5256baa9abf7fa367f348c11aedc5295a092132e2619562bb93dd905c965",
+   "source": "synthetic input from the bench unit's SD card (provenance.json sd_files)",
+   "subject": "device.sd",
+   "target": "F072"
+  },
+  {
+   "bytes": 536,
+   "oracle": "device",
+   "path": "device/F072/sd/TEST1.S1P",
+   "seed": null,
+   "sha256": "a36ea56bddcaa9b6d15718fbac9b9a56da8b1ad669f789c0ca71ae053a9dafb8",
+   "source": "synthetic input from the bench unit's SD card (provenance.json sd_files)",
+   "subject": "device.sd",
+   "target": "F072"
+  },
+  {
+   "bytes": 32768,
+   "oracle": "device",
+   "path": "device/F072/storage-area.bin",
+   "seed": null,
+   "sha256": "16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2",
+   "source": "bytes 0x18000..0x20000 of a full 128 KiB internal-flash upload",
+   "subject": "storage.device",
+   "target": "F072"
+  },
+  {
+   "bytes": 90398,
+   "crosscheck": {
+    "host_equal": 97,
+    "model_equal": 97
+   },
+   "oracle": "arm-image",
+   "path": "dsp/accumulate-F072.vec",
+   "rows": 97,
+   "seed": "0xee38c3d9bd7eef56",
+   "sha256": "8567450ce3ceb6e82b1b8cf877114821996c056d94b4ea3ce28ebc288441b3ae",
+   "subject": "dsp.accumulate",
+   "target": "F072"
+  },
+  {
+   "bytes": 90103,
+   "crosscheck": {
+    "host_equal": 97,
+    "model_equal": 97
+   },
+   "oracle": "arm-image",
+   "path": "dsp/accumulate-F303.vec",
+   "rows": 97,
+   "seed": "0x1033dcb4862c22be",
+   "sha256": "9ef37da1f5af0552d52fe51676307738967606a8f55eedbe1d2236cde757c2b1",
+   "subject": "dsp.accumulate",
+   "target": "F303"
+  },
+  {
+   "bytes": 200743,
+   "crosscheck": {
+    "host_equal": 1435,
+    "host_within_bound": true,
+    "host_worst_units": 2.892,
+    "image_within_bound": true,
+    "image_worst_units": 2.892,
+    "model_equal": 1435,
+    "nan_rows": 11,
+    "nan_rule": "NaN payloads not compared"
+   },
+   "oracle": "arm-image",
+   "path": "dsp/gamma-F072.vec",
+   "rows": 1435,
+   "seed": "0xf82d498ad9a55fef",
+   "sha256": "c18adb02ac67fdd77e1975eec26d3327bc0f8246c09984e9c1eee9cfbec5552b",
+   "subject": "dsp.gamma",
+   "target": "F072"
+  },
+  {
+   "bytes": 166090,
+   "crosscheck": {
+    "host_within_bound": 1244,
+    "host_worst_units": 3.24,
+    "image_within_bound": 1244,
+    "image_worst_units": 3.0
+   },
+   "oracle": "exact",
+   "path": "dsp/gamma-F303.vec",
+   "rows": 1244,
+   "seed": "0x86f84e4b935aa508",
+   "sha256": "f39bcee817a0f4aba5aa3603381ad046ba7b2a0a57b087f02f4dda54609ff2f8",
+   "subject": "dsp.gamma",
+   "target": "F303"
+  },
+  {
+   "bytes": 139834,
+   "crosscheck": {
+    "host_equal_expected": 79,
+    "image_differs_from_expected": 0,
+    "model_of_image_equal": 79,
+    "source_differs_from_expected": 3
+   },
+   "oracle": "arm-image",
+   "path": "dsp/table-F072.vec",
+   "rows": 79,
+   "seed": "0xb27bb4041e3925c4",
+   "sha256": "2e4831e677f526438d5397359efd321fdbec6ed71bdfc10ad1048b1268df3d4b",
+   "subject": "dsp.table",
+   "target": "F072"
+  },
+  {
+   "bytes": 140016,
+   "crosscheck": {
+    "host_equal_expected": 79,
+    "image_differs_from_expected": 22,
+    "model_of_image_equal": 79,
+    "source_differs_from_expected": 6
+   },
+   "oracle": "arm-image+order",
+   "path": "dsp/table-F303.vec",
+   "rows": 79,
+   "seed": "0x82af02ddb8a5ad8b",
+   "sha256": "9b1297a906511fe2b270bb352e7bc155a0a7c57dccef9496933fabbb54daef39",
+   "subject": "dsp.table",
+   "target": "F303"
+  },
+  {
+   "bytes": 70472,
+   "crosscheck": {
+    "contract_rows": 0,
+    "contract_rows_differing_from_image": [],
+    "conversion_model": "f072",
+    "conversion_model_equal": 545,
+    "host_equal": 541,
+    "host_rule": "F072: must equal except class ood",
+    "model_equal": 532,
+    "model_exempt_class": "ood",
+    "rows": 545
+   },
+   "oracle": "arm-image",
+   "path": "math/sincos-F072.vec",
+   "rows": 545,
+   "seed": "0x9d4431e3220107e9",
+   "sha256": "aeafc5c4a1f94121e8c6fdf2bd2f03fa844e32c6accfebc462a36ef28044101b",
+   "subject": "math.sincos",
+   "target": "F072"
+  },
+  {
+   "bytes": 70744,
+   "crosscheck": {
+    "contract_rows": 8,
+    "contract_rows_differing_from_image": [
+     "0xcf000001",
+     "0xcf800000"
+    ],
+    "conversion_model": "vcvt",
+    "conversion_model_equal": 545,
+    "host_equal": 529,
+    "host_rule": "F303: informational (the host does not contract)",
+    "model_equal": 532,
+    "model_exempt_class": "ood",
+    "rows": 545
+   },
+   "oracle": "exact",
+   "path": "math/sincos-F303.vec",
+   "rows": 545,
+   "seed": "0x72dd17464cfab89c",
+   "sha256": "4900da9ca5256164f6b67c676b4ce98d5c4d4e7fcf1a1991062765ce4cab48c1",
+   "subject": "math.sincos",
+   "target": "F303"
+  },
+  {
+   "bytes": 52324,
+   "crosscheck": {
+    "images_equal": 103,
+    "model_equal": 103
+   },
+   "oracle": "host-c",
+   "path": "storage/checksum.vec",
+   "rows": 103,
+   "seed": "0x57724c6fcd998f26",
+   "sha256": "dd06529142ab1ad4e4c0d0ac38221d292d40e408e9ea90b4ca04a90d7aed020d",
+   "subject": "storage.checksum",
+   "target": "both"
+  },
+  {
+   "bytes": 820,
+   "oracle": "host-c",
+   "path": "storage/constants-F072.vec",
+   "rows": 23,
+   "seed": null,
+   "sha256": "d58e91af46c73c40ebfb5d2058bb62ba7a2e7b5143f3db8dc89e14b1800dfdcf",
+   "subject": "storage.constants",
+   "target": "F072"
+  },
+  {
+   "bytes": 820,
+   "oracle": "host-c",
+   "path": "storage/constants-F303.vec",
+   "rows": 23,
+   "seed": null,
+   "sha256": "44178b73c244e5ec268418618ceb22a78ee68b53f2681243ecec1398f53e690d",
+   "subject": "storage.constants",
+   "target": "F303"
+  },
+  {
+   "bytes": 2230,
+   "crosscheck": {
+    "rows_equal_console": 42
+   },
+   "oracle": "device",
+   "path": "storage/device-F072-fields.vec",
+   "rows": 42,
+   "seed": null,
+   "sha256": "4725d8cd5f6010b19b48e99df3bae547ce5520c2843d88b596c41e82149ad140",
+   "subject": "storage.device_fields",
+   "target": "F072"
+  },
+  {
+   "bytes": 1006,
+   "oracle": "device",
+   "path": "storage/device-F072.vec",
+   "rows": 6,
+   "seed": null,
+   "sha256": "23f48f3072d783e06a4fb88df54248bd4b326ecde224e0c4f83d3568b372ddd1",
+   "subject": "storage.device",
+   "target": "F072"
+  },
+  {
+   "bytes": 1850,
+   "crosscheck": {
+    "host_equal": 59,
+    "image_sizes_checked": [
+     "config",
+     "current_props"
+    ]
+   },
+   "oracle": "arm-gcc",
+   "path": "storage/layout-F072.vec",
+   "rows": 59,
+   "seed": null,
+   "sha256": "692d3e0c332244c7dac5d82eff61d6a5e348d3d6bc800218a1cd0a45c518bfed",
+   "subject": "storage.layout",
+   "target": "F072"
+  },
+  {
+   "bytes": 1853,
+   "crosscheck": {
+    "host_equal": 59,
+    "image_sizes_checked": [
+     "config",
+     "current_props"
+    ]
+   },
+   "oracle": "arm-gcc",
+   "path": "storage/layout-F303.vec",
+   "rows": 59,
+   "seed": null,
+   "sha256": "41d1d1cf4da8098b1b2429d201186b2fdf3ebbab9342506dc0a119780d4dc564",
+   "subject": "storage.layout",
+   "target": "F303"
+  }
+ ],
+ "format": "nanovna-fixture 1",
+ "generator": {
+  "command": "tests/reference-c/run.sh regen",
+  "find_commit": "git log --format=%H --find-object=2e46ba564fc6724b831ea4308a8993709ac15373 -- tests/reference-c",
+  "path": "tests/reference-c",
+  "tree": "2e46ba564fc6724b831ea4308a8993709ac15373"
+ },
+ "images": {
+  "F072": {
+   "file": "H.bin",
+   "make": "make TARGET=F072 VERSION=1.2.50-37-gcb6427c SOURCE_DATE_EPOCH=1796754994",
+   "sha256": "87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca"
+  },
+  "F303": {
+   "file": "H4.bin",
+   "make": "make TARGET=F303 VERSION=1.2.50-37-gcb6427c SOURCE_DATE_EPOCH=1796754994",
+   "sha256": "27f04d97de38d83ed37bd26868fda08506741401e0ba5407b1a5f63777c3d1af"
+  }
+ },
+ "oracles": {
+  "arm-gcc": "the production ARM compiler and flags (arm/layout.c compiled like main.c); governs struct layout",
+  "arm-image": "the unmodified production image executed under Unicorn (tests/reference-c/arm); governs float and target-specific integer subjects",
+  "arm-image+order": "the expected values follow the F072 compiled order (lead ruling b154e823); the target image is recorded beside them",
+  "device": "bytes read from a real device; provenance in tests/reference-c/evidence",
+  "exact": "exact rational arithmetic (py/refmath.py); governs F303 float subjects through the bounds in VERIFICATION.md",
+  "host-c": "the C baseline compiled for x86-64 (tests/reference-c/host); governs portable integer subjects"
+ },
+ "tools": {
+  "arm_gcc": "arm-none-eabi-gcc (GNU Tools for Arm Embedded Processors 8-2018-q4-major) 8.2.1 20181213 (release) [gcc-8-branch revision 267074]",
+  "chibios_listing_sha256": "40f382dabcd4b966300c004c6a7ce53b9ddfb858292e7f6031a65ad4862f923a",
+  "host_cc": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+  "host_cflags": "-std=c11 -O2 -fno-inline-small-functions -ffast-math -fsingle-precision-constant -ffp-contract=off -funsigned-char -fshort-enums -fno-reorder-blocks -fwrapv -fno-strict-aliasing -fPIC -shared -Wl,-z,defs -Wall -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable",
+  "python": "Python 3.14.4",
+  "requirements_sha256": "52dbfa18cbd032677de46c3d130bcdd85e3fc1b458f0f515034d61cf03c3b591",
+  "source_date_epoch": "1796754994"
+ }
+}

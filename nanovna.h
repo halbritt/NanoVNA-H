@@ -337,11 +337,10 @@ static inline bool cal_can_apply(uint16_t status) {
 #define FFT_SIZE   512
 #endif
 
-void cal_collect(uint16_t type);
+bool cal_collect(uint16_t type);
 void cal_done(void);
 void cal_eterm_defaults(void);
 
-#define MAX_FREQ_TYPE 5
 enum stimulus_type {
   ST_START=0, ST_STOP, ST_CENTER, ST_CW, ST_SPAN, ST_STEP, ST_VAR
 };
@@ -383,7 +382,10 @@ bool restore_after_cal_read_error(uint8_t display_domain);
 bool try_begin_measurement_io(void);
 void end_measurement_io(void);
 bool sweep_capture_is_frozen(void);
-void remeasure_import_grid(bool frozen);
+bool remeasure_import_grid(bool frozen);
+bool sweep_capture_unavailable(void);
+#define TRACE_UNAVAILABLE "Trace unavailable"
+#define ACQUISITION_UNAVAILABLE "Acquisition unavailable"
 
 #ifdef __USE_BACKUP__
 void update_backup_data(void);
@@ -422,6 +424,7 @@ void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
 
 extern  uint8_t sweep_mode;
 void shell_ui_claim(uint8_t flag);
+void shell_ui_begin_input(void);
 void shell_ui_release_sd(void);
 void ui_redraw_after_flip(void);
 extern const char *const info_about[];
@@ -1360,6 +1363,8 @@ void     lcd_set_flip(bool flip);
 #define fs_file      (   FIL*)(((uint8_t*)(&spi_buffer[SPI_BUFFER_SIZE])) - sizeof(FATFS) - sizeof(FIL))
 #endif
 
+FRESULT sd_read_full(FIL *f, void *buf, UINT len);
+
 // On error FatFs can retain the file object in the shared drawing buffer.
 // Unregister it before drawing resumes. The next operation mounts afresh.
 static inline FRESULT sd_close_file(void) {
@@ -1487,10 +1492,10 @@ uint32_t properties_checksum(const properties_t *src);
 typedef enum {
   TOUCHSTONE_READY,
   TOUCHSTONE_RESTORE_TIME,
-  TOUCHSTONE_MISSING_CHANNEL
+  TOUCHSTONE_MISSING_CHANNEL,
+  TOUCHSTONE_UNAVAILABLE
 } touchstone_capture_t;
 touchstone_capture_t prepare_touchstone_export(uint8_t required_channels);
-void reacquire_sweep(void);
 void invalidate_sweep_capture(void);
 void restore_domain_mode(void);
 void mark_imported_sweep(void);

@@ -1,0 +1,21 @@
+# Test image only: exports vna-core's math and DSP functions as plain symbols so
+# they can be run under emulation next to the C object code. Not a member of the
+# firmware workspace.
+[package]
+name = "math-dsp-probe"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+vna-core = { path = "../../.." }
+
+# Keep identical to the firmware workspace's release profile.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]

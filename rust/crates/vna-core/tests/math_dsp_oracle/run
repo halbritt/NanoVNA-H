@@ -1,0 +1,129 @@
+#!/usr/bin/env bash
+# Author tests of vna-core's math and DSP against the ARM C object code.
+#
+#   run check [--cases N]   differential: C firmware vs the Rust probe, emulated
+#   run vectors [--check]   rewrite the golden vectors used by `cargo test`, or
+#                           fail unless they equal a regeneration from C
+#   run e2                  instruction and cycle counts of the audio path
+#   run size                flash bytes of the F072 set against the C functions
+#   run fft-defect          what the F072 firmware's FFT does to one reflection
+#   run build               only build the images
+#
+# Builds the unchanged firmware for both targets from the pinned copies of the C
+# baseline and its ChibiOS (rust/checks/c-baseline), and the probe image for both
+# Rust targets, then runs the Python script under Unicorn. Output goes under
+# ~/.cache, never into the checkout. At most three build jobs (JOBS).
+set -euo pipefail
+jobs=${JOBS:-3}
+export CARGO_BUILD_JOBS=$jobs
+
+here=$(cd "$(dirname "$0")" && pwd)
+rust=$(cd "$here/../../../.." && pwd)
+checkout=$(basename "$(git -C "$here" rev-parse --show-toplevel)")  # c-source-guard: allow (the name of the checkout)
+out=${ORACLE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/oracle-$checkout}
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+export PATH="$arm_bin:$PATH"
+# The compiler of docs/rust-port/BASELINE.md.
+gcc_release='8.2.1 20181213 (release) [gcc-8-branch revision 267074]'
+
+command=${1:-}
+case "$command" in
+    check | vectors | e2 | size | fft-defect | build) shift ;;
+    *) sed -n '2,/^set /{/^set /!p}' "$0" >&2; exit 2 ;;
+esac
+
+build() {
+    local baseline chibios found
+    found=$(arm-none-eabi-gcc --version | head -n 1)
+    [[ $found == *"$gcc_release" ]] ||
+        { echo "need GCC $gcc_release, found: $found" >&2; exit 2; }
+    baseline=$("$rust/checks/c-baseline")
+    chibios=$("$rust/checks/c-baseline" chibios)
+    mkdir -p "$out"
+    # F303-unfused is the F303 firmware with -ffp-contract=off. It is not a
+    # shipped image: it separates the effect of C's fused multiply-add from any
+    # other difference.
+    for build in F072:F072: F303:F303: F303:F303-unfused:-ffp-contract=off; do
+        IFS=: read -r chip name copt <<<"$build"
+        # From nothing: make would take an object of another source tree as current.
+        rm -rf "${out:?}/$name"
+        make -C "$baseline" -j"$jobs" TARGET="$chip" CHIBIOS="$chibios" BUILDDIR="$out/$name" VERSION=oracle \
+            USE_COPT="$copt" >"$out/$name.log" 2>&1 || { tail -30 "$out/$name.log" >&2; exit 1; }
+    done
+
+    # vna_math.o and dsp.o linked without section GC, for the functions the
+    # firmware link removes (fetch_amplitude, atan2f, modff). F303 vna_sqrtf is
+    # an inline in vna_math.h, so give it a symbol.
+    cat >"$out/oracle.ld" <<'EOF'
+MEMORY { FLASH (rx) : ORIGIN = 0x08000000, LENGTH = 256K
+         RAM (rw)   : ORIGIN = 0x20000000, LENGTH = 40K }
+SECTIONS {
+  .text : { *(.text*) *(.rodata*) } > FLASH
+  .bss (NOLOAD) : { *(.bss*) *(COMMON) } > RAM
+}
+EOF
+    cat >"$out/vsqrt.c" <<'EOF'
+float oracle_vsqrtf(float x) { __asm__("vsqrt.f32 %0, %1" : "=t"(x) : "t"(x)); return x; }
+EOF
+    arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -nostdlib -Wl,-e,0 -T "$out/oracle.ld" \
+        "$out/F072/obj/vna_math.o" "$out/F072/obj/dsp.o" -lgcc -o "$out/F072-extra.elf"
+    for name in F303 F303-unfused; do
+        arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -mfloat-abi=hard -mfpu=fpv4-sp-d16 -O2 -nostdlib \
+            -Wl,-e,0 -T "$out/oracle.ld" "$out/$name/obj/vna_math.o" "$out/$name/obj/dsp.o" "$out/vsqrt.c" \
+            -lgcc -o "$out/$name-extra.elf"
+    done
+    python3 -I "$here/compare.py" "$out/F072-extra.elf" "$out/F072/H.elf"
+    python3 -I "$here/compare.py" "$out/F303-extra.elf" "$out/F303/H4.elf"
+    python3 -I "$here/compare.py" "$out/F303-unfused-extra.elf" "$out/F303-unfused/H4.elf"
+
+    # The probe is outside the workspace and gets the workspace's locked versions.
+    # Its manifest is copied under the output directory so that no Cargo.lock is
+    # written into the checkout; cargo still runs from the checkout, which pins
+    # the toolchain.
+    probe=$out/probe-crate
+    rm -rf "$probe" && mkdir -p "$probe"
+    sed "s|path = \"../../..\"|path = \"$rust/crates/vna-core\"|" "$here/probe/Cargo.toml" >"$probe/Cargo.toml"
+    cp "$rust/Cargo.lock" "$probe/Cargo.lock"
+    ln -s "$here/probe/src" "$here/probe/build.rs" "$here/probe/probe.ld" "$probe/"
+    for target in thumbv6m-none-eabi thumbv7em-none-eabihf; do
+        (cd "$here/probe" && CARGO_TARGET_DIR="$out/probe" \
+            cargo build --quiet --release --manifest-path "$probe/Cargo.toml" --target $target)
+    done
+
+    # The same thumbv6m probe on libgcc's float routines instead of Rust's
+    # compiler-builtins: the firmware keeps the C runtime (DECISION section 2).
+    rm -rf "$out/libgcc" && mkdir -p "$out/libgcc"
+    libgcc=$(arm-none-eabi-gcc -mcpu=cortex-m0 -mthumb -print-libgcc-file-name)
+    (cd "$out/libgcc" && arm-none-eabi-ar x "$libgcc" addsf3.o subsf3.o mulsf3.o divsf3.o fixsfsi.o \
+        floatsisf.o floatunsisf.o _fixunssfsi.o _arm_cmpsf2.o eqsf2.o gesf2.o lesf2.o _clzsi2.o)
+    (cd "$here/probe" && PROBE_EXTRA_OBJECTS="$(echo "$out"/libgcc/*.o)" CARGO_TARGET_DIR="$out/probe-libgcc" \
+        SIZE_MAP="$out/size.map" cargo build --quiet --release --manifest-path "$probe/Cargo.toml" \
+            --target thumbv6m-none-eabi)
+    # Strong definitions must have replaced compiler-builtins' weak ones. The
+    # binding stays local (hidden visibility), so compare the sizes.
+    for symbol in addsf3:__aeabi_fadd mulsf3:__aeabi_fmul floatsisf:__aeabi_i2f divsf3:__aeabi_fdiv; do
+        want=$(arm-none-eabi-nm -S "$out/libgcc/${symbol%:*}.o" | awk -v n="${symbol#*:}" '$4 == n {print $2}')
+        got=$(arm-none-eabi-nm -S "$out/probe-libgcc/thumbv6m-none-eabi/release/math-dsp-probe" |
+            awk -v n="${symbol#*:}" '$4 == n {print $2}')
+        [[ -n $want && $want == "$got" ]] || { echo "libgcc ${symbol#*:} was not linked" >&2; exit 1; }
+    done
+}
+
+build
+[[ $command == build ]] && exit 0
+
+python="$out/venv/bin/python"
+[[ -x $python ]] || {
+    uv venv --quiet --python 3.12 "$out/venv"
+    uv pip install --quiet --python "$python" unicorn==2.1.4
+}
+# -B: no __pycache__ in the checkout.
+case "$command" in
+    check) script=check.py ;;
+    vectors) script=vectors.py ;;
+    e2) script=e2.py ;;
+    size) script=size.py ;;
+    fft-defect) script=fft_defect.py ;;
+esac
+ORACLE_DIR="$out" NM="$arm_bin/arm-none-eabi-nm" OBJDUMP="$arm_bin/arm-none-eabi-objdump" \
+    OBJCOPY="$arm_bin/arm-none-eabi-objcopy" "$python" -B "$here/$script" "$@"

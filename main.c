@@ -54,14 +54,36 @@ threads_queue_t shell_thread;
 
 // Shell command functions prototypes
 typedef void (*vna_shellcmd_t)(int argc, char *argv[]);
+// The 96 KiB F072 application region also holds the command interface.
+// Keep the RF sweep and DSP functions at their normal optimization level.
+#if defined(ARM_MATH_CM0)
+#define SHELL_HANDLER_OPT __attribute__((optimize("Os")))
+#else
+#define SHELL_HANDLER_OPT
+#endif
 #define VNA_SHELL_FUNCTION(command_name) \
-      static void command_name(int argc, char *argv[])
+      static SHELL_HANDLER_OPT void command_name(int argc, char *argv[])
+
+// Some commands can executed only in sweep thread, not in main cycle
+#define CMD_WAIT_MUTEX  1
+// Command execution need in sweep thread, and need break sweep for run
+#define CMD_BREAK_SWEEP 2
+// Command can run in shell thread (if sweep thread process UI, not sweep)
+#define CMD_RUN_IN_UI   4
+// Command can run in load script
+#define CMD_RUN_IN_LOAD       8
+// Command may bypass CMD_WAIT_MUTEX in UI mode even while SWEEP_UI_BUSY is set
+#define CMD_RUN_IN_UI_ANYTIME 16
+// These commands borrow the same scratch buffer as the display and SD card.
+#define CMD_USES_WORKSPACE 32
 
 // Shell command line buffer, args, nargs, and function ptr
 static char shell_line[VNA_SHELL_MAX_LENGTH];
 static char *shell_args[VNA_SHELL_MAX_ARGUMENTS + 1];
 static uint16_t shell_nargs;
 static volatile vna_shellcmd_t  shell_function = 0;
+static uint16_t shell_queued_flags;
+static bool ui_handling_input;
 
 #define ENABLED_DUMP_COMMAND
 // Allow get threads debug info
@@ -150,11 +172,22 @@ static uint16_t p_sweep = 0;
 #define CAPTURE_PENDING_DISPLAY (1U << 2)
 #define CAPTURE_FROZEN          (1U << 3) // Preserve host scans and imported files on export.
 static uint8_t capture_flags;
+enum { RECOVERY_IDLE, RECOVERY_DISPLAY_GRID, RECOVERY_FROZEN_GRID, RECOVERY_VERIFY_DMA };
+static volatile uint8_t recovery_grid;
+static volatile bool recovery_dma_ready;
+volatile bool rf_i2c_failed;
+
+static void verify_import_dma(void);
+
+bool sweep_capture_unavailable(void) {
+  return recovery_grid == RECOVERY_DISPLAY_GRID || recovery_grid == RECOVERY_FROZEN_GRID;
+}
 // Sweep measured data
 float measured[2][SWEEP_POINTS_MAX][2];
 
-#undef VERSION
-#define VERSION "1.2.50"
+#ifndef VERSION
+#define VERSION "1.2.50-h1"
+#endif
 
 // Version text, displayed in Config->Version menu, also send by info command
 const char *const info_about[]={
@@ -254,14 +287,28 @@ static void shell_wake_locked(msg_t result) {
   osalOsRescheduleS();
 }
 
-void shell_ui_claim(uint8_t flag) {
-  osalSysLock();
-  sweep_mode |= flag;
-  // Release work queued during an ordinary UI pass before entering SD or a remote wait.
+static void shell_cancel_pending_locked(void) {
   if (shell_function) {
     shell_function = NULL;
     shell_wake_locked(MSG_RESET);
   }
+}
+
+void shell_ui_claim(uint8_t flag) {
+  osalSysLock();
+  sweep_mode |= flag;
+  shell_cancel_pending_locked();
+  osalSysUnlock();
+}
+
+// A real input handler can hold the display until a button or touch is
+// released. Refuse workspace requests there. Config can wait for a physical
+// release; consuming a remote press calls shell_ui_claim to free the console.
+void shell_ui_begin_input(void) {
+  osalSysLock();
+  ui_handling_input = true;
+  if (shell_queued_flags & CMD_USES_WORKSPACE)
+    shell_cancel_pending_locked();
   osalSysUnlock();
 }
 
@@ -286,12 +333,53 @@ void shell_ui_release_sd(void) {
 static inline void thread1_loop_step(void)
 {
   uint16_t mask = get_sweep_mask();
-  if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
-    if (sweep(true, mask))
-      capture_flags |= CAPTURE_PENDING_DISPLAY;
-    sweep_mode&=~SWEEP_ONCE;
-  } else {
-    __WFI();
+  // A latency-sensitive command admitted during the previous UI pass has
+  // already requested a break. Service it before another sweep or recovery.
+  osalSysLock();
+  bool break_for_console = shell_function && (shell_queued_flags & CMD_BREAK_SWEEP);
+  osalSysUnlock();
+  if (!break_for_console) {
+    if (rf_i2c_failed) {
+      if (try_begin_measurement_io()) {
+        if (recovery_grid == RECOVERY_IDLE) {
+          // No sweep or import has discarded this capture. A paused
+          // generator must keep its output while DMA health is verified.
+          recovery_grid = !(sweep_mode & SWEEP_ENABLE) || (capture_flags & CAPTURE_FROZEN)
+                            ? RECOVERY_VERIFY_DMA : RECOVERY_DISPLAY_GRID;
+          request_to_redraw(REDRAW_AREA | REDRAW_PLOT);
+        }
+        // The synthesizer supplies the codec clock. A stopped bus can therefore
+        // prevent the very DMA interrupt that normally schedules a retry.
+        rf_i2c_failed = false;
+        recovery_dma_ready = false;
+        i2c_set_timings(STM32_I2C_INIT_T);
+        si5351_init();
+        tlv320aic3204_init();
+        if (!rf_i2c_failed) chThdSleepMilliseconds(200); // same codec startup as boot
+        i2c_set_timings(STM32_I2C_TIMINGR);
+        if (recovery_grid == RECOVERY_VERIFY_DMA && !(sweep_mode & SWEEP_ENABLE))
+          si5351_set_power(current_props._power);
+        end_measurement_io();
+      }
+      chThdSleepMilliseconds(10);
+    } else if (recovery_grid != RECOVERY_IDLE) {
+      // A real DMA callback permits one bounded retry, including paused grids.
+      if (recovery_dma_ready && try_begin_measurement_io()) {
+        if (recovery_grid == RECOVERY_VERIFY_DMA)
+          verify_import_dma();
+        else
+          remeasure_import_grid(recovery_grid == RECOVERY_FROZEN_GRID);
+        end_measurement_io();
+      } else {
+        chThdSleepMilliseconds(1);
+      }
+    } else if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
+      if (sweep(true, mask))
+        capture_flags |= CAPTURE_PENDING_DISPLAY;
+      sweep_mode&=~SWEEP_ONCE;
+    } else {
+      __WFI();
+    }
   }
   // Consume the last queued command and enter UI ownership atomically.
   osalSysLock();
@@ -307,6 +395,7 @@ static inline void thread1_loop_step(void)
   osalSysUnlock();
   ui_process();
   osalSysLock();
+  ui_handling_input = false;
   sweep_mode &= ~(SWEEP_UI_MODE | SWEEP_REMOTE_MODAL);
   osalSysUnlock();
   // Process collected data, calculate trace coordinates and plot only if scan completed
@@ -394,6 +483,9 @@ void
 mark_imported_sweep(void)
 {
   // The S1P reader defines S21 as zero; the S2P reader supplies both channels.
+  // A file supplies valid samples independently of codec health. Leave
+  // physical acquisitions gated until a complete DMA accumulation succeeds.
+  if (recovery_grid != RECOVERY_IDLE) recovery_grid = RECOVERY_VERIFY_DMA;
   capture_flags = CAPTURE_FROZEN | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
   p_sweep = sweep_points;
 }
@@ -401,6 +493,7 @@ mark_imported_sweep(void)
 void
 invalidate_sweep_capture(void)
 {
+  if (recovery_grid != RECOVERY_IDLE) recovery_grid = RECOVERY_DISPLAY_GRID;
   capture_flags = 0;
   p_sweep = 0;
 }
@@ -592,9 +685,9 @@ int shell_printf(const char *fmt, ...)
   return formatted_bytes;
 }
 
-static void shell_write(const void *buf, uint32_t size) {
-  if (shell_stream == NULL) return;
-  streamWrite(shell_stream, buf, size);
+static size_t shell_write(const void *buf, uint32_t size) {
+  if (shell_stream == NULL) return 0;
+  return streamWrite(shell_stream, buf, size);
 }
 static int  shell_read(void *buf, uint32_t size) {
   if (shell_stream == NULL) return 0;
@@ -742,22 +835,30 @@ VNA_SHELL_FUNCTION(cmd_offset)
 }
 #endif
 
+static bool shell_trace_unavailable(void);
+
+static bool shell_i2c_error(void) {
+  if (rf_i2c_failed) shell_printf("err: i2c" VNA_SHELL_NEWLINE_STR);
+  return rf_i2c_failed;
+}
+
 VNA_SHELL_FUNCTION(cmd_freq)
 {
   if (argc != 1) {
     shell_printf("usage: freq {frequency(Hz)}" VNA_SHELL_NEWLINE_STR);
     return;
   }
+  if (shell_trace_unavailable()) return;
   uint32_t freq = my_atoui(argv[0]);
   pause_sweep();
   set_frequency(freq);
+  shell_i2c_error();
   return;
 }
 
 void set_power(uint8_t value){
   request_to_redraw(REDRAW_CAL_STATUS);
   if (value > SI5351_CLK_DRIVE_STRENGTH_8MA) value = SI5351_CLK_DRIVE_STRENGTH_AUTO;
-  if (current_props._power == value) return;
   current_props._power = value;
   // Update power if pause, need for generation in CW mode
   if (!(sweep_mode&SWEEP_ENABLE)) si5351_set_power(value);
@@ -771,6 +872,7 @@ VNA_SHELL_FUNCTION(cmd_power)
     return;
   }
   set_power(my_atoi(argv[0]));
+  shell_i2c_error();
 }
 
 #ifdef __USE_RTC__
@@ -860,6 +962,20 @@ VNA_SHELL_FUNCTION(cmd_clearconfig)
                "Do reset manually to take effect. Then do touch cal and save." VNA_SHELL_NEWLINE_STR);
 }
 
+static bool shell_trace_unavailable(void) {
+  if (!sweep_capture_unavailable()) return false;
+  shell_printf(TRACE_UNAVAILABLE VNA_SHELL_NEWLINE_STR);
+  return true;
+}
+
+static bool shell_acquisition_unavailable(void) {
+  if (recovery_grid == RECOVERY_VERIFY_DMA) {
+    shell_printf(ACQUISITION_UNAVAILABLE VNA_SHELL_NEWLINE_STR);
+    return true;
+  }
+  return shell_trace_unavailable();
+}
+
 VNA_SHELL_FUNCTION(cmd_data)
 {
   int i;
@@ -870,6 +986,7 @@ VNA_SHELL_FUNCTION(cmd_data)
   if (sel < 0 || sel >=7)
     goto usage;
 
+  if (sel < 2 && shell_trace_unavailable()) return;
   array = sel < 2 ? measured[sel] : cal_data[sel-2];
 
   for (i = 0; i < sweep_points; i++)
@@ -1193,9 +1310,13 @@ static uint16_t dsp_wait_reset = 0;
 static audio_sample_t rx_buffer[AUDIO_BUFFER_LEN * 2];
 
 void i2s_lld_serve_rx_interrupt(uint32_t flags) {
-//if ((flags & (STM32_DMA_ISR_TCIF|STM32_DMA_ISR_HTIF)) == 0) return;
+  if (!(flags & (STM32_DMA_ISR_TCIF | STM32_DMA_ISR_HTIF))) return;
   uint16_t wait = wait_count;
-  if (wait == 0 || (int32_t)(chVTGetSystemTimeX() - ready_time) < 0) return;
+  if (wait == 0) {
+    if (recovery_grid != RECOVERY_IDLE) recovery_dma_ready = true;
+    return;
+  }
+  if ((int32_t)(chVTGetSystemTimeX() - ready_time) < 0) return;
   uint16_t count = AUDIO_BUFFER_LEN;
   audio_sample_t *p = (flags & STM32_DMA_ISR_TCIF) ? rx_buffer + AUDIO_BUFFER_LEN : rx_buffer; // Full or Half transfer complete
   if (wait >= dsp_wait_reset)           // At this moment in buffer exist noise data, reset and wait next clean buffer
@@ -1223,6 +1344,36 @@ extern uint16_t timings[16];
   wait_count = cnt; \
 } while (0)
 #define DSP_WAIT         while (wait_count) {__WFI();}
+
+// A DMA half-buffer contains AUDIO_SAMPLES_COUNT stereo sample frames. Use
+// a scheduler alarm while recovering: bare WFI has no deadline on a tickless
+// target if the codec stops producing interrupts.
+#define DSP_BUFFER_TICKS ((CH_CFG_ST_FREQUENCY * AUDIO_SAMPLES_COUNT + AUDIO_ADC_FREQ - 1) / AUDIO_ADC_FREQ)
+#define SWEEP_BOUND_DSP (1U << 8)
+static bool wait_sweep_dsp(uint16_t mask) {
+  if (!(mask & SWEEP_BOUND_DSP)) {
+    DSP_WAIT;
+    return true;
+  }
+  systime_t deadline = ready_time + dsp_wait_reset * DSP_BUFFER_TICKS + MS2ST(20);
+  while (wait_count) {
+    if ((int32_t)(chVTGetSystemTimeX() - deadline) >= 0) {
+      wait_count = 0; // Ignore late buffers until the next DSP_START.
+      return false;
+    }
+    chThdSleep(DSP_BUFFER_TICKS);
+  }
+  return true;
+}
+
+// Verify the clock without modifying an independently valid imported frame.
+static void verify_import_dma(void) {
+  DSP_START(0);
+  if (wait_sweep_dsp(SWEEP_BOUND_DSP))
+    recovery_grid = RECOVERY_IDLE;
+  else
+    recovery_dma_ready = false;
+}
 
 #define SWEEP_APPLY_EDELAY_S11      (1<< 2)
 #define SWEEP_APPLY_EDELAY_S21      (1<< 3)
@@ -1312,6 +1463,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
     // CH0:REFLECTION, reset and begin measure
     if (mask & SWEEP_CH0_MEASURE) {
       tlv320aic3204_select(0);
+      if (rf_i2c_failed) break;
       DSP_START(delay+st_delay);
       delay = DELAY_CHANNEL_CHANGE;
       // Get calibration data
@@ -1320,7 +1472,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
       //================================================
       // Place some code thats need execute while delay
       //================================================
-      DSP_WAIT;
+      if (!wait_sweep_dsp(mask)) break;
       (*sample_func)(&data[0]);             // calculate reflection coefficient
       if (mask & SWEEP_APPLY_CALIBRATION)   // Apply calibration
         apply_CH0_error_term(data, c_data);
@@ -1328,6 +1480,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
     // CH1:TRANSMISSION, reset and begin measure
     if (mask & SWEEP_CH1_MEASURE) {
       tlv320aic3204_select(1);
+      if (rf_i2c_failed) break;
       DSP_START(delay+st_delay);
       // Get calibration data, only if not do this in 0 channel wait
       if ((mask & SWEEP_APPLY_CALIBRATION) && !(mask & SWEEP_CH0_MEASURE))
@@ -1335,7 +1488,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
       //================================================
       // Place some code thats need execute while delay
       //================================================
-      DSP_WAIT;
+      if (!wait_sweep_dsp(mask)) break;
       (*sample_func)(&data[2]);              // Measure transmission coefficient
       if (mask & SWEEP_APPLY_CALIBRATION)    // Apply calibration
         apply_CH1_error_term(data, c_data);
@@ -1376,6 +1529,11 @@ static bool sweep(bool break_on_operation, uint16_t mask)
 //  STOP_PROFILE;
   // blink LED while scanning
   palSetPad(GPIOC, GPIOC_LED);
+  if (rf_i2c_failed) {
+    recovery_grid = (sweep_mode & SWEEP_SCAN_GRID) ? RECOVERY_FROZEN_GRID : RECOVERY_DISPLAY_GRID;
+    p_sweep = 0;
+    request_to_redraw(REDRAW_AREA | REDRAW_PLOT);
+  }
   if (p_sweep != sweep_points)
     return false;
   capture_flags = mask & (SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE);
@@ -1385,6 +1543,9 @@ static bool sweep(bool break_on_operation, uint16_t mask)
 #ifdef ENABLED_DUMP_COMMAND
 VNA_SHELL_FUNCTION(cmd_dump)
 {
+  if (shell_acquisition_unavailable()) return;
+  tlv320aic3204_select(0);
+  if (shell_i2c_error()) return;
   int i, j;
   audio_sample_t dump[96*2];
   dump_buffer = dump;
@@ -1393,7 +1554,6 @@ VNA_SHELL_FUNCTION(cmd_dump)
   if (argc == 1)
     dump_selection = my_atoi(argv[0]) == 1 ? 0 : 1;
 
-  tlv320aic3204_select(0);
   DSP_START(DELAY_SWEEP_START);
   wait_count = ARRAY_COUNT(dump) / (AUDIO_BUFFER_LEN / 2);
   while (dump_len > 0) {__WFI();}
@@ -1420,6 +1580,7 @@ VNA_SHELL_FUNCTION(cmd_gain)
   if (argc == 3)
     rvalue = my_atoui(argv[1]);
   tlv320aic3204_set_gain(lvalue, rvalue);
+  shell_i2c_error();
 }
 #endif
 
@@ -1531,9 +1692,9 @@ static bool needInterpolate(freq_t start, freq_t stop, uint16_t points){
   return start != cal_frequency0 || stop != cal_frequency1 || points != cal_sweep_points;
 }
 
-void reacquire_sweep(void)
+static bool reacquire_sweep(uint16_t options)
 {
-  uint16_t mask = get_sweep_mask() | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
+  uint16_t mask = options | get_sweep_mask() | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
   // CALSTAT_INTERPOLATED describes the configured grid. A host scan can leave a
   // different active grid without changing those persistent calibration flags.
   if (sweep_mode & SWEEP_SCAN_GRID) {
@@ -1541,36 +1702,44 @@ void reacquire_sweep(void)
     if (needInterpolate(getFrequency(0), getFrequency(sweep_points - 1), sweep_points))
       mask |= SWEEP_USE_INTERPOLATION;
   }
-  sweep(false, mask);
+  return sweep(false, mask);
 }
 
 touchstone_capture_t prepare_touchstone_export(uint8_t required_channels)
 {
+  if (sweep_capture_unavailable()) return TOUCHSTONE_UNAVAILABLE;
   bool has_channels = (capture_flags & required_channels) == required_channels;
   if (capture_flags & CAPTURE_FROZEN)
     return has_channels ? TOUCHSTONE_READY : TOUCHSTONE_MISSING_CHANNEL;
-  if ((props_mode & DOMAIN_MODE) == DOMAIN_TIME) {
-    reacquire_sweep();
-    return TOUCHSTONE_RESTORE_TIME;
-  }
-  if (!has_channels)
-    reacquire_sweep();
-  return TOUCHSTONE_READY;
+  bool time_domain = (props_mode & DOMAIN_MODE) == DOMAIN_TIME;
+  if (!time_domain && has_channels) return TOUCHSTONE_READY;
+  // Paused generator recovery may retain an ordinary display frame while
+  // DMA is unconfirmed. Only existing frequency-domain channels can be used.
+  if (recovery_grid != RECOVERY_IDLE || !reacquire_sweep(0)) return TOUCHSTONE_UNAVAILABLE;
+  return time_domain ? TOUCHSTONE_RESTORE_TIME : TOUCHSTONE_READY;
 }
 
 bool sweep_capture_is_frozen(void) {
-  return (capture_flags & CAPTURE_FROZEN) != 0;
+  return (capture_flags & CAPTURE_FROZEN) != 0 || recovery_grid == RECOVERY_FROZEN_GRID;
 }
 
-void remeasure_import_grid(bool frozen) {
-  reacquire_sweep();
+bool remeasure_import_grid(bool frozen) {
+  if (!reacquire_sweep(SWEEP_BOUND_DSP)) {
+    recovery_dma_ready = false;
+    recovery_grid = frozen ? RECOVERY_FROZEN_GRID : RECOVERY_DISPLAY_GRID;
+    p_sweep = 0;
+    request_to_redraw(REDRAW_AREA | REDRAW_PLOT);
+    return false;
+  }
+  recovery_grid = RECOVERY_IDLE;
   // Host scans and Touchstone imports retain frequency samples even when the
   // time-display option is selected. Recreate the same exportable grid.
   if (frozen)
     capture_flags |= CAPTURE_FROZEN;
   else
     restore_domain_mode();
-  request_to_redraw(REDRAW_PLOT);
+  request_to_redraw(REDRAW_AREA | REDRAW_PLOT);
+  return true;
 }
 
 #define SCAN_MASK_OUT_FREQ       0b00000001
@@ -1583,6 +1752,7 @@ void remeasure_import_grid(bool frozen) {
 
 VNA_SHELL_FUNCTION(cmd_scan)
 {
+  if (shell_acquisition_unavailable()) return;
   freq_t start, stop;
   uint16_t points = sweep_points;
   if (argc < 2 || argc > 4) {
@@ -1637,8 +1807,11 @@ VNA_SHELL_FUNCTION(cmd_scan)
   }
   sweep_points = points;
   set_frequencies(start, stop, points);
-  if (sweep_ch & (SWEEP_CH0_MEASURE|SWEEP_CH1_MEASURE))
-    sweep(false, sweep_ch);
+  if ((sweep_ch & (SWEEP_CH0_MEASURE|SWEEP_CH1_MEASURE)) && !sweep(false, sweep_ch)) {
+    shell_i2c_error();
+    pause_sweep();
+    return;
+  }
   capture_flags |= CAPTURE_FROZEN; // A frequency-only scan freezes a grid with no defined channels.
   pause_sweep();
   // Output data after if set (faster data receive)
@@ -1834,17 +2007,14 @@ VNA_SHELL_FUNCTION(cmd_sweep)
   if (argc >= 1) value0 = my_atoui(argv[0]);
   if (argc >= 2) value1 = my_atoui(argv[1]);
   if (argc >= 3) value2 = my_atoui(argv[2]);
-#if MAX_FREQ_TYPE != 5
-#error "Sweep mode possibly changed, check cmd_sweep function"
-#endif
   // Parse sweep {start|stop|center|span|cw|step|var} {freq(Hz)}
-  // get enum ST_START, ST_STOP, ST_CENTER, ST_SPAN, ST_CW, ST_STEP, ST_VAR
   static const char sweep_cmd[] = "start|stop|center|span|cw|step|var";
+  static const uint8_t sweep_types[] = {ST_START, ST_STOP, ST_CENTER, ST_SPAN, ST_CW, ST_STEP, ST_VAR};
   if (argc == 2 && value0 == 0) {
     int type = get_str_index(argv[0], sweep_cmd);
     if (type == -1)
       goto usage;
-    set_sweep_frequency(type, value1);
+    set_sweep_frequency(sweep_types[type], value1);
     return;
   }
   //  Parse sweep {start(Hz)} [stop(Hz)]
@@ -2074,7 +2244,7 @@ static void apply_CH1_error_term(float data[4], float c_data[CAL_TYPE_COUNT][2])
 }
 }
 
-void
+bool
 cal_collect(uint16_t type)
 {
   uint16_t dst, src;
@@ -2092,21 +2262,10 @@ cal_collect(uint16_t type)
     [CAL_THRU] = {CALSTAT_THRU,  ~(           CALSTAT_ET|CALSTAT_APPLY), CAL_THRU,  1}, // Reset Et state
     [CAL_ISOLN]= {CALSTAT_ISOLN, ~(                      CALSTAT_APPLY), CAL_ISOLN, 1},
   };
-  if (type >= ARRAY_COUNT(calibration_set)) return;
+  if (type >= ARRAY_COUNT(calibration_set) || recovery_grid != RECOVERY_IDLE) return false;
 
   restore_sweep_grid();
 
-  // reset old calibration if frequency range/points not some
-  if (needInterpolate(frequency0, frequency1, sweep_points)){
-    cal_status = 0;
-    cal_frequency0 = frequency0;
-    cal_frequency1 = frequency1;
-    cal_sweep_points = sweep_points;
-  }
-  cal_power = current_props._power;
-
-  cal_status&=calibration_set[type].clr_flag;
-  cal_status|=calibration_set[type].set_flag;
   dst = calibration_set[type].dst;
   src = calibration_set[type].src;
 
@@ -2121,31 +2280,28 @@ cal_collect(uint16_t type)
   uint16_t mask = (src == 0) ? SWEEP_CH0_MEASURE : SWEEP_CH1_MEASURE;
 //  if (electrical_delayS11) mask|= SWEEP_APPLY_EDELAY_S11;
 //  if (electrical_delayS21) mask|= SWEEP_APPLY_EDELAY_S21;
-  // Measure calibration data
-  sweep(false, mask);
+  if (!sweep(false, mask)) {
+    config._bandwidth = bw;
+    return false;
+  }
+  // reset old calibration if frequency range/points not some
+  if (needInterpolate(frequency0, frequency1, sweep_points)){
+    cal_status = 0;
+    cal_frequency0 = frequency0;
+    cal_frequency1 = frequency1;
+    cal_sweep_points = sweep_points;
+  }
+  cal_power = current_props._power;
+
+  cal_status&=calibration_set[type].clr_flag;
+  cal_status|=calibration_set[type].set_flag;
   // Copy calibration data
   memcpy(cal_data[dst], measured[src], sizeof measured[0]);
-
-  // Made average if need
-  int count = 1, i, j;
-  for (i = 1; i < count; i ++){
-    sweep(false, (src == 0) ? SWEEP_CH0_MEASURE : SWEEP_CH1_MEASURE);
-    for (j = 0; j < cal_sweep_points; j++){
-      cal_data[dst][j][0]+=measured[src][j][0];
-      cal_data[dst][j][1]+=measured[src][j][1];
-    }
-  }
-  if (i != 1){
-    float k = 1.0f / i;
-    for (j = 0; j < cal_sweep_points; j++){
-      cal_data[dst][j][0]*= k;
-      cal_data[dst][j][1]*= k;
-    }
-  }
 
   invalidate_sweep_capture(); // Calibration standards are not DUT measurements.
   config._bandwidth = bw;          // restore
   request_to_redraw(REDRAW_CAL_STATUS);
+  return true;
 }
 
 void
@@ -2275,21 +2431,14 @@ VNA_SHELL_FUNCTION(cmd_cal)
   request_to_redraw(REDRAW_CAL_STATUS);
   //                                     0    1     2    3     4    5  6   7     8
   static const char cmd_cal_list[] = "load|open|short|thru|isoln|done|on|off|reset";
-  switch (get_str_index(argv[0], cmd_cal_list)) {
-    case 0:
-      cal_collect(CAL_LOAD);
-      return;
-    case 1:
-      cal_collect(CAL_OPEN);
-      return;
-    case 2:
-      cal_collect(CAL_SHORT);
-      return;
-    case 3:
-      cal_collect(CAL_THRU);
-      return;
-    case 4:
-      cal_collect(CAL_ISOLN);
+  int option = get_str_index(argv[0], cmd_cal_list);
+  switch (option) {
+    case CAL_LOAD:
+    case CAL_OPEN:
+    case CAL_SHORT:
+    case CAL_THRU:
+    case CAL_ISOLN:
+      if (!cal_collect(option)) shell_printf(ACQUISITION_UNAVAILABLE VNA_SHELL_NEWLINE_STR);
       return;
     case 5:
       cal_done();
@@ -2312,27 +2461,52 @@ VNA_SHELL_FUNCTION(cmd_cal)
   shell_printf("usage: cal [%s]" VNA_SHELL_NEWLINE_STR, cmd_cal_list);
 }
 
+// Slot arguments use the shell's unsigned integer radices. Reject the whole
+// token on an error so malformed input cannot silently operate on slot zero.
+static int shell_slot(int argc, char *argv[]) {
+  if (argc != 1) return -1;
+  const char *p = argv[0];
+  if (*p == '+') p++;
+  unsigned radix = 10;
+  if (p[0] == '0') {
+    if (p[1] == 'x') radix = 16;
+    if (p[1] == 'o') radix = 8;
+    if (p[1] == 'b') radix = 2;
+    if (radix != 10) p += 2;
+  }
+  if (!*p) return -1;
+  unsigned slot = 0;
+  do {
+    // All supported slots are single decimal digits, including in hex.
+    unsigned digit = (unsigned char)*p++ - '0';
+    if (digit > 9 || digit >= radix) return -1;
+    slot = slot * radix + digit;
+    if (slot >= SAVEAREA_MAX) return -1;
+  } while (*p);
+  return (int)slot;
+}
+
 VNA_SHELL_FUNCTION(cmd_save)
 {
-  uint32_t id;
-  if (argc == 1 && (id = my_atoui(argv[0])) < SAVEAREA_MAX) {
-    if (caldata_save(id) != 0)
-      shell_printf("Save failed" VNA_SHELL_NEWLINE_STR);
-    request_to_redraw(REDRAW_CAL_STATUS);
+  int slot = shell_slot(argc, argv);
+  if (slot < 0) {
+    shell_printf("usage: save 0..%d" VNA_SHELL_NEWLINE_STR, SAVEAREA_MAX - 1);
     return;
   }
-  shell_printf("usage: %s 0..%d" VNA_SHELL_NEWLINE_STR, SAVEAREA_MAX-1, "save");
+  if (caldata_save(slot) != 0)
+    shell_printf("Save failed" VNA_SHELL_NEWLINE_STR);
+  request_to_redraw(REDRAW_CAL_STATUS);
 }
 
 VNA_SHELL_FUNCTION(cmd_recall)
 {
-  uint32_t id;
-  if (argc == 1 && (id = my_atoui(argv[0])) < SAVEAREA_MAX) {
-    if (load_properties(id))  // Check for success
-      shell_printf("Err, default load" VNA_SHELL_NEWLINE_STR);
+  int slot = shell_slot(argc, argv);
+  if (slot < 0) {
+    shell_printf("usage: recall 0..%d" VNA_SHELL_NEWLINE_STR, SAVEAREA_MAX - 1);
     return;
   }
-  shell_printf("usage: %s 0..%d" VNA_SHELL_NEWLINE_STR, SAVEAREA_MAX-1, "recall");
+  if (load_properties(slot))
+    shell_printf("Err, default load" VNA_SHELL_NEWLINE_STR);
 }
 
 static const char * const trc_channel_name[] = {
@@ -2732,6 +2906,7 @@ VNA_SHELL_FUNCTION(cmd_port)
   }
   port = my_atoi(argv[0]);
   tlv320aic3204_select(port);
+  shell_i2c_error();
 }
 #endif
 
@@ -2749,6 +2924,7 @@ static struct {
 
 VNA_SHELL_FUNCTION(cmd_stat)
 {
+  if (shell_acquisition_unavailable()) return;
   int16_t *p = &rx_buffer[0];
   int32_t acc0, acc1;
   int32_t ave0, ave1;
@@ -2760,6 +2936,7 @@ VNA_SHELL_FUNCTION(cmd_stat)
   (void)argv;
   for (int ch=0;ch<2;ch++){
     tlv320aic3204_select(ch);
+    if (shell_i2c_error()) return;
     DSP_START(4);
     DSP_WAIT;
 //    reset_dsp_accumerator();
@@ -2801,10 +2978,6 @@ VNA_SHELL_FUNCTION(cmd_stat)
 //  extern int awd_count;
 //  shell_printf("awd: %d" VNA_SHELL_NEWLINE_STR, awd_count);
 }
-#endif
-
-#ifndef VERSION
-#define VERSION "unknown"
 #endif
 
 const char NANOVNA_VERSION[] = VERSION;
@@ -2862,6 +3035,7 @@ VNA_SHELL_FUNCTION(cmd_si5351reg)
   uint8_t dat = my_atoui(argv[1]);
   uint8_t buf[] = { reg, dat };
   si5351_bulk_write(buf, 2);
+  shell_i2c_error();
 #endif
 }
 #endif
@@ -2922,6 +3096,7 @@ VNA_SHELL_FUNCTION(cmd_i2c){
   uint8_t reg  = my_atoui(argv[1]);
   uint8_t data = my_atoui(argv[2]);
   tlv320aic3204_write_reg(page, reg, data);
+  shell_i2c_error();
 }
 #endif
 
@@ -3082,31 +3257,52 @@ VNA_SHELL_FUNCTION(cmd_sd_list)
 
 VNA_SHELL_FUNCTION(cmd_sd_read)
 {
-  char *buf = (char *)spi_buffer;
-  if (argc != 1)
-  {
-     shell_printf("usage: sd_read {filename}" VNA_SHELL_NEWLINE_STR);
-     return;
+  bool checked = argc == 2 && strcmpi(argv[1], "checked");
+  if (argc != 1 && !checked) {
+    shell_printf("usage: sd_read {filename} [checked]" VNA_SHELL_NEWLINE_STR);
+    return;
   }
-  const char *filename = argv[0];
   if (cmd_sd_card_mount() != FR_OK)
     return;
-
-  if (f_open(fs_file, filename, FA_OPEN_EXISTING | FA_READ) != FR_OK){
+  if (f_open(fs_file, argv[0], FA_READ) != FR_OK) {
     shell_printf("err: no file" VNA_SHELL_NEWLINE_STR);
     return;
   }
-  // shell_printf("sd_read: %s" VNA_SHELL_NEWLINE_STR, filename);
-  // number of bytes to follow (file size)
-  uint32_t filesize = f_size(fs_file);
-  shell_write(&filesize, 4);
-  UINT size = 0;
-  // file data (send all data from file)
-  while (f_read(fs_file, buf, 512, &size) == FR_OK && size > 0)
-    shell_write(buf, size);
 
-  sd_close_file();
-  return;
+  enum { BLOCK_SIZE = 512 };
+  FSIZE_t left = f_size(fs_file);
+#if FF_FS_EXFAT
+  if (!checked && left > UINT32_MAX) {
+    sd_close_file();
+    shell_printf("err: size" VNA_SHELL_NEWLINE_STR);
+    return;
+  }
+#endif
+  uint32_t size = (uint32_t)left;
+  uint16_t block;
+  bool write_ok = checked || shell_write(&size, sizeof(size)) == sizeof(size);
+  bool failed = false;
+  while (write_ok && left) {
+    block = left < BLOCK_SIZE ? (uint16_t)left : BLOCK_SIZE;
+    if (!failed && sd_read_full(fs_file, spi_buffer, block) != FR_OK) {
+      failed = true;
+      if (checked) break;
+      // Legacy readers locate the result only after the advertised payload.
+      memset(spi_buffer, 0, BLOCK_SIZE);
+    }
+    write_ok = (!checked || shell_write(&block, sizeof(block)) == sizeof(block)) &&
+               shell_write(spi_buffer, block) == block;
+    left -= block;
+  }
+  if (sd_close_file() != FR_OK)
+    failed = true;
+  if (!write_ok) return;
+  if (checked) {
+    block = failed ? UINT16_MAX : 0;
+    shell_write(&block, sizeof(block));
+  } else if (failed) {
+    shell_printf("err: read" VNA_SHELL_NEWLINE_STR);
+  }
 }
 
 VNA_SHELL_FUNCTION(cmd_sd_delete)
@@ -3151,19 +3347,6 @@ typedef struct {
 } VNAShellCommand;
 #pragma pack(pop)
 
-// Some commands can executed only in sweep thread, not in main cycle
-#define CMD_WAIT_MUTEX  1
-// Command execution need in sweep thread, and need break sweep for run
-#define CMD_BREAK_SWEEP 2
-// Command can run in shell thread (if sweep thread process UI, not sweep)
-#define CMD_RUN_IN_UI   4
-// Command can run in load script
-#define CMD_RUN_IN_LOAD       8
-// Command may bypass CMD_WAIT_MUTEX in UI mode even while SWEEP_UI_BUSY is set
-#define CMD_RUN_IN_UI_ANYTIME 16
-// These commands borrow the same scratch buffer as the display and SD card.
-#define CMD_USES_WORKSPACE 32
-
 static const VNAShellCommand commands[] =
 {
     {"scan"        , cmd_scan        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
@@ -3172,9 +3355,9 @@ static const VNAShellCommand commands[] =
 #endif
     {"data"        , cmd_data        , CMD_WAIT_MUTEX},
     {"frequencies" , cmd_frequencies , 0},
-    {"freq"        , cmd_freq        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
+    {"freq"        , cmd_freq        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
     {"sweep"       , cmd_sweep       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
-    {"power"       , cmd_power       , CMD_RUN_IN_LOAD},
+    {"power"       , cmd_power       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
 #ifdef USE_VARIABLE_OFFSET
     {"offset"      , cmd_offset      , CMD_WAIT_MUTEX|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
 #endif
@@ -3196,7 +3379,7 @@ static const VNAShellCommand commands[] =
     {"dump"        , cmd_dump        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
 #endif
 #ifdef ENABLE_PORT_COMMAND
-    {"port"        , cmd_port        , CMD_RUN_IN_LOAD},
+    {"port"        , cmd_port        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
 #endif
 #ifdef ENABLE_STAT_COMMAND
     {"stat"        , cmd_stat        , CMD_WAIT_MUTEX},
@@ -3482,10 +3665,12 @@ static void VNAShell_executeLine(char *line)
     bool busy = measurement_io_active || ((cmd_flag & CMD_WAIT_MUTEX) &&
                 ((sweep_mode & SWEEP_UI_BUSY) ||
                  ((sweep_mode & SWEEP_UI_MODE) &&
-                  ((cmd_flag & CMD_USES_WORKSPACE) || (sweep_mode & SWEEP_REMOTE_MODAL)))));
+                  ((ui_handling_input && (cmd_flag & CMD_USES_WORKSPACE)) ||
+                   (sweep_mode & SWEEP_REMOTE_MODAL)))));
     if (!busy && (cmd_flag & CMD_BREAK_SWEEP))
       operation_requested |= OP_CONSOLE;
     if (!busy && (cmd_flag & CMD_WAIT_MUTEX)) {
+      shell_queued_flags = cmd_flag;
       shell_function = scp->sc_function;
       busy = osalThreadEnqueueTimeoutS(&shell_thread, TIME_INFINITE) != MSG_OK;
     } else if (!busy) {

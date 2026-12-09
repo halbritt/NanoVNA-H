@@ -23,6 +23,7 @@
 #include "hal.h"
 #include "chprintf.h"
 #include <string.h>
+#include <float.h>
 #include "si5351.h"
 
 // Use size optimization (UI not need fast speed, better have smallest size)
@@ -762,8 +763,10 @@ static UI_FUNCTION_ADV_CALLBACK(menu_calop_acb) {
   }
   // TODO: Hack! reset button state
   last_button = 0;
-  cal_collect(data);
-  selection = c_list[data].next;
+  if (cal_collect(data))
+    selection = c_list[data].next;
+  else
+    ui_message_box("Calibration", ACQUISITION_UNAVAILABLE, 1000);
 }
 
 static UI_FUNCTION_ADV_CALLBACK(menu_cal_enh_acb) {
@@ -1202,7 +1205,7 @@ static UI_FUNCTION_ADV_CALLBACK(menu_scale_keyboard_acb) {
 //
 static UI_FUNCTION_CALLBACK(menu_auto_scale_cb) {
   (void)data;
-  if (current_trace == TRACE_INVALID) return;
+  if (current_trace == TRACE_INVALID || sweep_capture_unavailable()) return;
   int type = trace[current_trace].type;
   get_value_cb_t c = trace_info_list[type].get_value_cb;          // Get callback for value calculation
   if (c == NULL) return;                                          // No callback, skip                                                   // No callback, skip
@@ -1271,7 +1274,7 @@ static UI_FUNCTION_CALLBACK(menu_marker_op_cb) {
     }
     break;
   case UI_MARKER_EDELAY:
-    if (current_trace != TRACE_INVALID) {
+    if (current_trace != TRACE_INVALID && !sweep_capture_unavailable()) {
       int ch = trace[current_trace].channel;
       float (*array)[2] = measured[ch];
       int index = markers[active_marker].index;
@@ -1498,7 +1501,7 @@ static __attribute__((noinline)) FRESULT sd_write_full(FIL *f, const void *buf, 
   return res;
 }
 
-static __attribute__((noinline)) FRESULT sd_read_full(FIL *f, void *buf, UINT len) {
+FRESULT sd_read_full(FIL *f, void *buf, UINT len) {
   UINT br = 0;
   FRESULT res = f_read(f, buf, len, &br);
   if (res == FR_OK && br != len)
@@ -1566,8 +1569,67 @@ static bool snp_scaled_integer(const char *s, int scale, uint32_t *out) {
   return have_digit;
 }
 
-static bool is_valid_float_start(const char *s) {
-  return (*s >= '0' && *s <= '9') || *s == '-' || *s == '+' || *s == '.';
+// Touchstone RI fields are signed decimals with an optional base-ten exponent.
+static __attribute__((noinline)) bool snp_parse_ri(char *s, float *out) {
+  bool negative = *s == '-';
+  if (negative || *s == '+') s++;
+  // Strip leading zeroes and the decimal point in the writable line buffer.
+  char *digits = s, *end = digits;
+  int scale = 0;
+  bool decimal = false, have_digit = false;
+  for (;;) {
+    unsigned digit = (unsigned)(*s - '0');
+    if (digit < 10) {
+      have_digit = true;
+      if (digit || end != digits) *end++ = *s;
+      if (decimal) scale--;
+    } else if (*s == '.' && !decimal) {
+      decimal = true;
+    } else break;
+    s++;
+  }
+  if (!have_digit) return false;
+  if (*s == 'e' || *s == 'E') {
+    s++;
+    bool inverse = *s == '-';
+    if (inverse || *s == '+') s++;
+    unsigned digit = (unsigned)(*s - '0');
+    if (digit >= 10) return false;
+    int exponent = 0;
+    do {
+      // Greater than the entire input line plus the binary32 exponent range.
+      if (exponent < 200) exponent = exponent * 10 + (int)digit;
+      digit = (unsigned)(*++s - '0');
+    } while (digit < 10);
+    scale += inverse ? -exponent : exponent;
+  }
+  if (*s) return false;
+  *end = 0;
+  int count = end - digits;
+  // Halfway between FLT_MAX and 2^128, the first decimal that rounds to
+  // infinity in binary32. Compare the original digits before rounding them.
+  if (count && (count + scale > 39 || (count + scale == 39 &&
+      strcmp(digits, "340282356779733661637539395458142568448") >= 0)))
+    return false;
+
+  if (count > 9) {
+    digits[9] = 0;
+    scale += count - 9;
+  }
+  float value = (float)my_atoui(digits);
+  float step = 10.0f, eight_decades = 1e8f;
+  if (scale < 0) {
+    scale = -scale;
+    step = 0.1f;
+    eight_decades = 1e-8f;
+  }
+  // Even the largest nine-digit mantissa rounds to zero at 10^-56.
+  if (scale > 56) scale = 56;
+  while (scale >= 8) { value *= eight_decades; scale -= 8; }
+  while (scale-- > 0) value *= step;
+  if (vna_isinff(value)) value = FLT_MAX; // The exact range check above passed.
+  *out = negative ? -value : value;
+  return true;
 }
 
 typedef struct {
@@ -1587,7 +1649,8 @@ static uint8_t *snp_grid_row(unsigned row) {
 }
 
 static const char *snp_parse_line(char *line, uint8_t format, bool write_measured, snp_state_t *st) {
-  char *args[5];
+  char *args[9];
+  if (strchr(line, '"')) return "Format err";
   while (*line == ' ' || *line == '\t') line++;
   if (*line == '#') {
     int nargs = parse_line(line + 1, args, ARRAY_COUNT(args));
@@ -1615,11 +1678,14 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
     return NULL;
   int req_args = (format == FMT_S2P_FILE) ? 5 : 3;
   freq_t freq;
-  if (nargs < req_args || !snp_scaled_integer(args[0], st->unit_digits < 0 ? 0 : st->unit_digits, &freq)
+  if ((nargs != req_args && !(format == FMT_S2P_FILE && (nargs == 7 || nargs == 9))) ||
+      !snp_scaled_integer(args[0], st->unit_digits < 0 ? 0 : st->unit_digits, &freq)
       || freq < FREQUENCY_MIN)
     return "Format err";
-  for (int a = 1; a < req_args; a++) {
-    if (!is_valid_float_start(args[a]))
+  float sample[4] = {0};
+  for (int a = 1; a < nargs; a++) {
+    float ignored; // S12 and S22 are present in a full two-port row.
+    if (!snp_parse_ri(args[a], a < req_args ? &sample[a - 1] : &ignored))
       return "Format err";
   }
   if (st->count >= SWEEP_POINTS_MAX)
@@ -1633,15 +1699,8 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
     if (freq != validated) return "Format err";
     if (st->count == 0)
       invalidate_sweep_capture();
-    measured[0][st->count][0] = my_atof(args[1]);
-    measured[0][st->count][1] = my_atof(args[2]);
-    if (format == FMT_S2P_FILE) {
-      measured[1][st->count][0] = my_atof(args[3]);
-      measured[1][st->count][1] = my_atof(args[4]);
-    } else {
-      measured[1][st->count][0] = 0.0f;
-      measured[1][st->count][1] = 0.0f;
-    }
+    memcpy(measured[0][st->count], sample, sizeof(measured[0][0]));
+    memcpy(measured[1][st->count], sample + 2, sizeof(measured[1][0]));
   } else {
     memcpy(snp_grid_row(st->count), &freq, sizeof(freq));
   }
@@ -1674,7 +1733,8 @@ static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, 
         if (err) return err;
       }
       else if (c == '!') comment = true;
-      else if (comment || (c < 0x20 && c != '\t')) continue;
+      else if (comment) continue;
+      else if (c < 0x20 && c != '\t') return "Format err";
       else if (j < line_size - 1) line[j++] = (char)c;
       else return "Format err";
     }
@@ -2205,8 +2265,8 @@ static void ui_save_file(char *name, uint8_t format) {
     uint8_t channels = format == FMT_S1P_FILE ? SWEEP_CH0_MEASURE : SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
     capture = prepare_touchstone_export(channels);
   }
-  const char *message = "Scan lacks channel";
-  if (capture != TOUCHSTONE_MISSING_CHANNEL) {
+  const char *message = capture == TOUCHSTONE_UNAVAILABLE ? TRACE_UNAVAILABLE : "Scan lacks channel";
+  if (capture == TOUCHSTONE_READY || capture == TOUCHSTONE_RESTORE_TIME) {
     FRESULT res = ui_create_file(fs_filename);
     if (res == FR_OK) {
       res = save(fs_file, format);
@@ -3898,6 +3958,7 @@ static void lever_edelay(uint16_t status) {
 }
 
 static bool touch_pickup_marker(int touch_x, int touch_y) {
+  if (sweep_capture_unavailable()) return false;
   touch_x -= OFFSETX;
   touch_y -= OFFSETY;
   int i = MARKER_INVALID, mt, m, t;
@@ -4042,14 +4103,17 @@ static const struct {
 
 static void ui_process_lever(void) {
   uint16_t status = btn_check();
-  if (status)
+  if (status) {
+    shell_ui_begin_input();
     ui_handler[ui_mode].button(status);
+  }
 }
 
 static void ui_process_touch(void) {
   int touch_x, touch_y;
   int status = touch_check();
   if (status == EVT_TOUCH_PRESSED || status == EVT_TOUCH_DOWN) {
+    shell_ui_begin_input();
     touch_position(&touch_x, &touch_y);
     ui_handler[ui_mode].touch(touch_x, touch_y);
   }

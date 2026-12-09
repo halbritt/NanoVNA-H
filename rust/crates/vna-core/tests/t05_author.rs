@@ -5,17 +5,29 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use vna_core::cal::{
-    APPLY, Calibration, ENHANCED_RESPONSE, Grid, Sample, Standard, TERM_COUNT, can_apply,
-    correct_reflection, correct_transmission,
+    APPLY, ENHANCED_RESPONSE, Grid, Sample, Standard, TERM_COUNT, can_apply, correct_reflection,
+    correct_transmission,
 };
 use vna_core::storage::{
     CONFIG_SIZE, Config, Error, Flash, H, H_POINTS, H4, H4_POINTS, ImageError, Layout,
     NO_SAVE_SLOT, PAGE_SIZE, Properties, Recall, Storage, checksum_step,
 };
 
+/// The directory of the pinned C baseline. The helper verifies it on every call.
+fn c_baseline() -> PathBuf {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Command::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
+}
+
 fn compile_oracle(module: &str, target: &str, sources: impl FnOnce(&Path, &Path)) -> Vec<u8> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../../..");
+    let repo = c_baseline();
     let test_binary = std::env::current_exe().unwrap();
     let output_dir = test_binary.parent().unwrap();
     let scratch = output_dir.join(format!("t05-{module}-{target}-{}", std::process::id()));
@@ -29,6 +41,7 @@ fn compile_oracle(module: &str, target: &str, sources: impl FnOnce(&Path, &Path)
         .args([
             "-std=c11",
             "-O2",
+            "-fno-fast-math",
             "-ffp-contract=off",
             "-ffunction-sections",
             "-Wl,--gc-sections",
@@ -88,6 +101,19 @@ fn h4_flash_images_match_c() {
     flash_images_match_c("F303", H4);
 }
 
+#[test]
+fn const_zeroed_records_have_zero_payloads() {
+    const CONFIG: Config = Config::zeroed();
+    const H_PROPERTIES: Properties<H_POINTS> = Properties::zeroed();
+    const H4_PROPERTIES: Properties<H4_POINTS> = Properties::zeroed();
+    let mut config = CONFIG;
+    let mut h = H_PROPERTIES;
+    let mut h4 = H4_PROPERTIES;
+    for bytes in [config.encode(), h.encode(), h4.encode()] {
+        assert!(bytes[4..bytes.len() - 4].iter().all(|&byte| byte == 0));
+    }
+}
+
 fn flash_images_match_c<const POINTS: usize>(target: &str, layout: Layout<POINTS>) {
     let output = compile_oracle("storage", target, |_, _| {});
     let mut output = output.as_slice();
@@ -104,49 +130,54 @@ fn flash_images_match_c<const POINTS: usize>(target: &str, layout: Layout<POINTS
         "C receives a logical length of five and reads three padding bytes",
     );
     let (config_bytes, slot_bytes) = output.split_at(CONFIG_SIZE);
-    let config = Config::decode(config_bytes).unwrap();
+    let mut config = Config::default();
+    config.decode(config_bytes).unwrap();
     assert_eq!(config.harmonic_threshold, 310_000_000);
     assert_eq!(config.if_frequency, -5_000);
     assert_eq!(config.palette[31], 0x9a12);
     let mut props = Properties::<POINTS>::default();
     props.decode_into(slot_bytes).unwrap();
-    assert_eq!(props.sweep.points, 21);
-    assert_eq!(usize::from(props.calibration.grid.points), POINTS);
-    assert_eq!(props.calibration.status, vna_core::cal::OPEN | APPLY);
+    assert_eq!(props.sweep_points, 21);
+    assert_eq!(usize::from(props.calibration_points), POINTS);
+    assert_eq!(props.calibration_status, vna_core::cal::OPEN | APPLY);
     assert_eq!(props.traces[3].scale, -6.75);
     assert_eq!(props.markers[6].frequency, 300_000_000);
     assert_eq!(
-        props.calibration.data[4][POINTS - 1][1].to_bits(),
+        props.calibration_data[4][POINTS - 1][1].to_bits(),
         0x8000_0000
     );
 
-    let mut reencoded = vec![0; Properties::<POINTS>::SIZE];
-    props.encode(&mut reencoded).unwrap();
-    assert_eq!(reencoded, slot_bytes);
-    let mut reencoded_config = [0; CONFIG_SIZE];
-    config.encode(&mut reencoded_config).unwrap();
-    assert_eq!(reencoded_config, config_bytes);
+    assert_eq!(props.encode(), slot_bytes);
+    assert_eq!(config.encode(), config_bytes);
+
+    #[repr(align(4))]
+    struct UnalignedInput([u8; CONFIG_SIZE + 1]);
+    let mut buffer = UnalignedInput([0; CONFIG_SIZE + 1]);
+    let unaligned = &mut buffer.0[1..];
+    unaligned.copy_from_slice(config_bytes);
+    config.decode(unaligned).unwrap();
+    unaligned[94] ^= 1;
+    assert_eq!(config.decode(unaligned), Err(ImageError::Checksum));
+    assert_eq!(config.encode(), config_bytes);
 
     let mut flash = TestFlash::new(layout);
     let mut storage = Storage::new(layout);
     let slot = layout.slots() - 1;
     let address = layout.slot_address(slot).unwrap();
-    storage.save_config(&mut flash, &config).unwrap();
-    storage.save_slot(&mut flash, slot, &props).unwrap();
+    storage.save_config(&mut flash, &mut config).unwrap();
+    storage.save_slot(&mut flash, slot, &mut props).unwrap();
     assert_eq!(flash.view(address, slot_bytes.len()).unwrap(), slot_bytes);
     assert_eq!(
         flash.view(layout.config_address(), CONFIG_SIZE).unwrap(),
         config_bytes
     );
-    assert_eq!(
-        storage.recall_config(&flash).unwrap().harmonic_threshold,
-        300_000_110
-    );
+    storage.recall_config(&flash, &mut config).unwrap();
+    assert_eq!(config.harmonic_threshold, 300_000_110);
     assert_eq!(
         storage.recall_slot(&flash, slot, &mut props),
         Ok(Recall::Loaded)
     );
-    assert_eq!(props.calibration.status, vna_core::cal::OPEN);
+    assert_eq!(props.calibration_status, vna_core::cal::OPEN);
     assert_eq!(storage.last_slot(), Some(slot));
     assert_eq!(
         storage.recall_slot(&flash, NO_SAVE_SLOT, &mut props),
@@ -239,8 +270,8 @@ fn recall_rejects_invalid_images_before_mutating_live_properties() {
     let mut storage = Storage::new(H);
     let mut stored = Properties::<H_POINTS>::default();
     let mut live = Properties::<H_POINTS>::default();
-    live.sweep.start = 9876;
-    live.calibration.data[4][100] = [27.0, -1.0];
+    live.sweep_start = 9876;
+    live.calibration_data[4][100] = [27.0, -1.0];
     let address = H.slot_address(0).unwrap();
 
     assert_eq!(
@@ -252,15 +283,15 @@ fn recall_rejects_invalid_images_before_mutating_live_properties() {
         Err(Error::InvalidSlot)
     );
     for points in [0, H_POINTS as u16 + 1] {
-        stored.sweep.points = points;
-        storage.save_slot(&mut flash, 0, &stored).unwrap();
+        stored.sweep_points = points;
+        storage.save_slot(&mut flash, 0, &mut stored).unwrap();
         assert_eq!(
             storage.recall_slot(&flash, 0, &mut live),
             Err(Error::Image(ImageError::SweepPoints))
         );
     }
-    stored.sweep.points = 21;
-    storage.save_slot(&mut flash, 0, &stored).unwrap();
+    stored.sweep_points = 21;
+    storage.save_slot(&mut flash, 0, &mut stored).unwrap();
     let offset = flash.offset(address);
     flash.bytes[offset + Properties::<H_POINTS>::CHECKSUM_OFFSET - 1] ^= 1;
     assert_eq!(
@@ -277,8 +308,8 @@ fn recall_rejects_invalid_images_before_mutating_live_properties() {
         storage.recall_slot(&flash, 0, &mut live),
         Err(Error::Flash(FlashFailure::Read))
     );
-    assert_eq!(live.sweep.start, 9876);
-    assert_eq!(live.calibration.data[4][100], [27.0, -1.0]);
+    assert_eq!(live.sweep_start, 9876);
+    assert_eq!(live.calibration_data[4][100], [27.0, -1.0]);
     assert_eq!(storage.last_slot(), None);
 }
 
@@ -286,9 +317,9 @@ fn recall_rejects_invalid_images_before_mutating_live_properties() {
 fn failures_invalidate_only_the_selected_slot_being_written() {
     let mut flash = TestFlash::new(H);
     let mut storage = Storage::new(H);
-    let props = Properties::<H_POINTS>::default();
+    let mut props = Properties::<H_POINTS>::default();
     assert_eq!(
-        storage.save_slot(&mut flash, H.slots(), &props),
+        storage.save_slot(&mut flash, H.slots(), &mut props),
         Err(Error::InvalidSlot)
     );
     assert_eq!(storage.last_slot(), Some(0));
@@ -300,11 +331,11 @@ fn failures_invalidate_only_the_selected_slot_being_written() {
     ] {
         flash.fail = Some(failure);
         assert_eq!(
-            storage.save_slot(&mut flash, 1, &props),
+            storage.save_slot(&mut flash, 1, &mut props),
             Err(Error::Flash(failure))
         );
         assert_eq!(
-            storage.save_config(&mut flash, &Config::default()),
+            storage.save_config(&mut flash, &mut Config::default()),
             Err(Error::Flash(failure))
         );
         assert_eq!(storage.last_slot(), Some(0));
@@ -312,14 +343,17 @@ fn failures_invalidate_only_the_selected_slot_being_written() {
     flash.fail = None;
     flash.corrupt_writes = true;
     assert_eq!(
-        storage.save_config(&mut flash, &Config::default()),
+        storage.save_config(&mut flash, &mut Config::default()),
         Err(Error::Verify)
     );
-    assert_eq!(storage.save_slot(&mut flash, 0, &props), Err(Error::Verify));
+    assert_eq!(
+        storage.save_slot(&mut flash, 0, &mut props),
+        Err(Error::Verify)
+    );
     assert_eq!(storage.last_slot(), None);
 
     flash.corrupt_writes = false;
-    storage.save_slot(&mut flash, 1, &props).unwrap();
+    storage.save_slot(&mut flash, 1, &mut props).unwrap();
     flash.fail = Some(FlashFailure::Erase);
     assert_eq!(
         storage.clear(&mut flash),
@@ -342,6 +376,7 @@ fn solve_apply_and_interpolate_match_c() {
             "static void\neterm_calc_et(",
             "static void apply_CH0_error_term(",
             "static void apply_CH1_error_term(",
+            "void\ncal_collect(",
             "void\ncal_eterm_defaults(",
             "void\ncal_done(",
             "static void cal_interpolate(",
@@ -385,10 +420,9 @@ fn solve_apply_and_interpolate_match_c() {
     let frequencies = [0, 10_000, 11_033, 20_050, 20_201, 21_100, 30_657, 40_000];
     let mut c = c.as_slice();
     for scenario in 0..34 {
-        let mut cal = Calibration::<H_POINTS> {
-            grid,
-            ..Calibration::default()
-        };
+        let mut cal = Properties::<H_POINTS>::default();
+        cal.set_calibration_grid(grid);
+        cal.calibration_power = 0x55;
         let mut input = core::array::from_fn::<_, TERM_COUNT, _>(|term| {
             core::array::from_fn::<_, H_POINTS, _>(|i| {
                 [
@@ -405,7 +439,7 @@ fn solve_apply_and_interpolate_match_c() {
             input[1][2][0] = f32::NAN;
             input[3][2][0] = f32::NAN;
         }
-        cal.data = input;
+        cal.calibration_data = input;
         let mask = if scenario < 32 { scenario } else { 31 };
         let standards = [
             Standard::Load,
@@ -416,30 +450,40 @@ fn solve_apply_and_interpolate_match_c() {
         ];
         for (term, standard) in standards.into_iter().enumerate() {
             if mask & (1 << term) != 0 {
+                cal.power = ((usize::from(scenario) + term) & 3) as u8;
                 cal.collect(grid, standard, &input[term]).unwrap();
+                assert_eq!(cal.calibration_power, take::<1>(&mut c)[0]);
             }
         }
         if scenario % 2 != 0 {
-            cal.status |= ENHANCED_RESPONSE;
+            cal.calibration_status |= ENHANCED_RESPONSE;
         }
         cal.finish(grid).unwrap();
-        assert_eq!(cal.status, u16::from_le_bytes(take(&mut c)));
-        assert_eq!(can_apply(cal.status), cal.status & APPLY != 0);
-        for samples in &cal.data {
+        assert_eq!(cal.calibration_status, u16::from_le_bytes(take(&mut c)));
+        assert_eq!(
+            can_apply(cal.calibration_status),
+            cal.calibration_status & APPLY != 0
+        );
+        for samples in &cal.calibration_data {
             for &sample in samples {
                 samples_match(sample, &mut c, scenario);
             }
         }
         for frequency in frequencies {
-            let terms = cal
-                .interpolate(frequency, |f| u32::from(f > 20_200))
+            let mut terms = [[0.0; 2]; TERM_COUNT];
+            cal.interpolate(frequency, &|f| u32::from(f > 20_200), &mut terms)
                 .unwrap();
             for term in terms {
                 samples_match(term, &mut c, scenario);
             }
             let s11 = correct_reflection([0.25, -0.375], &terms);
-            let enhanced = (cal.status & ENHANCED_RESPONSE != 0).then_some(s11);
+            let enhanced = (cal.calibration_status & ENHANCED_RESPONSE != 0).then_some(s11);
             let s21 = correct_transmission([0.625, 0.125], &terms, enhanced);
+            if scenario == 31 && frequency == 20_201 {
+                let mut expected = c;
+                let expected = f32::from_bits(word(&mut expected));
+                assert!(!matches_host_c(s11[0] + 0.03125, expected));
+            }
             samples_match(s11, &mut c, scenario);
             samples_match(s21, &mut c, scenario);
         }
@@ -450,24 +494,113 @@ fn solve_apply_and_interpolate_match_c() {
 fn samples_match(actual: Sample, c: &mut &[u8], scenario: u16) {
     for value in actual {
         let expected = f32::from_bits(word(c));
-        if expected.is_nan() {
-            assert!(value.is_nan(), "scenario {scenario}: {value} is not NaN");
-        } else {
-            // Host C is compiled without the target compiler's reciprocal and
-            // reassociation transforms. The F072 bit comparison belongs on target.
-            assert!(
-                (value - expected).abs() <= 2e-6 * expected.abs().max(1.0),
-                "scenario {scenario}: {value} differs from C {expected}"
-            );
+        assert!(
+            matches_host_c(value, expected),
+            "scenario {scenario}: {value} differs from host C {expected}"
+        );
+    }
+}
+
+fn matches_host_c(value: f32, expected: f32) -> bool {
+    if expected.is_nan() {
+        value.is_nan()
+    } else {
+        (value - expected).abs() <= 2e-6 * expected.abs().max(1.0)
+    }
+}
+
+include!("t05_f072_vectors.inc");
+
+const F072_GRID: Grid = Grid {
+    start: 10_000,
+    stop: 30_657,
+    points: 21,
+};
+
+#[test]
+fn f072_image_calibration_roundoff() {
+    let mut props = Properties::<H_POINTS>::default();
+    props.set_sweep(F072_GRID);
+    for (standard, input) in [
+        Standard::Load,
+        Standard::Open,
+        Standard::Short,
+        Standard::Thru,
+        Standard::Isolation,
+    ]
+    .into_iter()
+    .zip(F072_STANDARDS)
+    {
+        props
+            .collect(F072_GRID, standard, &[input.map(f32::from_bits); H_POINTS])
+            .unwrap();
+    }
+    props.finish(F072_GRID).unwrap();
+    let mut terms = [[0.0; 2]; TERM_COUNT];
+    props.terms_at(0, &mut terms).unwrap();
+    assert_eq!(terms.map(|term| term.map(f32::to_bits)), F072_TERMS);
+    let [s11, s21] = F072_MEASURED.map(|sample| sample.map(f32::from_bits));
+    let reflection = correct_reflection(s11, &terms);
+    for (correction, expected) in [(Some(reflection), F072_ENHANCED), (None, F072_UNENHANCED)] {
+        let transmission = correct_transmission(s21, &terms, correction);
+        assert_eq!(
+            [reflection, transmission].map(|sample| sample.map(f32::to_bits)),
+            expected
+        );
+    }
+
+    // The C-source ET formula divides both components. Linked F072 rounds
+    // the reciprocal once and multiplies, which this vector distinguishes.
+    let thru = F072_STANDARDS[Standard::Thru as usize].map(f32::from_bits);
+    let isolation = F072_STANDARDS[Standard::Isolation as usize].map(f32::from_bits);
+    let real = thru[0] - isolation[0];
+    let imag = thru[1] - isolation[1];
+    let denominator = real * real + imag * imag;
+    let c_source = [real / denominator, -imag / denominator];
+    assert_ne!(c_source.map(f32::to_bits), F072_TERMS[3]);
+}
+
+#[test]
+fn f072_image_open_only_and_harmonic_crossing() {
+    let mut props = Properties::<H_POINTS>::zeroed();
+    props.set_sweep(F072_GRID);
+    for (standard, words) in [Standard::Load, Standard::Open]
+        .into_iter()
+        .zip(F072_STANDARDS)
+    {
+        props
+            .collect(F072_GRID, standard, &[words.map(f32::from_bits); H_POINTS])
+            .unwrap();
+    }
+    props.finish(F072_GRID).unwrap();
+    let mut terms = [[0.0; 2]; TERM_COUNT];
+    props.terms_at(0, &mut terms).unwrap();
+    assert_eq!(terms.map(|term| term.map(f32::to_bits)), F072_OPEN_ONLY);
+    props.calibration_status = 0x1f1; // Solved terms with apply, as in the fixture.
+    for (row, samples) in props.calibration_data.iter_mut().enumerate() {
+        for (i, sample) in samples.iter_mut().enumerate() {
+            let (row, squared) = (row as i32, (i * i) as i32);
+            *sample = [
+                (13 * row + squared - 11) as f32 / 1024.0,
+                (7 * row - 3 * squared) as f32 / 2048.0,
+            ];
         }
+    }
+    for (hz, expected) in [(20_050, F072_BELOW_HARMONIC), (20_201, F072_ABOVE_HARMONIC)] {
+        props
+            .interpolate(hz, &|hz| u32::from(hz > 20_200), &mut terms)
+            .unwrap();
+        assert_eq!(terms.map(|term| term.map(f32::to_bits)), expected);
     }
 }
 
 #[test]
 fn invalid_calibration_grid_cannot_index_samples() {
-    let mut cal = Calibration::<H4_POINTS>::default();
-    assert!(cal.terms_at(0).is_none());
-    assert!(cal.interpolate(0, |_| 0).is_err());
+    let mut cal = Properties::<H4_POINTS>::default();
+    cal.power = 2;
+    let mut output = [[0.0; 2]; TERM_COUNT];
+    assert!(cal.terms_at(0, &mut output).is_err());
+    assert!(cal.interpolate(0, &|_| 0, &mut output).is_err());
     assert!(cal.defaults().is_err());
     for grid in [
         Grid {
@@ -485,6 +618,7 @@ fn invalid_calibration_grid_cannot_index_samples() {
             cal.collect(grid, Standard::Short, &[[0.0; 2]; H4_POINTS])
                 .is_err()
         );
-        assert_eq!(cal.status, 0);
+        assert_eq!(cal.calibration_status, 0);
+        assert_eq!(cal.calibration_power, 0);
     }
 }

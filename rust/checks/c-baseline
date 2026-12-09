@@ -1,0 +1,166 @@
+#!/usr/bin/env bash
+# Print the directory that holds the C firmware baseline of the Rust port.
+#
+#   dir=$(rust/checks/c-baseline)
+#   cc -I"$dir" -I"$dir/NANOVNA_STM32_F072" -I"$dir/tests/host/stubs" ...
+#
+# c-baseline.pin names the baseline commit and its tree. The first call
+# extracts `git archive` of that commit under the cache. Every call checks that
+# the directory holds exactly the files and directories of that tree, with no
+# write permission, so a changed copy is an error and never an oracle. Test
+# oracles, probes and size scripts take each firmware C source from this
+# directory, not from the working tree, which moves with master.
+#
+# The printed path is absolute and has no symbolic link in it. The directory
+# is the root of the archive. A build that writes beside the sources copies
+# the directory first. ChibiOS is a submodule link in the baseline, so it is an
+# empty directory here; the ChibiOS sources are in ChibiOS.7z.
+#
+#   chibios=$(rust/checks/c-baseline chibios)
+#   make -C "$dir" TARGET=F072 CHIBIOS="$chibios" BUILDDIR="$out" \
+#       VERSION=1.2.50-37-gcb6427c
+#
+# With `chibios` the script prints the directory that holds the ChibiOS sources
+# of the baseline: the files of ChibiOS.7z of the verified copy, unpacked
+# beside it. The submodule link is another ChibiOS, which does not build the
+# F072 image. rust/checks/unpack7z unpacks the archive with the Python
+# standard library, so the first call needs no other program and no network.
+# c-baseline.pin names the SHA-256 of the listing of the unpacked files (one
+# line for each file with its content, one for each directory). Every call
+# checks the directory against it, with the same rules as for the sources.
+# The firmware makefile writes only under BUILDDIR; it needs VERSION because
+# the copy is not a repository (the value is `git describe --tags` of the
+# baseline, docs/rust-port/BASELINE.md).
+#
+# NANOVNA_C_BASELINE_CACHE names another parent directory for the copies.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+die() { echo "c-baseline: $*" >&2; exit 1; }
+[ $# -eq 0 ] || { [ $# -eq 1 ] && [ "$1" = chibios ]; } || die "usage: c-baseline [chibios]"
+
+# A caller such as `git rebase --exec` exports the place of its own repository
+# and index. The pin belongs to the repository that holds this file.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars)
+
+commit=$(awk '$1 == "commit" { print $2 }' "$here/c-baseline.pin")
+tree=$(awk '$1 == "tree" { print $2 }' "$here/c-baseline.pin")
+[[ $commit =~ ^[0-9a-f]{40}$ && $tree =~ ^[0-9a-f]{40}$ ]] \
+    || die "c-baseline.pin must name one full commit id and one full tree id"
+# git archive and git ls-tree read only the part of a tree that matches the
+# current directory of a working tree. Naming the repository alone avoids that.
+repository=$(git -C "$here" rev-parse --absolute-git-dir)
+[ "$(git --git-dir="$repository" rev-parse --verify --quiet "$commit^{tree}")" = "$tree" ] \
+    || die "commit $commit is not in this repository, or its tree is not $tree"
+
+parent=${NANOVNA_C_BASELINE_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port/c-baseline}
+# The system removes old files under /tmp and /var/tmp. The rule is about where
+# the files are, so a relative name and every link are resolved first.
+parent=$(realpath -m -- "$parent")
+for cleaned in /tmp /var/tmp; do
+    cleaned=$(realpath -m -- "$cleaned")
+    case "$parent/" in "$cleaned"/*) die "the copy must not be under $cleaned: $parent" ;; esac
+done
+dir=$parent/$commit
+[ ! -L "$dir" ] || die "$dir is a symbolic link. Remove it and run again."
+
+# The entries of the tree, one line each: "mode id path" for a file, and
+# "dir path" for the top, for each directory that holds a file and for a
+# submodule link, which is an empty directory in an archive. Any other kind of
+# entry has no match in a directory and fails the check.
+wanted=$(git --git-dir="$repository" -c core.quotePath=false ls-tree -r "$commit" \
+    | awk -F'\t' '
+        { split($1, entry, " "); path = $2 }
+        entry[2] == "commit" { directories[path] }
+        entry[2] != "commit" { files++; print entry[1], entry[3], path }
+        { while (sub(/\/[^\/]*$/, "", path)) directories[path] }
+        END { if (files) { print "dir ."; for (path in directories) print "dir", path } }' \
+    | LC_ALL=C sort)
+[ -n "$wanted" ] || die "tree $tree has no files"
+
+# The same lines for a directory. Nothing in a verified copy can be written:
+# a file has read permission only, or read and execute; a directory has both.
+# The group and the others have the same or nothing, as a umask leaves it.
+found() {
+    local list files
+    list=$(cd "$1" && find . -printf '%y\t%m\t%P\n')
+    files=$(awk -F'\t' '$1 == "f"' <<<"$list")
+    {
+        awk -F'\t' '$1 != "f" {
+            kind = $1 != "d" ? "not-a-file" : $2 ~ /^(555|550|500)$/ ? "dir" : "dir-with-mode-" $2
+            print kind, $3 == "" ? "." : $3
+        }' <<<"$list"
+        [ -z "$files" ] || paste <(cut -f2 <<<"$files") \
+              <(cut -f3 <<<"$files" | (cd "$1" && git hash-object --no-filters --stdin-paths)) \
+              <(cut -f3 <<<"$files") \
+            | awk -F'\t' '{
+                mode = $1 ~ /^(444|440|400)$/ ? "100644" : $1 ~ /^(555|550|500)$/ ? "100755" : "file-with-mode-" $1
+                print mode, $2, $3
+              }'
+    } | LC_ALL=C sort
+}
+
+verify() {
+    local have
+    have=$(found "$1")
+    [ "$have" = "$wanted" ] && return 0
+    diff <(printf '%s\n' "$wanted") <(printf '%s\n' "$have") | head -n 20 >&2 || true
+    die "$1 does not hold tree $tree ('<' is wanted, '>' is found). Remove it (chmod -R u+w first) and run again."
+}
+
+# The directory that is being filled. It is removed when the script fails and
+# when another build was first.
+new=
+discard() {
+    [ -z "$new" ] || [ ! -e "$new" ] || { chmod -R u+w "$new" 2>/dev/null || true; rm -rf "$new"; }
+    new=
+}
+trap discard EXIT
+
+# A rename cannot replace a directory that has files. When two builds extract
+# at once, one rename wins and the other build uses that directory.
+place() {
+    mv -T "$new" "$1" 2>/dev/null || [ -d "$1" ] || die "cannot create $1"
+    discard
+}
+
+if [ ! -d "$dir" ]; then
+    mkdir -p "$parent"
+    new=$(mktemp -d "$parent/$commit.new.XXXXXXXX")
+    git --git-dir="$repository" archive --format=tar "$commit" | tar -x -C "$new"
+    # The same modes under every umask.
+    chmod -R a+rX,a-w "$new"
+    verify "$new"
+    place "$dir"
+fi
+verify "$dir"
+[ $# -eq 1 ] || { printf '%s\n' "$dir"; exit 0; }
+
+# ChibiOS. The archive is a file of the verified copy.
+listing=$(awk '$1 == "chibios" { print $2 }' "$here/c-baseline.pin")
+[[ $listing =~ ^[0-9a-f]{64}$ ]] || die "c-baseline.pin must name the SHA-256 of the ChibiOS listing"
+archive=$dir/ChibiOS.7z
+chibios=$parent/$commit.chibios
+[ ! -L "$chibios" ] || die "$chibios is a symbolic link. Remove it and run again."
+
+verify_chibios() { # directory advice
+    local have
+    have=$(found "$1" | sha256sum | cut -d' ' -f1)
+    [ "$have" = "$listing" ] \
+        || die "$1 does not hold the files of ChibiOS.7z: its listing is $have, c-baseline.pin names $listing. $2"
+}
+
+if [ ! -d "$chibios" ]; then
+    new=$(mktemp -d "$parent/$commit.chibios.new.XXXXXXXX")
+    # -I: the script takes no module and no setting from the caller.
+    python3 -I "$here/unpack7z" "$archive" "$new" || die "cannot unpack $archive"
+    # The archive has no modes of its own use here. No ChibiOS file is run.
+    find "$new" -type f -exec chmod 444 {} +
+    find "$new" -type d -exec chmod 555 {} +
+    verify_chibios "$new" "rust/checks/unpack7z gave other files."
+    place "$chibios"
+fi
+verify_chibios "$chibios" "Remove it (chmod -R u+w first) and run again."
+[ -f "$chibios/ChibiOS/os/hal/hal.mk" ] || die "$chibios/ChibiOS is not a ChibiOS source directory"
+printf '%s\n' "$chibios/ChibiOS"

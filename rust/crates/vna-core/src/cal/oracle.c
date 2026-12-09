@@ -7,11 +7,25 @@
 #include "nanovna.h"
 
 properties_t current_props;
+config_t config;
+float measured[2][SWEEP_POINTS_MAX][2];
 uint16_t lastsaveid;
 #define request_to_redraw(flags) ((void)0)
 
 uint32_t si5351_get_harmonic_lvl(uint32_t frequency) {
   return frequency > 20200;
+}
+
+bool restore_sweep_grid(void) {
+  return false; /* The oracle starts on the configured grid. */
+}
+
+void invalidate_sweep_capture(void) {}
+
+static bool sweep(bool break_on_operation, uint16_t mask) {
+  (void)break_on_operation;
+  (void)mask;
+  return true; /* Measurements are seeded before calling cal_collect. */
 }
 
 #include "cal-oracle-functions.inc"
@@ -49,8 +63,20 @@ int main(void) {
   sweep_points = cal_sweep_points;
   for (unsigned scenario = 0; scenario < 34; ++scenario) {
     seed_samples(scenario);
-    cal_status = (scenario < 32 ? scenario : 31) |
-                 (scenario % 2 ? CALSTAT_ENHANCED_RESPONSE : 0);
+    cal_status = 0;
+    cal_power = 0x55;
+    const unsigned mask = scenario < 32 ? scenario : 31;
+    for (unsigned standard = 0; standard < CAL_TYPE_COUNT; ++standard) {
+      if (mask & (1u << standard)) {
+        const unsigned channel = standard >= CAL_THRU;
+        memset(measured[!channel], 0, sizeof(measured[!channel]));
+        memcpy(measured[channel], cal_data[standard], sizeof(measured[channel]));
+        current_props._power = (scenario + standard) & 3;
+        cal_collect((uint16_t)standard);
+        output(&cal_power, sizeof(cal_power));
+      }
+    }
+    cal_status |= scenario % 2 ? CALSTAT_ENHANCED_RESPONSE : 0;
     cal_done();
     output(&cal_status, sizeof(cal_status));
     output(cal_data, sizeof(cal_data));

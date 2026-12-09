@@ -1,0 +1,101 @@
+{
+ "file": "storage-area.bin",
+ "sha256": "16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2",
+ "bytes": 32768,
+ "flash_address": 134316032,
+ "flash_range": "0x08018000-0x08020000 (5 property slots of 0x1800 bytes, then the 0x800-byte config area)",
+ "device": "NanoVNA-H, STM32F072xB, the campaign's bench unit (USB DFU 0483:df11)",
+ "source": "bytes 0x18000..0x20000 of a full 128 KiB internal-flash upload",
+ "capture": {
+  "file": "~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin",
+  "file_sha256": "eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a",
+  "file_bytes": 131072,
+  "file_mtime": "2026-12-08 10:24:11 (local time)",
+  "tool": "dfu-util 0.11, DfuSe alternate 0 'Internal Flash', 2048-byte transfers, 'Upload done.'",
+  "log": "~/.cache/build/NanoVNA-H/arch-bench-3602/backup-dfu.log",
+  "log_sha256": "92ae70c6b78e6b0ae069688949389dee9412419fc71cbf78f75595ff25f1757a",
+  "running_firmware": "Version: 1.2.50 [p:101, IF:12k, ADC:192k, Lcd:320x240], Build Time: Dec  7 2026 - 11:25:00 (console 'info' recorded in original.json next to the backup, sha256 48d158429565b66af443753580d3bfe983a2e6f370258c501ed94045fa814d9e)",
+  "identical_copies": [
+   "~/.cache/build/NanoVNA-H/arch-bench-3602/archon/original-full.bin",
+   "~/.cache/build/NanoVNA-H/arch-bench-3602/archon/direct-default-read.bin"
+  ]
+ },
+ "corroboration": {
+  "description": "Earlier 6144-byte readbacks of slot 0 equal bytes 0..6144 of this file",
+  "sha256": "9677d0789d787c834f39ff68b739af5300252597432c8ed7a355304239639523",
+  "files": [
+   "~/.cache/build/NanoVNA-H/hw-batch/readback_slot0.bin (2026-12-06 17:35; device then ran 1.2.50 built Dec  6 2026 12:13:35 per hw-batch/phase_a_report.json)",
+   "~/.cache/build/NanoVNA-H/hw-batch/025899a0-readback/readback_slot0.bin (2026-12-06 22:00)",
+   "~/.cache/build/NanoVNA-H/wi-12/readback-slot0.bin (2026-12-07 13:09)"
+  ]
+ },
+ "expected_states": {
+  "slot0": "valid",
+  "slot1": "valid",
+  "slot2": "erased",
+  "slot3": "erased",
+  "slot4": "erased",
+  "config": "valid"
+ },
+ "not_available": "No F303 (NanoVNA-H4) device evidence exists in the repository or the reproduction kits; none is invented.",
+ "layout_check": {
+  "purpose": "the slots and config were written by the bench unit's 1.2.50 firmware, not by the baseline build; gen.py checks that the baseline layout reads them consistently before they are used as fixtures",
+  "checks": [
+   "magic words equal the baseline PROPERTIES_MAGIC and CONFIG_MAGIC",
+   "checksums over the baseline sizeof - 4 equal the stored words (host oracle and F072 image)",
+   "bytes from the baseline sizeof to the end of each valid slot and of the config page are erased (0xFF)",
+   "fields decoded with the baseline layout equal the console replies recorded at capture time (console_state)"
+  ]
+ },
+ "console_state": {
+  "source": "~/.cache/build/NanoVNA-H/arch-bench-3602/original.json (sha256 48d158429565b66af443753580d3bfe983a2e6f370258c501ed94045fa814d9e), console replies recorded with the backup; copied here because that directory is not durable",
+  "replies": {
+   "sweep": "50000 900000000 101",
+   "cal": "load isoln Es Er Et cal'ed",
+   "trace": [
+    "0 LOGMAG S11 10.000000000 7.000000000",
+    "1 LOGMAG S21 10.000000000 7.000000000",
+    "2 SMITH S11 1.000000000 0.000000000",
+    "3 PHASE S21 90.000000000 4.000000000"
+   ],
+   "marker": "1 19 171040500",
+   "bandwidth": "bandwidth 3 (1000Hz)",
+   "power": "power: 255",
+   "tcxo": "current: 26000000",
+   "threshold": "current: 300000110",
+   "edelay s11": "0.000000000",
+   "edelay s21": "0.000000000",
+   "s21offset": "0.000000000",
+   "info": "Version: 1.2.50 [p:101, IF:12k, ADC:192k, Lcd:320x240]"
+  }
+ },
+ "sd_files": {
+  "description": "the five files on the bench unit's SD card when it was backed up. They are synthetic inputs that earlier work items wrote for SD tests (TEST1.S1P names WI-7 SYN-27; BADSNP.S1P and BADCAL.CAL are deliberately invalid; SYN23.CMD is a command script). They are not output of the device.",
+  "source_dir": "~/.cache/build/NanoVNA-H/arch-bench-3602/original/",
+  "hashes_from": "original.json sd entries (size, sha256)",
+  "files": {
+   "BADCAL.CAL": [
+    21,
+    "afca0e30840fc6ed304ee85766cfb091364af75d55bb86ed383d542cf720fea5"
+   ],
+   "BADSNP.S1P": [
+    229,
+    "aecb4610591d45982633db14a93ab0b08317267686aa30e7fe9f00fc92e4d039"
+   ],
+   "HELLO.TXT": [
+    27,
+    "24f1580bb691c566addea026e9103df29f2992128fe941f72613e74d2af46aab"
+   ],
+   "SYN23.CMD": [
+    170,
+    "7e4d5256baa9abf7fa367f348c11aedc5295a092132e2619562bb93dd905c965"
+   ],
+   "TEST1.S1P": [
+    536,
+    "a36ea56bddcaa9b6d15718fbac9b9a56da8b1ad669f789c0ca71ae053a9dafb8"
+   ]
+  }
+ },
+ "lead_notice": "lead notice T02-device-evidence (Cairn record d123a580-0a02-4a80-b634-b57ebc151ef9 v1): commit the storage region and the SD files, not the firmware region; config page sha256 d007a1421eb443b8d42bf5d4e7ff9afa6ff9f2ca22f5db097a607c6e4901a667 (checked by gen.py)",
+ "config_page_sha256": "d007a1421eb443b8d42bf5d4e7ff9afa6ff9f2ca22f5db097a607c6e4901a667"
+}

@@ -1,0 +1,9 @@
+# The C firmware baseline of the Rust port: the commit that every oracle,
+# fixture, size table and compiled-order citation refers to, and its tree.
+# checks/c-baseline gives its sources to tests. Only a re-baseline that the
+# campaign lead announces changes this file.
+commit cb6427c9c20002ebe26efd55808e50daee837bce
+tree a22dc043f817659232be8f45e5cfb0eef63835b8
+# The ChibiOS sources of that tree: the SHA-256 of the listing of the files of
+# ChibiOS.7z as checks/c-baseline chibios unpacks them.
+chibios 40f382dabcd4b966300c004c6a7ce53b9ddfb858292e7f6031a65ad4862f923a

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run target-built production Rust under Unicorn against the pinned T02 fixtures
+# and unchanged verify.py judge.
+#
+# Usage:
+#   tests/target-emu/run [--rust-rev R] [--storage-rev S] [--math-rev M]
+#                        [--fixtures-rev F] [--subject S] [--target F072|F303]
+#                        [--controls | --no-controls] [--check-repro]
+#                        [--metrics] [--linked-elf ELF] [--symbol-map JSON]
+#                        [--out DIR] [--clean]
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+repo=$(git -C "$here" rev-parse --show-toplevel)
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+req="$here/requirements.txt"
+req_hash=$(sha256sum "$req" | cut -c1-12)
+venv=${EMU_VENV:-$HOME/.cache/nanovna-rust-port/t12/venv-$req_hash}
+out_default="$HOME/.cache/build/nanovna-rust-port/t12/$(basename "$repo")"
+
+die() { echo "target-emu/run: $*" >&2; exit 1; }
+
+[ -x "$arm_bin/arm-none-eabi-gcc" ] || die "missing $arm_bin/arm-none-eabi-gcc (set ARM_GCC_BIN)"
+case "$venv" in /tmp/*) die "venv must not be under /tmp: $venv" ;; esac
+
+if [ ! -x "$venv/bin/python" ] || [ ! -f "$venv/.t12-installed" ]; then
+    rm -rf "$venv"
+    mkdir -p "$(dirname "$venv")"
+    python3 -m venv "$venv"
+    "$venv/bin/python" -I -m pip install --quiet --disable-pip-version-check \
+        --require-hashes --no-deps -r "$req"
+    touch "$venv/.t12-installed"
+fi
+
+export TARGET_EMU_REPO="$repo"
+export TARGET_EMU_ARM_BIN="$arm_bin"
+export TARGET_EMU_DEFAULT_OUT="$out_default"
+export TARGET_EMU_CMD="tests/target-emu/run${*:+ $*}"
+
+exec "$venv/bin/python" -I -B "$here/py/runner.py" "$@"
