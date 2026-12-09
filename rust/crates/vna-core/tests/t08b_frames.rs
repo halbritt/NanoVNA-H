@@ -312,7 +312,7 @@ fn has_too_large_value(pattern: &[u8], args: &[Arg<'_>]) -> bool {
         if byte != b'%' {
             continue;
         }
-        let Some(&kind) = bytes.find(|b| !b"-+ .0123456789".contains(b)) else {
+        let Some(&kind) = bytes.find(|b| !b"-+ jb.0123456789".contains(b)) else {
             break;
         };
         if kind == b'%' {
