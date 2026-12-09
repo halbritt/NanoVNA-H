@@ -34,11 +34,11 @@
 #
 # NANOVNA_C_BASELINE_CACHE names another parent directory for the copies.
 #
-# The script reads the baseline commit from the repository that holds this
-# file. A copy of the sources without a repository (`git archive` of a commit,
-# as a review uses) has none: there NANOVNA_C_BASELINE_REPOSITORY names a
-# repository that holds the baseline commit, by its working tree or its git
-# directory. The copy is checked against c-baseline.pin in the same way.
+# By default, the script reads the baseline commit from the repository that holds
+# this file. When set, NANOVNA_C_BASELINE_REPOSITORY names the repository
+# (by its working tree or its git directory) to read instead, including in a
+# checkout or in a source copy without a repository (`git archive` of a commit,
+# as a review uses). The copy is checked against c-baseline.pin in the same way.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -54,13 +54,16 @@ commit=$(awk '$1 == "commit" { print $2 }' "$here/c-baseline.pin")
 tree=$(awk '$1 == "tree" { print $2 }' "$here/c-baseline.pin")
 [[ $commit =~ ^[0-9a-f]{40}$ && $tree =~ ^[0-9a-f]{40}$ ]] \
     || die "c-baseline.pin must name one full commit id and one full tree id"
+# Fixed SHA-256 of the sorted `found` listing for pin cb6427c (tree a22dc043),
+# checked solely from extracted file/directory entries without reading git trees or refs.
+expected_listing=12f41ceb377483aeb8532c626473d0ccc2aa6bc46dafdcfbe36d22550d8e31d3
 # git archive and git ls-tree read only the part of a tree that matches the
 # current directory of a working tree. Naming the repository alone avoids that.
 if [ -n "${NANOVNA_C_BASELINE_REPOSITORY:-}" ]; then
-    repository=$(git -C "$NANOVNA_C_BASELINE_REPOSITORY" rev-parse --absolute-git-dir 2>/dev/null) \
+    repository=$(git -C "$NANOVNA_C_BASELINE_REPOSITORY" rev-parse --absolute-git-dir) \
         || die "NANOVNA_C_BASELINE_REPOSITORY is not a git repository: $NANOVNA_C_BASELINE_REPOSITORY"
 else
-    repository=$(git -C "$here" rev-parse --absolute-git-dir 2>/dev/null) \
+    repository=$(git -C "$here" rev-parse --absolute-git-dir) \
         || die "$here is in no git repository. Set NANOVNA_C_BASELINE_REPOSITORY to a repository that holds commit $commit."
 fi
 [ "$(git --git-dir="$repository" rev-parse --verify --quiet "$commit^{tree}")" = "$tree" ] \
@@ -97,15 +100,15 @@ wanted=$(git --git-dir="$repository" -c core.quotePath=false ls-tree -r "$commit
 found() {
     local list files
     list=$(cd "$1" && find . -printf '%y\t%m\t%P\n')
-    files=$(awk -F'\t' '$1 == "f"' <<<"$list")
+    files=$(printf '%s\n' "$list" | awk -F'\t' '$1 == "f"')
     {
-        awk -F'\t' '$1 != "f" {
+        printf '%s\n' "$list" | awk -F'\t' '$1 != "f" {
             kind = $1 != "d" ? "not-a-file" : $2 ~ /^(555|550|500)$/ ? "dir" : "dir-with-mode-" $2
             print kind, $3 == "" ? "." : $3
-        }' <<<"$list"
-        [ -z "$files" ] || paste <(cut -f2 <<<"$files") \
-              <(cut -f3 <<<"$files" | (cd "$1" && git hash-object --no-filters --stdin-paths)) \
-              <(cut -f3 <<<"$files") \
+        }'
+        [ -z "$files" ] || paste <(printf '%s\n' "$files" | cut -f2) \
+              <(printf '%s\n' "$files" | cut -f3 | (cd "$1" && git --git-dir=/dev/null hash-object --no-filters --stdin-paths)) \
+              <(printf '%s\n' "$files" | cut -f3) \
             | awk -F'\t' '{
                 mode = $1 ~ /^(444|440|400)$/ ? "100644" : $1 ~ /^(555|550|500)$/ ? "100755" : "file-with-mode-" $1
                 print mode, $2, $3
@@ -114,11 +117,15 @@ found() {
 }
 
 verify() {
-    local have
+    local have digest
     have=$(found "$1")
-    [ "$have" = "$wanted" ] && return 0
-    diff <(printf '%s\n' "$wanted") <(printf '%s\n' "$have") | head -n 20 >&2 || true
-    die "$1 does not hold tree $tree ('<' is wanted, '>' is found). Remove it (chmod -R u+w first) and run again."
+    if [ "$have" != "$wanted" ]; then
+        diff <(printf '%s\n' "$wanted") <(printf '%s\n' "$have") | head -n 20 >&2 || true
+        die "$1 does not hold tree $tree ('<' is wanted, '>' is found). Remove it (chmod -R u+w first) and run again."
+    fi
+    digest=$(printf '%s\n' "$have" | sha256sum | cut -d' ' -f1)
+    [ "$digest" = "$expected_listing" ] \
+        || die "$1 content digest is $digest, expected $expected_listing for pin $commit. Remove it (chmod -R u+w first) and run again."
 }
 
 # The directory that is being filled. It is removed when the script fails and
