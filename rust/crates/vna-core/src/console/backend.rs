@@ -66,7 +66,9 @@ pub trait SweepControl {
     /// Acquire on the requested grid and leave it paused, using any internal
     /// S11 needed for enhanced response without changing the wire mask.
     fn scan(&mut self, scan: &Scan);
-    fn dump(&mut self, lane: Option<bool>, samples: &mut [i16; 192]);
+    /// Acquire signed little-endian samples in the host's transfer workspace
+    /// and borrow them for the reply.
+    fn dump(&mut self, lane: Option<bool>) -> Option<&[[u8; 2]; 192]>;
 }
 
 pub trait StorageControl {
@@ -181,8 +183,11 @@ pub struct FrameError;
 pub trait ScreenRead {
     fn dimensions(&self) -> (u16, u16);
     fn palette(&self) -> [u16; 32];
-    /// Borrow one complete row in the legacy raw wire pixel order (u16 LE).
-    fn row(&mut self, y: u16) -> Result<&[u8], FrameError>;
+    /// Borrow one complete row in legacy wire order (u16 LE) and disjoint
+    /// scratch space for encoding it. Both belong to the transfer workspace.
+    /// Complete the LCD transfer before returning either slice.
+    /// A 480-pixel row needs 960 bytes for pixels and 965 bytes for encoding.
+    fn row(&mut self, y: u16) -> Result<(&[u8], &mut [u8]), FrameError>;
 }
 
 pub struct Region<'a> {
