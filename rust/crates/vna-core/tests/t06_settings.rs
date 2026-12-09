@@ -15,14 +15,14 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use vna_core::app::{
-    AppState, BACKUP_WORDS, H_DEFAULT_CONFIG, H4_DEFAULT_CONFIG, PlotHooks, SettingsHooks,
-    Stimulus, redraw,
-};
+#[cfg(not(feature = "a24-storage"))]
+use vna_core::app::H_DEFAULT_CONFIG;
+use vna_core::app::{AppState, BACKUP_WORDS, H4_DEFAULT_CONFIG, PlotHooks, SettingsHooks, Stimulus, redraw};
 use vna_core::cal::Grid;
+#[cfg(not(feature = "a24-storage"))]
+use vna_core::storage::{H, H_POINTS};
 use vna_core::storage::{
-    Config, Flash, H, H_POINTS, H4, H4_POINTS, Layout, NO_SAVE_SLOT, PAGE_SIZE, Properties,
-    Storage, Trace,
+    Config, Flash, H4, H4_POINTS, Layout, NO_SAVE_SLOT, PAGE_SIZE, Properties, Storage, Trace,
 };
 
 type Op = (&'static str, u32, u32, u32);
@@ -1051,6 +1051,7 @@ fn check_board<const POINTS: usize>(
     }
 }
 
+#[cfg(not(feature = "a24-storage"))]
 #[test]
 fn h_settings_match_c() {
     check_board::<H_POINTS>("F072", H, &H_DEFAULT_CONFIG, 0x5e77_1065_0f07_2001);

@@ -5,6 +5,8 @@ use crate::{
     display::DrawScratch,
 };
 use core::cell::RefCell;
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
+use vna_core::files::image;
 use vna_core::{
     app::{AppState, Stimulus, capture, props_mode, redraw, sweep_mode},
     cal::Sample,
@@ -15,7 +17,7 @@ use vna_core::{
     files::{
         self, Error, FileSystem, Kind, Open, Scratch,
         browser::{LoadReport, LoadStatus},
-        calibration, image, script, touchstone,
+        calibration, script, touchstone,
     },
     gfx::{ColorId, Pixel},
     storage, sweep, ui,
@@ -93,6 +95,7 @@ fn ports(kind: Kind) -> touchstone::Ports {
         touchstone::Ports::One
     }
 }
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
 fn panel<const N: usize>() -> &'static image::Panel {
     if N == storage::H4_POINTS {
         &image::Panel::H4
@@ -246,21 +249,18 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
                             == calibration::Loaded::StaleChecksum;
                         Ok(())
                     }
-                    Kind::Bmp | Kind::Tiff => {
-                        image::load(file, selected, kind, panel::<N>(), scratch, device)?;
-                        let y =
-                            H::Board::UI.lcd_height as i16 - 3 * ui::draw::FONT_STR_HEIGHT as i16;
-                        device.port.borrow_mut().draw_text(
-                            &mut DrawScratch::File(scratch),
-                            device.state,
-                            0,
-                            y,
-                            selected,
-                        );
+                    #[cfg(feature = "screenshot-bmp")]
+                    Kind::Bmp => {
+                        load_picture(file, selected, kind, scratch, device)?;
+                        Ok(())
+                    }
+                    #[cfg(feature = "screenshot-tiff")]
+                    Kind::Tiff => {
+                        load_picture(file, selected, kind, scratch, device)?;
                         Ok(())
                     }
                     Kind::Cmd => script::load_cmd(file, script, scratch, device),
-                    Kind::Bin => Err(Error::Format),
+                    _ => Err(Error::Format),
                 })
                 .map_err(|_| ui::BrowserFile::None)?;
             Ok((selected.len() as u8, closed, stale))
@@ -356,7 +356,12 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
                 Kind::S1p | Kind::S2p => {
                     touchstone::save(fs, filename, ports(kind), scratch, device)
                 }
-                Kind::Bmp | Kind::Tiff => {
+                #[cfg(feature = "screenshot-bmp")]
+                Kind::Bmp => {
+                    image::save(fs, filename, kind, panel::<N>(), scratch, device)
+                }
+                #[cfg(feature = "screenshot-tiff")]
+                Kind::Tiff => {
                     image::save(fs, filename, kind, panel::<N>(), scratch, device)
                 }
                 Kind::Cal => calibration::save(fs, filename, device),
@@ -444,6 +449,27 @@ impl<H: Hal<N>, const N: usize> calibration::Record for FileDevice<'_, '_, '_, H
     }
 }
 
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
+fn load_picture<H: Hal<N>, const N: usize>(
+    file: &mut dyn files::OpenFile,
+    selected: &[u8],
+    kind: Kind,
+    scratch: &mut Scratch,
+    device: &mut FileDevice<'_, '_, '_, H, N>,
+) -> Result<(), Error> {
+    image::load(file, selected, kind, panel::<N>(), scratch, device)?;
+    let y = H::Board::UI.lcd_height as i16 - 3 * ui::draw::FONT_STR_HEIGHT as i16;
+    device.port.borrow_mut().draw_text(
+        &mut DrawScratch::File(scratch),
+        device.state,
+        0,
+        y,
+        selected,
+    );
+    Ok(())
+}
+
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
 impl<H: Hal<N>, const N: usize> image::Screen for FileDevice<'_, '_, '_, H, N> {
     fn prepare_save(&mut self) {
         self.port.borrow_mut().ui_bg =

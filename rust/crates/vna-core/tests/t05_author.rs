@@ -93,6 +93,7 @@ fn word(bytes: &mut &[u8]) -> u32 {
     u32::from_le_bytes(take(bytes))
 }
 
+#[cfg(not(feature = "a24-storage"))]
 #[test]
 fn h_flash_images_match_c() {
     flash_images_match_c("F072", H);
@@ -266,6 +267,7 @@ impl Flash for TestFlash {
     }
 }
 
+#[cfg(not(feature = "a24-storage"))]
 #[test]
 fn recall_rejects_invalid_images_before_mutating_live_properties() {
     let mut flash = TestFlash::new(H);

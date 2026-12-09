@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+default = ["screenshot-bmp", "screenshot-tiff"]
+screenshot-bmp = ["vna-core/screenshot-bmp"]
+screenshot-tiff = ["vna-core/screenshot-tiff"]
 a24-storage = ["vna-core/a24-storage", "vna-hal/a24-storage"]
 
 [dependencies]

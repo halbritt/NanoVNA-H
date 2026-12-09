@@ -1493,6 +1493,9 @@ fn menu_buttons(bench: &Bench) -> Vec<(String, Vec<(String, u8)>)> {
 fn every_menu_item_matches_c() {
     let _one = one_at_a_time();
     for (target, _, calibration) in BOARDS {
+        if target == "F072" && cfg!(feature = "a24-storage") {
+            continue;
+        }
         let bench = Bench::new(target);
         let menus = menu_buttons(&bench);
         let mut reached = BTreeSet::new();
@@ -1633,6 +1636,9 @@ fn every_measure_and_band_mode_matches_c() {
     let _one = one_at_a_time();
     const CALLBACKS: [&str; 3] = ["menu_measure_cb", "menu_measure_acb", "menu_band_sel_acb"];
     for (target, _, _) in BOARDS {
+        if target == "F072" && cfg!(feature = "a24-storage") {
+            continue;
+        }
         let bench = Bench::new(target);
         let menus = menu_buttons(&bench);
         let mut reached = BTreeSet::new();

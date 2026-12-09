@@ -1070,8 +1070,16 @@ fn dispatch_and_script_flags_are_applied() {
 fn invalid_flash_slot_has_a_defined_usage_reply() {
     // main.c passes these two format arguments in reverse order, so the
     // pinned C branch cannot serve as a byte oracle for this usage reply.
-    assert_eq!(command_bytes(0, b"save 5"), b"usage: save 0..4\r\n");
-    assert_eq!(command_bytes(0, b"recall 5"), b"usage: recall 0..4\r\n");
+    let h_oob = H.storage.slots;
+    let h_last = h_oob - 1;
+    assert_eq!(
+        command_bytes(0, format!("save {h_oob}").as_bytes()),
+        format!("usage: save 0..{h_last}\r\n").as_bytes()
+    );
+    assert_eq!(
+        command_bytes(0, format!("recall {h_oob}").as_bytes()),
+        format!("usage: recall 0..{h_last}\r\n").as_bytes()
+    );
     assert_eq!(
         command_bytes_for(&H4, 0, b"save 7"),
         b"usage: save 0..6\r\n"

@@ -121,14 +121,14 @@ fn exercise<B: Profile<P>, const P: usize>() {
             dev.state.mark_imported_sweep();
             dev.state.measured[0][7] = [0.25, -0.5];
             dev.state.measured[1][7] = [-0.75, 0.875];
-            for kind in [
-                format::S1P,
-                format::S2P,
-                format::CAL,
-                format::BMP,
-                format::TIF,
-                format::BIN,
-            ] {
+            let mut kinds = std::vec![format::S1P, format::S2P, format::CAL, format::BIN];
+            if cfg!(feature = "screenshot-bmp") {
+                kinds.push(format::BMP);
+            }
+            if cfg!(feature = "screenshot-tiff") {
+                kinds.push(format::TIF);
+            }
+            for kind in kinds {
                 let picture = matches!(kind, format::BMP | format::TIF);
                 if picture {
                     shell(dev.state, dev.port, io, b"refresh on");
@@ -253,6 +253,7 @@ fn h4_front_panel_files_round_trip_over_sd_spi() {
     exercise::<plot::H4, { storage::H4_POINTS }>()
 }
 
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
 #[test]
 fn screenshots_draw_the_flipped_plot_before_the_first_pixel_read() {
     use vna_core::ui::{menu, menu_data};
@@ -260,7 +261,14 @@ fn screenshots_draw_the_flipped_plot_before_the_first_pixel_read() {
         with_board::<B, P>(|_, _| {}, |state, port, io| {
             io.card.replace(Some(ImageSpiCard::new(crate::fatfs_test::Fat12Disk::new().bytes)));
             state.config.mode |= 1 << vna_mode::AUTO_NAME;
-            for kind in [format::BMP, format::TIF] {
+            let mut kinds = std::vec::Vec::new();
+            if cfg!(feature = "screenshot-bmp") {
+                kinds.push(format::BMP);
+            }
+            if cfg!(feature = "screenshot-tiff") {
+                kinds.push(format::TIF);
+            }
+            for kind in kinds {
                 if kind == format::TIF {
                     state.config.mode |= 1 << vna_mode::TIFF;
                 } else {
@@ -289,4 +297,31 @@ fn screenshots_draw_the_flipped_plot_before_the_first_pixel_read() {
     }
     check::<H, N>();
     check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
+fn screenshot_feature_cuts_update_sdcard_menus_without_affecting_cal_menus() {
+    use vna_core::ui::{menu, menu_data};
+    with_board::<H, N>(|_, _| {}, |state, port, _| {
+        let mut dev = Device::new(state, port);
+        menu::mode_menu(&mut dev);
+        menu::set_submenu(&mut dev, menu_data::menu::SDCARD);
+        let expected_sdcard = match (
+            cfg!(feature = "screenshot-bmp"),
+            cfg!(feature = "screenshot-tiff"),
+        ) {
+            (true, true) => 8,
+            (_, true) => 8,
+            (true, false) => 7,
+            (false, false) => 6,
+        };
+        assert_eq!(menu::current_count(&mut dev), expected_sdcard);
+        menu::set_submenu(&mut dev, menu_data::menu::SDCARD_BROWSE);
+        let expected_browse = if cfg!(any(feature = "screenshot-bmp", feature = "screenshot-tiff")) {
+            5
+        } else {
+            4
+        };
+        assert_eq!(menu::current_count(&mut dev), expected_browse);
+    });
 }

@@ -102,6 +102,18 @@ fn item_visible(h4: bool, item: Item) -> bool {
     {
         return false;
     }
+    if !cfg!(feature = "screenshot-tiff")
+        && item.reference() == Some(cb::VNA_MODE_ACB)
+        && u16::from(item.data()) == crate::app::vna_mode::TIFF
+    {
+        return false;
+    }
+    if !cfg!(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))
+        && matches!(item.reference(), Some(cb::SDCARD_CB | cb::SDCARD_BROWSE_CB))
+        && item.data() == 2
+    {
+        return false;
+    }
     true
 }
 

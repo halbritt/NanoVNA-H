@@ -6,7 +6,9 @@
 //! buttons, the keys, the claims, the message boxes and the viewer loop.
 
 use super::draw::{self, Button, FONT_STR_HEIGHT, border, color};
-use super::input::{self, event, touch};
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
+use super::input::touch;
+use super::input::{self, event};
 use super::{
     Arg, Board, BrowserFile, FILE_NAME_BYTES, FileSaved, Host, TICKS_PER_MS, mode, mode_normal,
 };
@@ -234,6 +236,7 @@ fn draw_page<const POINTS: usize, H: Host<POINTS>>(host: &mut H, page: u16) {
 /// what the loader reports and, for a picture, go to the next or the
 /// previous one with the lever or a touch.
 #[inline(never)]
+#[allow(unused_mut)]
 fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i32) {
     let ui = host.ui();
     let files = ui.file_count as i32;
@@ -272,7 +275,8 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
             return;
         };
         // `FILE_OPT_CONTINUE`, ui.c:2143-2145: the pictures.
-        let pictures = matches!(kind, format::BMP | format::TIF);
+        let pictures = cfg!(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))
+            && matches!(kind, format::BMP | format::TIF);
         if let Some(error) = loaded.error {
             host.lcd_clear();
             let detail: &[u8] = if loaded.close_failed {
@@ -290,14 +294,20 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
         if !pictures {
             return;
         }
-        let Some(next) = next_picture(host, selected, files) else {
-            return;
-        };
-        selected = next;
+        #[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
+        {
+            let Some(next) = next_picture(host, selected, files) else {
+                return;
+            };
+            selected = next;
+        }
+        #[cfg(not(any(feature = "screenshot-bmp", feature = "screenshot-tiff")))]
+        return;
     }
 }
 
 // Read the touch and lever state between files, after the current picture closes.
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
 #[inline(never)]
 fn next_picture<const POINTS: usize, H: Host<POINTS>>(
     host: &mut H,
@@ -549,6 +559,12 @@ pub(crate) fn save_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, name
     // `file_opt[format].save == NULL`, ui.c:2173: the command files. C has
     // no entry above them.
     if kind > format::BIN {
+        return;
+    }
+    #[cfg(not(any(feature = "screenshot-bmp", feature = "screenshot-tiff")))]
+    if matches!(kind, format::BMP | format::TIF) {
+        resume_sweep(host);
+        mode_normal(host);
         return;
     }
     let needs_frame = matches!(kind, format::S1P | format::S2P | format::CAL);

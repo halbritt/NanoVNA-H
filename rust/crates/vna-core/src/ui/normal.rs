@@ -1,11 +1,16 @@
 //! The lever and the touch panel over the plot: ui.c:3811-4028.
 
-use super::callbacks::{self, select_lever_mode};
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
+use super::browser;
+use super::callbacks::select_lever_mode;
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
+use super::callbacks::{self};
 use super::input::{self, event, touch};
 use super::keypad::{self, km};
 use super::menu;
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
 use super::menu_data::cb;
-use super::{Host, IDLE_WAIT, TICKS_PER_MS, browser};
+use super::{Host, IDLE_WAIT, TICKS_PER_MS};
 use crate::app::{
     FREQUENCY_MAX, FREQUENCY_MIN, LM_EDELAY, LM_FREQ_0, LM_FREQ_1, LM_MARKER, Stimulus, props_mode,
 };
@@ -278,16 +283,24 @@ fn touch_made_screenshot<const POINTS: usize, H: Host<POINTS>>(
     x: i16,
     y: i16,
 ) -> bool {
-    let board = H::BOARD;
-    if y < board.grid_height as i16
-        || x < board.frequencies_x3 as i16
-        || x > board.frequencies_x2 as i16
+    #[cfg(not(any(feature = "screenshot-bmp", feature = "screenshot-tiff")))]
     {
+        let _ = (host, x, y);
         return false;
     }
-    input::touch_wait_release(host);
-    callbacks::activate(host, cb::SDCARD_CB, browser::format::BMP);
-    true
+    #[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
+    {
+        let board = H::BOARD;
+        if y < board.grid_height as i16
+            || x < board.frequencies_x3 as i16
+            || x > board.frequencies_x2 as i16
+        {
+            return false;
+        }
+        input::touch_wait_release(host);
+        callbacks::activate(host, cb::SDCARD_CB, browser::format::BMP);
+        true
+    }
 }
 
 /// `touch_lever_mode_select`, ui.c:3947: a touch on a frequency or on the

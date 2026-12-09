@@ -138,6 +138,7 @@ fn vna_mode_text(index: u8) -> Option<[&'static [u8]; 2]> {
         vna_mode::CONNECTION => [b"USB", b"SERIAL"],
         vna_mode::SEARCH => [b"MAXIMUM", b"MINIMUM"],
         vna_mode::SEPARATOR => [b"DOT '.'", b"COMMA ','"],
+        #[cfg(feature = "screenshot-tiff")]
         vna_mode::TIFF => [b"BMP", b"TIFF"],
         _ => return None,
     })
@@ -407,11 +408,12 @@ fn keyboard<const POINTS: usize, H: Host<POINTS>>(
 
 /// `fixScreenshotFormat`, ui.c:2231.
 fn fix_screenshot_format<const POINTS: usize, H: Host<POINTS>>(host: &mut H, format: u8) -> u8 {
+    #[cfg(feature = "screenshot-tiff")]
     if format == browser::format::BMP && host.app().vna_mode(vna_mode::TIFF) {
-        browser::format::TIF
-    } else {
-        format
+        return browser::format::TIF;
     }
+    let _ = host;
+    format
 }
 
 /// Activate a menu item. The SD actions have fixed labels and can also open

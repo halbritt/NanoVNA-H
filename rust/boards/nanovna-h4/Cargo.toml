@@ -13,12 +13,15 @@ test = false
 bench = false
 
 [features]
+default = ["screenshot-bmp", "screenshot-tiff"]
+screenshot-bmp = ["vna-core/screenshot-bmp", "vna-app?/screenshot-bmp"]
+screenshot-tiff = ["vna-core/screenshot-tiff", "vna-app?/screenshot-tiff"]
 instrument = ["dep:vna-app"]
 size-probe = []
 stack-probe = ["size-probe"]
 
 [dependencies]
-vna-app = { path = "../../crates/vna-app", optional = true }
+vna-app = { path = "../../crates/vna-app", optional = true, default-features = false }
 vna-core.workspace = true
 vna-hal.workspace = true
 vna-drivers.workspace = true

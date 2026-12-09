@@ -234,6 +234,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         desktop.finish(app);
     }
 
+    #[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
     pub(crate) fn picture_row(
         &mut self,
         app: &mut AppState<N>,

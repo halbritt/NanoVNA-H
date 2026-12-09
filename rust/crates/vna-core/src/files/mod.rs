@@ -2,6 +2,7 @@
 
 pub mod browser;
 pub mod calibration;
+#[cfg(any(feature = "screenshot-bmp", feature = "screenshot-tiff"))]
 pub mod image;
 pub(crate) mod packbits;
 pub mod script;
@@ -186,7 +187,8 @@ impl Kind {
     }
 
     pub const fn screenshot(self) -> bool {
-        matches!(self, Self::Bmp | Self::Tiff)
+        (cfg!(feature = "screenshot-bmp") && matches!(self, Self::Bmp))
+            || (cfg!(feature = "screenshot-tiff") && matches!(self, Self::Tiff))
     }
 }
 

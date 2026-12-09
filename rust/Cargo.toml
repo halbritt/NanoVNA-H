@@ -10,7 +10,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [workspace.dependencies]
-vna-core = { path = "crates/vna-core" }
+vna-core = { path = "crates/vna-core", default-features = false }
 vna-hal = { path = "crates/vna-hal" }
 vna-drivers = { path = "crates/vna-drivers" }
 vna-fatfs = { path = "crates/vna-fatfs" }

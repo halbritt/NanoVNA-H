@@ -6,6 +6,9 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+default = ["screenshot-bmp", "screenshot-tiff"]
+screenshot-bmp = []
+screenshot-tiff = []
 # Storage layout A24 on the F072 board: storage/a24.rs. The F303 board is not
 # changed by it.
 a24-storage = ["vna-hal/a24-storage"]

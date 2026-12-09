@@ -1,9 +1,14 @@
 //! NanoVNA BMP V4 and one-strip TIFF screenshots.
 
-use super::{Error, FileSystem, Kind, OpenFile, Scratch, create, packbits, read_full, write_full};
+#[cfg(feature = "screenshot-tiff")]
+use super::packbits;
+use super::{Error, FileSystem, Kind, OpenFile, Scratch, create, read_full, write_full};
 
+#[cfg(feature = "screenshot-bmp")]
 const BMP_HEADER: usize = 122;
+#[cfg(feature = "screenshot-tiff")]
 const TIFF_HEADER: usize = 104;
+#[cfg(feature = "screenshot-tiff")]
 const RGB_START: usize = 128;
 
 /// Rows use the display's RGB565 wire byte order (most significant byte first).
@@ -31,6 +36,7 @@ fn read16(input: &[u8], offset: usize) -> Option<u16> {
     Some(u16::from_le_bytes(*input.get(offset..)?.first_chunk()?))
 }
 
+#[cfg(feature = "screenshot-bmp")]
 const fn bmp_header(width: u32, height: u32) -> [u8; BMP_HEADER] {
     let pixels = width * height * 2;
     let mut header = [0; BMP_HEADER];
@@ -54,6 +60,7 @@ const fn bmp_header(width: u32, height: u32) -> [u8; BMP_HEADER] {
     header
 }
 
+#[cfg(feature = "screenshot-tiff")]
 const fn tiff_header(width: u32, height: u32) -> [u8; TIFF_HEADER] {
     let mut header = [0; TIFF_HEADER];
     put16(&mut header, 0, 0x4949);
@@ -85,16 +92,22 @@ const fn tiff_header(width: u32, height: u32) -> [u8; TIFF_HEADER] {
     header
 }
 
+#[cfg(feature = "screenshot-bmp")]
 const H_BMP: [u8; BMP_HEADER] = bmp_header(320, 240);
+#[cfg(feature = "screenshot-bmp")]
 const H4_BMP: [u8; BMP_HEADER] = bmp_header(480, 320);
+#[cfg(feature = "screenshot-tiff")]
 const H_TIFF: [u8; TIFF_HEADER] = tiff_header(320, 240);
+#[cfg(feature = "screenshot-tiff")]
 const H4_TIFF: [u8; TIFF_HEADER] = tiff_header(480, 320);
 
 #[derive(Clone, Copy)]
 pub struct Panel {
     width: u16,
     height: u16,
+    #[cfg(feature = "screenshot-bmp")]
     bmp: &'static [u8; BMP_HEADER],
+    #[cfg(feature = "screenshot-tiff")]
     tiff: &'static [u8; TIFF_HEADER],
 }
 
@@ -102,13 +115,17 @@ impl Panel {
     pub const H: Self = Self {
         width: 320,
         height: 240,
+        #[cfg(feature = "screenshot-bmp")]
         bmp: &H_BMP,
+        #[cfg(feature = "screenshot-tiff")]
         tiff: &H_TIFF,
     };
     pub const H4: Self = Self {
         width: 480,
         height: 320,
+        #[cfg(feature = "screenshot-bmp")]
         bmp: &H4_BMP,
+        #[cfg(feature = "screenshot-tiff")]
         tiff: &H4_TIFF,
     };
 }
@@ -124,19 +141,23 @@ pub fn save(
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
     let writer: ImageFlow = match kind {
+        #[cfg(feature = "screenshot-bmp")]
         Kind::Bmp => save_bmp,
+        #[cfg(feature = "screenshot-tiff")]
         Kind::Tiff => save_tiff,
         _ => return Err(Error::Format),
     };
     create(fs, name, &mut |fs| writer(fs, panel, scratch, screen))
 }
 
+#[cfg(feature = "screenshot-bmp")]
 fn swap_row(row: &mut [u8]) {
     for [high, low] in row.as_chunks_mut::<2>().0 {
         core::mem::swap(high, low);
     }
 }
 
+#[cfg(feature = "screenshot-bmp")]
 fn save_bmp(
     fs: &mut dyn OpenFile,
     panel: &Panel,
@@ -158,6 +179,7 @@ fn save_bmp(
     Ok(())
 }
 
+#[cfg(feature = "screenshot-tiff")]
 fn save_tiff(
     fs: &mut dyn OpenFile,
     panel: &Panel,
@@ -204,7 +226,9 @@ pub fn load(
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
     match kind {
+        #[cfg(feature = "screenshot-bmp")]
         Kind::Bmp => load_bmp(fs, panel, scratch, screen)?,
+        #[cfg(feature = "screenshot-tiff")]
         Kind::Tiff => load_tiff(fs, panel, scratch, screen)?,
         _ => return Err(Error::Format),
     }
@@ -212,6 +236,7 @@ pub fn load(
     Ok(())
 }
 
+#[cfg(feature = "screenshot-bmp")]
 #[inline(never)]
 fn load_bmp(
     fs: &mut dyn OpenFile,
@@ -240,6 +265,7 @@ fn load_bmp(
     Ok(())
 }
 
+#[cfg(feature = "screenshot-tiff")]
 #[inline(never)]
 fn load_tiff(
     fs: &mut dyn OpenFile,
