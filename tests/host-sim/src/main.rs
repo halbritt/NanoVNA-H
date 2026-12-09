@@ -3,7 +3,7 @@
 //!   parse-scenario <FILE>        Validate a `nanovna-scenario 1` file (exit 0 or 2).
 //!   decode-i2c-trace <FILE>      Replay 0x60 writes from an i2c.trace through si5351_decode.
 //!   cap-control                  Runaway-loop & trace-cap guard negative control (exits 3).
-//!   run [--spi-timing timed|zero-tick] <SCENARIO> <OUTDIR>
+//!   run [--spi-timing timed|zero-tick] [--wall-timeout-ms MS] <SCENARIO> <OUTDIR>
 //!                                Execute production `vna-app` against C bus models.
 
 use std::cell::RefCell;
@@ -178,7 +178,18 @@ fn cmd_cap_control() -> ExitCode {
         }
     });
 
-    match (e_loop, e_wfi, e_delay, e_i2c, e_lcd, e_cdc) {
+    // 7. SimClock wall-clock cap MUST abort via SimAbort, and raw_ticks64() MUST
+    //    sample the final tick without re-triggering the expired guard (R53 HIGH 1).
+    let wall_clock = Rc::new(SimClock::default());
+    wall_clock.advance_to_us(12_340);
+    wall_clock.set_wall_timeout_ms(Some(1));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let e_wall = catch_sim_abort(|| {
+        let _ = wall_clock.now_ticks64();
+    });
+    let raw_after_wall = wall_clock.raw_ticks64();
+
+    match (e_loop, e_wfi, e_delay, e_i2c, e_lcd, e_cdc, e_wall) {
         (
             Err(e1 @ LimitExceeded::LoopSteps { .. }),
             Err(e2 @ LimitExceeded::Interrupts { .. }),
@@ -186,22 +197,24 @@ fn cmd_cap_control() -> ExitCode {
             Err(e4 @ LimitExceeded::TraceBytes { kind: "i2c", .. }),
             Err(e5 @ LimitExceeded::TraceBytes { kind: "lcd", .. }),
             Err(e6 @ LimitExceeded::ConsoleBytes { .. }),
-        ) if wfi_iters <= 12 => {
-            eprintln!("host-sim cap-control triggered all 6 aborts (wfi_iters={wfi_iters}): {e1}; {e2}; {e3}; {e4}; {e5}; {e6}");
+            Err(e7 @ LimitExceeded::WallClock { .. }),
+        ) if wfi_iters <= 12 && raw_after_wall == 1_234 => {
+            eprintln!("host-sim cap-control triggered all 7 aborts (wfi_iters={wfi_iters}, raw_tick={raw_after_wall}): {e1}; {e2}; {e3}; {e4}; {e5}; {e6}; {e7}");
             ExitCode::from(3)
         }
         other => {
-            eprintln!("host-sim cap-control FAILED (wfi_iters={wfi_iters}): {other:?}");
+            eprintln!("host-sim cap-control FAILED (wfi_iters={wfi_iters}, raw_tick={raw_after_wall}): {other:?}");
             ExitCode::SUCCESS
         }
     }
 }
 
-fn cmd_run(scenario: &str, out_dir: &str, spi_timing: &str) -> ExitCode {
+fn cmd_run(scenario: &str, out_dir: &str, spi_timing: &str, wall_timeout_ms: Option<u64>) -> ExitCode {
     #[cfg(feature = "instrument")]
     {
         use std::path::Path;
-        use nanovna_host_sim::runner::{SpiTiming, run_scenario_with_timing};
+        use nanovna_host_sim::limits::DEFAULT_WALL_TIMEOUT_MS;
+        use nanovna_host_sim::runner::{SpiTiming, run_scenario_with_options};
         let timing = match spi_timing {
             "timed" => SpiTiming::Timed,
             "zero-tick" => SpiTiming::ZeroTick,
@@ -210,7 +223,8 @@ fn cmd_run(scenario: &str, out_dir: &str, spi_timing: &str) -> ExitCode {
                 return ExitCode::from(2);
             }
         };
-        match run_scenario_with_timing(Path::new(scenario), Path::new(out_dir), timing) {
+        let wall = Some(wall_timeout_ms.unwrap_or(DEFAULT_WALL_TIMEOUT_MS));
+        match run_scenario_with_options(Path::new(scenario), Path::new(out_dir), timing, wall) {
             Ok(0) => ExitCode::SUCCESS,
             Ok(code) => ExitCode::from(code.clamp(1, 255) as u8),
             Err(e) => {
@@ -221,7 +235,7 @@ fn cmd_run(scenario: &str, out_dir: &str, spi_timing: &str) -> ExitCode {
     }
     #[cfg(not(feature = "instrument"))]
     {
-        let _ = (out_dir, spi_timing);
+        let _ = (out_dir, spi_timing, wall_timeout_ms);
         if cmd_parse_scenario(scenario) != ExitCode::SUCCESS {
             return ExitCode::from(2);
         }
@@ -232,19 +246,60 @@ fn cmd_run(scenario: &str, out_dir: &str, spi_timing: &str) -> ExitCode {
     }
 }
 
+fn parse_run_args(rest: &[String]) -> Result<(&str, &str, &str, Option<u64>), String> {
+    let mut i = 0usize;
+    let mut spi_timing = "timed";
+    let mut wall_timeout_ms: Option<u64> = None;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--spi-timing" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --spi-timing".into());
+                };
+                spi_timing = val.as_str();
+                i += 2;
+            }
+            "--wall-timeout-ms" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err("missing value for --wall-timeout-ms".into());
+                };
+                let parsed: u64 = val
+                    .parse()
+                    .map_err(|_| format!("invalid --wall-timeout-ms '{val}'"))?;
+                if parsed == 0 {
+                    return Err("--wall-timeout-ms must be >= 1".into());
+                }
+                wall_timeout_ms = Some(parsed);
+                i += 2;
+            }
+            _ => break,
+        }
+    }
+    if rest.len() - i != 2 {
+        return Err("expected SCENARIO OUTDIR".into());
+    }
+    Ok((rest[i].as_str(), rest[i + 1].as_str(), spi_timing, wall_timeout_ms))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("parse-scenario") if args.len() == 3 => cmd_parse_scenario(&args[2]),
         Some("decode-i2c-trace") if args.len() == 3 => cmd_decode_i2c_trace(&args[2]),
         Some("cap-control") if args.len() == 2 => cmd_cap_control(),
-        Some("run") if args.len() == 4 => cmd_run(&args[2], &args[3], "timed"),
-        Some("run") if args.len() == 6 && args[2] == "--spi-timing" => {
-            cmd_run(&args[4], &args[5], &args[3])
-        }
+        Some("run") => match parse_run_args(&args[2..]) {
+            Ok((scn, out, timing, wall)) => cmd_run(scn, out, timing, wall),
+            Err(e) => {
+                eprintln!("host-sim: {e}");
+                eprintln!(
+                    "usage: nanovna-host-sim run [--spi-timing timed|zero-tick] [--wall-timeout-ms MS] SCENARIO OUTDIR"
+                );
+                ExitCode::from(2)
+            }
+        },
         _ => {
             eprintln!(
-                "usage: nanovna-host-sim {{parse-scenario FILE|decode-i2c-trace FILE|cap-control|run [--spi-timing timed|zero-tick] SCENARIO OUTDIR}}"
+                "usage: nanovna-host-sim {{parse-scenario FILE|decode-i2c-trace FILE|cap-control|run [--spi-timing timed|zero-tick] [--wall-timeout-ms MS] SCENARIO OUTDIR}}"
             );
             ExitCode::from(2)
         }

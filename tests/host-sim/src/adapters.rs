@@ -166,6 +166,16 @@ impl SimClock {
     pub fn now_ticks64(&self) -> u64 {
         self.now_us() / 10
     }
+    /// Read the current 10 us virtual tick without re-running wall-clock or
+    /// virtual-tick cap guards (used when sampling final artifacts after a run
+    /// has already stopped or aborted).
+    pub fn raw_ticks64(&self) -> u64 {
+        let vt_us = u64::from(self.inner.now().0) * 10;
+        let cur = self.us.get();
+        let cur_mod = (cur / 10) & 0xFFFF_FFFF;
+        let delta_ticks = ((vt_us / 10).wrapping_sub(cur_mod)) & 0xFFFF_FFFF;
+        cur.saturating_add(delta_ticks * 10) / 10
+    }
     pub fn advance_to_us(&self, target_us: u64) {
         self.check_time_cap(target_us);
         let cur = self.now_us();

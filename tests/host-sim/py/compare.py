@@ -3,19 +3,31 @@
 
 Standard library only; invoke with `python3 -I -B`.
 
-Comparison tiers (per accepted T11 M0 plan, lead Decision 6, and R33 F1/F2):
-  1. Byte-for-byte / exact:
-     - Exact file set listed in SHA256SUMS (no extra/missing or unhashed files).
-     - manifest.json exit_status == 0 on both sides.
-     - events.log: zero FAIL lines; bus-level flash counts (flash_erases,
-       flash_programs, flash_errors) equal across both sides.
-     - Framebuffers (*.rgb565): identical set, full-frame byte-exact.
-     - Console bytes: greeting, echoes, non-float replies, capture replies,
-       exact trailing `ch> ` prompt presence on every segment.
-     - flash.bin (when present on either side) byte-exact; flash.trace (if
-       present on either side) tick-stripped exact.
-     - Tick-stripped I2C payload sequence (i2c.trace).
-  2. Stated-rule comparison:
+Comparison tiers (per accepted T11 M0 plan, lead Decision 6, R33 F1/F2, and R53):
+  1. Independent per-bundle integrity & metadata checks (raw files differ across C and Rust):
+     - SHA256SUMS: each bundle is verified against its own hashes (no malformed
+       lines, missing targets, tampered files, or unhashed files), and both
+       bundles must contain the same set of hashed file names.
+     - manifest.json: exit_status == 0 on both sides, scenario SHA-256 matches
+       --scenario on both sides, and production Rust records (schema
+       "nanovna-host-sim/1" or containing "spi_timing") must match
+       --expected-spi-timing (default "zero-tick"; C-vs-C fixtures without
+       Rust schema/spi_timing stay accepted).
+     - events.log: zero FAIL or "-> FAIL" lines on either side, and equal
+       bus-level flash counts (flash_erases, flash_programs, flash_errors).
+     - lcd.trace: candidate wire invariants only (non-zero RAMWR 2C, non-zero
+       MADCTL 36, all MADCTL values 28). Raw LCD wire traces differ across C/Rust.
+  2. Cross-language byte-exact / tick-stripped-exact checks:
+     - Framebuffers (*.rgb565): identical file set, full-frame byte-exact.
+     - Console bytes (console.bin): exact greeting, echoes, non-float replies
+       (--allow-build-time-diff normalizes only the `Build Time:` line on
+       `info` and never skips scenario assertions), capture replies, and
+       trailing `ch> ` prompt presence on every segment.
+     - flash.bin (required whenever flash_erases/flash_programs > 0, and
+       compared whenever present on either side): byte-exact; flash.trace (if
+       present on either side): tick-stripped exact.
+     - i2c.trace: strict tick-stripped payload sequence exact.
+  3. Stated-rule comparison:
      - Host float command replies (data, scan): exact `\r\n` line endings,
        exact single-space delimiters (no tabs/extra spaces), exact fixed-point
        decimal precision matching C (no scientific notation), exact integer
@@ -23,11 +35,10 @@ Comparison tiers (per accepted T11 M0 plan, lead Decision 6, and R33 F1/F2):
        <= data_tol (default 1e-5, per T11 M0 decision 96a2b6d0: host x86-64
        SSE floats vs C host oracle; ARM F072 bit-exactness lives in T12).
      - Scenario expectations (`expect-magnitude data`, `expect-magnitude scan`,
-       `expect-capture`): bound to their exact preceding `send` command index;
-       non-float replies and unevaluated expectations fail explicitly.
-     - LCD wire trace (lcd.trace): non-zero RAMWR (2C) and valid MADCTL (28).
+       `expect-capture`, `expect-reply`): bound to their exact preceding `send`
+       command index; non-float replies and unevaluated expectations fail explicitly.
      - Virtual timestamps and C two-thread scheduler counters: not compared.
-  3. Out of scope: ARM codegen/ABI/libgcc floats (T12 Unicorn), retained C
+  4. Out of scope: ARM codegen/ABI/libgcc floats (T12 Unicorn), retained C
      board support / ISR preemption (T16 hardware).
 """
 
@@ -93,7 +104,12 @@ def _manifest_scenario_sha(data: dict) -> str | None:
 
 
 def compare_manifest(
-    c_dir: Path, r_dir: Path, scenario: Path | None, errors: list[str], summary: dict
+    c_dir: Path,
+    r_dir: Path,
+    scenario: Path | None,
+    errors: list[str],
+    summary: dict,
+    expected_spi_timing: str = "zero-tick",
 ) -> None:
     cm = c_dir / "manifest.json"
     rm = r_dir / "manifest.json"
@@ -102,6 +118,7 @@ def compare_manifest(
     r_exit = None
     c_sha = None
     r_sha = None
+    r_spi_timing = None
     for label, mp in (("C", cm), ("Rust", rm)):
         if not mp.is_file():
             errors.append(f"{label}: missing manifest.json")
@@ -117,6 +134,12 @@ def compare_manifest(
             c_exit, c_sha = ex, scn_sha
         else:
             r_exit, r_sha = ex, scn_sha
+            if "spi_timing" in data or data.get("schema") == "nanovna-host-sim/1":
+                r_spi_timing = data.get("spi_timing")
+                if r_spi_timing != expected_spi_timing:
+                    errors.append(
+                        f"manifest.json spi_timing mismatch (Rust): got {r_spi_timing!r} want {expected_spi_timing!r}"
+                    )
         if ex != 0:
             errors.append(f"manifest.json exit_status: {label} exit_status={ex} (must be 0)")
         if want_sha is not None and scn_sha != want_sha:
@@ -129,6 +152,7 @@ def compare_manifest(
         "scenario_sha256": want_sha,
         "c_scenario_sha256": c_sha,
         "rust_scenario_sha256": r_sha,
+        "rust_spi_timing": r_spi_timing,
     }
 
 
@@ -457,16 +481,17 @@ def _compare_numeric_reply(
                     fmt_bad = True
         if fmt_bad:
             continue
-        if name == "data" and len(cr) == 2:
-            c0, c1 = float(cr[0]), float(cr[1])
-            r0, r1 = float(rr[0]), float(rr[1])
-            diff = math.hypot(r0 - c0, r1 - c1)
-            max_diff = max(max_diff, diff)
-            if diff > data_tol:
-                errors.append(
-                    f"console cmd #{idx} (data) row {r_i}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
-                )
-        elif name == "scan":
+        if name == "data":
+            if len(cr) == 2:
+                c0, c1 = float(cr[0]), float(cr[1])
+                r0, r1 = float(rr[0]), float(rr[1])
+                diff = math.hypot(r0 - c0, r1 - c1)
+                max_diff = max(max_diff, diff)
+                if diff > data_tol:
+                    errors.append(
+                        f"console cmd #{idx} (data) row {r_i}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
+                    )
+        else:
             first_float = 1 if has_freq else 0
             for p_start in range(first_float, len(cr) - 1, 2):
                 c0, c1 = float(cr[p_start]), float(cr[p_start + 1])
@@ -476,14 +501,6 @@ def _compare_numeric_reply(
                 if diff > data_tol:
                     errors.append(
                         f"console cmd #{idx} (scan) row {r_i} cols {p_start}:{p_start+1}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
-                    )
-        else:
-            for c_j, (ctok, rtok) in enumerate(zip(cr, rr)):
-                diff = abs(float(rtok) - float(ctok))
-                max_diff = max(max_diff, diff)
-                if diff > data_tol:
-                    errors.append(
-                        f"console cmd #{idx} ({name}) row {r_i} col {c_j}: |Rust-C|={diff:.3e} > tol {data_tol:.3e}"
                     )
 
     # Evaluate every scenario expectation bound to this exact command.
@@ -591,16 +608,13 @@ def compare_console(
             )
             max_float_diff = max(max_float_diff, d_diff)
             max_dut_dev = max(max_dut_dev, d_dev)
-        elif name == "info" and allow_build_time_diff:
-            clines = [l for l in crep.split(b"\r\n") if not l.startswith(b"Build Time:")]
-            rlines = [l for l in rrep.split(b"\r\n") if not l.startswith(b"Build Time:")]
-            if clines != rlines:
-                errors.append(f"console cmd #{idx} (info): non-Build-Time lines differ")
-            for b in bound:
-                if b["kind"] in ("data", "scan"):
-                    errors.append(f"expect-magnitude {b['kind']} bound to non-numeric cmd #{idx} ({name})")
         else:
-            if crep != rrep:
+            if name == "info" and allow_build_time_diff:
+                clines = [l for l in crep.split(b"\r\n") if not l.startswith(b"Build Time:")]
+                rlines = [l for l in rrep.split(b"\r\n") if not l.startswith(b"Build Time:")]
+                if clines != rlines:
+                    errors.append(f"console cmd #{idx} (info): non-Build-Time lines differ")
+            elif crep != rrep:
                 errors.append(
                     f"console cmd #{idx} ({name}): reply differs (C {len(crep)}B vs Rust {len(rrep)}B)"
                 )
@@ -730,13 +744,14 @@ def compare_records(
     scenario: Path,
     data_tol: float = 1e-5,
     allow_build_time_diff: bool = False,
+    expected_spi_timing: str = "zero-tick",
 ) -> tuple[bool, list[str], dict]:
     errors: list[str] = []
     summary: dict = {}
     c_files = verify_sha256sums(c_dir, "C", errors)
     r_files = verify_sha256sums(r_dir, "Rust", errors)
     compare_file_sets(c_files, r_files, errors)
-    compare_manifest(c_dir, r_dir, scenario, errors, summary)
+    compare_manifest(c_dir, r_dir, scenario, errors, summary, expected_spi_timing=expected_spi_timing)
     c_flash_counts, r_flash_counts = compare_events_log(c_dir, r_dir, errors, summary)
     compare_framebuffers(c_dir, r_dir, errors, summary)
     expectations = parse_scenario_expectations(scenario, errors)
@@ -765,14 +780,25 @@ def _make_copy(src: Path, dst: Path) -> Path:
     return dst
 
 
-def _bind_manifest_scenario(rec_dir: Path, scn: Path, *, rust_schema: bool = False) -> None:
+def _bind_manifest_scenario(
+    rec_dir: Path,
+    scn: Path,
+    *,
+    rust_schema: bool = False,
+    spi_timing: str | None = "zero-tick",
+) -> None:
     mp = rec_dir / "manifest.json"
     data = json.loads(mp.read_text("utf-8"))
     digest = sha256_file(scn)
     if rust_schema:
         data.pop("scenario", None)
+        data["schema"] = "nanovna-host-sim/1"
         data["scenario"] = scn.stem
         data["scenario_sha256"] = digest
+        if spi_timing is not None:
+            data["spi_timing"] = spi_timing
+        else:
+            data.pop("spi_timing", None)
     elif isinstance(data.get("scenario"), dict):
         data["scenario"]["sha256"] = digest
     else:
@@ -807,14 +833,15 @@ def build_self_check_cases(
     _resign_sums(base_copy)
     pos_cases.append(("baseline synthetic copy (tick-shifted, Rust manifest schema)", c_dir, base_copy, scenario, False))
 
-    # Positive control: info Build Time line difference accepted under --allow-build-time-diff.
+    # Positive control: info Build Time line difference accepted under --allow-build-time-diff
+    # (also acts as a C-vs-C fixture without Rust schema/spi_timing).
     bt_copy = _make_copy(c_dir, work_dir / "ctrl-info-bt-ok")
     raw_bt = (bt_copy / "console.bin").read_bytes()
     bt_idx = raw_bt.index(b"Build Time: ")
     bt_eol = raw_bt.index(b"\r\n", bt_idx)
     (bt_copy / "console.bin").write_bytes(raw_bt[:bt_idx] + b"Build Time: Dec 31 2099 - 23:59:59" + raw_bt[bt_eol:])
     _resign_sums(bt_copy)
-    pos_cases.append(("allow-build-time-diff positive control", c_dir, bt_copy, scenario, True))
+    pos_cases.append(("allow-build-time-diff positive control (C-vs-C schema)", c_dir, bt_copy, scenario, True))
 
     def check_neg(
         name: str,
@@ -1317,6 +1344,261 @@ def build_self_check_cases(
     kept_m = [l for l in (c_lcd3 / "lcd.trace").read_text("utf-8").splitlines() if not re.match(r"^\d+\s+36\b", l)]
     (c_lcd3 / "lcd.trace").write_text("\n".join(kept_m) + "\n", encoding="utf-8")
     check_neg("lcd-trace-zero-madctl", c_lcd3, "lcd.trace has zero MADCTL")
+
+    # 22. R53 MEDIUM: spi_timing intake enforcement for production Rust records,
+    #     and --allow-build-time-diff preserving scenario expect-reply on info.
+    c_spi_t = _make_copy(c_dir, work_dir / "ctrl-rust-spi-timed")
+    _bind_manifest_scenario(c_spi_t, scenario, rust_schema=True, spi_timing="timed")
+    check_neg("manifest-rust-spi-timing-timed", c_spi_t, "manifest.json spi_timing mismatch (Rust): got 'timed' want 'zero-tick'")
+
+    c_spi_m = _make_copy(c_dir, work_dir / "ctrl-rust-spi-missing")
+    _bind_manifest_scenario(c_spi_m, scenario, rust_schema=True, spi_timing=None)
+    check_neg("manifest-rust-spi-timing-missing", c_spi_m, "manifest.json spi_timing mismatch (Rust): got None want 'zero-tick'")
+
+    scn_info_er = work_dir / "ctrl-info-er.scn"
+    scn_info_er.write_text(
+        scenario.read_text("utf-8").replace(
+            'send "info\\r"\nrun until console-wait',
+            'send "info\\r"\nrun until console-wait\nexpect-reply "WRONG\\r\\n"',
+        ),
+        encoding="utf-8",
+    )
+    ie_ref = _make_copy(c_dir, work_dir / "ctrl-info-er-ref")
+    ie_cand = _make_copy(c_dir, work_dir / "ctrl-info-er-cand")
+    for d in (ie_ref, ie_cand):
+        _bind_manifest_scenario(d, scn_info_er)
+    _resign_sums(ie_ref)
+    check_neg(
+        "info-expect-reply-with-allow-bt",
+        ie_cand,
+        "expect-reply on cmd #0:",
+        ref_dir=ie_ref,
+        scn=scn_info_er,
+        allow_build_time_diff=True,
+    )
+
+    # 23. R53 CONTROLS: evidence existence & integrity controls (both sides missing or corrupted
+    #     so each site is independently required and cannot be masked by compare_file_sets).
+    ms_ref = _make_copy(c_dir, work_dir / "ctrl-no-sums-ref")
+    ms_cand = _make_copy(c_dir, work_dir / "ctrl-no-sums-cand")
+    (ms_ref / "SHA256SUMS").unlink()
+    (ms_cand / "SHA256SUMS").unlink()
+    check_neg("sha256sums-missing-both", ms_cand, "missing SHA256SUMS", ref_dir=ms_ref, resign=False)
+
+    mf_ref = _make_copy(c_dir, work_dir / "ctrl-malformed-sums-ref")
+    mf_cand = _make_copy(c_dir, work_dir / "ctrl-malformed-sums-cand")
+    for d in (mf_ref, mf_cand):
+        (d / "SHA256SUMS").write_text((d / "SHA256SUMS").read_text("utf-8") + "malformed_single_token\n", encoding="utf-8")
+    check_neg("sha256sums-malformed-line", mf_cand, "malformed line", ref_dir=mf_ref, resign=False)
+
+    mg_ref = _make_copy(c_dir, work_dir / "ctrl-ghost-sums-ref")
+    mg_cand = _make_copy(c_dir, work_dir / "ctrl-ghost-sums-cand")
+    for d in (mg_ref, mg_cand):
+        (d / "SHA256SUMS").write_text((d / "SHA256SUMS").read_text("utf-8") + ("0" * 64) + "  ghost.bin\n", encoding="utf-8")
+    check_neg("sha256sums-missing-referenced-file", mg_cand, "SHA256SUMS references missing file ghost.bin", ref_dir=mg_ref, resign=False)
+
+    mev_ref = _make_copy(c_dir, work_dir / "ctrl-no-events-ref")
+    mev_cand = _make_copy(c_dir, work_dir / "ctrl-no-events-cand")
+    for d in (mev_ref, mev_cand):
+        (d / "events.log").unlink()
+    _resign_sums(mev_ref)
+    check_neg("events-log-missing-both", mev_cand, "missing events.log", ref_dir=mev_ref)
+
+    evni_cand = _make_copy(c_dir, work_dir / "ctrl-events-nonint")
+    ev_orig = (evni_cand / "events.log").read_text("utf-8")
+    (evni_cand / "events.log").write_text("100 summary flash_erases=abc flash_programs=0 flash_errors=0\n" + ev_orig, encoding="utf-8")
+    check_neg("events-log-non-integer-flash-count", evni_cand, "events.log non-integer flash_erases=abc")
+
+    mfb_ref = _make_copy(c_dir, work_dir / "ctrl-no-frames-ref")
+    mfb_cand = _make_copy(c_dir, work_dir / "ctrl-no-frames-cand")
+    for d in (mfb_ref, mfb_cand):
+        for p in list(d.glob("*.rgb565")) + list(d.glob("*.ppm")):
+            p.unlink()
+    _resign_sums(mfb_ref)
+    check_neg("framebuffers-missing-both", mfb_cand, "no *.rgb565 framebuffers found in C record", ref_dir=mfb_ref)
+
+    mi2c_ref = _make_copy(c_dir, work_dir / "ctrl-no-i2c-ref")
+    mi2c_cand = _make_copy(c_dir, work_dir / "ctrl-no-i2c-cand")
+    for d in (mi2c_ref, mi2c_cand):
+        (d / "i2c.trace").unlink()
+    _resign_sums(mi2c_ref)
+    check_neg("i2c-trace-missing-both", mi2c_cand, "missing i2c.trace in C or Rust record", ref_dir=mi2c_ref)
+
+    mlcd_ref = _make_copy(c_dir, work_dir / "ctrl-no-lcd-ref")
+    mlcd_cand = _make_copy(c_dir, work_dir / "ctrl-no-lcd-cand")
+    for d in (mlcd_ref, mlcd_cand):
+        (d / "lcd.trace").unlink()
+    _resign_sums(mlcd_ref)
+    check_neg("lcd-trace-missing-both", mlcd_cand, "missing lcd.trace in candidate record", ref_dir=mlcd_ref)
+
+    mcon_ref = _make_copy(c_dir, work_dir / "ctrl-no-console-ref")
+    mcon_cand = _make_copy(c_dir, work_dir / "ctrl-no-console-cand")
+    for d in (mcon_ref, mcon_cand):
+        (d / "console.bin").unlink()
+    _resign_sums(mcon_ref)
+    check_neg("console-bin-missing-both", mcon_cand, "missing console.bin in C or Rust record", ref_dir=mcon_ref)
+
+    fbp_cand = _make_copy(c_dir, work_dir / "ctrl-flash-bin-asym")
+    (fbp_cand / "flash.bin").unlink()
+    check_neg("flash-bin-presence-differs", fbp_cand, "flash.bin presence differs")
+
+    ftp_ref = _make_copy(c_dir, work_dir / "ctrl-flash-trace-asym-ref")
+    ftp_cand = _make_copy(c_dir, work_dir / "ctrl-flash-trace-asym-cand")
+    (ftp_ref / "flash.trace").write_text("100 E 0801f800\n", encoding="utf-8")
+    _resign_sums(ftp_ref)
+    check_neg("flash-trace-presence-differs", ftp_cand, "flash.trace presence differs", ref_dir=ftp_ref)
+
+    # 24. R53 CONTROLS: scenario-assertion binding, shape, and column-guard controls.
+    # Binary scan with expect-magnitude scan (:402).
+    scn_sbin_exp = work_dir / "ctrl-sbin-exp.scn"
+    scn_sbin_exp.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 135\\r"\nrun until console-wait\nexpect-magnitude scan s11=0.5 tol=1e-4\nend',
+        ),
+        encoding="utf-8",
+    )
+    sb_ref = _make_copy(sbin_ref, work_dir / "ctrl-sbin-exp-ref")
+    sb_cand = _make_copy(sbin_ref, work_dir / "ctrl-sbin-exp-cand")
+    for d in (sb_ref, sb_cand):
+        _bind_manifest_scenario(d, scn_sbin_exp)
+    _resign_sums(sb_ref)
+    check_neg("expect-magnitude-on-binary-scan", sb_cand, "scan outmask=135 has no text floats", ref_dir=sb_ref, scn=scn_sbin_exp)
+
+    # Non-float data reply with expect-magnitude data (:419).
+    scn_nf_exp = work_dir / "ctrl-nf-exp.scn"
+    scn_nf_exp.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "data 99\\r"\nrun until console-wait\nexpect-magnitude data s=0.5 points=1 tol=1e-4\nend',
+        ),
+        encoding="utf-8",
+    )
+    nfe_ref = _make_copy(nf_ref, work_dir / "ctrl-nf-exp-ref")
+    nfe_cand = _make_copy(nf_ref, work_dir / "ctrl-nf-exp-cand")
+    for d in (nfe_ref, nfe_cand):
+        _bind_manifest_scenario(d, scn_nf_exp)
+    _resign_sums(nfe_ref)
+    check_neg("expect-magnitude-on-nonfloat-data", nfe_cand, "non-float reply (", ref_dir=nfe_ref, scn=scn_nf_exp)
+
+    # expect-magnitude data bound to scan (:493) and scan bound to data (:509).
+    scn_d2s = work_dir / "ctrl-data-on-scan.scn"
+    scn_d2s.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nsend "scan 1000000 2000000 2 7\\r"\nrun until console-wait\nexpect-magnitude data s=0.5 points=2 tol=1e-4\nend',
+        ),
+        encoding="utf-8",
+    )
+    d2s_ref = _make_copy(scan_ref, work_dir / "ctrl-d2s-ref")
+    d2s_cand = _make_copy(scan_ref, work_dir / "ctrl-d2s-cand")
+    for d in (d2s_ref, d2s_cand):
+        _bind_manifest_scenario(d, scn_d2s)
+    _resign_sums(d2s_ref)
+    check_neg("expect-data-bound-to-scan", d2s_cand, "expect-magnitude data bound to non-data cmd", ref_dir=d2s_ref, scn=scn_d2s)
+
+    scn_s2d = work_dir / "ctrl-scan-on-data.scn"
+    scn_s2d.write_text(
+        scenario.read_text("utf-8").replace("expect-magnitude data s=0.5 points=101 tol=1e-4", "expect-magnitude scan s11=0.5 tol=1e-4"),
+        encoding="utf-8",
+    )
+    s2d_ref = _make_copy(c_dir, work_dir / "ctrl-s2d-ref")
+    s2d_cand = _make_copy(c_dir, work_dir / "ctrl-s2d-cand")
+    for d in (s2d_ref, s2d_cand):
+        _bind_manifest_scenario(d, scn_s2d)
+    _resign_sums(s2d_ref)
+    check_neg("expect-scan-bound-to-data", s2d_cand, "expect-magnitude scan bound to non-scan cmd", ref_dir=s2d_ref, scn=scn_s2d)
+
+    # expect-magnitude data row count (:496) and column count (:499) when C & Rust are equally wrong.
+    scn_dpts = work_dir / "ctrl-data-wrong-pts.scn"
+    scn_dpts.write_text(scenario.read_text("utf-8").replace("points=101", "points=50"), encoding="utf-8")
+    dp_ref = _make_copy(c_dir, work_dir / "ctrl-dpts-ref")
+    dp_cand = _make_copy(c_dir, work_dir / "ctrl-dpts-cand")
+    for d in (dp_ref, dp_cand):
+        _bind_manifest_scenario(d, scn_dpts)
+    _resign_sums(dp_ref)
+    check_neg("expect-data-wrong-points-count", dp_cand, "expected 50 rows, got 101", ref_dir=dp_ref, scn=scn_dpts)
+
+    dc3_ref = _make_copy(c_dir, work_dir / "ctrl-dcol3-ref")
+    dc3_cand = _make_copy(c_dir, work_dir / "ctrl-dcol3-cand")
+    raw_dc = (dc3_ref / "console.bin").read_bytes()
+    dcp = raw_dc.index(b"ch> data 0\r\n") + len(b"ch> data 0\r\n")
+    dce = raw_dc.index(b"\r\n", dcp)
+    blob_dc3 = raw_dc[:dce] + b" 0.000000000" + raw_dc[dce:]
+    for d in (dc3_ref, dc3_cand):
+        (d / "console.bin").write_bytes(blob_dc3)
+    _resign_sums(dc3_ref)
+    check_neg("expect-data-wrong-column-count", dc3_cand, "expected 2 columns, got 3", ref_dir=dc3_ref)
+
+    # scan outmask lacking s11 (outmask=5) or s21 (outmask=3) (:523, :533).
+    for tag, mask_i, exp_spec, want_err in (
+        ("s11", 5, "s11=0.5", "s11 columns missing"),
+        ("s21", 3, "s21=0.8", "s21 columns missing"),
+    ):
+        scn_sm = work_dir / f"ctrl-scan-miss-{tag}.scn"
+        scn_sm.write_text(
+            scenario.read_text("utf-8").replace(
+                "\nend",
+                f'\nsend "scan 1000000 2000000 2 {mask_i}\\r"\nrun until console-wait\nexpect-magnitude scan {exp_spec} tol=1e-4\nend',
+            ),
+            encoding="utf-8",
+        )
+        sm_reply = (
+            f"scan 1000000 2000000 2 {mask_i}\r\n"
+            "1000000 0.500000000 0.000000000 \r\n"
+            "2000000 0.500000000 0.000000000 \r\n"
+        ).encode("ascii") + PROMPT
+        sm_ref = _make_copy(c_dir, work_dir / f"ctrl-scan-miss-{tag}-ref")
+        sm_cand = _make_copy(c_dir, work_dir / f"ctrl-scan-miss-{tag}-cand")
+        for d in (sm_ref, sm_cand):
+            (d / "console.bin").write_bytes((d / "console.bin").read_bytes() + sm_reply)
+            _bind_manifest_scenario(d, scn_sm)
+        _resign_sums(sm_ref)
+        check_neg(f"expect-scan-{tag}-missing-in-outmask", sm_cand, want_err, ref_dir=sm_ref, scn=scn_sm)
+
+    # Expectation before any send (:568), expect-magnitude on non-numeric cmd (:619),
+    # and expect-capture with no preceding frame (:612).
+    scn_nosend = work_dir / "ctrl-exp-before-send.scn"
+    scn_nosend.write_text(
+        scenario.read_text("utf-8").replace('send "info\\r"', 'expect-reply ""\nsend "info\\r"'),
+        encoding="utf-8",
+    )
+    ns_ref = _make_copy(c_dir, work_dir / "ctrl-nosend-ref")
+    ns_cand = _make_copy(c_dir, work_dir / "ctrl-nosend-cand")
+    for d in (ns_ref, ns_cand):
+        _bind_manifest_scenario(d, scn_nosend)
+    _resign_sums(ns_ref)
+    check_neg("expectation-before-any-send", ns_cand, "has no preceding send", ref_dir=ns_ref, scn=scn_nosend)
+
+    scn_nonnum = work_dir / "ctrl-exp-nonnum.scn"
+    scn_nonnum.write_text(
+        scenario.read_text("utf-8").replace(
+            'send "sweep\\r"\nrun until console-wait',
+            'send "sweep\\r"\nrun until console-wait\nexpect-magnitude data s=0.5 points=1 tol=1e-4',
+        ),
+        encoding="utf-8",
+    )
+    nn_ref = _make_copy(c_dir, work_dir / "ctrl-nonnum-ref")
+    nn_cand = _make_copy(c_dir, work_dir / "ctrl-nonnum-cand")
+    for d in (nn_ref, nn_cand):
+        _bind_manifest_scenario(d, scn_nonnum)
+    _resign_sums(nn_ref)
+    check_neg("expect-magnitude-on-nonnumeric-cmd", nn_cand, "bound to non-numeric cmd", ref_dir=nn_ref, scn=scn_nonnum)
+
+    scn_cap_nf = work_dir / "ctrl-cap-no-frame.scn"
+    scn_cap_nf.write_text(
+        scenario.read_text("utf-8").replace(
+            "\nend",
+            '\nframe nonexistent_frame\nsend "capture\\r"\nrun until console-wait\nexpect-capture\nend',
+        ),
+        encoding="utf-8",
+    )
+    cnf_ref = _make_copy(cap_ref, work_dir / "ctrl-cap-nf-ref")
+    cnf_cand = _make_copy(cap_ref, work_dir / "ctrl-cap-nf-cand")
+    for d in (cnf_ref, cnf_cand):
+        _bind_manifest_scenario(d, scn_cap_nf)
+    _resign_sums(cnf_ref)
+    check_neg("expect-capture-missing-frame", cnf_cand, "missing frame nonexistent_frame.rgb565", ref_dir=cnf_ref, scn=scn_cap_nf)
     return pos_cases, neg_cases
 
 
@@ -1364,11 +1646,12 @@ def run_self_check_cases(
                 "i2c trace limit exceeded",
                 "lcd trace limit exceeded",
                 "console buffer limit exceeded",
+                "wall-clock limit exceeded",
             )
             ok_cap = proc.returncode == 3 and all(m in out for m in req_msgs)
             tag_cap = "OK-FAIL" if ok_cap else "UNEXPECTED-PASS"
             last_line = out.splitlines()[-1] if out else ""
-            print(f"[control {tag_cap}] {ctrl_count:02d}. sim-cap-aborts-6x (exit={proc.returncode}): {last_line}")
+            print(f"[control {tag_cap}] {ctrl_count:02d}. sim-cap-aborts-7x (exit={proc.returncode}): {last_line}")
             if not ok_cap:
                 all_ok = False
 
@@ -1396,7 +1679,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--rust-dir", type=Path, help="Rust host-sim output directory")
     ap.add_argument("--scenario", type=Path, required=True, help="Scenario file (.scn) for inline expectations (required)")
     ap.add_argument("--data-tol", type=float, default=1e-5, help="Max normwise float diff vs C oracle")
-    ap.add_argument("--allow-build-time-diff", action="store_true", help="Allow info Build Time line to differ")
+    ap.add_argument("--expected-spi-timing", choices=("zero-tick", "timed"), default="zero-tick", help="Expected spi_timing for production Rust records")
+    ap.add_argument("--allow-build-time-diff", action="store_true", help="Normalize only the info Build Time line (preserves all scenario assertions)")
     ap.add_argument("--json-out", type=Path, help="Optional JSON summary output path")
     ap.add_argument("--self-check", action="store_true", help="Run baseline + per-rule negative controls on synthetic records")
     ap.add_argument("--work-dir", type=Path, help="Scratch directory under ~/.cache for --self-check")
@@ -1416,6 +1700,7 @@ def main(argv: list[str]) -> int:
         scenario=args.scenario,
         data_tol=args.data_tol,
         allow_build_time_diff=args.allow_build_time_diff,
+        expected_spi_timing=args.expected_spi_timing,
     )
     if args.json_out:
         args.json_out.write_text(
