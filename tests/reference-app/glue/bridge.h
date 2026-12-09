@@ -39,8 +39,7 @@ int32_t bus_codec_input(void);
 void bus_console_write(const uint8_t *buf, size_t n);
 size_t bus_console_take(uint8_t *buf, size_t n);
 void bus_console_reset(void);
-void bus_audio_fill(int16_t *dst, uint32_t frames, int32_t input, uint32_t f_rf_hz,
-                    uint32_t f_if_hz, uint32_t fs_hz);
+void bus_audio_fill(int16_t *dst, uint32_t frames, int32_t input, uint32_t fs_hz);
 void bus_flash_map(uint32_t base, uint32_t size, uint32_t pagesize); /* maps it erased */
 int32_t bus_flash_erase_page(uint32_t addr);
 int32_t bus_flash_program(uint32_t addr, const uint16_t *src, uint32_t count);

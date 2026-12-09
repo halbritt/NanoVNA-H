@@ -42,7 +42,7 @@ FW_SRCS=(common.c si5351.c tlv320aic3204.c dsp.c plot.c ui.c lcd.c data_storage.
          chprintf.c numfont16x22.c fonts/Font5x7.c fonts/Font6x10.c fonts/Font7x11b.c
          fonts/Font11x14.c FatFs/ff.c FatFs/ffunicode.c)
 HOST_SRCS=("$here/glue/os.c" "$here/glue/runner.c" "$models/cdc_pipe.c" "$models/flash.c"
-           "$models/i2c_bus.c" "$models/lcd_ili9341.c" "$models/tone_dut.c")
+           "$models/i2c_bus.c" "$models/lcd_ili9341.c" "$models/si5351_decode.c" "$models/tone_dut.c")
 DEFINES=(-DARM_MATH_CM0 "-DVERSION=\"$VERSION_STR\"" -DVNA_AUTO_SELECT_RTC_SOURCE)
 FW_FLAGS=(-std=c11 -funsigned-char -fshort-enums -fsingle-precision-constant -ffp-contract=off
           -fno-strict-aliasing -fno-common -fno-stack-protector -fcf-protection=none

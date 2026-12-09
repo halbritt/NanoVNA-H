@@ -26,6 +26,7 @@
 #include "i2c_bus.h"
 #include "lcd_ili9341.h"
 #include "os.h"
+#include "si5351_decode.h"
 #include "tone_dut.h"
 
 #define TICKS_PER_SECOND 100000u /* CH_CFG_ST_FREQUENCY, chconf.h:51 */
@@ -67,6 +68,7 @@ static flash_model flash;
 static uint32_t save_base, save_size; /* the firmware's save area: the window flash.bin holds */
 static tone_dut dut;
 static uint64_t dut_samples;
+static si5351_decode synth; /* the Si5351 register file, as written at 0x60 */
 static int pin_lcd_cs = 1, pin_lcd_dc = 1, pin_sd_cs = 1;
 
 /* ---------------- outputs ---------------- */
@@ -193,6 +195,7 @@ uint8_t bus_spi_xfer(uint8_t mosi) {
 }
 void bus_i2c_write(uint8_t addr7, const uint8_t *w, size_t n) {
   i2c_bus_write(&i2c, os_ticks(), addr7, w, n);
+  if (addr7 == SI5351_DECODE_ADDR) si5351_decode_write(&synth, w, n);
   model_check();
 }
 int32_t bus_codec_input(void) { return i2c_bus_codec_input(&i2c); }
@@ -202,9 +205,14 @@ void bus_console_write(const uint8_t *buf, size_t n) {
 }
 size_t bus_console_take(uint8_t *buf, size_t n) { return cdc_pipe_device_read(&console, buf, n); }
 void bus_console_reset(void) { cdc_pipe_rx_reset(&console); }
-void bus_audio_fill(int16_t *dst, uint32_t frames, int32_t input, uint32_t f_rf_hz, uint32_t f_if_hz,
-                    uint32_t fs_hz) {
-  tone_dut_fill(&dut, dst, frames, input, (double)f_rf_hz, f_if_hz, fs_hz, dut_samples);
+/* The tone DUT hears what the synthesizer's registers make, decoded at the
+ * board's 26 MHz crystal (si5351_decode): the RF of CLK1's harmonic and the
+ * exact IF between CLK0's and CLK1's harmonics, silence while an output is off
+ * or the IF is out of range. What the firmware believes it set is not used. */
+void bus_audio_fill(int16_t *dst, uint32_t frames, int32_t input, uint32_t fs_hz) {
+  si5351_vna_state v;
+  si5351_decode_vna(&synth, &v);
+  tone_dut_fill_exact(&dut, dst, frames, input, v.valid, v.rf_hz, v.if_num, v.if_den, fs_hz, dut_samples);
   dut_samples += frames;
 }
 void bus_flash_map(uint32_t base, uint32_t size, uint32_t pagesize) {
@@ -1054,6 +1062,7 @@ int main(int argc, char **argv) {
   }
   cdc_pipe_init(&console);
   i2c_bus_init(&i2c);
+  si5351_decode_init(&synth, SI5351_DECODE_DEFAULT_XTAL_HZ);
   lcd_ili9341_init(&lcd);
   console.max_bytes = (size_t)lim[L_CONSOLE].value;
   i2c.max_bytes = (size_t)lim[L_I2C].value;

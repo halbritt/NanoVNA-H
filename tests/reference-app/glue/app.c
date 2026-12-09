@@ -261,12 +261,11 @@ void initI2S(void *buffer, uint16_t count) {
 }
 
 /* The DMA filled one half of rx_buffer: frames of (reference, signal). The
- * tone DUT gets the frequency the firmware last set (si5351_get_frequency) and
- * the codec input the I2C trace decoded. */
+ * tone DUT gets the stimulus that the Si5351 registers make (runner.c decodes
+ * the I2C writes to 0x60) and the codec input the I2C trace decoded. */
 void app_audio_interrupt(uint32_t half) {
   audio_sample_t *dst = half ? rx_buffer + AUDIO_BUFFER_LEN : rx_buffer;
-  bus_audio_fill((int16_t *)dst, AUDIO_BUFFER_LEN / 2u, bus_codec_input(), (uint32_t)si5351_get_frequency(),
-                 (uint32_t)config._IF_freq, (uint32_t)AUDIO_ADC_FREQ);
+  bus_audio_fill((int16_t *)dst, AUDIO_BUFFER_LEN / 2u, bus_codec_input(), (uint32_t)AUDIO_ADC_FREQ);
   i2s_lld_serve_rx_interrupt(half ? STM32_DMA_ISR_TCIF : STM32_DMA_ISR_HTIF);
 }
 

@@ -2,7 +2,9 @@
 
 **Status: slice 1 accepted and landed (master `9a54b7e`); slice 2 in work.** Slice 2 adds
 scenarios one at a time (sections below): S2, the flash through the console, reviewed (R26d,
-R26e) and landed at master `658fa92`; S3, calibration through the console, not reviewed yet.
+R26e) and landed at master `658fa92`; S3, calibration through the console, not reviewed yet;
+the tone DUT fed from the Si5351 registers (`si5351_decode`), which changes no output of S1 to
+S3, not reviewed yet.
 Slice 1: The layout and formats below follow the M0 proposal with the
 changes agent-3609 (acceptance owner) required in the M0 answer. Review R26b (agent-3613)
 approved `1b7af09`, and agent-3609 accepted it at `1b7af09`, reproduced in a separate build
@@ -54,7 +56,7 @@ names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the rep
 | `glue/os.c`, `glue/os.h` | The two-thread hand-off and virtual time (host flags) |
 | `glue/runner.c` | Scenario reader, bus wiring, checks and outputs (host flags) |
 | `glue/abi_probe.c` | The ABI probe |
-| `../sim-models/` | The device models, shared with T11: `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`, each with its own test against datasheet facts (`tests/sim-models/README.md`); and T11's `si5351_decode` (AN619), which the oracle does not use yet (S4) |
+| `../sim-models/` | The device models, shared with T11: `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`, each with its own test against datasheet facts (`tests/sim-models/README.md`); and T11's `si5351_decode` (AN619), which feeds the tone DUT (below) |
 | `scenarios/S1.scn` to `scenarios/S3.scn` | The scenarios; `check` runs every `scenarios/*.scn` |
 | `expected/NAME.SHA256SUMS` | The expected outputs of each scenario; a change is reviewed like a fixture change |
 | `controls/*.patch` | Seeded firmware changes for the negative controls. Each names the outputs it must change (`# must-change:`); optional `# scenario: NAME` (default S1) and `# must-exit: N` |
@@ -184,6 +186,13 @@ and priorities.
   thread is blocked, to the next event: a sleep deadline, or the audio block every 25 ticks
   after `initI2S` (48 frames at 192 kHz). Sleeps shorter than `CH_CFG_ST_TIMEDELTA` (2 ticks)
   last 2 ticks. No wall clock, no host randomness.
+- The audio block holds what the Si5351 registers make, not what the firmware believes it set:
+  every write to 0x60 also goes to `si5351_decode` (the board's 26 MHz crystal), and the block
+  is `tone_dut_fill_exact` of its RF, harmonic pair and exact IF, or silence while CLK0 or CLK1
+  is off or the IF is out of range. A frequency change takes several writes, so the block can
+  hold a mixed state in between; the firmware's settle time covers it. In S1 to S3 the settled
+  state is the requested frequency and an IF of exactly 12000 Hz, and every output is the same
+  as with the firmware-state feed it replaced.
 - At one tick: sleep deadlines (thread order), then the audio block (the I2S handler runs in
   scheduler context, as an interrupt), then every `__WFI()` thread wakes if anything happened.
   A console `send` wakes the console reader and `__WFI()` threads (the USB interrupt).
@@ -383,9 +392,8 @@ errors. Scenario control `complex-raw-phase` shows the same check failing on an 
   stays the float authority.
 - `x % 0` elsewhere: patch 0003 covers the zero-span grid only. Any other remainder or division
   by zero that a later scenario reaches traps on x86-64 and needs its own patch entry.
-- The DUT sees the frequency in firmware state (`si5351_get_frequency()`, `config._IF_freq`),
-  not one decoded from the Si5351 register writes (`tests/sim-models/README.md`, "Known
-  limits").
+- Synthesizer drive strength and CLK2 (the codec's clock): the DUT hears every enabled output
+  at full level (`tests/sim-models/README.md`, "Known limits").
 - Hardware behaviour of the panel, codec, synthesizer and USB beyond the models; I2C reads
   (none occur in the compiled code); RTC advance.
 - Anything outside slice 1: SD card, touch, buttons, the preemptive scheduler, F303.
