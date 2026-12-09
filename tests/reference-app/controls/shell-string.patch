@@ -1,0 +1,17 @@
+Negative control (not a patch-list entry): a seeded change in a shell string
+that S1 prints. main.c:3698 prints the banner "NanoVNA Shell" when the console
+connects; the control changes one letter. run.sh check builds S1 with this
+change at O2 and requires the output below to differ from the clean run.
+# must-change: console.bin
+
+--- a/main.c
++++ b/main.c
+@@ -3695,7 +3695,7 @@
+ 
+   while (1) {
+     if (shell_check_connect()) {
+-      shell_printf(VNA_SHELL_NEWLINE_STR "NanoVNA Shell" VNA_SHELL_NEWLINE_STR);
++      shell_printf(VNA_SHELL_NEWLINE_STR "NanoVNA Shelx" VNA_SHELL_NEWLINE_STR);
+ #ifdef VNA_SHELL_THREAD
+ #if CH_CFG_USE_WAITEXIT == FALSE
+ #error "VNA_SHELL_THREAD use chThdWait, need enable CH_CFG_USE_WAITEXIT in chconf.h"

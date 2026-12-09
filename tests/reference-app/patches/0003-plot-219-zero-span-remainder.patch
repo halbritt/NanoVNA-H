@@ -1,0 +1,34 @@
+Patch-list entry: 0003
+Location: plot.c:219 (rectangular_grid_x, zero span)
+Baseline: cb6427c9c20002ebe26efd55808e50daee837bce
+Shared list: found by T08b (agent-3618); the same text in the T08b plot oracle
+  and in T12a, agreed on 2026-12-08.
+Defect: a zero span sets grid_width to 0 (plot.c:202), and the line then
+  computes x % 0. grid_width is a uint16_t, so the operation is unsigned.
+  ISO C leaves a remainder by zero undefined.
+Host effect: x86-64 traps with SIGFPE (T08b's frame tests die without the
+  patch). S1 does not reach it: S1 sweeps 50 kHz to 900 MHz.
+Change: when grid_width is 0, the line uses the numerator, the value the
+  device computes.
+ARM-object: changes
+ARM argument (by meaning): the patch adds a branch, so the ARM object
+  differs; run.sh arm requires that it differs, so this header cannot go
+  stale. On F072 the remainder comes from __aeabi_uidivmod. In H.elf at
+  cb6427c (file sha256 044cc0f2...), __aeabi_uidivmod at 0x08000310 branches
+  on a zero divisor to 0x08000304: push {r0, lr}; movs r0, #0;
+  bl __aeabi_idiv0 (0x080004ec: bx lr); pop {r1, pc}. The remainder (r1) is
+  the numerator, so x % 0 is x, as with the patch. F303 (slice 2, T08b's
+  evidence): UDIV by 0 gives 0, so the remainder is x, unless DIV_0_TRP is
+  set; T08b found no write of DIV_0_TRP in the firmware or the ChibiOS sources.
+
+--- a/plot.c
++++ b/plot.c
+@@ -216,7 +216,7 @@
+   x -= CELLOFFSETX;
+   if ((uint32_t)x > WIDTH) return 0;
+   if (x == 0 || x == WIDTH) return 1;
+-  return (((x << GRID_BITS) + grid_offset) % grid_width) < (1<<GRID_BITS);
++  return (grid_width ? ((x << GRID_BITS) + grid_offset) % grid_width : (x << GRID_BITS) + grid_offset) < (1<<GRID_BITS);
+ }
+ 
+ static inline int rectangular_grid_y(uint32_t y) {

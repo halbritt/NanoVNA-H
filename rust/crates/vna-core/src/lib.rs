@@ -13,6 +13,8 @@ pub mod dsp;
 pub mod math;
 
 pub mod spi_clock;
+pub mod measure;
+
 pub mod storage;
 
 pub mod sweep;

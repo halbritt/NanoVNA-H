@@ -1,0 +1,30 @@
+Patch-list entry: 0001
+Location: plot.c:275 (cell_blit_bitmap, clip top)
+Baseline: cb6427c9c20002ebe26efd55808e50daee837bce
+Defect: `bmp -= y*((w+7)>>3)` multiplies a negative int32_t `y` by a uint32_t, so
+  the product is computed in uint32_t: 2^32 - |y|*stride, where stride = (w+7)>>3.
+  Subtracting it from a pointer relies on 32-bit pointer wraparound.
+Host effect: on x86-64 the subtraction moves `bmp` about 4 GiB back. The spike's
+  unpatched ASan build faults at plot.c:278 (`bits = *bmp++`) when a bitmap is
+  clipped at the top edge of a cell; the faulting address is about 2^32 below the
+  binary's image.
+ARM-object: unchanged
+ARM unchanged: on the 32-bit target `bmp - (2^32 - k)` wraps to `bmp + k` with
+  k = |y|*stride, which skips the clipped rows as intended. H.elf at cb6427c (image
+  sha256 87858bc2..., BASELINE.md) computes it with `muls r1, r4` at 0x08009754 and
+  `subs r5, r5, r1` at 0x08009756. With the cast, the product is the int32_t -k on
+  both targets (k < 2^31 for any bitmap in the firmware), so `bmp -= -k` gives the
+  same `bmp + k`.
+Reported: to agent-3610 for COMPAT.md as a current C defect (by agent-3609, T02 V6).
+
+--- a/plot.c
++++ b/plot.c
+@@ -272,7 +272,7 @@
+   int32_t x1, y1;
+   if ((x1 = x + w) < 0 || (y1 = y + h) < 0) return;
+   if (y1 >= CELLHEIGHT) y1 = CELLHEIGHT;           // clip bottom
+-  if (y < 0) {bmp-= y*((w+7)>>3); y = 0;}          // clip top
++  if (y < 0) {bmp-= (int32_t)(y*((w+7)>>3)); y = 0;}          // clip top
+   for (uint8_t bits = 0; y < y1; y++) {
+     for (uint32_t r = 0; r < w; r++, bits<<=1) {
+       if ((r&7)==0) bits = *bmp++;
