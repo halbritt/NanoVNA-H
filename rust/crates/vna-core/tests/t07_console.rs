@@ -414,12 +414,19 @@ impl Drop for Scratch {
 
 fn transcripts(cases: &[(u8, &[u8])]) -> Vec<u8> {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = here.ancestors().nth(3).unwrap();
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Process::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    let baseline = PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end());
     let temp = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let scratch = Scratch(temp.join(format!("t07-console-{}", std::process::id())));
     fs::create_dir_all(&scratch.0).unwrap();
     let c_fixture =
-        fs::read_to_string(repo.join("tests/host/test_wi7_save_export_import.c")).unwrap();
+        fs::read_to_string(baseline.join("tests/host/test_wi7_save_export_import.c")).unwrap();
     assert_eq!(c_fixture.matches("int main(void) {").count(), 1);
     fs::write(
         scratch.0.join("oracle_fixture.c"),
@@ -430,13 +437,13 @@ fn transcripts(cases: &[(u8, &[u8])]) -> Vec<u8> {
     let compiled = Process::new("cc")
         .args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast"])
         .arg("-I")
-        .arg(repo)
+        .arg(baseline.join("tests/host"))
         .arg("-I")
-        .arg(repo.join("tests/host"))
+        .arg(&baseline)
         .arg("-I")
-        .arg(repo.join("tests/host/stubs"))
+        .arg(baseline.join("tests/host/stubs"))
         .arg("-I")
-        .arg(repo.join("NANOVNA_STM32_F072"))
+        .arg(baseline.join("NANOVNA_STM32_F072"))
         .arg("-I")
         .arg(&scratch.0)
         .arg(here.join("tests/t07_console_oracle.c"))
