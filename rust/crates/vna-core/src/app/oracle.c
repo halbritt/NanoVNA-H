@@ -218,8 +218,10 @@ void set_bandwidth_config(uint16_t bw) { (void)bw; }
 int flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; return 0; }
 int flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size) { memcpy(dst, data, size); return 0; }
 #ifdef ORACLE_SWEEP
-/* The sweep applies electrical delay, the S21 offset and smoothing: the C math. */
-#include "vna_math.c"
+/* The sweep runs the C math. ORACLE_MATH is the baseline's vna_math.c with the
+ * bit-reversal table corrected, which the test writes (docs/rust-port/COMPAT.md,
+ * "F072 time-domain FFT"): the host build uses that table for both boards. */
+#include ORACLE_MATH
 #else
 void vna_fft(float *data, int len, int dir) { (void)data; (void)len; (void)dir; }
 void vna_sincosf(float angle, float *s, float *c) { (void)angle; *s = 0.0f; *c = 1.0f; }

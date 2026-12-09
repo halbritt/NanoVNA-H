@@ -18,7 +18,18 @@ use vna_core::app::H_DEFAULT_CONFIG as DEFAULT_CONFIG;
 #[cfg(feature = "h4")]
 use vna_core::app::H4_DEFAULT_CONFIG as DEFAULT_CONFIG;
 
+/// `FFT_SIZE`, nanovna.h:335–337.
+#[cfg(feature = "h4")]
+const FFT: usize = 512;
+#[cfg(not(feature = "h4"))]
+const FFT: usize = 256;
+
 type App = AppState<POINTS>;
+
+unsafe extern "C" {
+    /// The board's view of the display workspace as the FFT scratch.
+    fn fft_scratch() -> *mut [Sample; FFT];
+}
 
 /// A state as the board crate will hold it. ./measure checks that the linker
 /// places it in .bss, which proves that `zeroed()` has no nonzero byte.
@@ -225,6 +236,10 @@ impl Frontend<POINTS> for Board {
     fn draw_all(&mut self, app: &mut App) {
         unsafe { draw_all(core::ptr::from_mut(app).cast()) }
     }
+    fn transform_domain(&mut self, app: &mut App, mask: u16) {
+        // Safety: a probe; it is linked, never run.
+        sweep::transform_domain(app, mask, unsafe { &mut *fft_scratch() })
+    }
 }
 
 /// The body of the audio interrupt handler.
@@ -253,6 +268,10 @@ export! {
     }
     t06_cal_collect(app, standard: Standard) { sweep::cal_collect(app, &mut Board, standard) }
     t06_loop_step(app) { sweep::loop_step(app, &mut Board) }
+    t06_restore_domain_mode(app) { sweep::restore_domain_mode(app, &mut Board) }
+    t06_remeasure_import_grid(app, frozen: bool) {
+        sweep::remeasure_import_grid(app, &mut Board, frozen)
+    }
 }
 
 // The settings. C counterparts: load_settings (inline in main), load_properties,

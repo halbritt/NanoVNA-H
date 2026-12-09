@@ -271,6 +271,14 @@ int main(void) {
       if (a) config._vna_mode |= 1 << VNA_MODE_SMOOTH;
       else config._vna_mode &= ~(1 << VNA_MODE_SMOOTH);
       measured_operation = false;
+    } else if (!strcmp(name, "tdmode")) {
+      props_mode = (uint16_t)((props_mode & ~(TD_FUNC | TD_WINDOW)) | (a & (TD_FUNC | TD_WINDOW)));
+      measured_operation = false;
+    } else if (!strcmp(name, "restoredom")) {
+      restore_domain_mode();
+      measured_operation = false;
+    } else if (!strcmp(name, "remeasure")) {
+      remeasure_import_grid(a != 0);
     } else if (!strcmp(name, "domain")) {
       props_mode = (uint16_t)((props_mode & ~DOMAIN_MODE) | (a ? DOMAIN_TIME : DOMAIN_FREQ));
       measured_operation = false;

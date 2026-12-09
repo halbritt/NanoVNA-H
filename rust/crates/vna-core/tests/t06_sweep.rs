@@ -21,8 +21,8 @@
 //! `TOLERANCE`; `t06_process.rs` holds the same behaviour bit for bit against
 //! the firmware. The geometric mean of the smoothing is compared here on
 //! uncalibrated samples only: it magnifies a last-bit difference of its inputs
-//! without bound near a zero. The time-domain transform is not in the Rust loop
-//! yet, so the script leaves the time domain off except around `touch`.
+//! without bound near a zero. The host build of the C math is given a copy of
+//! `vna_math.c` with the H's bit-reversal table corrected, as Rust transforms.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -90,6 +90,8 @@ enum Fault {
     OffsetValue,
     /// A measurement smooths with the other mean.
     SmoothMean,
+    /// A measurement or a restore transforms with another window.
+    Window,
 }
 
 /// The DSP of the oracle: sums over the accumulated blocks.
@@ -143,6 +145,8 @@ struct Port<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGI
     /// acquisitions that completed in a wait, and ticks that direct commands took.
     wakes: u32,
     idles: u32,
+    /// Transforms to the time domain in the current operation.
+    transforms: u32,
     acquisitions: u32,
     busy_ticks: u32,
     operation: u8,
@@ -198,6 +202,7 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             channel: 0,
             wakes: 0,
             idles: 0,
+            transforms: 0,
             acquisitions: 0,
             busy_ticks: 0,
             operation: 0,
@@ -501,6 +506,18 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
 impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16> Frontend<POINTS>
     for Port<POINTS, START, WIDTH, ORIGIN>
 {
+    fn transform_domain(&mut self, app: &mut AppState<POINTS>, mask: u16) {
+        self.transforms += 1;
+        let app: &mut dyn std::any::Any = app;
+        if let Some(app) = app.downcast_mut::<AppState<H_POINTS>>() {
+            sweep::transform_domain(app, mask, &mut [[f32::NAN; 2]; 256]);
+        } else if let Some(app) = app.downcast_mut::<AppState<H4_POINTS>>() {
+            sweep::transform_domain(app, mask, &mut [[f32::NAN; 2]; 512]);
+        } else {
+            panic!("no board has {POINTS} points");
+        }
+    }
+
     fn run_console_commands(&mut self, app: &mut AppState<POINTS>) {
         assert!(
             !self.unpolled,
@@ -668,7 +685,7 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
     for _ in 0..rounds {
         // Setup.
         for _ in 0..rng.below(3) {
-            let op: Op = match rng.below(20) {
+            let op: Op = match rng.below(26) {
                 0..=2 => (
                     "points",
                     rng.pick(&[21, 22, 31, 51, 101, points]).min(points),
@@ -722,12 +739,15 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
                     let offset = rng.pick(&[0.0_f32, 0.0, -20.0, -1.0, 6.0, 30.0]);
                     ("s21", offset.to_bits(), 0, 0)
                 }
-                _ => ("smooth", rng.pick(&[0, 0, 1, 2, 3, 8]), 0, 0),
+                18..=19 | 24..=25 => ("smooth", rng.pick(&[0, 1, 2, 3, 8]), 0, 0),
+                // TD_FUNC and TD_WINDOW, also the codes that no menu sets.
+                20..=21 => ("tdmode", rng.below(16) << 1, 0, 0),
+                _ => ("domain", rng.below(2), 0, 0),
             };
             ops.push(op);
         }
         // The measurement, and the inputs that arrive during it. Choice 19 measures nothing.
-        let choice = rng.below(20);
+        let choice = rng.below(21);
         let mut inputs: Vec<(u32, u32, u32)> = Vec::new();
         for _ in 0..rng.pick(&[0, 1, 1, 2, 2, 3]) {
             let (code, argument) = match rng.below(16) {
@@ -778,9 +798,10 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
             10 => ("reacq", 0, 0, 0),
             11..=12 => ("touch", rng.pick(&[1, 2, 3]), 0, 0),
             13 => {
+                // An export of a time display, which restores it (ui.c:2206–2221).
                 ops.push(("domain", 1, 0, 0));
                 ops.push(("touch", rng.pick(&[1, 2, 3]), 0, 0));
-                ("domain", 0, 0, 0)
+                ("restoredom", 0, 0, 0)
             }
             14..=16 => {
                 let (start, stop, count) = if rng.below(3) == 0 {
@@ -797,7 +818,8 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
                 }
             }
             17..=18 => ("calc", rng.below(5), 0, 0),
-            _ => ("mask", 0, 0, 0),
+            19 => ("mask", 0, 0, 0),
+            _ => ("remeasure", rng.below(2), 0, 0),
         };
         ops.push(op);
         if choice < 8 {
@@ -866,6 +888,7 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         port.bounded_waits = 0;
         port.after_bound = false;
         port.served_after_bound = 0;
+        port.transforms = 0;
         let mut result = 0;
         let mut measurement = true;
         let settings = (
@@ -873,8 +896,13 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             app.props.transmission_offset,
             app.config.mode,
         );
-        if matches!(name, "sweep" | "loop" | "reacq" | "touch" | "scan3" | "scan4") {
+        let window = app.props.mode;
+        if matches!(
+            name,
+            "sweep" | "loop" | "reacq" | "touch" | "scan3" | "scan4" | "restoredom" | "remeasure"
+        ) {
             match port.fault {
+                Fault::Window => app.props.mode ^= props_mode::TD_WINDOW_MINIMUM,
                 Fault::DelayValue => {
                     app.props.electrical_delay = settings.0.map(|delay| delay * 1.001);
                 }
@@ -887,6 +915,8 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             "sweep" => result = i64::from(sweep::sweep(&mut **app, port, a != 0, b as u16)),
             "loop" => sweep::loop_step(&mut **app, port),
             "reacq" => sweep::reacquire_sweep(&mut **app, port),
+            "remeasure" => sweep::remeasure_import_grid(&mut **app, port, a != 0),
+            "restoredom" => sweep::restore_domain_mode(&mut **app, port),
             "touch" => {
                 result = sweep::prepare_touchstone_export(&mut **app, port, a as u8) as i64;
             }
@@ -921,7 +951,8 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             app.props.electrical_delay,
             app.props.transmission_offset,
             app.config.mode,
-        ) = settings;
+            app.props.mode,
+        ) = (settings.0, settings.1, settings.2, window);
         if measurement {
             port.injected.clear();
             // Each console command that arrived was read at a service point
@@ -985,6 +1016,10 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             "smooth" => {
                 app.set_smooth_factor(a as u8);
                 result = i64::from(app.smooth_factor());
+            }
+            "tdmode" => {
+                let bits = props_mode::TD_FUNC | props_mode::TD_WINDOW;
+                app.props.mode = app.props.mode & !bits | a as u16 & bits;
             }
             "arith" => {
                 let bit = 1 << vna_mode::SMOOTH;
@@ -1063,6 +1098,19 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
         .parent()
         .unwrap()
         .join(format!("t06-sweep-oracle-{target}-{}", std::process::id()));
+    // docs/rust-port/COMPAT.md, "F072 time-domain FFT": entries 10 to 13 of the
+    // nibble table of `reverse_bits` are `3, B, 5, D` in C.
+    let math = std::fs::read_to_string(baseline.join("vna_math.c")).unwrap();
+    let (wrong, right) = (
+        "0x1, 0x9, 0x3, 0xB, 0x5, 0xD",
+        "0x1, 0x9, 0x5, 0xD, 0x3, 0xB",
+    );
+    assert_eq!(math.matches(wrong).count(), 1);
+    let corrected = test_binary
+        .parent()
+        .unwrap()
+        .join(format!("t06-sweep-math-{target}-{}.c", std::process::id()));
+    std::fs::write(&corrected, math.replace(wrong, right)).unwrap();
     let mut compiler = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
     compiler
         .current_dir(&baseline)
@@ -1080,6 +1128,7 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
             "-I.",
         ])
         .arg(format!("-INANOVNA_STM32_{target}"))
+        .arg(format!("-DORACLE_MATH=\"{}\"", corrected.display()))
         .arg(crate_dir.join("src/sweep/oracle.c"))
         .args(["-lm", "-o"])
         .arg(&executable);
@@ -1137,11 +1186,15 @@ struct Coverage {
     /// steps that smoothed.
     delayed: usize,
     smoothed: usize,
+    /// Transforms to the time domain.
+    transforms: usize,
     /// Values that had to equal C bit for bit, and values compared with the tolerance.
     exact: u64,
     near: u64,
-    /// The largest difference found, relative to the size of the sample.
+    /// The largest difference found, relative to the size of the sample, and
+    /// for transformed values relative to the largest value of the array.
     worst: f32,
+    worst_transformed: f32,
 }
 
 /// A number of the state part of a line, by position.
@@ -1165,10 +1218,19 @@ fn without_time(line: &str) -> String {
 /// difference stays near the rounding of single operations.
 const TOLERANCE: f32 = 2e-6;
 
-/// The C values of one array and, per value, whether Rust must equal it bit for bit.
+/// How a value must agree with C. A transformed value takes its rounding from
+/// the whole FFT, so its difference is judged against the array's largest value.
+#[derive(Clone, Copy, PartialEq)]
+enum Class {
+    Exact,
+    Near,
+    Transformed,
+}
+
+/// The C values of one array and the class of each.
 struct Shadow {
     c: Vec<u32>,
-    exact: Vec<bool>,
+    class: Vec<Class>,
     rust_before: Vec<u32>,
 }
 
@@ -1176,7 +1238,7 @@ impl Shadow {
     fn new(len: usize) -> Self {
         Self {
             c: vec![0; len],
-            exact: vec![true; len],
+            class: vec![Class::Exact; len],
             rust_before: vec![0; len],
         }
     }
@@ -1198,13 +1260,18 @@ impl Shadow {
         &mut self,
         name: &str,
         rust: &[Sample],
-        changed_exact: bool,
+        changed: Class,
         coverage: &mut Coverage,
     ) -> Result<(), String> {
         let rust = rust.as_flattened();
+        let peak = self
+            .c
+            .iter()
+            .map(|&word| f32::from_bits(word).abs())
+            .fold(1.0, f32::max);
         for (index, value) in rust.iter().enumerate() {
             if value.to_bits() != self.rust_before[index] {
-                self.exact[index] = changed_exact;
+                self.class[index] = changed;
                 self.rust_before[index] = value.to_bits();
             }
         }
@@ -1214,7 +1281,8 @@ impl Shadow {
                 f32::from_bits(self.c[2 * index + 1]),
             ];
             let same = pair[0].to_bits() == c[0].to_bits() && pair[1].to_bits() == c[1].to_bits();
-            if self.exact[2 * index] && self.exact[2 * index + 1] {
+            let class = [self.class[2 * index], self.class[2 * index + 1]];
+            if class == [Class::Exact; 2] {
                 coverage.exact += 2;
                 if !same {
                     return Err(format!(
@@ -1227,12 +1295,22 @@ impl Shadow {
             if same {
                 continue;
             }
-            let size = c[0].abs().max(c[1].abs()).max(1.0);
+            let transformed = class.contains(&Class::Transformed);
+            let size = if transformed {
+                peak
+            } else {
+                c[0].abs().max(c[1].abs()).max(1.0)
+            };
             let difference = (pair[0] - c[0]).abs().max((pair[1] - c[1]).abs()) / size;
             if difference > TOLERANCE || difference.is_nan() {
                 return Err(format!("{name}[{index}]: C {c:?}, Rust {pair:?}"));
             }
-            coverage.worst = coverage.worst.max(difference);
+            let worst = if transformed {
+                &mut coverage.worst_transformed
+            } else {
+                &mut coverage.worst
+            };
+            *worst = worst.max(difference);
         }
         Ok(())
     }
@@ -1251,7 +1329,8 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
     let mut terms = Shadow::new(10 * POINTS);
     for (step, (op, expected)) in ops.iter().zip(lines).enumerate() {
         // Whether this operation can write a sample that went through float
-        // arithmetic: calibration, a delay, an offset or smoothing.
+        // arithmetic: calibration, a delay, an offset or smoothing. A transform
+        // is seen where the port makes it.
         let apply = bench.app.props.calibration_status & CALSTAT_APPLY as u16 != 0;
         let delayed = bench.app.sweep_mask() & 0x1c != 0;
         let smoothing = bench.app.smooth_factor() != 0;
@@ -1262,6 +1341,7 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
             // offset can still apply.
             "scan4" => (apply && (op.3 >> 16) & 8 == 0) || delayed,
             "loop" => apply || delayed || smoothing,
+            "restoredom" => false,
             _ => apply || delayed,
         };
         // The C state before the operation says whether the loop makes a
@@ -1322,15 +1402,22 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
         s21.update(fields.next().unwrap());
         terms.update(fields.next().unwrap());
         let app = &bench.app;
-        s11.check("S11", &app.measured[0], !corrected, &mut coverage)
+        let changed = if bench.port.transforms != 0 {
+            Class::Transformed
+        } else if corrected {
+            Class::Near
+        } else {
+            Class::Exact
+        };
+        s11.check("S11", &app.measured[0], changed, &mut coverage)
             .map_err(context)?;
-        s21.check("S21", &app.measured[1], !corrected, &mut coverage)
+        s21.check("S21", &app.measured[1], changed, &mut coverage)
             .map_err(context)?;
         // A collected standard is a copy of a measured array, with its classes.
         if op.0 == "calc" {
             let source = if op.1 < 3 { &s11 } else { &s21 };
             let row = op.1 as usize * 2 * POINTS;
-            terms.exact[row..row + 2 * POINTS].copy_from_slice(&source.exact);
+            terms.class[row..row + 2 * POINTS].copy_from_slice(&source.class);
             let rust = app.props.calibration_data.as_flattened().as_flattened();
             for (before, value) in terms.rust_before.iter_mut().zip(rust) {
                 *before = value.to_bits();
@@ -1340,7 +1427,7 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
             .check(
                 "CAL",
                 app.props.calibration_data.as_flattened(),
-                true,
+                Class::Exact,
                 &mut coverage,
             )
             .map_err(context)?;
@@ -1356,6 +1443,7 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
                 coverage.final_block_breaks += usize::from(bench.port.final_block_break);
             }
         }
+        coverage.transforms += bench.port.transforms as usize;
         coverage.progress += usize::from(state.contains(&format!(" b{GRID_COLOR} r")));
         coverage.wakes += u64::from(bench.port.wakes);
     }
@@ -1381,7 +1469,7 @@ fn check_board<
     let cases = ops.len();
     ops.extend(geometric());
     let smoothed = ops.len();
-    ops.extend(script(POINTS as u32, seed, 1_000));
+    ops.extend(script(POINTS as u32, seed, 1_300));
     let expected = run_oracle(target, &ops);
     let run = |fault, ops: &[Op]| {
         compare::<POINTS, START, WIDTH, ORIGIN>(config, fault, ops, &expected[..ops.len()])
@@ -1410,11 +1498,11 @@ fn check_board<
         coverage.final_block_breaks
     );
     println!(
-        "{target}: {} completed sweeps with a delay or an offset set, {} smoothed",
-        coverage.delayed, coverage.smoothed
+        "{target}: {} completed sweeps with a delay or an offset set, {} smoothed, {} transforms (largest difference {:e} of the array's peak)",
+        coverage.delayed, coverage.smoothed, coverage.transforms, coverage.worst_transformed
     );
     assert!(coverage.completed > 100 && coverage.interrupted > 100 && coverage.progress > 100);
-    assert!(coverage.delayed > 40 && coverage.smoothed > 20);
+    assert!(coverage.delayed > 40 && coverage.smoothed > 20 && coverage.transforms > 60);
     assert!(coverage.near > 100_000 && coverage.exact > 1_000_000);
     assert!(coverage.paused > 100 && coverage.paused_waiting > 30 && coverage.idle_inputs > 30);
     assert!(coverage.completed_in_poll > 10 && coverage.final_block_breaks > 8);
@@ -1440,6 +1528,7 @@ fn check_board<
         Fault::DelayValue,
         Fault::OffsetValue,
         Fault::SmoothMean,
+        Fault::Window,
     ] {
         assert!(
             run(fault, &ops).is_err(),
