@@ -1179,7 +1179,11 @@ fn sleep_inversion_brightness_and_error_guards() {
     let mut calls = 0usize;
     let err = lcd.stream_cells(&mut spi, &mut ws, |_| {
         calls += 1;
-        Some(CellRect { x: 0, y: 0, w: 8, h: 8 })
+        if calls <= 4 {
+            Some(CellRect { x: 0, y: 0, w: 8, h: 8 })
+        } else {
+            None
+        }
     });
     assert_eq!(err, Err(Error::SpiFault));
     assert_eq!(calls, 2, "single fault check after start_write allows one spare pre-render on held fault");
@@ -1241,7 +1245,11 @@ fn sleep_inversion_brightness_and_error_guards() {
     let mut calls = 0usize;
     let err = lcd.stream_cells(&mut spi, &mut ws, |_| {
         calls += 1;
-        Some(CellRect { x: 0, y: 0, w: 4, h: 4 })
+        if calls <= 4 {
+            Some(CellRect { x: 0, y: 0, w: 4, h: 4 })
+        } else {
+            None
+        }
     });
     assert_eq!(err, Err(Error::SpiFault));
     assert_eq!(calls, 2, "single post-start_write fault check allows spare pre-render then stops");
@@ -1269,7 +1277,7 @@ fn sleep_inversion_brightness_and_error_guards() {
         let mut c = 0usize;
         assert!(!Screen::stream_cells(&mut screen, &mut |_| {
             c += 1;
-            rect4
+            if c <= 4 { rect4 } else { None }
         }));
         assert_eq!(c, 2);
     }
@@ -1323,7 +1331,7 @@ fn sleep_inversion_brightness_and_error_guards() {
         let mut c = 0usize;
         assert!(!Screen::stream_cells(&mut screen, &mut |_| {
             c += 1;
-            rect4
+            if c <= 4 { rect4 } else { None }
         }));
         assert_eq!(c, 2);
     }
@@ -1578,17 +1586,25 @@ fn gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote(
         ]
     );
     let mut ws2 = HWorkspace::new();
-    let mut no_remote = NoRemote;
+    let mut fault_remote = RecordingRemote::default();
     model.borrow_mut().fault_after_start_write = Some(0);
     {
-        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws2, &FontSet::H, &mut no_remote);
-        let mut once = false;
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws2, &FontSet::H, &mut fault_remote);
+        let mut c = 0usize;
         assert!(!Screen::stream_cells(&mut screen, &mut |_| {
-            if once { return None; }
-            once = true;
-            Some(Rect { x: 0, y: 0, w: 2, h: 1 })
+            c += 1;
+            if c <= 3 {
+                Some(Rect { x: 0, y: 0, w: 2, h: 1 })
+            } else {
+                None
+            }
         }));
+        assert_eq!(c, 2);
     }
+    assert!(
+        fault_remote.events.is_empty(),
+        "payload fault after start_write must stop before mirroring cell to RemoteMirror"
+    );
     assert!(!model.borrow().fault_latched);
 }
 

@@ -575,9 +575,10 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     /// H/H4, i.e., up to 32x32 pixels). `start_write` joins DMA, RX, and wire
     /// before returning (or before `Drop` releases CS).
     ///
-    /// **Reporting**: checks `tx.faulted()` after `start_write` and clears
-    /// [`SpiBus::take_fault`] at the end of the pass, returning `Err(Error::SpiFault)` on
-    /// fault. An `Err(Error::BufferTooSmall)` exit leaves any pre-existing latched fault intact.
+    /// **Reporting**: checks `tx.faulted()` once per cell after `start_write` (so
+    /// `next_cell` can run once more on a faulted bus) and clears [`SpiBus::take_fault`]
+    /// at the end of the pass, returning `Err(Error::SpiFault)` on fault. An
+    /// `Err(Error::BufferTooSmall)` exit leaves any pre-existing latched fault intact.
     pub fn stream_cells<S: SpiBus, const HALF: usize, F>(
         &mut self,
         spi: &mut S,
