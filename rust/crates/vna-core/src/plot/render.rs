@@ -395,12 +395,9 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             {
                 v -= read(trace.kind, reference);
             }
-            let (pattern, precision) = value_format(trace.kind, reference.is_some());
-            let args = [
-                Arg::Signed(precision),
-                Arg::Float(v),
-                Arg::Str(symbol(trace.kind)),
-            ];
+            let mut buffer = [0; 8];
+            let pattern = value_format(trace.kind, reference.is_some(), &mut buffer);
+            let args = [Arg::Float(v), Arg::Str(symbol(trace.kind))];
             painter.print(x, y, pattern, &args);
             return;
         }

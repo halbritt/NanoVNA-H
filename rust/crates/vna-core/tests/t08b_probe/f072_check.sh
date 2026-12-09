@@ -21,7 +21,7 @@ dump() {
         return 1
     fi
     grep -q '^test result: ok. 1 passed' "$out/dump.log"
-    grep -E 'states had|results loaded' "$out/dump.log" || true
+    grep -E 'states had|results loaded|against the image' "$out/dump.log" || true
 }
 unicorn() {
     uv run --offline --quiet --with unicorn python3 "$@"
@@ -40,6 +40,7 @@ dump dump_frames
 unicorn "$here/f072_frames.py" formats "$elf" "$out/frames"
 T08B_FORMATS="$out/frames.formats" dump dump_frames
 grep -q 'formatter results loaded' "$out/dump.log"
+grep -q 'landed formatter against the image' "$out/dump.log"
 unicorn "$here/f072_frames.py" compare "$elf" "$out/frames" "$out/oracle.so"
 # Negative control: one changed pixel must be found.
 if T08B_CORRUPT=1 T08B_STATES=2 unicorn "$here/f072_frames.py" compare "$elf" "$out/frames" \
