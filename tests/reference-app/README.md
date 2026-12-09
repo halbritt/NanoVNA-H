@@ -1,172 +1,267 @@
 # Whole-application C host oracle (T12a, slice 1)
 
-**Status: M0 proposal.** The directory layout, patch-list form, scenario format and output
-formats below are proposals sent to the acceptance owner (agent-3609). Nothing here is fixed
-until agent-3609 agrees. No build script exists yet (M1).
+**Status: M1, the first version that runs.** The layout and formats below follow the M0
+proposal with the changes agent-3609 (acceptance owner) required in the M0 answer. The
+outputs of S1 and `expected/S1.SHA256SUMS` are proposed for acceptance at M3.
 
-This directory builds the unmodified C firmware at the baseline
-`cb6427c9c20002ebe26efd55808e50daee837bce` (F072 configuration) into one host program. The
-firmware talks to small bus-level device models. A line-based scenario drives the console. Each
-run writes a console transcript, framebuffers, an I2C trace, an LCD bus trace and a manifest.
-The outputs are integration references for T06, T07, T08 and T10. Slice 1 follows the V6 memo
-(agent-3609, VERIFICATION.md section 7 at `67baf7f`) and nothing more.
+This directory builds the C firmware of the baseline
+`cb6427c9c20002ebe26efd55808e50daee837bce` (F072 configuration) into one host program,
+`refapp`. The firmware talks to small bus-level device models. A line-based scenario drives the
+console. Each run writes a console transcript, framebuffers, an I2C trace, an LCD bus trace, an
+event log and a manifest. The outputs are integration references for T06, T07, T08 and T10.
+Slice 1 follows the V6 memo (agent-3609, VERIFICATION.md section 7) and nothing more.
 
-## Proposed layout
+## Commands
+
+Run under the host rule (memory limit, at most 3 compile jobs; `run.sh` starts at most 3):
+
+```
+systemd-run --user --scope -q -p MemoryMax=6G -- tests/reference-app/run.sh check
+tests/reference-app/run.sh build
+tests/reference-app/run.sh run O2 tests/reference-app/scenarios/S1.scn OUTDIR
+tests/reference-app/run.sh arm
+```
+
+| Command | What it does |
+|---|---|
+| `build` | Source farm from the pinned copy plus `patches/series`; macro rule, `bridge.h` rule, ABI probe, `CHPRINTF_USE_FLOAT`; builds `O0`, `O2` and `san`; dependency rule on every object; negative controls of the source rule |
+| `run VARIANT SCENARIO OUTDIR` | One scenario with one build; writes the outputs, `SHA256SUMS` and `manifest.json`; `OUTDIR.stderr` beside it |
+| `check` | `build`; S1 at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/S1.SHA256SUMS`; 12 scenario controls; the 2 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
+| `arm` | The ARM object comparison of each patch entry |
+
+Build output: `~/.cache/build/nanovna-rust-port/reference-app/<worktree>/` (`REFAPP_BUILD`
+names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the repository or to
+`rust/fixtures`. `check` takes about 30 s on proximal.
+
+## Layout
 
 | Path | Content |
 |---|---|
-| `run.sh` | The only entry point: `build`, `run`, `check` (M1) |
-| `patches/series` | Ordered names of the patch-list entries |
-| `patches/NNNN-<file>-<line>-<slug>.patch` | One unified diff per defect, against the baseline tree, with a header (below) |
-| `patches/ubsan-triaged.txt` | UBSan reports accepted without a patch; the argument for each is in this README |
-| `shim/` | Headers the firmware sees in place of ChibiOS and the HAL: `prelude.h` (force-included), `ch.h`, `hal.h`, `halconf.h`, `chprintf.h`; and `spi.h`, `hardware.h`, which include `../base/<name>` and redefine only the bus macros |
-| `glue/` | Firmware-facing C. `app.c` includes `main.c` with `#define main firmware_main` and adapts firmware calls to the models. `os.c` is the main/Thread1 hand-off and virtual time. `runner.c` reads the scenario and writes the outputs |
-| `models/` | Bus-level models, one `.c` and one plain `.h` each, no firmware header, pinned strict flags: `lcd_ili9341`, `i2c_bus` (trace and codec decode), `tone_dut`, `flash`, `cdc_pipe` |
+| `run.sh` | The only entry point |
+| `tools/checks.py` | The mechanical checks `run.sh` calls (standard library only, `python3 -I -B`) |
+| `patches/series`, `patches/NNNN-*.patch` | The patch list: one unified diff per defect with a header |
+| `patches/ubsan-triaged.txt` | UBSan reports accepted without a patch (location and check) |
+| `shim/ch.h`, `shim/hal.h`, `shim/chprintf.h` | What the firmware sees in place of ChibiOS, the HAL and CMSIS |
+| `shim/override/spi.h`, `shim/override/hardware.h`, `names.txt` | Include the firmware headers unchanged, then redefine only the bus and HAL names listed in `names.txt` |
+| `glue/app.c` | Firmware flags. `#define main firmware_main`, `#include "main.c"`; the kernel hooks, the HAL drivers, the peripheral objects and the functions of `hardware.c` and `usbcfg.c` |
+| `glue/bridge.h` | The only interface between firmware-flag code and host-flag code |
+| `glue/os.c`, `glue/os.h` | The two-thread hand-off and virtual time (host flags) |
+| `glue/runner.c` | Scenario reader, bus wiring, checks and outputs (host flags) |
+| `glue/abi_probe.c` | The ABI probe |
+| `models/` | `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`: one `.c` and one plain `.h` each, no firmware header |
 | `scenarios/S1.scn` | Scenario S1 |
-| `controls/` | Seeded changes for the negative controls: `shell-string.patch`, `font-byte.patch` |
+| `expected/S1.SHA256SUMS` | The expected outputs of S1; a change is reviewed like a fixture change |
+| `controls/*.patch` | Seeded firmware changes for the negative controls, each naming the outputs it must change |
 
-Build output goes to `~/.cache/build/nanovna-rust-port/reference-app/<worktree>/` and never
-to `/tmp` or the repository. Nothing is written to `rust/fixtures`.
+## Baseline rule
 
-## Baseline rule and patch list
+Firmware C comes only from the directory `rust/checks/c-baseline` prints: the verified,
+read-only `git archive` of cb6427c. `run.sh` never reads firmware C from the working tree.
 
-`run.sh build` takes the firmware C only from the baseline commit, never from the working tree:
+1. `farm/` has real directories and one link per file into the pinned copy, so a source's own
+   relative includes (`fonts/*.c`: `"../nanovna.h"`) stay in the farm. `base` beside it links
+   to the pinned copy.
+2. A file a patch changes becomes a copy; `git apply` applies `patches/series` in order, and
+   `checks.py patch-offsets` requires every hunk at its stated line (no offset, no fuzz). The
+   sha256 of each patched copy is recorded.
+3. `spi.h` and `hardware.h` in the farm link to `shim/override/`, which include the originals
+   as `../base/<name>`.
+4. Every compile writes `-MD`. The dependency rule resolves each file read:
+   - a firmware source may read the pinned copy (not a file that has a patched copy), the
+     patched copies (sha256 checked again), `shim/` and `/usr` headers;
+   - `glue/app.c` may also read itself and `glue/bridge.h`;
+   - `os.c`, `runner.c` and the models may read only `glue/`, `models/` and `/usr` headers.
+5. Negative controls in every `build`: a changed copy of `lcd.c` in the farm, and an edited
+   patched `plot.c`, must both be refused.
 
-1. `git archive cb6427c` into `base/` (agent-3617's pinned-source helper replaces this step
-   when it lands).
-2. Check `base/` against the commit: every file's git blob id equals the one in
-   `git ls-tree -r cb6427c`, and there are no extra files.
-3. Make the build tree `farm/`: links to `base/`, the two `shim/` headers that replace
-   `spi.h` and `hardware.h`, and copies of the files that a listed patch changes.
-4. Apply `patches/series` in order with `git apply` (no fuzz, no offset).
-5. Enforce: every firmware file the compiler reads is byte-identical to `base/`, except the
-   files a listed patch changes. Those must equal `base/` plus the listed patches exactly.
-   The compiler's dependency output (`-MD`) must name only `farm/`, `base/`, `shim/` and
-   system headers. Any other difference fails the build.
+The firmware translation units are those of the device build (`Makefile` CSRC, F072):
+`main.c` (inside `glue/app.c`), `common.c si5351.c tlv320aic3204.c dsp.c plot.c ui.c lcd.c
+data_storage.c vna_math.c`, `FatFs/ff.c FatFs/ffunicode.c`, the fonts, and the top-level
+`chprintf.c` and `numfont16x22.c` (make finds these in the top directory before VPATH; the
+device dependency files show `chprintf.c` and `numfont16x22.c`). Not compiled, replaced:
+`hardware.c` and `usbcfg.c` (by `glue/app.c`, function by function) and ChibiOS (by `shim/` and
+`glue/`).
 
-Each patch file starts with a header that `git apply` ignores:
+## Patch list
 
-```
-Patch-list entry: 0001
-Location: plot.c:275 (cell_blit_bitmap, clip top)
-Defect: what the C does, and why it is wrong or host-dependent
-Host effect: what happens on x86-64 without the patch, with the evidence
-ARM unchanged: the argument, with the instruction addresses in H.elf at cb6427c or an
-  ARM object comparison of the file built with and without the patch
-Reported: COMPAT.md note to agent-3610 (Cairn reference)
-```
+Each patch file starts with a header (`git apply` skips it): entry, location, baseline, defect,
+change, the ARM argument, and the COMPAT report. The manifest records each patch's sha256.
 
-The patch-list hash in the manifest is the sha256 of `series` followed by each patch file in
-series order.
+| Entry | Location | Defect | ARM evidence |
+|---|---|---|---|
+| 0001 | `plot.c:275` | `y*((w+7)>>3)` with negative `y` is a `uint32_t`; the pointer subtraction relies on 32-bit wraparound and moves `bmp` about 4 GiB on x86-64 (spike: ASan SEGV at `plot.c:278`) | `run.sh arm` |
+| 0002 | `common.c:227-241` | `_delay_8t` is a Thumb asm loop. GCC deletes the non-volatile asm at -O2 (dead output) but keeps it at -O0, where x86-64 cannot assemble it | `run.sh arm`; in H.elf `_delay_8t` at 0x08008d74 is `bx lr` |
 
-**Entry 0001, `plot.c:275`** (from the spike): `bmp -= y*((w+7)>>3)` multiplies a negative
-`int32_t` by a `uint32_t`, so the product is unsigned: 2^32 − |y|·stride. On the 32-bit target
-the pointer subtraction wraps to `bmp + |y|·stride`, which is intended. H.elf at cb6427c (image
-sha256 `87858bc2…`, `BASELINE.md`) has `muls r1, r4` at 0x08009754 and `subs r5, r5, r1` at
-0x08009756. On x86-64 the pointer moves about 4 GiB back, and the spike's unpatched build faults
-at `plot.c:278`. The patch casts the product to `int32_t`. That gives the same `bmp + |y|·stride`
-on both targets.
+`run.sh arm` compiles each changed file with the device's own command (`make -n TARGET=F072
+USE_VERBOSE_COMPILE=yes`, pinned `arm-none-eabi-gcc` 8-2018-q4, ChibiOS from the pinned
+`ChibiOS.7z`, sha256 checked) with and without the patch. It requires the same `objdump -dr`
+and byte-identical objects after `--strip-debug`. Result at M1: both entries pass.
 
-**UBSan triage, not patched** (proposal): `plot.c:298` (`bmp[0]<<24` with `bmp[0]` ≥ 128) and
-`plot.c:305,306` (`1<<31`) overflow `int` in a left shift. ISO C leaves this undefined, but GCC
-documents that it does not treat signed `<<` as undefined: the result is the two's-complement
-bit pattern (GCC manual, "Integers implementation"). That holds for GCC 8 (ARM) and GCC 15
-(host), and `int` is 32 bits on both. Each result is then converted to, or masked with,
-`uint32_t`, so both targets compute the same bits. The sanitizer build keeps UBSan on. It fails
-on any report that is not one of these three locations.
+ChibiOS: until the helper's `chibios` verb lands, `run.sh arm` unpacks `ChibiOS.7z` from the
+pinned copy (`uvx py7zr==1.1.4`) into the build directory. It converts when the verb exists.
 
-## Compiler flags (proposal)
+**UBSan triage, not patched.** `plot.c:298:32` (`bmp[0]<<24` with `bmp[0]` ≥ 128) and
+`plot.c:305:24`, `306:24` (`1<<31`) overflow `int` in a left shift. libubsan names the check
+`invalid-shift-base`. GCC documents signed `<<` as giving the two's-complement bit pattern
+("Integers implementation"), for GCC 8 (ARM) and GCC 15 (host) alike, and each result is then
+used as `uint32_t`, so both targets compute the same bits. The `san` build fails on any other
+report, `invalid-shift-exponent` included (agent-3609: `plot.c:292`). S1 reaches all three
+triaged locations.
 
-| Code | Flags | Reason |
-|---|---|---|
-| Firmware and `glue/app.c` | `-std=c11 -O0` or `-O2`, `-funsigned-char -fshort-enums`, `-fsingle-precision-constant -ffp-contract=off`, `-fno-strict-aliasing -fwrapv` | `arm-none-eabi-gcc` 8-2018-q4 for `cortex-m0` has unsigned `char` and 1-byte enums (checked: `sizeof(enum{A,B})` is 1 on ARM and 4 on the host). `-fsingle-precision-constant` is part of the program's meaning on ARM. `-ffast-math` is left out: its effect depends on optimization decisions, so `-O0` and `-O2` could disagree. The F072 float authority stays with the image under Unicorn |
-| Models | `-std=c11 -O2 -ffp-contract=off`, the same in every build | The spike's 4e-5 difference came from a model built with the firmware's float flags |
-| Host side of `os.c` and `runner.c` | `-std=c11`, no firmware header | They use the C library (ucontext, stdio) and must not see `-fshort-enums` |
+## Macro rule
 
-The firmware is built with the F072 defines of the `Makefile` (`-DARM_MATH_CM0 -DVNA_AUTO_SELECT_RTC_SOURCE`, `VERSION` as in
-the baseline images, `1.2.50-37-gcb6427c`) where they compile on the host. M1 records each
-define it keeps or drops.
+- In `glue/app.c` the only line before `#include "main.c"` is `#define main firmware_main`.
+- `shim/*.h` define no name that the firmware defines (`checks.py macros` collects every
+  `#define` in the firmware outside `tests/`, `ChibiOS/`, `rust/`, `docs/`: 1851 names).
+- `shim/override/*.h` `#undef` and `#define` only the 16 names in `names.txt` (SPI status and
+  data-register macros of `spi.h`; `palSetPad`, `palClearPad` and four `dmaChannel*` macros of
+  `hardware.h`), each after an `#undef` of the original.
+- Any other macro that changes a firmware-defined name needs a patch entry with a full header.
 
-## Two threads and virtual time (proposal)
+## ABI boundary
+
+`os.c`, `runner.c` and the models reach firmware-flag code only through `glue/bridge.h`.
+`checks.py bridge` allows there only fixed-width integers, `size_t`, `void` and pointers: no
+`enum`, `struct`, `union`, plain `char`, `short`, `int`, `long`, floating types or bitfields.
+`glue/abi_probe.c` is compiled with both flag sets: the 12 types that cross must have the same
+size and alignment, and the probe must see `enum` size 1 against 4 and `char` unsigned against
+signed, or it proves nothing.
+
+## Compiler flags and defines
+
+| Code | Flags |
+|---|---|
+| Firmware and `glue/app.c` | `-std=c11 -funsigned-char -fshort-enums -fsingle-precision-constant -ffp-contract=off -fno-strict-aliasing -fno-common -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0`, plus `-O0`, `-O2`, or (san) `-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined` |
+| `os.c`, `runner.c`, models | `-std=c11 -O2 -ffp-contract=off -fno-strict-aliasing -fno-stack-protector -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -Wall -Wextra -Werror` (san adds the sanitizer flags) |
+
+- `arm-none-eabi-gcc` for `cortex-m0` has unsigned `char` and one-byte enums: hence
+  `-funsigned-char -fshort-enums`. `-fsingle-precision-constant` is part of the program's
+  meaning on ARM.
+- Float: no `-ffast-math` (the device uses it; its effect depends on optimization decisions, so
+  O0 and O2 could disagree), `-ffp-contract=off`, x86-64 SSE2 with `FLT_EVAL_METHOD` 0.
+- `-fwrapv` is not used: GCC does not instrument `shift-base` under it, which hid the triaged
+  reports. Without it, signed overflow is undefined as on the device, and the san build reports
+  it.
+- Defines kept (the F072 UDEFS of the `Makefile`): `-DARM_MATH_CM0`,
+  `-DVERSION="1.2.50-37-gcb6427c"` (as the baseline images), `-DVNA_AUTO_SELECT_RTC_SOURCE`.
+  Dropped: the port defines `CORTEX_USE_FPU`, `THUMB`, `THUMB_PRESENT`, `THUMB_NO_INTERWORKING`
+  (ChibiOS port level; no firmware source tests them). From `chconf.h`, not the command line:
+  `CHPRINTF_USE_FLOAT TRUE` (line 527); `build` checks it with `gcc -dM -E chprintf.c`.
+- The `version` command prints `1.2.50`, not the `VERSION` define: `main.c:156-157` does
+  `#undef VERSION` and `#define VERSION "1.2.50"`.
+- `SOURCE_DATE_EPOCH=1796754994` for every compile, so `__DATE__` and `__TIME__` (the `info`
+  command) are those of the baseline image ("Dec  8 2026", "18:36:34"). S1 does not run `info`.
+
+## Two threads and virtual time
 
 The C application has two threads: the shell in `main()` at `NORMALPRIO` and Thread1 at
-`NORMALPRIO-1` (`main.c:3694`). There is no shell thread (`VNA_SHELL_THREAD` is commented out,
-`main.c:37`). `os.c` runs the real `firmware_main()` and the real `Thread1` as two coroutines on
-one host thread. A thread gives up the processor only at a hook point: a sleep, `__WFI()`, a
-console read with an empty queue, the wait in `osalThreadEnqueueTimeoutS`, and
-`osalOsRescheduleS` when it wakes the higher-priority shell. When the shell becomes ready, it
-runs at the next hook point. Time is a virtual tick count (`CH_CFG_ST_FREQUENCY` = 100000,
-`chconf.h:51`, 10 µs per tick). It advances only to the next event: a sleep deadline, the audio
-block interrupt every 25 ticks once I2S is started (192 kHz, 48 samples per block,
-`nanovna.h:129,134`), or a console byte arriving. There is no wall clock and no host randomness.
-The audio interrupt handler runs on every block, as on the device. It does nothing while
-`wait_count` is zero (`main.c:1197-1198`).
+`NORMALPRIO-1`. `os.c` runs each on a host thread, but only one runs at a time: the scheduler
+hands a baton (a semaphore) to one thread and waits until it reaches a hook point. Hook points:
+`chThdSleep`, `__WFI()`, `osalThreadEnqueueTimeoutS`, `osalOsRescheduleS` when a higher-priority
+thread is ready, and a console read with too few bytes. The order depends only on virtual time
+and priorities.
 
-## Scenario format (proposal)
+- Time is a tick count (`CH_CFG_ST_FREQUENCY` 100000: 10 µs). It advances only when every
+  thread is blocked, to the next event: a sleep deadline, or the audio block every 25 ticks
+  after `initI2S` (48 frames at 192 kHz). Sleeps shorter than `CH_CFG_ST_TIMEDELTA` (2 ticks)
+  last 2 ticks. No wall clock, no host randomness.
+- At one tick: sleep deadlines (thread order), then the audio block (the I2S handler runs in
+  scheduler context, as an interrupt), then every `__WFI()` thread wakes if anything happened.
+  A console `send` wakes the console reader and `__WFI()` threads (the USB interrupt).
+- The ready thread with the highest priority runs. Failures stop the run with exit 3: a sleep
+  or `__WFI()` with the system lock held, a wait without it, more than two threads, a finite
+  queue timeout, 50 million system-time reads without a hook point (a spin), and every
+  peripheral use that slice 1 does not model (SD1, SPI2, I2C reads, DFU, reset).
+- Each run has a wall-clock limit (`REFAPP_TIMEOUT`, 120 s) and runs with `setarch -R` in a
+  memory-limited scope.
 
-One directive per line. `#` starts a comment. Tokens are separated by spaces. Strings are in
-double quotes with the escapes `\r \n \t \\ \" \xHH`. Durations are integers with `us`, `ms`
-or `s`, in virtual time.
+## Device at tick 0
 
-| Directive | Meaning |
+USB active (`USBD1` in `USB_ACTIVE`, the console is `SDU1`). Flash: 128 KiB at 0x08000000,
+erased to 0xFF, so the firmware loads its defaults, `CALSTAT_APPLY` is clear and data is raw.
+RTC: TR 0x00120000, DR 0x00265208 (2026-12-08 12:00:00), clocked from LSE; the registers do
+not advance. Battery 4100 mV. No touch, no button. Backup registers 0. No SD card (MISO reads
+0xFF). Output pins as `board.h` initializes them. The manifest states the same.
+
+## Scenario format (`nanovna-scenario 1`)
+
+One directive per line; `#` outside a string starts a comment. Strings are in double quotes
+with `\r \n \t \\ \" \xHH`. Durations are integers with `us`, `ms` or `s` and must be a whole
+number of ticks.
+
+| Line | Meaning |
 |---|---|
-| `scenario NAME` | First line. Outputs go to `<out>/<opt>/NAME/` |
-| `board F072` | Only F072 in slice 1 |
-| `dut tone refl=0.5 trans=0.8` | Tone DUT: reflection and transmission magnitudes; phase −f/1 MHz and −f/2 MHz rad as in the spike |
+| `nanovna-scenario 1` | Required first line |
+| `scenario NAME`, `board F072`, `dut tone refl=X trans=Y` | Required, in this order, once |
 | `run for DURATION` | Advance virtual time; the threads run meanwhile |
-| `run until console-wait [limit DURATION]` | Run until the shell blocks reading the console with an empty queue, then stop everything there. Default limit 60 s; reaching it fails the run |
-| `send "BYTES"` | Put bytes into the console receive queue at the current virtual time |
-| `frame NAME` | Write the framebuffer now as `NAME.rgb565` and `NAME.ppm` |
-| `expect-capture` | Check: the reply to the last `capture` command equals the framebuffer now |
-| `expect-magnitude CMD s11=X s21=Y tol=T` | Check: in the reply to the last `CMD` (`scan` or `data`), every complex value has the given magnitude within T |
-| `end` | Optional last line |
+| `run until console-wait [limit DURATION]` | Run until the shell waits for console bytes that have not arrived (default limit 60 s; reaching it fails) |
+| `send "BYTES"` | Put bytes into the console receive queue now |
+| `frame NAME` | Write `NAME.rgb565` and `NAME.ppm` |
+| `expect-capture` | The reply to the last send, which must be `capture\r`, is exactly 153,600 bytes and equals the framebuffer now |
+| `expect-magnitude scan s11=X s21=Y tol=T` | The last send is `scan START STOP POINTS MASK\r` (text output); `s11` needs MASK bit 2, `s21` bit 4; the reply has exactly POINTS rows of strictly parsed decimals; every selected complex value has the magnitude within T |
+| `expect-magnitude data s=X points=N tol=T` | The last send is a `data` command; exactly N rows of two decimals; every magnitude within T |
+| `end` | Required last line |
 
-A failed `expect-*` or limit stops the run with a nonzero exit status and a message.
-Conditions on internal firmware events (for example "one sweep done") are not in slice 1; they
-are a slice 2 proposal.
+Unknown or repeated header directives, anything after `end` and a missing `end` are refused
+before the run (exit 2). The reply to a send is anchored at both ends: after the echo of the
+line and the echoed CR LF, up to the prompt `ch> ` that ends the console output at the next
+console-wait. It is never searched for inside binary data. An `expect-*` needs a console-wait
+after its send. A failed check is logged and the run exits 1 at the end; model and scheduler
+errors exit 3.
 
-## Outputs (proposal)
+## Outputs
 
 | File | Content |
 |---|---|
-| `console.bin` | Every byte the firmware wrote to the console, in order: echo, prompts, text and binary replies (`capture`) |
-| `NAME.rgb565` | 320 × 240 pixels, row-major from the top left, 2 bytes per pixel, high byte first (R5 G6 B5), as the panel receives them in RAMWR. Memory as addressed by CASET/RASET; MADCTL is not applied. The `capture` reply uses the same bytes |
-| `NAME.ppm` | The same image as P6 with 8-bit channels (5 and 6 bits left-aligned); for viewing |
-| `i2c.trace` | One line per transaction: tick, address, bytes in hex; codec writes decoded (page, register, selected input channel) |
-| `lcd.trace` | One line per command: tick, command, parameter bytes; a RAMWR or RAMRD stream as its window, pixel count and CRC-32 |
-| `events.log` | Each directive with its tick, the bytes sent, and the result of each check |
-| `SHA256SUMS` | sha256 of every output above (`sha256sum -c` format) |
-| `manifest.txt` | Scenario sha256, baseline commit and tree id, patch-list hash and entries, compiler version, flags per code class, optimization level, the command line |
+| `console.bin` | Every byte the firmware wrote to the console: echo, prompts, text and binary replies |
+| `NAME.rgb565` | 320 × 240, row-major from the top left, 2 bytes per pixel, high byte first, as RAMWR carries it; memory as addressed by CASET/RASET |
+| `NAME.ppm` | The same as P6, channels left-aligned to 8 bits |
+| `i2c.trace` | Header line, then one line per write: tick, 7-bit address, bytes; codec (0x18) page and selected input decoded |
+| `lcd.trace` | Header line (tick unit, CRC-32/ISO-HDLC as `zlib.crc32`), then one line per command; RAMWR/RAMRD as window, pixel count, CRC |
+| `events.log` | Header, each directive with its tick and result, the summary line (scheduler, LCD, I2C, flash, console counts) |
+| `SHA256SUMS` | sha256 of every file except itself and `manifest.json` |
+| `manifest.json` | Sorted keys, final newline: baseline, scenario sha256, variant and flags, compiler, defines, float rules, sources, replaced code, patches, tick unit, device at tick 0, exit status, bench status. No absolute path, no time: two runs of one variant give the same bytes |
 
-`run.sh check` compares `SHA256SUMS` from two runs at `-O0` and two at `-O2`; they must be
-identical. The manifest differs by design (it records the optimization level).
+The LCD model fails the run on a MADCTL write other than 0x28, the value init writes
+(`lcd.c:447`), because slice 1 does not model the memory access order.
 
-## Acceptance points (from the memo; judged by agent-3609)
+## Acceptance points (judged by agent-3609)
 
-1. It builds from cb6427c with only the listed, reviewed patches.
-2. S1, run twice and at `-O0` and `-O2`, gives an identical sha256 for every output.
-3. `capture` over the console equals the model framebuffer.
-4. The model's 0.5 and 0.8 magnitudes are recovered within 1e-4.
-5. A seeded change to a shell string or to a font byte is flagged. Both are runnable negative
-   controls: `run.sh check` builds each seeded variant (allowed only in control mode), runs S1,
-   and passes only if the outputs differ from the clean run.
-6. The bench cross-check is BLOCKED until the F072 unit runs cb6427c.
+| Point | M1 result (`run.sh check`, 2026-12-08) |
+|---|---|
+| 1. Builds from cb6427c with only listed, reviewed patches | Pinned copy only; patches 0001 and 0002; dependency rule and its 2 negative controls pass; both patches pass the ARM comparison |
+| 2. S1 twice, O0 and O2: identical sha256 | Same `SHA256SUMS` for O2 twice, O0, and san; same manifest for O2 twice; equal to `expected/S1.SHA256SUMS` |
+| 3. Capture equals the model framebuffer | `expect-capture`: 153,600 bytes equal |
+| 4. 0.5 and 0.8 recovered within 1e-4 | `scan`: largest deviation 2.706e-05 (S11 and S21); `data 0`: 2.637e-05 |
+| 5. Seeded shell string and font byte flagged | `shell-string` changes `console.bin`; `font-byte` changes all four frames, `console.bin` and `lcd.trace` |
+| 6. Bench cross-check | BLOCKED: no NanoVNA bench on this host |
 
 ## What this cannot prove
 
-Real timing; thread interleavings other than switches at hook points (ChibiOS can preempt
-anywhere); ARM float results (the host is not ARM software float; for F072 the image under
-Unicorn stays the authority); hardware behaviour of the panel, codec, synthesizer and USB;
-anything outside slice 1 (SD, touch, buttons, the preemptive scheduler, F303).
+- Anything `glue/app.c` replaces: `hardware.c` (ADC, DAC, EXTI, flash, GPIO, I2C, I2S, RTC
+  drivers), `usbcfg.c` and the USB stack, and ChibiOS (scheduler, timers, queues). The
+  firmware's calls into them are exercised; their own C is not.
+- Device timing and other thread interleavings: a switch happens only at a hook point (ChibiOS
+  preempts at any interrupt); interrupts happen only while every thread is blocked; SPI DMA
+  finishes at once; busy-wait delays take no time (on the device `_delay_8t` is also empty).
+- ARM float results: the host does not use `-ffast-math` and is not ARM software float. Known
+  differences: H.elf computes group delay in fast-math order; for F072 the image under Unicorn
+  stays the float authority.
+- `x % 0`: x86-64 traps where ARM's `__aeabi_uidivmod` returns x (CW mode). S1 does not reach
+  it; a scenario that does needs a patch entry first.
+- The DUT sees the frequency in firmware state (`si5351_get_frequency()`, `config._IF_freq`),
+  not one decoded from the Si5351 register writes; the I2C trace records those writes.
+- Hardware behaviour of the panel, codec, synthesizer and USB beyond the models; I2C reads
+  (none occur in the compiled code); RTC advance.
+- Anything outside slice 1: SD card, touch, buttons, the preemptive scheduler, F303.
 
-## M0 evidence (2026-12-08)
+## Line counts (M1)
 
-The spike was copied unchanged to `~/.cache/build/nanovna-rust-port/t12a/spike-copy`
-(sha256 of each file in `spike-copy.SHA256SUMS`) and rebuilt there from `git archive cb6427c`
-with `cc` 15.2.0:
+`shim/` 434 (with `override/`), `models/` 610, `glue/` 1487 (`runner.c` 729, `app.c` 375,
+`os.c` 275, the rest 133), `run.sh` 396, `tools/checks.py` 291.
 
-| Command | Result |
-|---|---|
-| `spike-copy/build.sh ~/.cache/build/nanovna-rust-port/t12a/spike-app` | rc 0, 4.2 s; `transcript.txt`, `boot.ppm`, `main.ppm`, `after_scan.ppm` byte-identical to the spike's `SHA256SUMS` |
-| `spike-copy/build.sh --asan …/spike-asan` | rc 0, 10.3 s; UBSan at `plot.c:298:32`, `305:24`, `306:24` only; the four outputs are identical to the `-O2` run |
-| `spike-copy/build.sh --unpatched …/spike-unpatched` | rc 1; ASan SEGV at `plot.c:278` in `cell_blit_bitmap`, address about 2^32 below the image |
+## Slice 2 proposals (not in this slice)
+
+Conditions on firmware events ("one sweep done"); the SD card model with FatFs; touch and
+buttons; F303; an RTC that advances with virtual time; a Si5351 register decode to check the
+frequency the firmware sets against `si5351_get_frequency()`.

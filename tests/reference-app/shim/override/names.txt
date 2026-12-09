@@ -1,0 +1,21 @@
+# The only names shim/override/ may #undef and #define (README, "Macro rule").
+# Each is a bus or HAL access macro: the firmware header defines it as a
+# register access, and the override routes that access to the glue. No other
+# firmware-defined name changes without a patch entry.
+# file        name                       kind
+spi.h         SPI_RX_IS_NOT_EMPTY        bus: SPI status register
+spi.h         SPI_RX_IS_EMPTY            bus: SPI status register
+spi.h         SPI_TX_IS_NOT_EMPTY        bus: SPI status register
+spi.h         SPI_TX_IS_EMPTY            bus: SPI status register
+spi.h         SPI_IS_BUSY                bus: SPI status register
+spi.h         SPI_IN_TX_RX               bus: SPI status register
+spi.h         SPI_WRITE_8BIT             bus: SPI data register
+spi.h         SPI_WRITE_16BIT            bus: SPI data register
+spi.h         SPI_READ_8BIT              bus: SPI data register
+spi.h         SPI_READ_16BIT             bus: SPI data register
+hardware.h    palSetPad                  HAL: ChibiOS PAL name, GPIO BSRR write
+hardware.h    palClearPad                HAL: ChibiOS PAL name, GPIO BRR write
+hardware.h    dmaChannelSetMemory        HAL: ChibiOS DMA name, CMAR write
+hardware.h    dmaChannelSetPeripheral    HAL: ChibiOS DMA name, CPAR write
+hardware.h    dmaChannelSetMode          HAL: ChibiOS DMA name, CCR write
+hardware.h    dmaChannelEnable           HAL: ChibiOS DMA name, CCR write
