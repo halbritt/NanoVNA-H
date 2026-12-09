@@ -52,7 +52,7 @@ pub(super) fn seal<T: Record>(record: &mut T, magic: u32) -> &[u16] {
     unsafe { slice::from_raw_parts(words.as_ptr().cast(), bytes / 2) }
 }
 
-fn checksum_bytes(seed: u32, payload: &[[u8; 4]]) -> u32 {
+pub(super) fn checksum_bytes(seed: u32, payload: &[[u8; 4]]) -> u32 {
     if !payload.as_ptr().cast::<u32>().is_aligned() {
         return payload.iter().fold(seed, |sum, word| {
             sum.rotate_left(1).wrapping_add(u32::from_le_bytes(*word))
@@ -127,6 +127,18 @@ pub(super) fn decode_bytes(
         *dest = *source;
     }
     Ok(())
+}
+
+/// A complete C record image with this magic and a right checksum.
+pub(super) fn valid(image: &[u8], magic: u32) -> bool {
+    let (words, remainder) = image.as_chunks::<4>();
+    matches!(
+        words,
+        [header, payload @ .., checksum]
+            if remainder.is_empty()
+                && u32::from_le_bytes(*header) == magic
+                && checksum_bytes(magic, payload) == u32::from_le_bytes(*checksum)
+    )
 }
 
 pub(super) fn bytes(words: &[u16]) -> &[u8] {

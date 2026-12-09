@@ -1,5 +1,6 @@
 //! NanoVNA flash layouts and verified save/recall operations.
 
+pub mod a24;
 mod format;
 #[allow(unsafe_code)]
 mod raw;
@@ -35,6 +36,10 @@ pub const H: Layout<H_POINTS> = Layout(());
 pub const H4: Layout<H4_POINTS> = Layout(());
 
 impl<const POINTS: usize> Layout<POINTS> {
+    /// The F072 board keeps split records when the feature `a24-storage`
+    /// selects storage layout A24 (a24.rs). The F303 board has the C layout.
+    pub const SPLIT: bool = cfg!(feature = "a24-storage") && POINTS == H_POINTS;
+
     const fn board(self) -> board::Storage {
         if POINTS == H_POINTS {
             board::H.storage
@@ -59,8 +64,9 @@ impl<const POINTS: usize> Layout<POINTS> {
         self.board().start
     }
 
+    /// The address of the C record of a slot. A split record has none.
     pub const fn slot_address(self, slot: u16) -> Option<u32> {
-        if slot < self.slots() {
+        if slot < self.slots() && !Self::SPLIT {
             Some(self.storage_start() + slot as u32 * self.slot_size())
         } else {
             None
@@ -69,17 +75,28 @@ impl<const POINTS: usize> Layout<POINTS> {
 }
 
 const _: () = {
-    assert!(H.storage_start() == 0x0801_8000);
+    if Layout::<H_POINTS>::SPLIT {
+        // The board description, the linker script of the board and a24.rs
+        // must name the same first record, slot size and slot count.
+        assert!(H.storage_start() == a24::START);
+        assert!(H.slot_size() == a24::SLOT_BYTES);
+        assert!(H.slots() == a24::SLOTS);
+        assert!(H.storage_start() + H.slots() as u32 * H.slot_size() == a24::METADATA);
+        assert!(board::H.storage.flash_end == a24::END);
+    } else {
+        assert!(H.storage_start() == 0x0801_8000);
+        assert!(H.config_address() == 0x0801_f800);
+        assert!(H.storage_start() + H.slots() as u32 * H.slot_size() == H.config_address());
+        assert!(HProperties::SIZE <= H.slot_size() as usize);
+    }
+    assert!(!Layout::<H4_POINTS>::SPLIT);
     assert!(H4.storage_start() == 0x0802_3800);
-    assert!(H.config_address() == 0x0801_f800);
     assert!(H4.config_address() == 0x0803_f800);
-    assert!(H.storage_start() + H.slots() as u32 * H.slot_size() == H.config_address());
     assert!(H4.storage_start() + H4.slots() as u32 * H4.slot_size() == H4.config_address());
     assert!(CONFIG_REGION_SIZE % PAGE_SIZE == 0);
     assert!(H.slot_size() % PAGE_SIZE == 0);
     assert!(H4.slot_size() % PAGE_SIZE == 0);
     assert!(CONFIG_SIZE <= CONFIG_REGION_SIZE as usize);
-    assert!(HProperties::SIZE <= H.slot_size() as usize);
     assert!(H4Properties::SIZE <= H4.slot_size() as usize);
 };
 
@@ -138,11 +155,12 @@ impl<const POINTS: usize> Storage<POINTS> {
         flash: &mut F,
         config: &mut Config,
     ) -> Result<(), Error<F::Error>> {
-        save(
-            flash,
-            self.layout.config_address(),
-            raw::seal(config, CONFIG_MAGIC),
-        )
+        let record = raw::seal(config, CONFIG_MAGIC);
+        if Layout::<POINTS>::SPLIT {
+            a24::save_config(flash, record)
+        } else {
+            save(flash, self.layout.config_address(), record)
+        }
     }
 
     pub fn recall_config<F: Flash>(
@@ -150,13 +168,12 @@ impl<const POINTS: usize> Storage<POINTS> {
         flash: &F,
         config: &mut Config,
     ) -> Result<(), Error<F::Error>> {
-        recall(
-            flash,
-            self.layout.config_address(),
-            raw::record_bytes(config),
-            CONFIG_MAGIC,
-            0,
-        )?;
+        let record = raw::record_bytes(config);
+        if Layout::<POINTS>::SPLIT {
+            a24::recall_config(flash, record)?;
+        } else {
+            recall(flash, self.layout.config_address(), record, CONFIG_MAGIC, 0)?;
+        }
         config.harmonic_threshold = config.harmonic_threshold.clamp(260_000_000, 300_000_110);
         Ok(())
     }
@@ -169,8 +186,13 @@ impl<const POINTS: usize> Storage<POINTS> {
         slot: u16,
         properties: &mut Properties<POINTS>,
     ) -> Result<(), Error<F::Error>> {
-        let address = self.layout.slot_address(slot).ok_or(Error::InvalidSlot)?;
-        let result = save(flash, address, raw::seal(properties, PROPERTIES_MAGIC));
+        let record = raw::seal(properties, PROPERTIES_MAGIC);
+        let result = if Layout::<POINTS>::SPLIT {
+            a24::save_slot(flash, slot, record)
+        } else {
+            let address = self.layout.slot_address(slot).ok_or(Error::InvalidSlot)?;
+            save(flash, address, record)
+        };
         if result.is_ok() {
             self.last_slot = slot;
         } else if self.last_slot == slot {
@@ -192,14 +214,13 @@ impl<const POINTS: usize> Storage<POINTS> {
         if slot == NO_SAVE_SLOT {
             return Ok(Recall::Detached);
         }
-        let address = self.layout.slot_address(slot).ok_or(Error::InvalidSlot)?;
-        recall(
-            flash,
-            address,
-            raw::record_bytes(properties),
-            PROPERTIES_MAGIC,
-            POINTS as u16,
-        )?;
+        let record = raw::record_bytes(properties);
+        if Layout::<POINTS>::SPLIT {
+            a24::recall_slot(flash, slot, record)?;
+        } else {
+            let address = self.layout.slot_address(slot).ok_or(Error::InvalidSlot)?;
+            recall(flash, address, record, PROPERTIES_MAGIC, POINTS as u16)?;
+        }
         if !can_apply(properties.calibration_status) {
             properties.calibration_status &= !APPLY;
         }
@@ -207,8 +228,27 @@ impl<const POINTS: usize> Storage<POINTS> {
         Ok(Recall::Loaded)
     }
 
+    /// The sweep start and stop of a saved slot for the slot menu
+    /// (`ui_set_slot_label`, ui.c:829), when the slot holds a valid image.
+    /// As in C, the sweep point count of the image is not looked at.
+    pub fn slot_label<F: Flash>(&self, flash: &F, slot: u16) -> Option<[u32; 2]> {
+        if Layout::<POINTS>::SPLIT {
+            return a24::slot_label(flash, slot);
+        }
+        let address = self.layout.slot_address(slot)?;
+        let image = flash.view(address, Properties::<POINTS>::SIZE).ok()?;
+        let [_, start, stop, ..] = image.as_chunks::<4>().0 else {
+            return None;
+        };
+        raw::valid(image, PROPERTIES_MAGIC)
+            .then(|| [u32::from_le_bytes(*start), u32::from_le_bytes(*stop)])
+    }
+
     pub fn clear<F: Flash>(&mut self, flash: &mut F) -> Result<(), Error<F::Error>> {
         self.detach();
+        if Layout::<POINTS>::SPLIT {
+            return a24::clear(flash);
+        }
         let start = self.layout.storage_start();
         let end = self.layout.config_address() + CONFIG_REGION_SIZE;
         erase(flash, start, end)
