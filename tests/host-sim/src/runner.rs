@@ -1,0 +1,1126 @@
+//! Production `vna-app` host scenario runner (T11 M2).
+//!
+//! Runs `no_std` `vna-app` (`load_config`, `boot`, `step`) against the shared
+//! C bus models (`tests/sim-models/`) on a strictly lockstepped single worker
+//! thread so `run for` / `run until console-wait` / `frame` pause cleanly even
+//! inside `boot()` delays, with zero cross-thread sharing of `!Send` models.
+
+use std::cell::{Cell, RefCell};
+use std::fs;
+use std::marker::PhantomData;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, Condvar, Mutex, Once};
+use std::thread;
+
+use vna_core::app::{self, AppState};
+use vna_core::dsp::{Accumulate, F072Accumulator, SinCosTable};
+use vna_core::plot;
+use vna_core::storage::H_POINTS;
+use vna_core::sweep::{self, Acquisition};
+use vna_hal::board::H;
+use vna_hal::workspace::HWorkspace;
+use vna_hal::{AUDIO_FRAMES, AudioBlock, AudioBlockSink, Cdc, Monotonic, SystemControl, Ticks};
+use vna_sim::{SimExit, TimedSpi};
+
+use crate::adapters::{
+    BoundedSystem, FlashSnapshot, SimAdc, SimAudioSource, SimCdc, SimClock, SimDac,
+    SimDisplaySpi, SimFlash, SimI2c, SimInputs, SimLcdResetPin, SimPin, SimRtc, SimScheduler,
+    SimUart, TimeGate,
+};
+use crate::ffi::{CdcPipeModel, I2cBusModel, LcdModel, Si5351Decode, ToneDutModel};
+use crate::limits::{
+    DEFAULT_WALL_TIMEOUT_MS, LimitExceeded, SimAbort, SimLimits, abort_sim,
+};
+use crate::record::{RecordBundle, sha256_hex};
+use crate::scenario::{BoardKind, Directive, Scenario, parse_scenario};
+
+thread_local! {
+    static REFERENCE_TABLE: RefCell<SinCosTable> = const { RefCell::new(SinCosTable::ZERO) };
+}
+
+#[derive(Clone, Copy)]
+struct SimSums(F072Accumulator);
+
+impl sweep::Accumulator for SimSums {
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn process(&mut self, block: &AudioBlock) {
+        REFERENCE_TABLE.with(|t| self.0.process(&t.borrow(), block));
+    }
+    fn gamma(&self) -> [f32; 2] {
+        self.0.gamma()
+    }
+}
+
+struct DumpState {
+    buf: Vec<i16>,
+    remaining: usize,
+    lane: usize,
+}
+
+struct SimAudioState {
+    gate: Acquisition<SimSums>,
+    irq_sums: RefCell<SimSums>,
+    dump: RefCell<DumpState>,
+}
+
+struct SimAudio(Rc<SimAudioState>);
+
+impl vna_app::Audio for SimAudio {
+    type Sums = SimSums;
+    fn gate(&self) -> &Acquisition<SimSums> {
+        &self.0.gate
+    }
+    fn reference(&mut self, offset: i32) {
+        let mut table = SinCosTable::ZERO;
+        table.generate(offset);
+        REFERENCE_TABLE.with(|t| *t.borrow_mut() = table);
+    }
+    fn capture(
+        &mut self,
+        now: u32,
+        delay: u32,
+        bandwidth: u16,
+        lane: Option<bool>,
+        samples: &mut [i16; 192],
+        system: &mut impl SystemControl,
+    ) {
+        {
+            let mut d = self.0.dump.borrow_mut();
+            d.buf.clear();
+            d.remaining = samples.len();
+            if let Some(ch) = lane {
+                d.lane = usize::from(ch);
+            }
+        }
+        self.0.gate.start_blocks(
+            now,
+            delay,
+            bandwidth.wrapping_add(2),
+            (samples.len() / AUDIO_FRAMES) as u16,
+        );
+        while self.0.dump.borrow().remaining != 0 {
+            system.wait_for_interrupt();
+        }
+        samples.copy_from_slice(&self.0.dump.borrow().buf[..192]);
+    }
+}
+
+struct SimAudioSink {
+    state: Rc<SimAudioState>,
+    clock: Rc<SimClock>,
+}
+
+impl AudioBlockSink for SimAudioSink {
+    fn samples(&mut self, _seq: u32, _disc: bool, block: &AudioBlock) {
+        let now = self.clock.now().0;
+        let counted = {
+            let mut sums = self.state.irq_sums.borrow_mut();
+            self.state.gate.block(&mut *sums, now, block)
+        };
+        if counted {
+            let mut d = self.state.dump.borrow_mut();
+            if d.remaining > 0 {
+                let count = d.remaining.min(block.len());
+                let lane = d.lane;
+                for sample in block.iter().take(count) {
+                    d.buf.push(sample[lane]);
+                }
+                d.remaining -= count;
+            }
+        }
+    }
+}
+
+struct HostHal<'a>(PhantomData<&'a ()>);
+
+impl<'a> vna_app::Hal<H_POINTS> for HostHal<'a> {
+    type Board = plot::H;
+    type Pin = SimPin;
+    type Spi = TimedSpi<'a, SimDisplaySpi>;
+    type I2c = SimI2c;
+    type Flash = SimFlash;
+    type Rtc = SimRtc;
+    type Adc = SimAdc;
+    type Dac = SimDac;
+    const BACKLIGHT_CHANNEL: u8 = 0;
+    type System = BoundedSystem;
+    type Inputs = SimInputs;
+    fn input_request(input: u8) -> u8 {
+        if input == 0 { app::op::TOUCH } else { app::op::LEVER }
+    }
+    fn buttons(_inputs: &Self::Inputs) -> u8 {
+        0
+    }
+    fn touch_channel(axis: vna_core::ui::TouchAxis) -> u8 {
+        match axis {
+            vna_core::ui::TouchAxis::X => 0,
+            vna_core::ui::TouchAxis::Y => 1,
+        }
+    }
+    type Clock = SimClock;
+    type Audio = SimAudio;
+}
+
+struct RunnerShutdown;
+
+fn install_quiet_shutdown_hook() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if info.payload().is::<RunnerShutdown>() {
+                return;
+            }
+            prev(info);
+        }));
+    });
+}
+
+fn format_duration_ticks(ticks: u64) -> String {
+    let us = ticks.saturating_mul(10);
+    if us.is_multiple_of(1_000_000) {
+        format!("{}s", us / 1_000_000)
+    } else if us.is_multiple_of(1_000) {
+        format!("{}ms", us / 1_000)
+    } else {
+        format!("{us}us")
+    }
+}
+
+enum DriverCmd {
+    RunFor { ticks: u64 },
+    RunUntilConsoleWait { limit_ticks: u64 },
+    SendConsole(Vec<u8>),
+    SnapshotFrame,
+    ReadConsoleSlice { start: usize, end: usize },
+    ReadFlash { at: u32, size: u32 },
+    Shutdown,
+}
+
+enum WorkerReply {
+    StoppedTime { tick: u64 },
+    StoppedConsoleWait { tick: u64, tx_len: usize },
+    Sent { tick: u64, tx_before: usize },
+    Frame { tick: u64, bytes: Vec<u8> },
+    ConsoleSlice(Vec<u8>),
+    FlashSlice(Option<Vec<u8>>),
+    Aborted { tick: u64, reason: String, exit_status: i32 },
+    Finished,
+}
+
+struct SyncState {
+    cmd: Option<DriverCmd>,
+    reply: Option<WorkerReply>,
+}
+
+struct SyncChannel {
+    mu: Mutex<SyncState>,
+    cv: Condvar,
+}
+
+impl SyncChannel {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(SyncState { cmd: None, reply: None }),
+            cv: Condvar::new(),
+        }
+    }
+    fn request(&self, cmd: DriverCmd) -> WorkerReply {
+        let mut g = self.mu.lock().unwrap();
+        g.cmd = Some(cmd);
+        self.cv.notify_one();
+        while g.reply.is_none() {
+            g = self.cv.wait(g).unwrap();
+        }
+        g.reply.take().unwrap()
+    }
+    fn respond_and_wait(&self, reply: Option<WorkerReply>) -> DriverCmd {
+        let mut g = self.mu.lock().unwrap();
+        if let Some(r) = reply {
+            g.reply = Some(r);
+            self.cv.notify_one();
+        }
+        while g.cmd.is_none() {
+            g = self.cv.wait(g).unwrap();
+        }
+        g.cmd.take().unwrap()
+    }
+    fn send_final(&self, reply: WorkerReply) {
+        let mut g = self.mu.lock().unwrap();
+        g.reply = Some(reply);
+        self.cv.notify_one();
+    }
+}
+
+struct WorkerBridge {
+    deadline_us: Cell<Option<u64>>,
+    stop_on_console_wait: Cell<bool>,
+    console_waiting: Cell<bool>,
+    console_in_bytes: Cell<usize>,
+    clock: Rc<SimClock>,
+    scheduler: Rc<RefCell<SimScheduler>>,
+    lcd: Rc<RefCell<LcdModel>>,
+    cdc_pipe: Rc<RefCell<CdcPipeModel>>,
+    flash_snap: Rc<RefCell<FlashSnapshot>>,
+    ch: Arc<SyncChannel>,
+}
+
+impl WorkerBridge {
+    fn set_console_waiting(&self, waiting: bool) {
+        self.console_waiting.set(waiting);
+    }
+    fn on_console_read_empty(&self) {
+        self.console_waiting.set(true);
+        if self.stop_on_console_wait.get() {
+            let reply = WorkerReply::StoppedConsoleWait {
+                tick: self.clock.now_ticks64(),
+                tx_len: self.cdc_pipe.borrow().tx_bytes().len(),
+            };
+            self.service_driver(Some(reply));
+        }
+    }
+    fn service_driver(&self, mut pending_reply: Option<WorkerReply>) {
+        self.deadline_us.set(None);
+        self.stop_on_console_wait.set(false);
+        loop {
+            let cmd = self.ch.respond_and_wait(pending_reply.take());
+            match cmd {
+                DriverCmd::RunFor { ticks } => {
+                    self.scheduler.borrow_mut().reset_directive_budget();
+                    let target = self.clock.now_us().saturating_add(ticks.saturating_mul(10));
+                    self.deadline_us.set(Some(target));
+                    self.stop_on_console_wait.set(false);
+                    return;
+                }
+                DriverCmd::RunUntilConsoleWait { limit_ticks } => {
+                    self.scheduler.borrow_mut().reset_directive_budget();
+                    if self.console_waiting.get() && self.cdc_pipe.borrow().rx_available() == 0 {
+                        pending_reply = Some(WorkerReply::StoppedConsoleWait {
+                            tick: self.clock.now_ticks64(),
+                            tx_len: self.cdc_pipe.borrow().tx_bytes().len(),
+                        });
+                        continue;
+                    }
+                    let target = self.clock.now_us().saturating_add(limit_ticks.saturating_mul(10));
+                    self.deadline_us.set(Some(target));
+                    self.stop_on_console_wait.set(true);
+                    return;
+                }
+                DriverCmd::SendConsole(bytes) => {
+                    let tx_before = self.cdc_pipe.borrow().tx_bytes().len();
+                    if let Err(err) = self.cdc_pipe.borrow_mut().host_send(&bytes) {
+                        abort_sim(err);
+                    }
+                    self.console_in_bytes
+                        .set(self.console_in_bytes.get().saturating_add(bytes.len()));
+                    self.console_waiting.set(false);
+                    pending_reply = Some(WorkerReply::Sent {
+                        tick: self.clock.now_ticks64(),
+                        tx_before,
+                    });
+                }
+                DriverCmd::SnapshotFrame => {
+                    let bytes = self.lcd.borrow().frame_bytes();
+                    pending_reply = Some(WorkerReply::Frame {
+                        tick: self.clock.now_ticks64(),
+                        bytes,
+                    });
+                }
+                DriverCmd::ReadConsoleSlice { start, end } => {
+                    let pipe = self.cdc_pipe.borrow();
+                    let slice = pipe.tx_bytes().get(start..end).unwrap_or(&[]).to_vec();
+                    pending_reply = Some(WorkerReply::ConsoleSlice(slice));
+                }
+                DriverCmd::ReadFlash { at, size } => {
+                    let snap = self.flash_snap.borrow();
+                    let slice = snap.slice(at, size).map(|s| s.to_vec());
+                    pending_reply = Some(WorkerReply::FlashSlice(slice));
+                }
+                DriverCmd::Shutdown => std::panic::panic_any(RunnerShutdown),
+            }
+        }
+    }
+}
+
+impl TimeGate for WorkerBridge {
+    fn deadline_us(&self) -> Option<u64> {
+        self.deadline_us.get()
+    }
+    fn on_deadline(&self, now_us: u64) {
+        self.service_driver(Some(WorkerReply::StoppedTime { tick: now_us / 10 }));
+    }
+}
+
+struct RunnerCdc {
+    inner: SimCdc,
+    bridge: Rc<WorkerBridge>,
+}
+
+impl Cdc for RunnerCdc {
+    fn reset(&mut self, enabled: bool) {
+        self.bridge.set_console_waiting(false);
+        self.inner.reset(enabled);
+    }
+    fn connected(&self) -> bool {
+        self.inner.connected()
+    }
+    fn generation(&self) -> u32 {
+        self.inner.generation()
+    }
+    fn read(&mut self, dst: &mut [u8]) -> usize {
+        let n = self.inner.read(dst);
+        if n > 0 {
+            self.bridge.set_console_waiting(false);
+            return n;
+        }
+        if self.inner.connected() && !dst.is_empty() {
+            self.bridge.on_console_read_empty();
+            let n2 = self.inner.read(dst);
+            if n2 > 0 {
+                self.bridge.set_console_waiting(false);
+                return n2;
+            }
+        }
+        0
+    }
+    fn write(&mut self, src: &[u8], timeout: Ticks) -> usize {
+        self.bridge.set_console_waiting(false);
+        self.inner.write(src, timeout)
+    }
+}
+
+struct WorkerArtifacts {
+    tick: u64,
+    audio_blocks: u64,
+    steps: u64,
+    lcd_commands: u64,
+    lcd_pixels: u64,
+    lcd_width: usize,
+    lcd_height: usize,
+    i2c_writes: u64,
+    flash_erases: u64,
+    flash_programs: u64,
+    flash_errors: u64,
+    console_out: usize,
+    console_in: usize,
+    console: Vec<u8>,
+    i2c_trace: Vec<u8>,
+    lcd_trace: Vec<u8>,
+    flash_save: Vec<u8>,
+}
+
+fn run_worker(dut: ToneDutModel, limits: SimLimits, ch: Arc<SyncChannel>) -> WorkerArtifacts {
+    REFERENCE_TABLE.with(|t| *t.borrow_mut() = SinCosTable::ZERO);
+    let clock = Rc::new(SimClock::with_limit(limits.max_virtual_ticks));
+    clock.set_wall_timeout_ms(Some(DEFAULT_WALL_TIMEOUT_MS));
+    let scheduler = Rc::new(RefCell::new(SimScheduler::new(limits)));
+    let lcd = Rc::new(RefCell::new(LcdModel::new(Some(0x28), limits.max_trace_bytes)));
+    let i2c_bus = Rc::new(RefCell::new(I2cBusModel::new(limits.max_trace_bytes)));
+    let si5351 = Rc::new(RefCell::new(Si5351Decode::new(26_000_000)));
+    let cdc_pipe = Rc::new(RefCell::new(CdcPipeModel::new(limits.max_console_bytes)));
+    let uart_pipe = Rc::new(RefCell::new(CdcPipeModel::new(limits.max_console_bytes)));
+    let flash = SimFlash::for_board(&H);
+    let flash_snap = flash.snapshot();
+
+    let audio_state = Rc::new(SimAudioState {
+        gate: Acquisition::new(SimSums(F072Accumulator::new())),
+        irq_sums: RefCell::new(SimSums(F072Accumulator::new())),
+        dump: RefCell::new(DumpState { buf: Vec::with_capacity(192), remaining: 0, lane: 0 }),
+    });
+    let audio_sink = SimAudioSink { state: Rc::clone(&audio_state), clock: Rc::clone(&clock) };
+    let audio_src = Rc::new(RefCell::new(SimAudioSource::new(
+        dut,
+        Rc::clone(&i2c_bus),
+        Rc::clone(&si5351),
+        audio_sink,
+    )));
+    scheduler.borrow_mut().add_source(audio_src.clone());
+
+    let bridge = Rc::new(WorkerBridge {
+        deadline_us: Cell::new(None),
+        stop_on_console_wait: Cell::new(false),
+        console_waiting: Cell::new(false),
+        console_in_bytes: Cell::new(0),
+        clock: Rc::clone(&clock),
+        scheduler: Rc::clone(&scheduler),
+        lcd: Rc::clone(&lcd),
+        cdc_pipe: Rc::clone(&cdc_pipe),
+        flash_snap: Rc::clone(&flash_snap),
+        ch: Arc::clone(&ch),
+    });
+    clock.attach_time_gate(Rc::clone(&bridge) as Rc<dyn TimeGate>);
+
+    let steps = Rc::new(Cell::new(0u64));
+    let steps_ref = Rc::clone(&steps);
+    let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Pause at tick 0 before boot() so the driver initiates the first directive.
+        bridge.service_driver(None);
+
+        let mut app = Box::new(AppState::<H_POINTS>::zeroed());
+        let mut measurements = Box::new(vna_app::Measurements::new());
+        let mut graph = Box::new(vna_app::Graph::<plot::H, H_POINTS>::zeroed());
+        let mut workspace = Box::new(HWorkspace::new());
+
+        vna_app::load_config::<plot::H, H_POINTS>(&mut app, &flash);
+
+        let raw_spi = SimDisplaySpi::new(Rc::clone(&lcd), Rc::clone(&clock));
+        let spi = TimedSpi::new(raw_spi, clock.virtual_clock(), &H);
+        let i2c = SimI2c::new(Rc::clone(&i2c_bus), Rc::clone(&si5351), Rc::clone(&clock));
+        let system = BoundedSystem::new(Rc::clone(&clock), Rc::clone(&scheduler), [0, 0, 0]);
+        let mut cdc = RunnerCdc {
+            inner: SimCdc::new(Rc::clone(&cdc_pipe), Rc::clone(&clock)),
+            bridge: Rc::clone(&bridge),
+        };
+        let mut uart = SimUart::new(Rc::clone(&uart_pipe));
+        let mut console_slot = None;
+        let lcd_reset = SimPin::LcdReset(SimLcdResetPin::new(Rc::clone(&lcd)));
+        let touch = [SimPin::Line(true), SimPin::Line(true), SimPin::Line(true), SimPin::Line(true)];
+
+        let mut port = vna_app::boot(
+            &mut app,
+            vna_app::Hardware::<HostHal<'_>, H_POINTS> {
+                measurements: &mut measurements,
+                graph: &mut graph,
+                workspace: &mut workspace,
+                lcd_reset,
+                touch,
+                spi,
+                i2c,
+                flash,
+                rtc: SimRtc::default(),
+                adc: SimAdc::default(),
+                dac: SimDac::default(),
+                system,
+                inputs: SimInputs::default(),
+                clock: &*clock,
+                audio: SimAudio(Rc::clone(&audio_state)),
+                cdc: &mut cdc,
+                uart: &mut uart,
+                console: &mut console_slot,
+            },
+        );
+
+        loop {
+            clock.check_deadline();
+            let s = steps_ref.get() + 1;
+            if s > limits.max_loop_steps {
+                abort_sim(LimitExceeded::LoopSteps { count: s, cap: limits.max_loop_steps });
+            }
+            steps_ref.set(s);
+            vna_app::step(&mut app, &mut port);
+        }
+    }));
+
+    let _ = lcd.borrow_mut().deselect();
+    let final_tick = clock.now_ticks64();
+    match run_res {
+        Ok(()) => ch.send_final(WorkerReply::Finished),
+        Err(payload) => {
+            if payload.is::<RunnerShutdown>() {
+                ch.send_final(WorkerReply::Finished);
+            } else if let Some(abort) = payload.downcast_ref::<SimAbort>() {
+                ch.send_final(WorkerReply::Aborted {
+                    tick: final_tick,
+                    reason: abort.0.to_string(),
+                    exit_status: 3,
+                });
+            } else if let Some(exit) = payload.downcast_ref::<SimExit>() {
+                ch.send_final(WorkerReply::Aborted {
+                    tick: final_tick,
+                    reason: format!("firmware requested {exit:?} (not modelled)"),
+                    exit_status: 3,
+                });
+            } else if let Some(msg) = payload.downcast_ref::<&str>() {
+                ch.send_final(WorkerReply::Aborted {
+                    tick: final_tick,
+                    reason: format!("firmware panic: {msg}"),
+                    exit_status: 3,
+                });
+            } else if let Some(msg) = payload.downcast_ref::<String>() {
+                ch.send_final(WorkerReply::Aborted {
+                    tick: final_tick,
+                    reason: format!("firmware panic: {msg}"),
+                    exit_status: 3,
+                });
+            } else {
+                ch.send_final(WorkerReply::Aborted {
+                    tick: final_tick,
+                    reason: "firmware panic (unknown payload)".into(),
+                    exit_status: 3,
+                });
+            }
+        }
+    }
+
+    let lcd_b = lcd.borrow();
+    let i2c_b = i2c_bus.borrow();
+    let cdc_b = cdc_pipe.borrow();
+    let fl_b = flash_snap.borrow();
+    WorkerArtifacts {
+        tick: final_tick,
+        audio_blocks: audio_src.borrow().blocks_dispatched(),
+        steps: steps.get(),
+        lcd_commands: lcd_b.commands(),
+        lcd_pixels: lcd_b.pixels_written(),
+        lcd_width: lcd_b.width(),
+        lcd_height: lcd_b.height(),
+        i2c_writes: i2c_b.writes(),
+        flash_erases: fl_b.erases,
+        flash_programs: fl_b.programs,
+        flash_errors: fl_b.errors,
+        console_out: cdc_b.tx_bytes().len(),
+        console_in: bridge.console_in_bytes.get(),
+        console: cdc_b.tx_bytes().to_vec(),
+        i2c_trace: i2c_b.trace_bytes().to_vec(),
+        lcd_trace: lcd_b.trace_bytes().to_vec(),
+        flash_save: fl_b.save_area_bytes().to_vec(),
+    }
+}
+
+struct LastSend {
+    bytes: Vec<u8>,
+    tx_before: usize,
+    tx_after: Option<usize>,
+}
+
+fn escape_bytes(s: &[u8]) -> String {
+    let mut out = String::new();
+    for (i, &c) in s.iter().enumerate() {
+        if i >= 200 {
+            out.push_str("...");
+            break;
+        }
+        match c {
+            b'\r' => out.push_str("\\r"),
+            b'\n' => out.push_str("\\n"),
+            b'\t' => out.push_str("\\t"),
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            0x20..=0x7e => out.push(c as char),
+            _ => out.push_str(&format!("\\x{c:02x}")),
+        }
+    }
+    out
+}
+
+fn extract_reply<'a>(last: Option<&LastSend>, raw: &'a [u8]) -> Result<&'a [u8], String> {
+    let Some(last) = last else {
+        return Err("no send followed by a console-wait".into());
+    };
+    if last.tx_after.is_none() {
+        return Err("no send followed by a console-wait".into());
+    }
+    if last.bytes.len() < 2 || *last.bytes.last().unwrap() != b'\r' {
+        return Err("the send is not one line ending in \\r".into());
+    }
+    let echo = &last.bytes[..last.bytes.len() - 1];
+    if echo.iter().any(|&b| !(0x20..=0x7e).contains(&b)) {
+        return Err("the send has a non-printable byte".into());
+    }
+    let nl = b"\r\n";
+    let prompt = b"ch> ";
+    if raw.len() < echo.len() + nl.len() + prompt.len()
+        || !raw.starts_with(echo)
+        || &raw[echo.len()..echo.len() + nl.len()] != nl
+    {
+        return Err("the console output does not start with the echo of the line".into());
+    }
+    if !raw.ends_with(prompt) {
+        return Err("the console output does not end with the prompt".into());
+    }
+    Ok(&raw[echo.len() + nl.len()..raw.len() - prompt.len()])
+}
+
+fn strict_decimal(s: &[u8], integer: bool) -> bool {
+    let mut i = 0;
+    if !integer && s.first() == Some(&b'-') {
+        i += 1;
+    }
+    let d0 = i;
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == d0 {
+        return false;
+    }
+    if integer {
+        return i == s.len();
+    }
+    if i < s.len() && s[i] == b'.' {
+        i += 1;
+        let f0 = i;
+        while i < s.len() && s[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == f0 {
+            return false;
+        }
+    }
+    i == s.len()
+}
+
+fn parse_rows(
+    r: &[u8],
+    points: usize,
+    nfields: usize,
+    first_integer: bool,
+    trailing_space: bool,
+) -> Result<Vec<f64>, String> {
+    let mut vals = Vec::with_capacity(points * nfields);
+    let mut pos = 0usize;
+    let mut row = 0usize;
+    while pos < r.len() {
+        let Some(rel) = r[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(format!("row {} does not end in a newline", row + 1));
+        };
+        if row >= points {
+            return Err(format!("more than {points} rows"));
+        }
+        let line = &r[pos..pos + rel];
+        let mut i = 0usize;
+        for fidx in 0..nfields {
+            let mut j = i;
+            while j < line.len() && line[j] != b' ' {
+                j += 1;
+            }
+            if !strict_decimal(&line[i..j], fidx == 0 && first_integer) {
+                return Err(format!("row {} field {} is not a strict decimal", row + 1, fidx + 1));
+            }
+            let tok = std::str::from_utf8(&line[i..j])
+                .map_err(|_| format!("row {} field {} invalid utf8", row + 1, fidx + 1))?;
+            let v: f64 = tok
+                .parse()
+                .map_err(|_| format!("row {} field {} parse error", row + 1, fidx + 1))?;
+            vals.push(v);
+            let last_field = fidx + 1 == nfields;
+            if last_field && !trailing_space {
+                if j != line.len() {
+                    return Err(format!("row {} has more than {nfields} fields", row + 1));
+                }
+            } else {
+                if j >= line.len() || line[j] != b' ' {
+                    return Err(format!("row {} has fewer than {nfields} fields", row + 1));
+                }
+                i = j + 1;
+                if last_field && i != line.len() {
+                    return Err(format!("row {} has more than {nfields} fields", row + 1));
+                }
+            }
+        }
+        row += 1;
+        pos += rel + 2;
+    }
+    if row != points {
+        return Err(format!("{row} rows, expected {points}"));
+    }
+    Ok(vals)
+}
+
+fn scan_args(line: &[u8]) -> Option<(usize, u32)> {
+    let body = line.strip_prefix(b"scan ")?.strip_suffix(b"\r")?;
+    let s = std::str::from_utf8(body).ok()?;
+    let parts: Vec<&str> = s.split(' ').collect();
+    if parts.len() != 4 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let points: usize = parts[2].parse().ok()?;
+    let mask: u32 = parts[3].parse().ok()?;
+    Some((points, mask))
+}
+
+fn check_magnitudes(
+    vals: &[f64],
+    stride: usize,
+    offset: usize,
+    want: f64,
+    tol: f64,
+    worst: &mut f64,
+) -> bool {
+    let mut ok = true;
+    let mut i = offset;
+    while i + 1 < vals.len() {
+        let m = vals[i].hypot(vals[i + 1]);
+        let dev = (m - want).abs();
+        if dev > *worst {
+            *worst = dev;
+        }
+        if !(dev <= tol) {
+            ok = false;
+        }
+        i += stride;
+    }
+    ok
+}
+
+fn p_checksum(bytes: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for chunk in bytes.chunks_exact(4) {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        sum = sum.rotate_left(1).wrapping_add(word);
+    }
+    sum
+}
+
+fn fetch_last_reply(ch: &SyncChannel, last: Option<&LastSend>) -> Result<Vec<u8>, String> {
+    let Some(ls) = last else {
+        return Err("no send followed by a console-wait".into());
+    };
+    let Some(end) = ls.tx_after else {
+        return Err("no send followed by a console-wait".into());
+    };
+    let raw = match ch.request(DriverCmd::ReadConsoleSlice { start: ls.tx_before, end }) {
+        WorkerReply::ConsoleSlice(b) => b,
+        _ => return Err("unexpected reply reading console slice".into()),
+    };
+    Ok(extract_reply(Some(ls), &raw)?.to_vec())
+}
+
+fn execute_directives(
+    sc: &Scenario,
+    ch: &SyncChannel,
+    events: &mut String,
+    frames: &mut Vec<(String, Vec<u8>)>,
+) -> (i32, bool) {
+    let mut last_send: Option<LastSend> = None;
+    let mut last_tick = 0u64;
+    let mut checks_failed = 0usize;
+    let mut aborted: Option<(i32, String, bool)> = None;
+
+    for dir in &sc.directives {
+        match dir {
+            Directive::RunFor { ticks, .. } => match ch.request(DriverCmd::RunFor { ticks: *ticks }) {
+                WorkerReply::StoppedTime { tick } => {
+                    last_tick = tick;
+                    events.push_str(&format!(
+                        "{tick} run for {} -> ok\n",
+                        format_duration_ticks(*ticks)
+                    ));
+                }
+                WorkerReply::Aborted { tick, reason, exit_status } => {
+                    last_tick = tick;
+                    aborted = Some((exit_status, reason, false));
+                    break;
+                }
+                _ => {
+                    aborted = Some((3, "unexpected worker reply during run for".into(), false));
+                    break;
+                }
+            },
+            Directive::RunUntilConsoleWait { limit_ticks, .. } => {
+                match ch.request(DriverCmd::RunUntilConsoleWait { limit_ticks: *limit_ticks }) {
+                    WorkerReply::StoppedConsoleWait { tick, tx_len } => {
+                        last_tick = tick;
+                        if let Some(ls) = &mut last_send {
+                            if ls.tx_after.is_none() {
+                                ls.tx_after = Some(tx_len);
+                            }
+                        }
+                        events.push_str(&format!("{tick} run until console-wait -> console-wait\n"));
+                    }
+                    WorkerReply::StoppedTime { tick } => {
+                        last_tick = tick;
+                        aborted = Some((1, "run until console-wait: no console wait within the limit".into(), true));
+                        break;
+                    }
+                    WorkerReply::Aborted { tick, reason, exit_status } => {
+                        last_tick = tick;
+                        aborted = Some((exit_status, reason, false));
+                        break;
+                    }
+                    _ => {
+                        aborted = Some((3, "unexpected worker reply during console-wait".into(), false));
+                        break;
+                    }
+                }
+            }
+            Directive::Send { bytes, .. } => match ch.request(DriverCmd::SendConsole(bytes.clone())) {
+                WorkerReply::Sent { tick, tx_before } => {
+                    last_tick = tick;
+                    last_send = Some(LastSend { bytes: bytes.clone(), tx_before, tx_after: None });
+                    events.push_str(&format!(
+                        "{tick} send \"{}\" -> {} bytes\n",
+                        escape_bytes(bytes),
+                        bytes.len()
+                    ));
+                }
+                WorkerReply::Aborted { tick, reason, exit_status } => {
+                    last_tick = tick;
+                    aborted = Some((exit_status, reason, false));
+                    break;
+                }
+                _ => {
+                    aborted = Some((3, "unexpected worker reply during send".into(), false));
+                    break;
+                }
+            },
+            Directive::Frame { name, .. } => match ch.request(DriverCmd::SnapshotFrame) {
+                WorkerReply::Frame { tick, bytes } => {
+                    last_tick = tick;
+                    frames.push((name.clone(), bytes));
+                    events.push_str(&format!("{tick} frame {name} -> {name}.rgb565 {name}.ppm\n"));
+                }
+                _ => {
+                    aborted = Some((3, "unexpected worker reply during frame".into(), false));
+                    break;
+                }
+            },
+            Directive::ExpectCapture { .. } => {
+                let fb = match ch.request(DriverCmd::SnapshotFrame) {
+                    WorkerReply::Frame { tick, bytes } => { last_tick = tick; bytes }
+                    _ => { aborted = Some((3, "unexpected worker reply".into(), false)); break; }
+                };
+                match fetch_last_reply(ch, last_send.as_ref()) {
+                    Ok(r) if last_send.as_ref().is_some_and(|l| l.bytes == b"capture\r") && r == fb => {
+                        events.push_str(&format!("{last_tick} expect-capture -> pass {} bytes equal the framebuffer\n", r.len()));
+                    }
+                    Ok(r) => {
+                        checks_failed += 1;
+                        events.push_str(&format!("{last_tick} expect-capture -> FAIL reply {} bytes != framebuffer {} bytes\n", r.len(), fb.len()));
+                    }
+                    Err(why) => {
+                        checks_failed += 1;
+                        events.push_str(&format!("{last_tick} expect-capture -> FAIL {why}\n"));
+                    }
+                }
+            }
+            Directive::ExpectReply { bytes, .. } => match fetch_last_reply(ch, last_send.as_ref()) {
+                Ok(r) if r == *bytes => {
+                    events.push_str(&format!("{last_tick} expect-reply -> pass {} bytes\n", r.len()));
+                }
+                Ok(r) => {
+                    checks_failed += 1;
+                    events.push_str(&format!(
+                        "{last_tick} expect-reply -> FAIL got \"{}\" ({} bytes)\n",
+                        escape_bytes(&r),
+                        r.len()
+                    ));
+                }
+                Err(why) => {
+                    checks_failed += 1;
+                    events.push_str(&format!("{last_tick} expect-reply -> FAIL {why}\n"));
+                }
+            },
+            Directive::ExpectMagnitudeData { mag, points, tol, .. } => {
+                let is_data = last_send.as_ref().is_some_and(|l| {
+                    l.bytes.len() >= 5 && l.bytes.starts_with(b"data") && matches!(l.bytes[4], b'\r' | b' ')
+                });
+                let res = if !is_data {
+                    Err("the last send is not a data command".into())
+                } else {
+                    fetch_last_reply(ch, last_send.as_ref())
+                        .and_then(|r| parse_rows(&r, *points, 2, false, false))
+                };
+                match res {
+                    Ok(vals) => {
+                        let mut worst = 0.0;
+                        let ok = check_magnitudes(&vals, 2, 0, *mag, *tol, &mut worst);
+                        if !ok { checks_failed += 1; }
+                        events.push_str(&format!(
+                            "{last_tick} expect-magnitude data s={mag} points={points} tol={tol} -> {} {points} rows, largest deviation {worst:.3e}\n",
+                            if ok { "pass" } else { "FAIL" }
+                        ));
+                    }
+                    Err(why) => {
+                        checks_failed += 1;
+                        events.push_str(&format!("{last_tick} expect-magnitude data -> FAIL {why}\n"));
+                    }
+                }
+            }
+            Directive::ExpectMagnitudeScan { s11, s21, tol, .. } => {
+                let args = last_send.as_ref().and_then(|l| scan_args(&l.bytes));
+                let res = match args {
+                    None => Err("the last send is not 'scan START STOP POINTS MASK\\r'".into()),
+                    Some((_, m)) if m & 0x80 != 0 => Err("binary scan output is not checked".into()),
+                    Some((_, m)) if (s11.is_some() && m & 2 == 0) || (s21.is_some() && m & 4 == 0) => {
+                        Err("a channel the outmask does not select".into())
+                    }
+                    Some((pts, m)) => {
+                        let nf = usize::from(m & 1 != 0) + 2 * usize::from(m & 2 != 0) + 2 * usize::from(m & 4 != 0);
+                        if nf == 0 {
+                            Err("the outmask selects no output".into())
+                        } else {
+                            fetch_last_reply(ch, last_send.as_ref())
+                                .and_then(|r| parse_rows(&r, pts, nf, m & 1 != 0, true))
+                                .map(|vals| (pts, m, nf, vals))
+                        }
+                    }
+                };
+                match res {
+                    Ok((pts, m, nf, vals)) => {
+                        let mut worst = 0.0;
+                        let mut ok = true;
+                        let base = usize::from(m & 1 != 0);
+                        if let Some(w) = s11 { ok &= check_magnitudes(&vals, nf, base, *w, *tol, &mut worst); }
+                        if let Some(w) = s21 {
+                            ok &= check_magnitudes(&vals, nf, base + 2 * usize::from(m & 2 != 0), *w, *tol, &mut worst);
+                        }
+                        if !ok { checks_failed += 1; }
+                        events.push_str(&format!(
+                            "{last_tick} expect-magnitude scan -> {} {pts} rows, largest deviation {worst:.3e}\n",
+                            if ok { "pass" } else { "FAIL" }
+                        ));
+                    }
+                    Err(why) => {
+                        checks_failed += 1;
+                        events.push_str(&format!("{last_tick} expect-magnitude scan -> FAIL {why}\n"));
+                    }
+                }
+            }
+            Directive::ExpectFlashErased { at, size, .. } => {
+                match ch.request(DriverCmd::ReadFlash { at: *at, size: *size }) {
+                    WorkerReply::FlashSlice(Some(b)) => {
+                        if let Some((idx, &val)) = b.iter().enumerate().find(|(_, v)| **v != 0xFF) {
+                            checks_failed += 1;
+                            events.push_str(&format!("{last_tick} expect-flash erased -> FAIL byte at 0x{:08x} is 0x{val:02x}\n", at + idx as u32));
+                        } else {
+                            events.push_str(&format!("{last_tick} expect-flash erased -> pass {size} bytes erased\n"));
+                        }
+                    }
+                    _ => {
+                        checks_failed += 1;
+                        events.push_str(&format!("{last_tick} expect-flash erased -> FAIL outside save area\n"));
+                    }
+                }
+            }
+            Directive::ExpectFlashRecord { at, size, magic, .. } => {
+                match ch.request(DriverCmd::ReadFlash { at: *at, size: *size }) {
+                    WorkerReply::FlashSlice(Some(b)) if b.len() >= 8 => {
+                        let got_magic = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                        let stored = u32::from_le_bytes([b[b.len()-4], b[b.len()-3], b[b.len()-2], b[b.len()-1]]);
+                        let sum = p_checksum(&b[..b.len() - 4]);
+                        if got_magic != *magic {
+                            checks_failed += 1;
+                            events.push_str(&format!("{last_tick} expect-flash record -> FAIL magic 0x{got_magic:08x}\n"));
+                        } else if sum != stored {
+                            checks_failed += 1;
+                            events.push_str(&format!("{last_tick} expect-flash record -> FAIL checksum 0x{sum:08x}, stored 0x{stored:08x}\n"));
+                        } else {
+                            events.push_str(&format!("{last_tick} expect-flash record -> pass magic, checksum 0x{sum:08x}\n"));
+                        }
+                    }
+                    _ => {
+                        checks_failed += 1;
+                        events.push_str(&format!("{last_tick} expect-flash record -> FAIL outside save area\n"));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some((code, reason, worker_paused)) = aborted {
+        events.push_str(&format!("{last_tick} FAIL {reason}\n"));
+        eprintln!("host-sim: {reason}");
+        (code, worker_paused)
+    } else {
+        events.push_str(&format!("{last_tick} end\n"));
+        let _ = ch.request(DriverCmd::Shutdown);
+        if checks_failed > 0 {
+            eprintln!("host-sim: {checks_failed} check(s) failed");
+            (1, false)
+        } else {
+            (0, false)
+        }
+    }
+}
+
+pub fn run_scenario(scenario_path: &Path, out_dir: &Path) -> Result<i32, String> {
+    install_quiet_shutdown_hook();
+    let raw = fs::read(scenario_path)
+        .map_err(|e| format!("read {}: {e}", scenario_path.display()))?;
+    let scenario_sha256 = sha256_hex(&raw);
+    let text = String::from_utf8(raw)
+        .map_err(|e| format!("utf8 {}: {e}", scenario_path.display()))?;
+    let sc = parse_scenario(&text)?;
+    if sc.board != BoardKind::F072 {
+        return Err(format!("board {:?} not yet wired in host-sim runner (M2 slice 1 supports F072)", sc.board));
+    }
+
+    let limits = SimLimits::default();
+    let dut = ToneDutModel { refl_mag: sc.dut.refl, trans_mag: sc.dut.trans };
+    let ch = Arc::new(SyncChannel::new());
+    let ch_worker = Arc::clone(&ch);
+    let worker = thread::Builder::new()
+        .name("host-sim-firmware".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || run_worker(dut, limits, ch_worker))
+        .map_err(|e| format!("spawn firmware thread: {e}"))?;
+
+    let mut events = format!(
+        "0 nanovna-scenario 1\n0 scenario {}\n0 board F072\n0 dut tone refl={} trans={}\n",
+        sc.name, sc.dut.refl, sc.dut.trans
+    );
+    let mut frames: Vec<(String, Vec<u8>)> = Vec::new();
+    let (exit_status, worker_paused) = execute_directives(&sc, &ch, &mut events, &mut frames);
+
+    if worker_paused {
+        let _ = ch.request(DriverCmd::Shutdown);
+    }
+
+    let art = worker
+        .join()
+        .map_err(|_| "firmware worker thread panicked unexpectedly".to_string())?;
+    events.push_str(&format!(
+        "{} summary tick={} audio_blocks={} steps={} lcd_commands={} lcd_pixels={} i2c_writes={} flash_erases={} flash_programs={} flash_errors={} console_out={} console_in={}\n",
+        art.tick,
+        art.tick,
+        art.audio_blocks,
+        art.steps,
+        art.lcd_commands,
+        art.lcd_pixels,
+        art.i2c_writes,
+        art.flash_erases,
+        art.flash_programs,
+        art.flash_errors,
+        art.console_out,
+        art.console_in,
+    ));
+
+    let frame_refs: Vec<(&str, Vec<u8>)> = frames.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    let bundle = RecordBundle {
+        scenario_name: &sc.name,
+        scenario_sha256: &scenario_sha256,
+        board: "F072",
+        frame_width: art.lcd_width,
+        frame_height: art.lcd_height,
+        console: &art.console,
+        frames: frame_refs,
+        i2c_trace: &art.i2c_trace,
+        lcd_trace: &art.lcd_trace,
+        flash_bytes: Some(&art.flash_save),
+        events_log: &events,
+        limits,
+        exit_status,
+    };
+    bundle.write_to(out_dir)?;
+    Ok(exit_status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn s0_m1_runs_deterministically_twice() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let scn = manifest_dir.join("scenarios/S0_m1.scn");
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| manifest_dir.join("target"))
+            .join("runner-det-test");
+        let d1 = base.join("run1");
+        let d2 = base.join("run2");
+        let _ = fs::remove_dir_all(&base);
+        assert_eq!(run_scenario(&scn, &d1).unwrap(), 0);
+        assert_eq!(run_scenario(&scn, &d2).unwrap(), 0);
+        let s1 = fs::read_to_string(d1.join("SHA256SUMS")).unwrap();
+        let s2 = fs::read_to_string(d2.join("SHA256SUMS")).unwrap();
+        assert_eq!(s1, s2, "two Rust S0_m1 runs must be bit-identical");
+        assert_eq!(fs::read(d1.join("flash.bin")).unwrap().len(), 32 * 1024);
+        assert_eq!(fs::read(d1.join("main.rgb565")).unwrap().len(), 320 * 240 * 2);
+        let _ = fs::remove_dir_all(&base);
+    }
+}
