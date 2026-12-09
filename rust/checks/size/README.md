@@ -579,7 +579,11 @@ The self-test covers:
   forms, lr clobber, callee-saved and caller-frame writes, fail-closed refusal
   of every non-straight-line or indirect form), GCC Thumb-1 switch helpers
   (`__gnu_thumb1_case_{uqi,sqi,uhi,shi}` modeled as inline jump tables, unknown
-  helpers refused), and `str + pop pc` computed tail jumps.
+  helpers refused), and `str + pop pc` computed tail jumps;
+- the R46h Finding 2 taint-preservation control (`control_vmov_taint`): all
+  `vmov`/`vmov.f32`/`vmov.f64` forms normalized to `s0-s31`, `vabs`/`vneg` and
+  VFP ALU propagation, `vpush`/`vpop`/`vldr`/`vstr`/`vldm`/`vstm`, IT moves,
+  zero/unknown shifts, `bfc`/`bfi`, `ldrex`/`strex`, and fail-closed refusals.
 
 Limits:
 - The bound is as good as `h.toml`: a wrong target set, table size, interrupt
