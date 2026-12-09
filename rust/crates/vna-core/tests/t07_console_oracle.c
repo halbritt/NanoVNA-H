@@ -16,6 +16,14 @@ static size_t capture_write(void *stream, const uint8_t *bytes, size_t size) {
 static const HostStreamVMT capture_vmt = {capture_write, NULL, capture_put, NULL};
 static HostStream capture_stream = {&capture_vmt};
 
+static bool write_transcript(void) {
+    uint32_t count = (uint32_t)transcript_length;
+    return fwrite(&count, sizeof(count), 1, stdout) == 1 &&
+           fwrite(transcript, 1, transcript_length, stdout) == transcript_length;
+}
+
+enum { DUMP_TRANSCRIPT_MODE = 4 };
+
 int main(void) {
     int mode;
     while ((mode = fgetc(stdin)) != EOF) {
@@ -25,6 +33,16 @@ int main(void) {
             fread(line, 1, (size_t)length, stdin) != (size_t)length) return 2;
         line[length] = 0;
         fprintf(stderr, "C console case %d: %s\n", mode, line);
+        if (mode == DUMP_TRANSCRIPT_MODE) {
+            /* Exercise the pinned command without starting the board UI. */
+            transcript_length = 0;
+            shell_stream = (BaseSequentialStream *)&capture_stream;
+            const VNAShellCommand *command = VNAShell_parceLine(line);
+            if (!command || command->sc_function != cmd_dump) return 4;
+            command->sc_function(shell_nargs - 1, &shell_args[1]);
+            if (!write_transcript()) return 3;
+            continue;
+        }
         reset_host_state();
         memset(&host_rtc, 0, sizeof(host_rtc));
         memset(spi_buffer, 0, sizeof(spi_buffer));
@@ -63,9 +81,7 @@ int main(void) {
             VNAShell_executeLine(line);
             if (shell_function != NULL) thread1_loop_step();
         }
-        uint32_t count = (uint32_t)transcript_length;
-        if (fwrite(&count, sizeof(count), 1, stdout) != 1 ||
-            fwrite(transcript, 1, transcript_length, stdout) != transcript_length) return 3;
+        if (!write_transcript()) return 3;
     }
     return ferror(stdin) || fflush(stdout) == EOF;
 }
