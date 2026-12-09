@@ -289,9 +289,9 @@ fn format_key(pattern: &[u8], args: &[Arg<'_>], decimal: Decimal) -> String {
 #[derive(Default)]
 struct Landed {
     served: usize,
-    /// Refused as out of range: a finite float whose integer part does not fit
-    /// 32 bits, which C converts undefined.
-    refused: usize,
+    /// Calls with a value beyond 32 bits, which C converts undefined and
+    /// `vna_core::fmt` saturates: not compared.
+    too_large: usize,
     /// The calls whose text or count differs from the reference, each with what
     /// `vna_core::fmt` printed.
     differing: std::collections::BTreeSet<String>,
@@ -303,6 +303,36 @@ thread_local! {
     static LANDED: std::cell::RefCell<Option<Landed>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether a call has a value beyond 32 bits: `%f` of a finite value of 2^32 or
+/// more, or `%F` of one still that large after its largest SI prefix.
+fn has_too_large_value(pattern: &[u8], args: &[Arg<'_>]) -> bool {
+    let mut args = args.iter();
+    let mut bytes = pattern.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte != b'%' {
+            continue;
+        }
+        let Some(&kind) = bytes.find(|b| !b"-+ .0123456789".contains(b)) else {
+            break;
+        };
+        if kind == b'%' {
+            continue;
+        }
+        let Some(&arg) = args.next() else {
+            break;
+        };
+        let fixed = 4_294_967_296.0f32;
+        let limit = if kind == b'F' { fixed * 1e24 } else { fixed };
+        if let Arg::Float(v) = arg
+            && v.is_finite()
+            && v.abs() >= limit
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn compare_landed(
     pattern: &[u8],
     args: &[Arg<'_>],
@@ -311,18 +341,18 @@ fn compare_landed(
 ) {
     LANDED.with_borrow_mut(|report| {
         let Some(report) = report else { return };
+        if has_too_large_value(pattern, args) {
+            report.too_large += 1;
+            return;
+        }
         let mut text = [0; 256];
-        match vna_core::fmt::format_buf(&mut text, pattern, args, decimal) {
-            Err(vna_core::fmt::Error::NumberOutOfRange) => report.refused += 1,
-            result => {
-                let length = result.expect("a pattern the formatter takes");
-                report.served += 1;
-                if text[..length] != reference.0[..] || length != reference.1 {
-                    let printed = String::from_utf8_lossy(&text[..length]);
-                    let key = format_key(pattern, args, decimal);
-                    report.differing.insert(format!("{key} {printed:?}"));
-                }
-            }
+        let length = vna_core::fmt::format_buf(&mut text, pattern, args, decimal)
+            .expect("a pattern the formatter takes");
+        report.served += 1;
+        if text[..length] != reference.0[..] || length != reference.1 {
+            let printed = String::from_utf8_lossy(&text[..length]);
+            let key = format_key(pattern, args, decimal);
+            report.differing.insert(format!("{key} {printed:?}"));
         }
     });
 }
@@ -407,6 +437,19 @@ fn reference_format(
 
 // ------------------------------------------------- The port's platform --
 
+thread_local! {
+    /// While set, the port formats with `vna_core::fmt` itself, and this counts
+    /// its calls with a value beyond 32 bits.
+    static LANDED_FORMATS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the port's call goes to `vna_core::fmt`.
+fn landed_formats(pattern: &[u8], args: &[Arg<'_>]) -> bool {
+    let beyond = LANDED_FORMATS.get();
+    LANDED_FORMATS.set(beyond.map(|n| n + usize::from(has_too_large_value(pattern, args))));
+    beyond.is_some()
+}
+
 /// The traits of the port served by the C leaf functions of one board.
 struct Host<const BOARD: usize>;
 
@@ -453,11 +496,17 @@ impl<const B: usize> Platform for Host<B> {
         c_table(B, oracle(B).reference)
     }
     fn format(sink: &mut dyn Sink, pattern: &[u8], args: &[Arg<'_>], decimal: Decimal) -> usize {
+        if landed_formats(pattern, args) {
+            return vna_core::fmt::format(sink, pattern, args, decimal).unwrap();
+        }
         let (bytes, count) = c_format(B, pattern, args, decimal);
         let _ = sink.write(&bytes);
         count
     }
     fn format_buf(buffer: &mut [u8], pattern: &[u8], args: &[Arg<'_>], decimal: Decimal) -> usize {
+        if landed_formats(pattern, args) {
+            return vna_core::fmt::format_buf(buffer, pattern, args, decimal).unwrap();
+        }
         let (bytes, _) = c_format(B, pattern, args, decimal);
         let length = bytes.len().min(buffer.len().saturating_sub(1));
         buffer[..length].copy_from_slice(&bytes[..length]);
@@ -1494,10 +1543,10 @@ fn the_landed_formatter_prints_what_c_prints() {
     }
     let report = LANDED.take().unwrap();
     println!(
-        "{} formatter calls, {} refused as out of range",
-        report.served, report.refused
+        "{} formatter calls, {} with a value beyond 32 bits",
+        report.served, report.too_large
     );
-    assert!(report.served > 1000 && report.refused * 100 < report.served);
+    assert!(report.served > 1000 && report.too_large * 100 < report.served);
     let differing: Vec<String> = report.differing.into_iter().collect();
     assert_eq!(
         differing,
@@ -1506,6 +1555,27 @@ fn the_landed_formatter_prints_what_c_prints() {
             r#"0 252e33462573 f739dc5ae s1e "25000008Y\u{1e}""#,
         ]
     );
+}
+
+/// A value beyond 32 bits is drawn as the largest that fits, with the rest of
+/// its line: the port, formatting with `vna_core::fmt`, draws a Smith trace of
+/// 1e19 exactly as C draws one of 4294967040.
+#[test]
+fn a_value_beyond_32_bits_is_drawn_saturated() {
+    let _guard = lock(H_BOARD);
+    let (bound, beyond) = (4_294_967_040.0f32, 1.0e19f32);
+    let case = |value| {
+        let lin = (kind::SMITH, 0);
+        let mut case = typed_case::<101>(H_BOARD, &mut Rng(5), lin, (0, 0, 0));
+        case.state.measured[0] = [[value, 0.0]; 101];
+        case
+    };
+    let mut rig = Rig::<H, H_BOARD, 101>::new(case(bound));
+    rig.case.state.measured = case(beyond).state.measured;
+    LANDED_FORMATS.set(Some(0));
+    rig.apply(Step::Boot);
+    assert_ne!(LANDED_FORMATS.take(), Some(0), "no such value was printed");
+    rig.compare().unwrap();
 }
 
 /// The oracle's formatter must be the firmware's: with float support, which
@@ -1847,9 +1917,9 @@ fn dump_frames() {
     std::fs::write(format!("{path}.calls"), calls.join("\n")).unwrap();
     if let Some(report) = LANDED.take() {
         eprintln!(
-            "landed formatter against the image: {} calls, {} refused, {} differ",
+            "landed formatter against the image: {} calls, {} beyond 32 bits, {} differ",
             report.served,
-            report.refused,
+            report.too_large,
             report.differing.len()
         );
         assert!(report.differing.is_empty(), "{:#?}", report.differing);
