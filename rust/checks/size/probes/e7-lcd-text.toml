@@ -1,0 +1,32 @@
+title = "E7 display text, fonts and primitives (lcd.c text and drawing)"
+task = "E7"
+branch = "wt/rp-e7-lcd"
+commit = "3e42c24"
+crates = ["vna-core", "vna-hal"]
+# vna_core::gfx text, font, primitives, colour and generated data with the H
+# palette and FontSet::H on a hook display target: 14 exports (set_font, the
+# three colour setters, clear_screen, fill, blit_bitmap, draw_char_with,
+# draw_char_size, draw_string_size, draw_num_font, draw_text_bytes,
+# draw_printf::<128>, draw_line). See the header of the source for what is left out.
+source = "e7-lcd-text.rs"
+# The text and drawing functions of lcd.c in the F072 image (the set that
+# t08a_gfx_oracle.rs compares, less what the F072 does not link) and the font
+# objects as linked: the colour setters and lcd_clear_screen, lcd_blitBitmap,
+# lcd_drawchar and lcd_draw_smallchar, the printf path (lcd_printf, lcd_put,
+# put_normal, put_small, lcd_set_font and its put_char pointer; lcd_drawstring is
+# a macro for lcd_printf), lcd_drawchar_size, lcd_drawstring_size, lcd_drawfont,
+# lcd_line, and the 6x10, 5x7 and 16x22 fonts. FONT_7X11B is H4 only.
+# put_normal, put_small and put_char are static in both lcd.o and plot.o; these
+# are lcd.o's (plot.o's belong to e7-lcd-cell).
+# Not in the set: lcd_fill (in e7-lcd-driver; gfx.fill only picks the colour),
+# chvprintf_lcd (the shared formatter), the icons (button_icons, touch_bitmap,
+# marker_bitmap, reference_bitmap: their C users are ui.c and plot.c), and
+# foreground_color, background_color (.bss).
+c_symbols = ["lcd_clear_screen", "lcd_set_foreground", "lcd_set_background", "lcd_set_colors", "lcd_blitBitmap",
+             "lcd_drawchar", "lcd_draw_smallchar", "lcd_printf", "lcd_put", "lcd.o:put_normal", "lcd.o:put_small",
+             "lcd_set_font", "lcd.o:put_char", "lcd_drawchar_size", "lcd_drawstring_size", "lcd_drawfont", "lcd_line",
+             "x6x10_bits", "x5x7_bits", "numfont16x22"]
+
+[author]
+figure = "GFX_net 2,250 B at 3e42c24 against 870 B of C (INDEX.md: +1,380); 2,164 B at dae4b59, 1,936 B at cf197d7. Ledger size-debt revision 3: text/primitives +1,294 (the dae4b59 figure, 2,164 - 870)"
+method = "Cumulative thumbv6m probe binaries s10_gfx_basic .. s16_gfx_line on top of the s09 driver probe (opt-level z, fat LTO, panic abort; deleted, not committed); at dae4b59 the steps were +320, +208, +128, +252, +204, +648, +404. code = Berkeley text - .rodata - __aeabi helpers, minus s09, so the fonts are not counted, and the real driver is the display target, so the LcdTarget shims, driver Result paths and the call sites inlined into main count. s16 includes blit_bitmap_scale, vector_draw and draw_printf_vertical. C: the R09 reviewer's 12 lcd.c functions by nm size (lcd_blitBitmap, lcd_drawchar, lcd_draw_smallchar, put_normal, put_small, lcd_put, lcd_set_font, lcd_printf, lcd_drawchar_size, lcd_drawfont, lcd_drawstring_size, lcd_line), no fonts"

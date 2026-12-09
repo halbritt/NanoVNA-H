@@ -1,0 +1,24 @@
+title = "E7 cell rendering (plot.c cell drawing)"
+task = "E7"
+branch = "wt/rp-e7-lcd"
+commit = "3e42c24"
+crates = ["vna-core"]
+# vna_core::gfx::cell on a 2 KiB cell buffer: clear, draw_line, blit_bitmap,
+# blit_bitmap_shadow, draw_char and draw_text (shadowed, font as an argument).
+source = "e7-lcd-cell.rs"
+# The plot.c cell functions that CellSurface replaces (the cell half of
+# t08a_gfx_oracle.rs, plot.c 230..375 with _USE_SHADOW_TEXT_ and without
+# __VNA_FAST_RENDER__): cell_blit_bitmap, cell_blit_bitmap_shadow, the printf
+# path (cell_printf, its cell_vmt, cellPut, put_normal, put_small and the put_char
+# pointer that cell_set_font sets). put_normal, put_small and put_char are static
+# in both plot.o and lcd.o; these are plot.o's (lcd.o's belong to e7-lcd-text).
+# No symbol, so not in the set although the Rust side has them: cell_drawline is
+# `static inline` and inlined into draw_cell, and the cell clear is a loop inside
+# draw_cell. Not in the set: chvprintf_lcd (shared formatter), the fonts (in
+# e7-lcd-text), cell_buffer (.bss) and foreground_color (.bss, lcd.o).
+c_symbols = ["cell_blit_bitmap", "cell_blit_bitmap_shadow", "cell_printf", "cell_vmt", "cellPut",
+             "plot.o:put_normal", "plot.o:put_small", "plot.o:put_char"]
+
+[author]
+figure = "1,066 B at 6e6205e (the lead's figure; cell.rs is the same at 3e42c24). The author: c_text - c_base 1,040 B at dae4b59 (836 B without c_line), 976 B at cf197d7, against 520 B of C. Ledger size-debt revision 3: cell +520 (1,040 - 520)"
+method = "Cumulative thumbv6m probe binaries on a dynamic CellSurface (opt-level z, fat LTO, panic abort; deleted, not committed): c_base, c_clear +20, c_line +204, c_blit +176, c_shadow +280, c_text +360 at dae4b59; code = Berkeley text - .rodata - __aeabi helpers, minus c_base, so the DynCellArgs marshalling inlined into main counts. C: cellPut, cell_printf, cell_blit_bitmap and cell_blit_bitmap_shadow by nm size (520 B); leaves out cell_vmt, plot.o's put_normal, put_small and put_char, and the inlined cell_drawline"

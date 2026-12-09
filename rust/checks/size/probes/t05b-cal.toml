@@ -1,0 +1,20 @@
+title = "Calibration solve, interpolation and correction (main.c)"
+task = "T05b"
+branch = "wt/rp-t05"
+commit = "b6e9a4a"
+crates = ["vna-core"]
+# agent-3611's direct-call probe (E1 module probes); the cal feature only.
+source = "t05b.rs"
+probe_features = ["cal"]
+probe_features_declared = ["storage", "cal", "h4", "emulate"]
+# The F072 symbols of the functions T05b's C oracle extracts from main.c
+# (tests/t05_author.rs). GCC inlined eterm_copy, eterm_calc_es, eterm_calc_et
+# and apply_CH0/CH1_error_term into their callers; the error-term application
+# sits inside the sweep loop, so the Rust correct_reflection export has no
+# separate C counterpart and counts against Rust. needInterpolate is in T06's set.
+c_symbols = ["cal_collect", "cal_done", "cal_eterm_defaults", "cal_interpolate", "eterm_calc_er",
+             "eterm_set.constprop"]
+
+[author]
+figure = "cal +74 against C (ledger size-debt); agent-3611's probe: 6,326 B linked text with cal"
+method = "agent-3611: linked bin with probe.x, arm-none-eabi-size text, compiler-builtins included, no C side; the T05b author's C set is not recorded"

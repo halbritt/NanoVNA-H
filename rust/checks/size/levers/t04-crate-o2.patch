@@ -1,0 +1,12 @@
+diff --git a/rust/crates/vna-core/tests/math_dsp_oracle/probe/Cargo.toml b/rust/crates/vna-core/tests/math_dsp_oracle/probe/Cargo.toml
+index 259a188..07a67c2 100644
+--- a/rust/crates/vna-core/tests/math_dsp_oracle/probe/Cargo.toml
++++ b/rust/crates/vna-core/tests/math_dsp_oracle/probe/Cargo.toml
+@@ -19,3 +19,7 @@ codegen-units = 1
+ panic = "abort"
+ 
+ [workspace]
++
++# T13a scratch variant: the audio path crate at opt-level 2.
++[profile.release.package.vna-core]
++opt-level = 2

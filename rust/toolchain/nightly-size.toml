@@ -1,0 +1,10 @@
+# Experimental size toolchain for the T13a lever measurements. Not used by any
+# build of the firmware: rust/rust-toolchain.toml stays the workspace toolchain.
+# Install: rustup toolchain install nightly-2026-12-07 --profile minimal \
+#            --component rust-src --target thumbv6m-none-eabi --target thumbv7em-none-eabihf
+# It is rustc 1.102.0-nightly (d25cb0721 2026-12-06).
+[toolchain]
+channel = "nightly-2026-12-07"
+profile = "minimal"
+components = ["rust-src"]
+targets = ["thumbv6m-none-eabi", "thumbv7em-none-eabihf"]
