@@ -23,8 +23,10 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
+from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -49,7 +51,7 @@ ORACLES = {
     "arm-gcc": "the production ARM compiler and flags (arm/layout.c compiled like main.c); governs struct layout",
     "exact": "exact rational arithmetic (py/refmath.py); governs F303 float subjects through the bounds in VERIFICATION.md",
     "arm-image+order": "the expected values follow the F072 compiled order (lead ruling b154e823); the target image is recorded beside them",
-    "device": "bytes read from a real device; provenance in tests/reference-c/evidence",
+    "device": "bytes and console replies read from a real device; provenance in tests/reference-c/evidence",
 }
 
 
@@ -958,6 +960,94 @@ def device_fields(ctx, t, slot, cfg, replies):
     return f
 
 
+def decimal_to_f32_bits(text, strtof):
+    """The binary32 nearest to a printed decimal (round to nearest even),
+    computed exactly; glibc strtof must agree and consume the whole text."""
+    q = Fraction(text)
+    v = models.frac_to_f32(q)
+    if q == 0 and text.startswith("-"):
+        v = -0.0
+    b = models.bits(v)
+    buf = ctypes.create_string_buffer(text.encode("ascii"))
+    end = ctypes.c_void_p()
+    got = strtof(buf, ctypes.byref(end))
+    if models.bits(got) != b or end.value - ctypes.addressof(buf) != len(text):
+        fail(f"console data: glibc strtof reads {text} as 0x{models.bits(got):08x}, the exact rounding is 0x{b:08x}")
+    return b
+
+
+def gen_console_data(ctx, prov):
+    """The bench console's frequencies, data 0 and data 1 replies
+    (evidence/F072/console-data.json) as one fixture: the printed values and
+    the binary32 nearest to each."""
+    t = "F072"
+    path = os.path.join(ROOT, "evidence", t, "console-data.json")
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    doc = json.loads(raw.decode("utf-8"))
+    rep, want = doc["replies"], doc["replies_sha256"]
+
+    def sha(s):
+        return hashlib.sha256(s.encode("ascii")).hexdigest()
+    if sha(rep["frequencies"]) != want["frequencies"] or any(
+            [sha(r) for r in rep[k]] != want[k] for k in ("data 0", "data 1")):
+        fail("console-data.json: a reply does not match its recorded sha256")
+    f0, f1, points = (int(x) for x in prov["console_state"]["replies"]["sweep"].split())
+    freqs = rep["frequencies"].split("\r\n")
+    if len(freqs) != points or not all(re.fullmatch(r"0|[1-9][0-9]*", x) for x in freqs):
+        fail(f"console-data.json: the frequencies reply is not {points} decimal lines")
+    freqs = [int(x) for x in freqs]
+    if (f1 - f0) % (points - 1) or freqs != [f0 + i * ((f1 - f0) // (points - 1)) for i in range(points)]:
+        fail("console-data.json: the frequencies reply is not the even grid of the sweep reply")
+    libc = ctypes.CDLL(None)
+    strtof = libc.strtof
+    strtof.restype = ctypes.c_float
+    strtof.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p))
+    line = re.compile(r"(-?[0-9]+\.[0-9]{9}) (-?[0-9]+\.[0-9]{9})")
+    f = fx.Fixture("device/F072/console-data.vec", "device.console_data", t, "device", None,
+                   ["channel:u32", "read:u32", "index:u32", "frequency:u32", "re_text:str", "im_text:str",
+                    "re:f32", "im:f32"],
+                   notes=["the F072 bench unit's console replies (firmware 1.2.50) to frequencies, data 0 and data 1, "
+                          "two reads of each data array; tests/reference-c/evidence/F072/console-data.json has the "
+                          "replies and how they were recorded, and MANIFEST.json evidence repeats its provenance",
+                          "channel: 0 S11 (data 0), 1 S21 (data 1); read: 0 first, 1 second (0.65 s later); "
+                          "index: sweep point; frequency: the frequencies reply line of that index",
+                          "re_text im_text: the printed values (\"%f %f\", 9 decimals); re im: the binary32 nearest "
+                          "to each printed decimal (round to nearest even, computed exactly; glibc strtof agrees "
+                          "on every value)",
+                          "9 decimals do not determine the floats the unit held: re im are inputs made from the "
+                          "printed values, not the unit's own floats",
+                          "the unit was sweeping: the two reads of one array come from different sweeps, and the "
+                          "S11 and S21 reads are not simultaneous; what was connected to the ports is not recorded",
+                          "settings at capture: slot 0 and config of device/F072/storage-area.bin "
+                          "(storage/device-F072-fields.vec)"])
+    differ = {}
+    for ch, key in ((0, "data 0"), (1, "data 1")):
+        parsed = []
+        for rd, reply in enumerate(rep[key]):
+            lines = reply.split("\r\n")
+            if len(lines) != points:
+                fail(f"console-data.json: {key} read {rd} has {len(lines)} lines, not {points}")
+            vals = []
+            for i, ln in enumerate(lines):
+                m = line.fullmatch(ln)
+                if not m:
+                    fail(f"console-data.json: {key} read {rd} line {i} is not two %f values: {ln[:40]!r}")
+                re_t, im_t = m.groups()
+                b = (decimal_to_f32_bits(re_t, strtof), decimal_to_f32_bits(im_t, strtof))
+                vals.append(b)
+                f.add(ch, rd, i, freqs[i], re_t, im_t, fx.tok_f32(b[0]), fx.tok_f32(b[1]))
+            if "\r\n".join(" ".join(r.split()[4:6]) for r in f.rows[-points:]) != reply:
+                fail(f"console-data.json: the rows of {key} read {rd} do not rebuild the reply")
+            parsed.append(vals)
+        differ["S11" if ch == 0 else "S21"] = sum(a != b for a, b in zip(*parsed))
+    ctx.record(f.relpath, strtof_equal=2 * len(f.rows), points_differing_between_reads=differ)
+    entry = {k: v for k, v in doc.items() if k != "replies"}
+    entry["file"] = "console-data.json"
+    entry["sha256"] = hashlib.sha256(raw).hexdigest()
+    return f, entry
+
+
 # ---------------------------------------------------------------------------
 
 def read_build_info(build):
@@ -991,7 +1081,8 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     dev_vecs, dev_bins, prov = gen_device(ctx, args.out)
-    fixtures += dev_vecs
+    console, console_prov = gen_console_data(ctx, prov)
+    fixtures += dev_vecs + [console]
     files = [fxt.write(args.out) for fxt in fixtures] + dev_bins
     for entry in files:
         if entry["path"] in ctx.crosscheck:
@@ -1023,7 +1114,7 @@ def main():
                    "gamma_F072": {"B": refmath.GAMMA_BOUND_UNITS_F072, "domain": "integer-valued, |acc| <= 2^60"},
                    "sincos": {"margin": str(refmath.SINCOS_MARGIN), "abs": "2^-149",
                               "form": "margin*u*(|exact| + |frac*d|) + abs"}},
-        "evidence": {"device/F072": prov},
+        "evidence": {"device/F072": prov, "device/F072/console-data": console_prov},
         "files": files,
     }
     with open(os.path.join(args.out, "MANIFEST.json"), "w", encoding="utf-8") as fh:

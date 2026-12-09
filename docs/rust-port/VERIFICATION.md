@@ -80,9 +80,9 @@ The Python driver runs from a venv whose packages are pinned with hashes
 Build output goes under `~/.cache/build/nanovna-rust-port/reference-c/`, and
 `run.sh` refuses a build directory under `/tmp`.
 
-Results for this revision: `run.sh check` exits 0 in about 50 s. It writes 21
-fixture files (1,063,054 bytes, 4,436 rows), and 79 of 79 controls behave as
-designed.
+Results for this revision: `run.sh check` exits 0 in 1–2 minutes on the
+shared build host. It writes 22 fixture files (1,090,240 bytes, 4,840 rows),
+and 84 of 84 controls behave as designed.
 
 ## 2. Oracles and what each build proves
 
@@ -143,6 +143,7 @@ was found at the baseline, and what was done about each:
 | Checksum | `storage/checksum.vec` | host C | both images; Python model | exact |
 | Device storage area | `device/F072/storage-area.bin`, `storage/device-F072.vec` | device bytes | host and F072 image checksums; independent parse | exact |
 | Device fields | `storage/device-F072-fields.vec` | device bytes plus the console record | baseline layout | exact |
+| Device console data | `device/F072/console-data.vec` | the console record | exact decimal rounding; glibc `strtof` | exact |
 | DSP table | `dsp/table-{T}.vec` | F072 image's compiled order | host; Python model of each image | exact against column `table` |
 | DSP accumulation | `dsp/accumulate-{T}.vec` | image | host; Python model | exact |
 | Gamma F072 | `dsp/gamma-F072.vec` | F072 image | host; Python model; exact reference | exact |
@@ -551,6 +552,26 @@ notice T02-device-evidence (Cairn d123a580) directed what to commit.
     eight markers, electrical delay, S21 offset, bandwidth, TCXO, harmonic
     threshold and IF.
   - All checks pass.
+- **Console data** (`device/F072/console-data.vec`, 404 rows): the unit's
+  console replies to `frequencies`, `data 0` (S11) and `data 1` (S21),
+  recorded with the backup. They are the data sets of plot state S2 (T08b).
+  - Two reads of each array, 101 points each, printed with `"%f %f"` (9
+    decimals). The rows rebuild each reply byte for byte; the frequencies
+    are the even grid of the recorded sweep, 50 kHz to 900 MHz.
+  - Columns `re` and `im` hold the binary32 nearest to each printed decimal
+    (round to nearest even). `gen.py` computes them with exact rational
+    arithmetic and fails generation unless glibc `strtof` gives the same
+    bits, for all 808 values.
+  - Nine decimals do not determine the floats the unit held. `re` and `im`
+    are inputs made from the printed values, not the unit's own floats.
+  - The capture script (`bench.py`, read as text, not run) sent `data 0`
+    twice 0.65 s apart, then `data 1` twice, while the unit swept; all 101
+    points differ between the two reads of each array. So the reads come
+    from different sweeps, and S11 and S21 are not simultaneous. What was
+    connected to the ports is not recorded.
+  - The replies, their sha256 and the procedure are in
+    `tests/reference-c/evidence/F072/console-data.json`; `MANIFEST.json`
+    repeats the provenance.
 - **SD files** (`device/F072/sd/`): the five files on the unit's SD card at
   backup time, with sizes and sha256 from the console record.
   - They are synthetic inputs that earlier work items wrote for SD tests:
@@ -569,11 +590,11 @@ The full provenance, including the console record, is in
 ## 5. Negative controls
 
 `tests/reference-c/py/controls.py` (run by `run.sh check` and `run.sh
-controls`) defines 79 controls:
+controls`) defines 84 controls:
 
-- 19 positive controls: correct independent implementations that the judge
+- 20 positive controls: correct independent implementations that the judge
   must accept, and an unchanged fixture copy passed through the command.
-- 60 negative controls: deliberate mutations that the judge must reject.
+- 64 negative controls: deliberate mutations that the judge must reject.
 
 The negative controls include:
 
@@ -607,6 +628,11 @@ The negative controls include:
     rows.
 - **Layout:** one offset moved by 4 bytes.
 - **Device:** one bit flipped in slot 0; `_sweep_points` read 2 bytes early.
+- **Console data:** one ulp added to one value; rounding toward zero; S11 and
+  S21 values swapped; the first read used for both reads. The last two must
+  fail on every value that differs. The positive control parses each decimal
+  without `models.frac_to_f32` or `strtof`: it compares the binary32 rounding
+  of the binary64 parse and its two neighbours exactly.
 - **The judge as a command** (review R12), run as `python -I -B verify.py`, must
   exit 1 with a message, and never with a pass or a traceback, for:
   - format line `# nanovna-fixture 999`;

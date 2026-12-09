@@ -43,6 +43,7 @@ OUTPUTS = {
     "storage.checksum": ("checksum",),
     "storage.device": ("computed_checksum", "state"),
     "storage.device_fields": ("stored",),
+    "device.console_data": ("re", "im"),
     "dsp.table": ("table",),
     "dsp.accumulate": ("acc",),
     "dsp.gamma": ("gamma",),

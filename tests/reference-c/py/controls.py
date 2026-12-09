@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -516,6 +517,72 @@ def device_controls(c):
     c.run("device F072 fields: independent decode at the stated offsets", frel, True, decode())
     c.run("device F072 fields: _sweep_points read 2 bytes early (_mode)", frel, False,
           decode("_sweep_points", -2))
+    console_data_controls(c)
+
+
+def nearest_f32_by_neighbours(text):
+    """The binary32 nearest to a decimal, found without models.frac_to_f32 or
+    strtof: the binary32 rounding of the binary64 parse and its two
+    neighbours, compared exactly (ties to the even pattern)."""
+    q = Fraction(text)
+    if q == 0:
+        return 0x80000000 if text.startswith("-") else 0
+    b = models.bits(models.f32(float(text)))
+    return min((b - 1, b, b + 1), key=lambda x: (abs(Fraction(models.value(x)) - q), x & 1))
+
+
+def console_data_controls(c):
+    rel = "device/F072/console-data.vec"
+    _h, cols, rows0 = c.load(rel)
+    by_key = {}
+    for row in rows0:
+        v = fx.split_row(cols, row)
+        by_key[(v["channel"], v["read"], v["index"])] = v
+    if len(by_key) != len(rows0):
+        raise SystemExit("controls.py: console data rows are not unique by channel, read and index")
+
+    def parse_with(fn, where=lambda v: True, source=lambda v: v):
+        def mk(_h, cols, rows):
+            out = []
+            for row in rows:
+                v = fx.split_row(cols, row)
+                if where(v):
+                    s = source(v)
+                    row = c.replace(cols, row, "re", fx.tok_f32(fn(s["re_text"])))
+                    row = c.replace(cols, row, "im", fx.tok_f32(fn(s["im_text"])))
+                out.append(row)
+            return out
+        return mk
+
+    def toward_zero(text):
+        d = float(text)
+        b = models.bits(models.f32(d))
+        return b - 1 if abs(models.value(b)) > abs(d) else b
+
+    def one_ulp(_h, cols, rows):
+        rows[37] = c.replace(cols, rows[37], "re", fx.tok_f32(int(fx.split_row(cols, rows[37])["re"], 16) + 1))
+        return rows
+
+    swapped = lambda v: by_key[(str(1 - int(v["channel"])), v["read"], v["index"])]   # noqa: E731
+    first = lambda v: by_key[(v["channel"], "0", v["index"])]                          # noqa: E731
+
+    def values_differing(source, where=lambda v: True):
+        """The judge reports each differing output value: count them."""
+        return sum((v["re"] != source(v)["re"]) + (v["im"] != source(v)["im"])
+                   for v in by_key.values() if where(v))
+    differ_swapped = values_differing(swapped)
+    differ_reads = values_differing(first, lambda v: v["read"] == "1")
+    if not differ_swapped or not differ_reads:
+        raise SystemExit("controls.py: console data channels or reads are equal; a control tells nothing")
+    c.run("console data F072: independent nearest-binary32 parse", rel, True,
+          parse_with(nearest_f32_by_neighbours))
+    c.run("console data F072: one ulp added to one value", rel, False, one_ulp)
+    c.run("console data F072: rounded toward zero", rel, False, parse_with(toward_zero), min_failures=100)
+    c.run("console data F072: S11 and S21 values swapped", rel, False,
+          parse_with(nearest_f32_by_neighbours, source=swapped), min_failures=differ_swapped)
+    c.run("console data F072: the first read used for both reads", rel, False,
+          parse_with(nearest_f32_by_neighbours, where=lambda v: v["read"] == "1", source=first),
+          min_failures=differ_reads)
 
 
 def judge_cli_controls(c):
