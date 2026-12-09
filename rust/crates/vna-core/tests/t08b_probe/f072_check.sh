@@ -6,7 +6,7 @@ set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 rust=$(cd "$here/../../../.." && pwd)
-repo=$(cd "$rust/.." && pwd)
+baseline=$("$rust/checks/c-baseline")
 elf=${1:-$HOME/.cache/build/nanovna-rust-port/t03-cb6427c/f072/H.elf}
 out=${T08B_CHECK_DIR:-$HOME/.cache/build/nanovna-rust-port/t08b-f072}
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/build/nanovna-rust-port/rp-t08b}
@@ -30,8 +30,8 @@ unicorn() {
 # The math of the frame comparison: the host library the port also calls.
 cc -std=c11 -O2 -ffp-contract=off -funsigned-char -fshort-enums -fwrapv -fsingle-precision-constant \
     -fPIC -shared -fvisibility=hidden -Wl,-Bsymbolic -ffunction-sections -fdata-sections \
-    -Wl,--gc-sections -Wno-int-to-pointer-cast -I"$repo/tests/host/stubs" -I"$repo" \
-    -I"$repo/NANOVNA_STM32_F072" "$rust/crates/vna-core/src/plot/oracle.c" -o "$out/oracle.so" -lm
+    -Wl,--gc-sections -Wno-int-to-pointer-cast -I"$baseline/tests/host/stubs" -I"$baseline" \
+    -I"$baseline/NANOVNA_STM32_F072" "$rust/crates/vna-core/src/plot/oracle.c" -o "$out/oracle.so" -lm
 
 echo "image: $(sha256sum "$elf" | cut -c1-16) $elf"
 dump dump_values
