@@ -674,7 +674,12 @@ it: `set_sweep_points` clamps to at least 21 points (`main.c:1464`), the SD
 CAL loader rejects fewer than 21 (`ui.c:2028`), and
 `restore_after_cal_read_error` does too (`main.c:1157`). Only a saved slot
 with a valid checksum and `_cal_sweep_points < 2` would reach it, because
-`caldata_recall` does not check the range. Class `one_point` covers the
+`caldata_recall` checks `_sweep_points` but not `_cal_sweep_points`
+(`data_storage.c:138`). The same slot with `_cal_sweep_points` 0 (`src_points`
+wraps to 65535) or above `POINTS_COUNT` makes the call read outside
+`cal_data`. These paths need `idx = -1`, which `sweep()` passes when
+INTERPOLATED is set; `update_frequencies` sets it whenever the sweep grid
+differs from the calibration grid (`main.c:1740`). Class `one_point` covers the
 one-point calibration where the call copies: f at or outside start and stop.
 
 ## 4. Fixtures and provenance
