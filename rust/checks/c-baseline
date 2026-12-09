@@ -23,12 +23,13 @@
 # With `chibios` the script prints the directory that holds the ChibiOS sources
 # of the baseline: the files of ChibiOS.7z of the verified copy, unpacked
 # beside it. The submodule link is another ChibiOS, which does not build the
-# F072 image. c-baseline.pin names the SHA-256 of the listing of the unpacked
-# files (one line for each file with its content, one for each directory), so
-# the result does not depend on the program that unpacks. Every call checks
-# the directory against it, with the same rules as for the sources. The
-# firmware makefile writes only under BUILDDIR; it needs VERSION because the
-# copy is not a repository (the value is `git describe --tags` of the
+# F072 image. rust/checks/unpack7z unpacks the archive with the Python
+# standard library, so the first call needs no other program and no network.
+# c-baseline.pin names the SHA-256 of the listing of the unpacked files (one
+# line for each file with its content, one for each directory). Every call
+# checks the directory against it, with the same rules as for the sources.
+# The firmware makefile writes only under BUILDDIR; it needs VERSION because
+# the copy is not a repository (the value is `git describe --tags` of the
 # baseline, docs/rust-port/BASELINE.md).
 #
 # NANOVNA_C_BASELINE_CACHE names another parent directory for the copies.
@@ -143,27 +144,6 @@ archive=$dir/ChibiOS.7z
 chibios=$parent/$commit.chibios
 [ ! -L "$chibios" ] || die "$chibios is a symbolic link. Remove it and run again."
 
-# A reader of 7z archives: 7-Zip under one of its names, bsdtar of libarchive,
-# or py7zr, which unpacked the baseline of docs/rust-port/BASELINE.md.
-unpack() {
-    local tool
-    for tool in 7z 7zz 7za 7zr; do
-        if command -v "$tool" >/dev/null; then
-            "$tool" x -bd -y -o"$1" "$archive" >/dev/null
-            return
-        fi
-    done
-    if command -v bsdtar >/dev/null; then
-        bsdtar -x -f "$archive" -C "$1"
-    elif python3 -c 'import py7zr' 2>/dev/null; then
-        python3 -m py7zr x "$archive" "$1" >/dev/null
-    elif command -v uvx >/dev/null; then
-        uvx --quiet py7zr@1.1.4 x "$archive" "$1" >/dev/null
-    else
-        die "no program to unpack $archive: install 7zip, libarchive-tools or py7zr"
-    fi
-}
-
 verify_chibios() { # directory advice
     local have
     have=$(found "$1" | sha256sum | cut -d' ' -f1)
@@ -173,11 +153,12 @@ verify_chibios() { # directory advice
 
 if [ ! -d "$chibios" ]; then
     new=$(mktemp -d "$parent/$commit.chibios.new.XXXXXXXX")
-    unpack "$new"
-    # An archive mode depends on the program that unpacks. No ChibiOS file is run.
+    # -I: the script takes no module and no setting from the caller.
+    python3 -I "$here/unpack7z" "$archive" "$new" || die "cannot unpack $archive"
+    # The archive has no modes of its own use here. No ChibiOS file is run.
     find "$new" -type f -exec chmod 444 {} +
     find "$new" -type d -exec chmod 555 {} +
-    verify_chibios "$new" "The program that unpacked it gave other files."
+    verify_chibios "$new" "rust/checks/unpack7z gave other files."
     place "$chibios"
 fi
 verify_chibios "$chibios" "Remove it (chmod -R u+w first) and run again."
