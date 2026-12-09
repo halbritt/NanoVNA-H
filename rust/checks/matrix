@@ -42,12 +42,14 @@ REF_RE = re.compile(rf"^{REF_PAT}$")
 PARTIAL_RE = re.compile(r"^PARTIAL\s+(.+?)\s+\[([a-z0-9_,-]+)\]$")
 CONTRACT_RE = re.compile(rf"^CONTRACT\s+{REF_PAT}(?:\s+\[([a-z0-9_,-]+)\])?$")
 TAG_RE = re.compile(r"\bmatrix:\s*([A-Z]+-[A-Za-z0-9_-]+)\s+(H|H4|H,H4|H4,H)\s+\[([a-z0-9_,-]*)\]")
+BLOCK_TAG_RE = re.compile(r"\bmatrix:\s*[A-Z]+-")
 ROW_CLASSES_RE = re.compile(r"\bClasses:\s*([a-z0-9_,\s-]+)\.", re.IGNORECASE)
-RAW_CLASSES_PREFIX_RE = re.compile(r"\bClasses\b\s*:?", re.IGNORECASE)
+RAW_CLASSES_PREFIX_RE = re.compile(r"\bClasses\s*:", re.IGNORECASE)
 SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
 INV_ID_RE = re.compile(r"^(?:CMD|UI|MEAS|ACQ|SD|P|BRD)-[A-Za-z0-9_-]+$")
 RET_ID_RE = re.compile(r"\bRET-[A-Z0-9-]+\b")
 ATTR_TEST_RE = re.compile(r"^#\[\s*(?:core::prelude::v\d+::)?test\s*\]$")
+CFG_ATTR_RE = re.compile(r"^#!?\s*\[\s*cfg\s*\(.*\)\s*\]$")
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 DISPATCH_CMD_RE = re.compile(r'^\s*"([a-z0-9_]+)",\s*[A-Za-z0-9_]+,', re.MULTILINE)
 
@@ -125,9 +127,9 @@ def scan_rust_tokens(text: str) -> tuple[str, dict[int, list[TagSpec]], list[int
                 i += 2
                 if block_depth == 0:
                     block_text = "".join(block_buf)
-                    if "matrix:" in block_text:
+                    if BLOCK_TAG_RE.search(block_text):
                         for off, b_line in enumerate(block_text.splitlines()):
-                            if "matrix:" in b_line:
+                            if BLOCK_TAG_RE.search(b_line):
                                 block_tag_lines.append(block_start_line + off)
                     block_buf.clear()
             else:
@@ -281,7 +283,7 @@ def index_rust_functions(
                 elif cleaned[j] == "\n":
                     lineno += 1
                 j += 1
-            inner_attr = " ".join(cleaned[i:j].split())
+            inner_attr = " ".join(source[i:j].split())
             if inner_attr.startswith("#![cfg"):
                 if mod_stack:
                     mod_stack[-1][2].append(inner_attr)
@@ -299,7 +301,7 @@ def index_rust_functions(
                 elif cleaned[j] == "\n":
                     lineno += 1
                 j += 1
-            attr = " ".join(cleaned[i:j].split())
+            attr = " ".join(source[i:j].split())
             pending_attrs.append(attr)
             i = j
             continue
@@ -751,6 +753,7 @@ def check_evidence_cell(
     head_text_cache: dict[str, str],
     rust_fn_cache: dict[str, dict[str, FnInfo]],
     cited_paths: set[str],
+    non_host_cited: set[tuple[str, str, str, str]] | None = None,
 ) -> int:
     """Validate one evidence cell; return number of HASH PATH::TEST references verified."""
     kind, items = parse_evidence_cell(cell, matrix_path, lineno)
@@ -802,12 +805,15 @@ def check_evidence_cell(
                 raise MatrixError("missing-test", matrix_path, lineno, f"fn {test_fn} not found in {rel_path}", row_id=row_id, board=board)
             if not info.has_test:
                 raise MatrixError("missing-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has no #[test] attribute", row_id=row_id, board=board)
-            if any(a.startswith("#[ignore") for a in info.disallowed_attrs):
-                raise MatrixError("disabled-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has disallowed attr(s): {info.disallowed_attrs}", row_id=row_id, board=board)
+            non_cfg_attrs = [a for a in info.disallowed_attrs if not CFG_ATTR_RE.fullmatch(a)]
+            if non_cfg_attrs:
+                raise MatrixError("disabled-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has disallowed attr(s): {non_cfg_attrs}", row_id=row_id, board=board)
             if not is_cargo_active_test(rel_path, test_fn, cargo_targets):
                 if info.disallowed_attrs:
                     raise MatrixError("disabled-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has disallowed attr(s): {info.disallowed_attrs}", row_id=row_id, board=board)
                 raise MatrixError("unlisted-test", matrix_path, lineno, f"fn {test_fn} in {rel_path} is not an active compiled Cargo test", row_id=row_id, board=board)
+            if non_host_cited is not None:
+                non_host_cited.add((row_id, board, rel_path, test_fn))
 
             # R-LINK: enforced whenever the fn has tags or strict require_links is enabled.
             if not info.tags:
@@ -891,6 +897,7 @@ def verify_matrix(
     all_host_cells: list[tuple[str, int, str, str]] = []
     cmd_non_host_cells: list[tuple[str, int, str, str]] = []
     cited_paths: set[str] = set()
+    non_host_cited: set[tuple[str, str, str, str]] = set()
 
     lines = matrix_path.read_text(encoding="utf-8").splitlines()
     state: tuple[str, tuple[int, ...], int] | None = None
@@ -958,10 +965,14 @@ def verify_matrix(
                     raise MatrixError("invalid-cell", matrix_path, lineno, f"{row_id} ({col_board}) host test cannot be PENDING", row_id=row_id, board=col_board)
                 all_host_cells.append((row_id, lineno, col_board, cval))
             if row_id.startswith("CMD-") and inv_entry is not None and inv_entry[1] != "neither":
+                applies = inv_entry[1]
+                active_boards = {"H", "H4"} if applies == "both" else ({"H"} if applies == "h_only" else {"H4"})
                 cmd_name = row_id[4:]
                 in_dispatch = cmd_name in dispatch_cmds
                 for idx in ev_indices:
                     col_board = "H" if idx < 5 else "H4"
+                    if col_board not in active_boards:
+                        continue
                     cval = cells[idx]
                     if not in_dispatch:
                         if cval != "UNIMPLEMENTED":
@@ -977,12 +988,16 @@ def verify_matrix(
                 ret_ids[row_id] = lineno
             stats.component_rows += 1
             for idx in (2, 6):
-                if cells[idx] == "PENDING":
-                    col_board = "H" if idx == 2 else "H4"
+                col_board = "H" if idx == 2 else "H4"
+                cval = cells[idx]
+                if cval == "PENDING":
                     raise MatrixError("invalid-cell", matrix_path, lineno, f"{row_id} ({col_board}) host test cannot be PENDING", row_id=row_id, board=col_board)
+                all_host_cells.append((row_id, lineno, col_board, cval))
 
+        host_cols = (1, 5) if kind == "feature" else (2, 6)
         for idx in ev_indices:
             board = "H" if idx in (1, 2, 3, 4) or (kind == "component" and idx < 6) else "H4"
+            is_host = idx in host_cols
             stats.cells_checked += 1
             stats.refs_checked += check_evidence_cell(
                 row_id,
@@ -998,6 +1013,7 @@ def verify_matrix(
                 head_text_cache,
                 rust_fn_cache,
                 cited_paths,
+                non_host_cited=None if is_host else non_host_cited,
             )
 
     if expect_sep:
@@ -1038,16 +1054,20 @@ def verify_matrix(
             for t in info.tags:
                 validate_tag(t, row_classes_by_id.get(t.row_id), repo_dir / PurePosixPath(rel), t.lineno, board_hint=t.boards[0] if t.boards else None)
 
-    tagged_pairs = {
-        (t.row_id, b)
-        for funcs in rust_fn_cache.values()
-        for info in funcs.values()
+    all_tagged_tests = {
+        (t.row_id, b, rel, fn_name)
+        for rel, funcs in rust_fn_cache.items()
+        for fn_name, info in funcs.items()
         for t in info.tags
         for b in t.boards
     }
     for row_id, lno, col_board, cval in all_host_cells:
-        if cval == "IMPLEMENTED, NOT VERIFIED" and (row_id, col_board) in tagged_pairs:
-            raise MatrixError("stale-implemented-not-verified", matrix_path, lno, f"{row_id} ({col_board}) reads IMPLEMENTED, NOT VERIFIED beside tagged test", row_id=row_id, board=col_board)
+        if cval == "UNIMPLEMENTED":
+            if any((r, b) == (row_id, col_board) for r, b, _, _ in all_tagged_tests):
+                raise MatrixError("stale-implemented-not-verified", matrix_path, lno, f"{row_id} ({col_board}) reads UNIMPLEMENTED beside tagged test", row_id=row_id, board=col_board)
+        elif cval == "IMPLEMENTED, NOT VERIFIED":
+            if any((r, b) == (row_id, col_board) and (r, b, rel, fn_name) not in non_host_cited for r, b, rel, fn_name in all_tagged_tests):
+                raise MatrixError("stale-implemented-not-verified", matrix_path, lno, f"{row_id} ({col_board}) reads IMPLEMENTED, NOT VERIFIED beside tagged test", row_id=row_id, board=col_board)
     return stats
 
 
@@ -1097,6 +1117,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 "| UI-DISP | `disp` | - | reply | Both | `u:1` |\n"
                 "| UI-ONLYH | `onlyh` | - | reply | H only | `u:2` |\n"
                 "| UI-ONLYH4 | `onlyh4` | - | reply | H4 only | `u:3` |\n"
+                "| UI-SDBLD | `sdbld` | - | reply | Both | `u:4` |\n"
             )
             disp_src = (
                 'commands! {\n'
@@ -1132,8 +1153,10 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 "#[cfg(any())]\nmod gated_mod {\n    #[test]\n    fn hidden_in_mod() { // matrix: CMD-scan H [usage]\n    }\n}\n"
                 "mod nested_inner_cfg {\n    #![cfg(any())]\n    #[test]\n    fn hidden_inner_mod() { // matrix: CMD-scan H [usage]\n    }\n}\n"
                 "#[test]\nfn sibling_after_inner_cfg() {\n    // matrix: CMD-scan H [usage]\n}\n"
+                "#[should_panic]\n#[test]\nfn should_panic_test() {\n    // matrix: CMD-scan H [usage]\n}\n"
+                "#[test]\nfn build_only_test() {\n    // matrix: UI-ONLYH H [effect]\n    // matrix: UI-SDBLD H [effect]\n}\n"
                 "// #[test]\nfn commented_test() {}\n"
-                "fn plain_helper() {}\n"
+                "fn plain_helper() {\n    /* The S-parameter matrix: see INVENTORY. */\n}\n"
                 "mod inner {\n    #[test]\n    fn shadow() {}\n}\n"
                 "fn shadow() {}\n"
                 "fn holder() {\n    let _ = r#\"\n#[test]\nfn fake_in_raw() {}\n\"#;\n}\n"
@@ -1164,14 +1187,21 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 power_h: str | None = None,
                 absent_h: str = "UNIMPLEMENTED",
                 dac_cells: tuple[str, ...] = ("NOT APPLICABLE",) * 8,
-                dac_reason: str = "Disabled.",
+                dac_reason: str = "No classes apply. Disabled.",
                 disp_h: str | None = None,
                 disp_h4: str | None = None,
                 disp_reason: str = "Classes: query, effect.",
                 onlyh_h: str | None = None,
+                onlyh_h_build: str = "IMPLEMENTED, NOT VERIFIED",
                 onlyh_h4: str = "NOT APPLICABLE",
                 onlyh4_h: str = "NOT APPLICABLE",
                 onlyh4_h4: str | None = None,
+                sdbld_h: str = "IMPLEMENTED, NOT VERIFIED",
+                sdbld_h_build: str | None = None,
+                ret_h: str = "UNIMPLEMENTED",
+                scan_h_all: tuple[str, ...] | None = None,
+                absent_h_all: tuple[str, ...] | None = None,
+                absent_reason: str = "",
                 scan_reason: str = "Classes: usage, set, effect.",
                 dump_reason: str = "Classes: query, effect.",
                 power_reason: str = "Classes: usage, query, set, effect.",
@@ -1194,22 +1224,26 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 u_h4 = disp_h4 if disp_h4 is not None else f"{head_hash[:7]} {test_rel}::disp_query <br> {head_hash[:7]} {test_rel}::disp_effect"
                 oh = onlyh_h if onlyh_h is not None else f"{head_hash[:7]} {test_rel}::only_h_test"
                 oh4 = onlyh4_h4 if onlyh4_h4 is not None else f"{head_hash[:7]} {test_rel}::only_h4_test"
+                sb_b = sdbld_h_build if sdbld_h_build is not None else f"{head_hash[:7]} {test_rel}::build_only_test"
                 oh_nh = onlyh_h4
                 oh4_nh = onlyh4_h
+                scan_h_cols = " | ".join(scan_h_all) if scan_h_all is not None else f"{s_h} | {scan_non_host} | {scan_non_host} | {scan_non_host}"
+                absent_h_cols = " | ".join(absent_h_all) if absent_h_all is not None else f"{absent_h} | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED"
                 rows = [
-                    f"| {override_scan_fid} | {s_h} | {scan_non_host} | {scan_non_host} | {scan_non_host} | {scan_h4} | {scan_non_host} | {scan_non_host} | {scan_non_host} | {scan_reason} |{extra_scan_col}",
+                    f"| {override_scan_fid} | {scan_h_cols} | {scan_h4} | {scan_non_host} | {scan_non_host} | {scan_non_host} | {scan_reason} |{extra_scan_col}",
                     f"| CMD-dump | {d_h} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {d_h4} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {dump_reason} |",
                     f"| CMD-power | {p_h} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {power_reason} |",
-                    f"| CMD-absent | {absent_h} | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |",
+                    f"| CMD-absent | {absent_h_cols} | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | {absent_reason} |",
                     f"| UI-DISP | {u_h} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {u_h4} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {disp_reason} |",
-                    f"| UI-ONLYH | {oh} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {onlyh_h4} | {oh_nh} | {oh_nh} | {oh_nh} | H only. |",
+                    f"| UI-ONLYH | {oh} | {onlyh_h_build} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | {onlyh_h4} | {oh_nh} | {oh_nh} | {oh_nh} | H only. |",
                     f"| UI-ONLYH4 | {onlyh4_h} | {oh4_nh} | {oh4_nh} | {oh4_nh} | {oh4} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | H4 only. |",
+                    f"| UI-SDBLD | {sdbld_h} | {sb_b} | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | Build-only on H. |",
                 ]
                 if duplicate_scan:
                     rows.append(rows[0])
                 if not omit_dac:
                     rows.append("| CMD-dac | " + " | ".join(dac_cells) + f" | {dac_reason} |")
-                ret_sec = "\n\n" + chdr + sep + ("| RET-ADC | scope | " + " | ".join(["UNIMPLEMENTED"] * 8) + " |\n" if include_ret else "")
+                ret_sec = "\n\n" + chdr + sep + (f"| RET-ADC | scope | {ret_h} | " + " | ".join(["UNIMPLEMENTED"] * 7) + " |\n" if include_ret else "")
                 (root / "docs/rust-port/MATRIX.md").write_text("# M\n\n" + custom_hdr + sep + "\n".join(rows) + ret_sec, encoding="utf-8")
 
             for args in (("init", "-b", "main"), ("config", "user.name", "test"), ("config", "user.email", "test@invalid")):
@@ -1232,10 +1266,13 @@ def run_self_test(verbose: bool = False) -> list[str]:
 
             # Positive controls in gate's exact default config:
             # (1) valid baseline (PARTIAL + multi-ref union plain + H_ONLY + H4_ONLY + CONTRACT + RET-ADC)
-            # (2) inline_test + true #[cfg(target_os = "linux")] fn/file + PARTIAL covering all declared row classes (missing op in note).
+            # (2) inline_test + true #[cfg(target_os = "linux")] fn/file + SD-FAT build-without-host + NIT-1/NIT-2 checks.
             write_files()
             st = verify_matrix(root)
-            assert st.refs_checked == 10
+            assert st.refs_checked == 11
+            assert is_cargo_active_test(test_rel, "should_panic_test", load_cargo_active_tests(root, root / "docs/rust-port/MATRIX.md"))
+            parsed_file_cfg = index_rust_functions(file_true_cfg_src, root / file_true_cfg_rel)
+            assert '#![cfg(target_os = "linux")]' in parsed_file_cfg["linux_cfg_test"].disallowed_attrs
             write_files(
                 scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::cfg_true_fn_test [usage]",
                 power_h=f"CONTRACT {head_hash} {test_rel}::contract_power",
@@ -1243,18 +1280,18 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 disp_reason="Classes: query, effect. Missing one op.",
             )
             st2 = verify_matrix(root)
-            assert st2.refs_checked == 9
+            assert st2.refs_checked == 10
             write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::sibling_after_inner_cfg [usage]", power_h=f"CONTRACT {head_hash} {test_rel}::contract_power")
             st3 = verify_matrix(root)
-            assert st3.refs_checked == 10
+            assert st3.refs_checked == 11
             parsed_sib = index_rust_functions(rust_v2, root / test_rel)
             assert parsed_sib["sibling_after_inner_cfg"].disallowed_attrs == []
             assert "#![cfg(any())]" in parsed_sib["nested_inner_cfg::hidden_inner_mod"].disallowed_attrs
             assert index_rust_functions("mod m { #![cfg(any())] }\n#[test]\nfn later() {}\n")["later"].disallowed_attrs == []
             write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::inline_test [usage]", power_h=f"CONTRACT {head_hash} {test_rel}::contract_power")
             st4 = verify_matrix(root)
-            assert st4.refs_checked == 10
-            reports.append("PASS valid-reference (exact gate config, multi-ref union, h_only, h4_only, CONTRACT, inline_test, active-linux-cfg, partial-all-classes, non-leaking nested inner cfg)")
+            assert st4.refs_checked == 11
+            reports.append("PASS valid-reference (exact gate config, multi-ref union, h_only, h4_only, CONTRACT, inline_test, active-linux-cfg, sd-fat-build-without-host, non-leaking nested inner cfg, prose matrix comment & non-blanked attr)")
 
             def mutate_inv(old: str, new: str) -> None:
                 write_files()
@@ -1269,6 +1306,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("hash-not-ancestor", "hash-not-ancestor", "CMD-scan", "H", lambda: write_files(scan_h=f"{side_hash[:7]} {test_rel}::real_scan")),
                 ("unknown-feature-id", "unknown-feature-id", "CMD-unknown", None, lambda: write_files(override_scan_fid="CMD-unknown", scan_h="UNIMPLEMENTED")),
                 ("duplicate-id", "duplicate-id", None, None, lambda: write_files(duplicate_scan=True)),
+                ("duplicate-inventory-id", "duplicate-id", None, None, lambda: mutate_inv("| UI-DISP | `disp` | - | reply | Both | `u:1` |", "| UI-DISP | `disp` | - | reply | Both | `u:1` |\n| UI-DISP | `disp` | - | reply | Both | `u:1` |")),
                 ("missing-feature-id", "missing-feature-id", "CMD-dac", None, lambda: write_files(omit_dac=True)),
                 ("missing-inventory", "missing-inventory", None, None, lambda: drop_file("docs/rust-port/INVENTORY.md")),
                 ("missing-matrix", "missing-matrix", None, None, lambda: drop_file("docs/rust-port/MATRIX.md")),
@@ -1276,6 +1314,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("missing-dispatch-table", "missing-dispatch-table", None, None, lambda: (write_files(), (root / DISPATCH_REL).write_text("// no table\n", encoding="utf-8"), run_git(root, "commit", "-am", "no-disp"))),
                 ("cell-free-text", "invalid-cell", None, None, lambda: write_files(scan_h="looks good to me")),
                 ("pending-in-host-col", "invalid-cell", "CMD-power", "H", lambda: write_files(power_h="PENDING")),
+                ("pending-in-component-host-col", "invalid-cell", "RET-ADC", "H", lambda: write_files(ret_h="PENDING")),
                 ("fn-without-test-attr", "missing-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"{head_hash[:7]} {test_rel}::plain_helper")),
                 ("commented-test-attr", "missing-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"{head_hash[:7]} {test_rel}::commented_test")),
                 ("missing-column", "missing-column", None, None, lambda: write_files(custom_hdr="| Feature ID | H host test |\n")),
@@ -1284,6 +1323,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("missing-path-at-head", "missing-path-at-head", "CMD-scan", "H", lambda: write_files(scan_h=f"{head_hash[:7]} rust/crates/sample_crate/tests/missing.rs::real_scan")),
                 ("invalid-row-classes-no-period", "invalid-row-classes", "CMD-scan", None, lambda: write_files(scan_reason="Classes: usage, set")),
                 ("invalid-row-classes-bad-token", "invalid-row-classes", "UI-DISP", None, lambda: write_files(disp_reason="Classes: usage, bogus.")),
+                ("row-classes-usage-on-noncmd", "invalid-row-classes", "UI-DISP", None, lambda: write_files(disp_reason="Classes: usage, query.")),
                 ("invalid-applies", "invalid-applies", None, None, lambda: mutate_inv("| UI-DISP | `disp` | - | reply | Both |", "| UI-DISP | `disp` | - | reply | CustomScope |")),
                 ("hash-of-root-commit", "blob-hash-mismatch", "CMD-scan", "H", lambda: write_files(scan_h=f"{root_hash[:7]} {test_rel}::real_scan")),
                 ("stale-commit-before-body-edit", "blob-hash-mismatch", "CMD-scan", "H", lambda: write_files(scan_h=f"{root_hash[:7]} {test_rel}::body_target")),
@@ -1297,14 +1337,19 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("stale-unimplemented-nonhost", "unimplemented-implemented-feature", "CMD-scan", "H", lambda: write_files(scan_non_host="UNIMPLEMENTED")),
                 ("stale-implemented-cmd", "stale-implemented-not-verified", "CMD-dump", "H", lambda: write_files(dump_h="IMPLEMENTED, NOT VERIFIED")),
                 ("stale-implemented-noncmd", "stale-implemented-not-verified", "UI-DISP", "H", lambda: write_files(disp_h="IMPLEMENTED, NOT VERIFIED")),
+                ("stale-implemented-uncited-with-nonhost-build", "stale-implemented-not-verified", "UI-ONLYH", "H", lambda: write_files(onlyh_h="IMPLEMENTED, NOT VERIFIED", onlyh_h_build=f"{head_hash[:7]} {test_rel}::build_only_test")),
+                ("stale-unimplemented-tagged", "stale-implemented-not-verified", "UI-DISP", "H", lambda: write_files(disp_h="UNIMPLEMENTED")),
                 ("impl-on-neither-row", "applies-mismatch", "CMD-dac", None, lambda: write_files(dac_cells=("IMPLEMENTED, NOT VERIFIED",) + ("NOT APPLICABLE",) * 7)),
                 ("na-on-h-only-row", "applies-mismatch", "UI-ONLYH", None, lambda: write_files(onlyh_h="NOT APPLICABLE")),
+                ("h4-cell-on-h-only-row", "applies-mismatch", "UI-ONLYH", None, lambda: write_files(onlyh_h4="IMPLEMENTED, NOT VERIFIED")),
                 ("h-tested-on-h4-only-row", "applies-mismatch", "UI-ONLYH4", None, lambda: write_files(onlyh4_h="IMPLEMENTED, NOT VERIFIED")),
+                ("na-on-h4-only-row", "applies-mismatch", "UI-ONLYH4", None, lambda: write_files(onlyh4_h4="NOT APPLICABLE")),
                 ("na-empty-reason", "missing-na-reason", "CMD-dac", None, lambda: write_files(dac_reason="")),
                 ("inventory-neither-disagreement", "applies-mismatch", "CMD-scan", None, lambda: mutate_inv("| CMD-scan | `scan` | W | reply | Both |", "| CMD-scan | `scan` | W | reply | Neither (disabled) |")),
                 ("inventory-both-disagreement", "applies-mismatch", "CMD-dac", None, lambda: mutate_inv("| CMD-dac | `dac` | L | disabled | Neither (disabled) |", "| CMD-dac | `dac` | L | disabled | Both |")),
                 ("na-on-both-row", "applies-mismatch", "CMD-dump", None, lambda: write_files(dump_h4="NOT APPLICABLE")),
                 ("ignored-test-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::ignored_test [usage]")),
+                ("should-panic-test-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::should_panic_test [usage]")),
                 ("cfg-gated-test-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::cfg_gated_test [usage]")),
                 ("cfg-gated-enclosing-mod", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::gated_mod::hidden_in_mod [usage]")),
                 ("cfg-gated-file-inner-attr", "disabled-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {file_cfg_rel}::hidden_in_file [usage]")),
@@ -1314,6 +1359,8 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("shadow-fn-in-mod", "missing-test-attr", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::shadow [usage]")),
                 ("fn-in-raw-string", "missing-test", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::fake_in_raw [usage]")),
                 ("partial-unknown-class", "r-scope-unknown-class", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage,query]")),
+                ("partial-usage-on-noncmd", "r-scope-unknown-class", "UI-DISP", "H", lambda: write_files(disp_h=f"PARTIAL {head_hash[:7]} {test_rel}::disp_query [usage]")),
+                ("partial-unknown-class-no-row-classes", "r-scope-unknown-class", "UI-ONLYH", "H", lambda: write_files(onlyh_h=f"PARTIAL {head_hash[:7]} {test_rel}::only_h_test [banana]")),
                 ("partial-untested-class", "r-scope-untested-class", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage,set]")),
                 ("contract-untested-class", "r-scope-untested-class", "CMD-power", "H", lambda: write_files(power_h=f"CONTRACT {head_hash[:7]} {test_rel}::contract_power [usage,set]")),
                 ("plain-misses-general-class", "r-scope-incomplete-plain", "UI-DISP", "H", lambda: write_files(disp_h=f"{head_hash[:7]} {test_rel}::disp_query")),
@@ -1360,9 +1407,10 @@ def run_self_test(verbose: bool = False) -> list[str]:
             else:
                 sys.exit("matrix: self-test block-comment-tag unexpectedly succeeded")
 
-            # Committed // matrix: tag class validation controls (M2).
+            # Committed // matrix: tag class validation controls (M2, A5/M08).
             m2_cases = [
                 ("tag-unknown-class", "UI-DISP", "H", "// matrix: UI-DISP H [banana]"),
+                ("tag-unknown-class-no-row-classes", "UI-ONLYH", "H", "// matrix: UI-ONLYH H [banana]"),
                 ("tag-usage-on-noncmd", "UI-DISP", "H", "// matrix: UI-DISP H [usage]"),
                 ("tag-outside-row-classes", "CMD-scan", "H", "// matrix: CMD-scan H [usage,query]"),
                 ("tag-empty-classes", "UI-DISP", "H", "// matrix: UI-DISP H []"),
@@ -1377,6 +1425,8 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 c_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
                 if m2_row == "UI-DISP":
                     write_files(disp_h=f"{c_hash[:7]} {bad_rel}::bad_tag")
+                elif m2_row == "UI-ONLYH":
+                    write_files(onlyh_h=f"{c_hash[:7]} {bad_rel}::bad_tag")
                 else:
                     write_files(scan_h=f"PARTIAL {c_hash[:7]} {bad_rel}::bad_tag [usage]")
                 try:
@@ -1388,6 +1438,62 @@ def run_self_test(verbose: bool = False) -> list[str]:
                     reports.append(f"PASS {m2_label} -> [{err.code}] {err.detail}")
                 else:
                     sys.exit(f"matrix: self-test {m2_label} unexpectedly succeeded")
+
+            # Uncited committed test file carrying tag triggers stale rule (A5/M10c).
+            assert run_git(root, "reset", "--hard", head_hash).returncode == 0
+            assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
+            uncited_tag_rel = "rust/crates/sample_crate/tests/uncited_stale.rs"
+            (root / uncited_tag_rel).write_text("#[test]\nfn uncited_tagged() {\n    // matrix: UI-DISP H [query]\n}\n", encoding="utf-8")
+            assert run_git(root, "add", uncited_tag_rel).returncode == 0
+            assert run_git(root, "commit", "-m", "uncited-stale").returncode == 0
+            write_files(disp_h="IMPLEMENTED, NOT VERIFIED")
+            try:
+                verify_matrix(root)
+            except MatrixError as err:
+                assert err.code == "stale-implemented-not-verified" and err.row_id == "UI-DISP" and err.board == "H", err
+                seen_codes.add(err.code)
+                reports.append(f"PASS stale-implemented-uncited-file -> [{err.code}] {err.detail}")
+            else:
+                sys.exit("matrix: self-test stale-implemented-uncited-file unexpectedly succeeded")
+
+            # Single-board Console rows pass on in-scope board and refuse invalid states there (A6).
+            assert run_git(root, "reset", "--hard", head_hash).returncode == 0
+            assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
+            a6_rel = "rust/crates/sample_crate/tests/a6_single.rs"
+            (root / a6_rel).write_text("#[test]\nfn a6_scan_h4() {\n    // matrix: CMD-scan H4 [usage]\n}\n", encoding="utf-8")
+            assert run_git(root, "add", a6_rel).returncode == 0
+            assert run_git(root, "commit", "-m", "a6-single").returncode == 0
+            a6_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
+            write_files(scan_h_all=("NOT APPLICABLE",) * 4, scan_h4=f"PARTIAL {a6_hash[:7]} {a6_rel}::a6_scan_h4 [usage]", absent_h_all=("NOT APPLICABLE",) * 4, absent_reason="H4 only.")
+            inv_h4_cmds = inv_base.replace("| CMD-scan | `scan` | W | reply | Both |", "| CMD-scan | `scan` | W | reply | H4 only |").replace("| CMD-absent | `absent` | L | reply | Both |", "| CMD-absent | `absent` | L | reply | H4 only |")
+            (root / "docs/rust-port/INVENTORY.md").write_text(inv_h4_cmds, encoding="utf-8")
+            st_a6 = verify_matrix(root)
+            assert st_a6.refs_checked == 11, st_a6
+            write_files(scan_h_all=("NOT APPLICABLE",) * 4, scan_h4="UNIMPLEMENTED", absent_h_all=("NOT APPLICABLE",) * 4, absent_reason="H4 only.")
+            (root / "docs/rust-port/INVENTORY.md").write_text(inv_h4_cmds, encoding="utf-8")
+            try:
+                verify_matrix(root)
+            except MatrixError as err:
+                assert err.code == "unimplemented-implemented-feature" and err.row_id == "CMD-scan" and err.board == "H4", err
+                seen_codes.add(err.code)
+                reports.append(f"PASS valid-and-negative-single-board-cmd -> [{err.code}] {err.detail}")
+            else:
+                sys.exit("matrix: self-test single-board-cmd negative unexpectedly succeeded")
+
+            # Missing dispatch.rs at HEAD must fail closed with missing-dispatch-table (A5/M35).
+            assert run_git(root, "reset", "--hard", head_hash).returncode == 0
+            assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
+            write_files()
+            assert run_git(root, "rm", "-f", DISPATCH_REL).returncode == 0
+            assert run_git(root, "commit", "-m", "drop-dispatch").returncode == 0
+            try:
+                verify_matrix(root)
+            except MatrixError as err:
+                assert err.code == "missing-dispatch-table", err
+                seen_codes.add(err.code)
+                reports.append(f"PASS missing-dispatch-file -> [{err.code}] {err.detail}")
+            else:
+                sys.exit("matrix: self-test missing-dispatch-file unexpectedly succeeded")
 
             # Broken committed Cargo manifest must fail closed with cargo-test-failed.
             assert run_git(root, "reset", "--hard", head_hash).returncode == 0
