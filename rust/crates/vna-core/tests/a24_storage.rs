@@ -69,8 +69,14 @@ enum Decay {
     Mixed,
 }
 
+/// Why the flash did not do an erase or a program.
 #[derive(Debug, PartialEq)]
-struct PowerOff;
+enum Stopped {
+    PowerOff,
+    /// The page did not erase completely.
+    Worn,
+}
+use Stopped::PowerOff;
 
 /// A fault of the flash model, to show that the test sees its effect.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +85,11 @@ enum Fault {
     /// A completed second program of a commit word does not make it firm, as
     /// if the firmware did not program it again.
     CommitNotFirm,
+    /// This page of the region does not erase: one bit stays programmed.
+    Worn(usize),
+    /// The halfword that this flash event of the operation programs keeps
+    /// one of its bits erased.
+    Stuck(u64),
 }
 
 #[derive(Clone)]
@@ -96,6 +107,8 @@ struct Cells {
     /// bits of that content are not firm.
     half_erased: Vec<Option<Vec<u8>>>,
     fault: Fault,
+    /// The fault `Stuck` changed a halfword.
+    fired: bool,
     /// The first event and the length of each program call of the operation.
     calls: Vec<(u64, u64)>,
 }
@@ -112,6 +125,7 @@ impl Cells {
             torn: Vec::new(),
             half_erased: vec![None; PAGES],
             fault: Fault::None,
+            fired: false,
             calls: Vec::new(),
         }
     }
@@ -204,14 +218,14 @@ impl Cells {
 }
 
 impl Flash for Cells {
-    type Error = PowerOff;
+    type Error = Stopped;
 
-    fn view(&self, address: u32, length: usize) -> Result<&[u8], PowerOff> {
+    fn view(&self, address: u32, length: usize) -> Result<&[u8], Stopped> {
         let offset = self.offset(address, length);
         Ok(&self.data[offset..offset + length])
     }
 
-    fn erase_page(&mut self, address: u32) -> Result<(), PowerOff> {
+    fn erase_page(&mut self, address: u32) -> Result<(), Stopped> {
         let offset = self.offset(address, PAGE);
         assert!(offset.is_multiple_of(PAGE), "erase at {address:#010x}");
         if self.off {
@@ -240,10 +254,14 @@ impl Flash for Cells {
         self.data[offset..offset + PAGE].fill(0xff);
         self.half_erased[page] = None;
         self.torn.retain(|&(at, _)| at / PAGE != page);
+        if self.fault == Fault::Worn(page) {
+            self.data[offset + 100] = 0xf7;
+            return Err(Stopped::Worn);
+        }
         Ok(())
     }
 
-    fn program(&mut self, address: u32, halfwords: &[u16]) -> Result<(), PowerOff> {
+    fn program(&mut self, address: u32, halfwords: &[u16]) -> Result<(), Stopped> {
         let offset = self.offset(address, 2 * halfwords.len());
         assert!(offset.is_multiple_of(2), "program at {address:#010x}");
         if self.off {
@@ -274,7 +292,13 @@ impl Flash for Cells {
                 // A zero over a zero: a torn word stays torn, a firm word firm.
                 return Err(PowerOff);
             }
-            self.set_halfword(at, new);
+            let mut value = new;
+            if self.fault == Fault::Stuck(self.events - 1) && old == 0xffff && new != 0xffff {
+                // The lowest bit that the program clears stays erased.
+                value |= 1 << new.trailing_ones();
+                self.fired = true;
+            }
+            self.set_halfword(at, value);
             if self.fault != Fault::CommitNotFirm || old == 0xffff {
                 self.torn.retain(|&(torn, _)| torn != at);
             }
@@ -342,7 +366,7 @@ impl Op {
     }
 }
 
-fn run(flash: &mut Cells, op: &Op) -> Result<(), Error<PowerOff>> {
+fn run(flash: &mut Cells, op: &Op) -> Result<(), Error<Stopped>> {
     flash.events = 0;
     flash.calls.clear();
     match op {
@@ -565,17 +589,23 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn model_line(op: &Op) -> String {
+    match op {
+        Op::Slot(slot, record) => format!("slot {slot} {}\n", hex(record)),
+        Op::Config(config) => format!("config {}\n", hex(config)),
+        Op::Clear => "clear\n".to_string(),
+    }
+}
+
 /// The content of the region after each operation, from the Python model.
 fn model(start: &[u8], ops: &[Op]) -> Vec<String> {
+    let lines: String = ops.iter().map(model_line).collect();
+    model_run(format!("start {}\n{lines}", hex(start)), ops.len())
+}
+
+/// Run the Python model on its input lines; it prints `count` images.
+fn model_run(input: String, count: usize) -> Vec<String> {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/a24_model.py");
-    let mut input = format!("start {}\n", hex(start));
-    for op in ops {
-        input += &match op {
-            Op::Slot(slot, record) => format!("slot {slot} {}\n", hex(record)),
-            Op::Config(config) => format!("config {}\n", hex(config)),
-            Op::Clear => "clear\n".to_string(),
-        };
-    }
     let mut child = Command::new("python3")
         .args(["-I", script, &SLOTS.to_string()])
         .stdin(Stdio::piped())
@@ -592,7 +622,7 @@ fn model(start: &[u8], ops: &[Op]) -> Vec<String> {
         .lines()
         .map(str::to_string)
         .collect();
-    assert_eq!(lines.len(), ops.len());
+    assert_eq!(lines.len(), count);
     lines
 }
 
@@ -1003,6 +1033,167 @@ fn control_the_judge_reports_each_kind_of_loss() {
 fn a24_sequence(flash: &Cells, page: usize) -> u32 {
     let at = SLOTS * 2 * PAGE + page * PAGE + 8;
     u32::from_le_bytes(flash.data[at..at + 4].try_into().unwrap())
+}
+
+/// The sequence numbers pass from 0xFFFFFFFE to 0: 0xFFFFFFFF is the mark of
+/// an empty entry. The page with 0 is then the newer one.
+#[test]
+fn the_sequence_number_wraps_past_the_mark_of_an_empty_entry() {
+    let mut rng = Rng(0xa24_0008);
+    let first = [
+        Op::Slot(0, record(&mut rng)),
+        Op::Slot(1, record(&mut rng)),
+        Op::Config(config(&mut rng)),
+    ];
+    let later = [
+        Op::Slot(2, record(&mut rng)),
+        Op::Config(config(&mut rng)),
+        Op::Slot(0, record(&mut rng)),
+        Op::Slot(3, record(&mut rng)),
+        Op::Config(config(&mut rng)),
+        Op::Slot(1, record(&mut rng)),
+    ];
+    // After the first operations the model gives the current metadata page
+    // the sequence number of a device near the end of the range.
+    let mut input = format!("start {}\n", hex(&vec![0xff; REGION]));
+    input.extend(first.iter().map(model_line));
+    input += "sequence fffffffd\n";
+    input.extend(later.iter().map(model_line));
+    let images = model_run(input, first.len() + 1 + later.len());
+
+    let mut flash = Cells::erased(12);
+    let mut saved = Seen {
+        slots: Default::default(),
+        config: None,
+    };
+    let mut step = |flash: &mut Cells, op: &Op, image: &String| {
+        run(flash, op).unwrap();
+        let written = hex(&flash.data);
+        assert!(
+            written == *image,
+            "{}: {}",
+            op.name(),
+            first_difference(&written, image)
+        );
+        match op {
+            Op::Slot(slot, record) => saved.slots[*slot] = Some(record.clone()),
+            Op::Config(config) => saved.config = Some(config.clone()),
+            Op::Clear => unreachable!(),
+        }
+        assert_eq!(observe_with_labels(flash), saved, "{}", op.name());
+    };
+    for (op, image) in first.iter().zip(&images) {
+        step(&mut flash, op, image);
+    }
+    let near_the_end: Vec<u8> = images[first.len()]
+        .as_bytes()
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect();
+    let mut flash = Cells::new(near_the_end, 13);
+    let mut newest = Vec::new();
+    for (index, (op, image)) in later.iter().zip(&images[first.len() + 1..]).enumerate() {
+        step(&mut flash, op, image);
+        // The first operation here writes the second page, and so on in turn.
+        newest.push(a24_sequence(&flash, (index + 1) % 2));
+    }
+    assert_eq!(newest, [0xffff_fffe, 0, 1, 2, 3, 4]);
+}
+
+/// A page that does not erase stops the operation with nothing lost when it
+/// is the spare metadata page, which each operation erases first. When it is
+/// a page of the slot, only that slot is lost.
+#[test]
+fn a_page_that_does_not_erase_costs_no_other_record() {
+    let mut rng = Rng(0xa24_0009);
+    let (flash, truth) = seeded(&mut rng, Cells::erased(10));
+    let before = observe(&flash);
+    truth.judge(&before).unwrap();
+    assert!(before.config.is_some() && before.slots.iter().all(Option::is_some));
+    let current = usize::from(a24_sequence(&flash, 1) > a24_sequence(&flash, 0));
+    let spare = SLOTS * 2 + (1 - current);
+    for op in [
+        Op::Slot(2, record(&mut rng)),
+        Op::Config(config(&mut rng)),
+        Op::Clear,
+    ] {
+        let name = op.name();
+        let mut worn = flash.clone();
+        worn.fault = Fault::Worn(spare);
+        for _attempt in 0..2 {
+            assert_eq!(
+                run(&mut worn, &op),
+                Err(Error::Flash(Stopped::Worn)),
+                "{name}"
+            );
+            assert_eq!(observe_with_labels(&worn), before, "{name}");
+        }
+        // With a page that erases again, the operation runs to its end.
+        worn.fault = Fault::None;
+        run(&mut worn, &op).unwrap();
+        truth
+            .clone()
+            .done(&op, &observe(&worn), &worn)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+    for page in [4, 5] {
+        let mut worn = flash.clone();
+        worn.fault = Fault::Worn(page);
+        assert_eq!(
+            run(&mut worn, &Op::Slot(2, record(&mut rng))),
+            Err(Error::Flash(Stopped::Worn))
+        );
+        let mut expected = before.clone();
+        expected.slots[2] = None;
+        assert_eq!(observe_with_labels(&worn), expected, "page {page}");
+    }
+    // A clear whose last erases fail has removed all the same.
+    for page in [SLOTS * 2 + current, 0, SLOTS * 2 - 1] {
+        let mut worn = flash.clone();
+        worn.fault = Fault::Worn(page);
+        assert_eq!(run(&mut worn, &Op::Clear), Err(Error::Flash(Stopped::Worn)));
+        assert!(observe_with_labels(&worn).nothing(), "page {page}");
+    }
+}
+
+/// A cell that does not take its value is found by the read after the
+/// program. The operation stops with `Verify` and costs what a cut costs.
+#[test]
+fn a_cell_that_does_not_program_is_reported_and_costs_no_other_record() {
+    let mut rng = Rng(0xa24_000a);
+    let (flash, truth) = seeded(&mut rng, Cells::erased(11));
+    let (mut reported, mut without_effect) = (0, 0);
+    for op in [
+        Op::Slot(2, record(&mut rng)),
+        Op::Config(config(&mut rng)),
+        Op::Clear,
+    ] {
+        let name = op.name();
+        let mut widened = truth.clone();
+        widened.cut(&op);
+        for event in cut_points(&flash, &op, every_event()) {
+            let mut stuck = flash.clone();
+            stuck.fault = Fault::Stuck(event);
+            let result = run(&mut stuck, &op);
+            if !stuck.fired {
+                // An erase, a zero over a zero or a halfword of ones.
+                assert_eq!(result, Ok(()), "{name}: event {event}");
+                without_effect += 1;
+                continue;
+            }
+            assert_eq!(result, Err(Error::Verify), "{name}: event {event}");
+            widened
+                .judge(&observe(&stuck))
+                .unwrap_or_else(|error| panic!("{name}: event {event}: {error}"));
+            reported += 1;
+        }
+    }
+    println!(
+        "cells that do not program: {reported} reported, {without_effect} events without effect{}",
+        depth()
+    );
+    // The 16 page erases of the three operations are among the latter.
+    assert!(reported > 1000 && without_effect >= 16);
 }
 
 #[test]
