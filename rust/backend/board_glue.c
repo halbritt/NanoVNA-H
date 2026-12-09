@@ -272,6 +272,22 @@ void vna_dac(uint8_t channel, uint16_t code) {
 /* Provide one external definition for hardware.h's C11 inline accessors at -Os. */
 extern uint32_t get_backup_data32(uint16_t id);
 extern void set_backup_data32(uint16_t id, uint32_t word);
+uint64_t vna_rtc_read_bcd(void) {
+  uint32_t time = rtc_get_tr_bcd();  // TR latches the matching date until DR is read.
+  uint32_t date = rtc_get_dr_bcd();
+  return ((uint64_t)time << 32) | date;
+}
+bool vna_rtc_write_bcd(uint32_t date, uint32_t time) {
+  RTC->ISR |= RTC_ISR_INIT;
+  uint32_t count = 4U * 65536U;
+  while (--count && !(RTC->ISR & RTC_ISR_INITF)) {}
+  if (count) {
+    RTC->TR = time;
+    RTC->DR = date;
+  }
+  RTC->ISR &= ~RTC_ISR_INIT;
+  return count != 0;
+}
 uint32_t vna_rtc_backup(uint8_t index) { return get_backup_data32(index); }
 void vna_rtc_save(uint8_t index, uint32_t value) { set_backup_data32(index, value); }
 bool vna_rtc_on_crystal(void) { return (RCC->BDCR & RCC_BDCR_RTCSEL) == STM32_RTCSEL_LSE; }

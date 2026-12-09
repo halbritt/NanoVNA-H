@@ -4,8 +4,8 @@ use vna_core::{
     console::backend::{SdError, SdFiles},
     files::{self, FileSystem, FsError, Scratch, with_board_fatfs},
 };
-use vna_fatfs::{SdDisk, pack_fattime};
-use vna_hal::Rtc;
+use vna_fatfs::SdDisk;
+use vna_hal::RtcControl;
 
 impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
     fn with_files<T>(
@@ -20,11 +20,7 @@ impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
         operation: impl FnOnce(&mut dyn FileSystem, &mut Scratch, &H::Flash) -> Result<T, SdError>,
     ) -> Result<T, SdError> {
         let rtc = &self.rtc;
-        let mut time = || {
-            rtc.read().map_or(0, |v| {
-                pack_fattime(v.year, v.month, v.day, v.hour, v.minute, v.second)
-            })
-        };
+        let mut time = || rtc.read_bcd().fattime();
         let mut disk = SdDisk::new(&mut self.card, &mut self.spi, self.clock, &mut time);
         with_board_fatfs(
             H::Board::CAPS,

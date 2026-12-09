@@ -13,8 +13,8 @@ use vna_core::{
 };
 use vna_drivers::si5351::{BandMode, DriveStrength};
 use vna_hal::{
-    Adc, AdcWatchdog, Dac, EdgeEvent, Flash, GpioPin, InputEdges, Monotonic, PinMode, Rtc,
-    RtcControl, Ticks,
+    Adc, AdcWatchdog, Dac, EdgeEvent, Flash, GpioPin, InputEdges, Monotonic, PinMode, RtcControl,
+    Ticks,
 };
 
 impl<H: Hal<N>, const N: usize> Port<'_, H, N> {
@@ -203,16 +203,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         self.port.adc.vbat().unwrap_or(-1)
     }
     fn rtc_binary(&mut self) -> (u32, u32) {
-        let Ok(v) = self.port.rtc.read() else {
-            return (0, 0);
-        };
-        let Some(year @ 0..=99) = v.year.checked_sub(2000) else {
-            return (0, 0);
-        };
-        (
-            u32::from(year) << 16 | u32::from(v.month) << 8 | u32::from(v.day),
-            u32::from(v.hour) << 16 | u32::from(v.minute) << 8 | u32::from(v.second),
-        )
+        self.port.rtc.read_bcd().binary()
     }
     fn rtc_on_crystal(&mut self) -> bool {
         H::rtc_on_crystal()
@@ -376,7 +367,9 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         System::rtc_bcd(self)
     }
     fn set_rtc_bcd(&mut self, date: u32, time: u32) {
-        System::set_rtc_bcd(self, date, time);
+        if !System::set_rtc_bcd(self, date, time) {
+            ui::message(self, 2000, Some(b"WRITE FAILED"), Some(b"RTC"));
+        }
     }
     fn rtc_trim(&mut self) -> f32 {
         self.port.rtc.trim_ppm()

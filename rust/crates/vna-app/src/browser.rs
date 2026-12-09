@@ -21,8 +21,8 @@ use vna_core::{
     storage, sweep, ui,
 };
 use vna_drivers::sd::DiskResult;
-use vna_fatfs::{DiskBackend, SdDisk, pack_fattime};
-use vna_hal::{ProgramFlash, Rtc};
+use vna_fatfs::{DiskBackend, SdDisk};
+use vna_hal::{ProgramFlash, RtcControl};
 
 type SharedPort<'a, 'io, H, const N: usize> = RefCell<&'a mut Port<'io, H, N>>;
 
@@ -30,17 +30,11 @@ type SharedPort<'a, 'io, H, const N: usize> = RefCell<&'a mut Port<'io, H, N>>;
 /// bus borrow over a callback into the other (image rows and modal scripts).
 struct Card<'s, 'p, 'io, H: Hal<N>, const N: usize>(&'s SharedPort<'p, 'io, H, N>);
 
-fn fat_time(rtc: &impl Rtc) -> u32 {
-    rtc.read().map_or(0, |t| {
-        pack_fattime(t.year, t.month, t.day, t.hour, t.minute, t.second)
-    })
-}
-
 impl<H: Hal<N>, const N: usize> Card<'_, '_, '_, H, N> {
     fn access<T>(&self, op: impl FnOnce(&mut dyn DiskBackend) -> T) -> T {
         let mut board = self.0.borrow_mut();
         let p = &mut **board;
-        let mut clock = || fat_time(&p.rtc);
+        let mut clock = || p.rtc.read_bcd().fattime();
         op(&mut SdDisk::new(
             &mut p.card,
             &mut p.spi,
@@ -69,7 +63,7 @@ impl<H: Hal<N>, const N: usize> DiskBackend for Card<'_, '_, '_, H, N> {
         self.0.borrow().card.sector_count()
     }
     fn fattime(&mut self) -> u32 {
-        fat_time(&self.0.borrow().rtc)
+        self.0.borrow().rtc.read_bcd().fattime()
     }
 }
 
@@ -339,7 +333,7 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
             let (date, time) = System::rtc_bcd(self);
             files::FileName::RtcBcd { date, time }
         } else {
-            files::FileName::FatTime(fat_time(&self.port.rtc))
+            files::FileName::FatTime(self.port.rtc.read_bcd().fattime())
         };
         let filename = files::file_name(base, kind, name.first_chunk_mut().unwrap());
         let result = if kind == Kind::Bin {
