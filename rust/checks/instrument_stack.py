@@ -128,12 +128,16 @@ def experiment(
     if session_generation:
         write(session_generation, 1)
     card = SdCard(listing_media() if scenario == "sd-list" else disk_image())
+    startup = []
+    boot_colors = set()
 
     def exchange(chip, data, receiving):
         nonlocal display_cells
         if chip == "display":
             if len(data) >= 512 and not receiving:
                 display_cells += 1
+            if not startup and not receiving and len(data) >= 32:
+                boot_colors.update(c for c in (b"\x07\xff", b"\xff\xff") if c in data)
             return bytes(len(data))
         return card.exchange(chip, data, receiving)
 
@@ -186,6 +190,9 @@ def experiment(
         symbols["audio_dma"], b"".join(struct.pack("<hh", *pair) for pair in block)
     )
     names = [
+        "sduStart",
+        "usbStart",
+        "initI2S",
         "vna_cdc_connected",
         "vna_stream_read",
         "vna_stream_write",
@@ -211,7 +218,14 @@ def experiment(
             "queue wait",
         ):
             return
-        if name == "chThdSleep":
+        if name in ("sduStart", "usbStart", "initI2S"):
+            if name == "sduStart":
+                assert len(boot_colors) == 2, "USB started before both boot text colors"
+            startup.append(name)
+        elif name == "chThdSleep":
+            ticks = machine.reg_read(reg.UC_ARM_REG_R0)
+            if startup and startup[-1] != "initI2S" and ticks in (10000, 20000):
+                startup.append(ticks)
             elapse_sleep(machine)
         elif name == "vna_cdc_connected":
             finish(1)
@@ -324,6 +338,7 @@ def experiment(
             )
     else:
         raise AssertionError("interrupt budget expired")
+    assert startup == ["sduStart", 10000, "usbStart", 20000, "initI2S"], startup
     if h4:
         for index, (base, top) in enumerate(((pbase, ptop), (mbase, mtop))):
             paint = 0xA5 if diagnostic and index == 0 else 0x55

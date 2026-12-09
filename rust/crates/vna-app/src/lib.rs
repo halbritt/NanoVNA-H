@@ -69,6 +69,8 @@ impl Profile<{ storage::H4_POINTS }> for plot::H4 {
 /// The interrupt producer and its handoff belong to this instrument instance.
 pub trait Audio {
     type Sums: sweep::Accumulator;
+    /// Enable audio DMA after the codec's startup delay.
+    fn start(&mut self) {}
     fn gate(&self) -> &sweep::Acquisition<Self::Sums>;
     fn reference(&mut self, offset: i32);
     fn capture(
@@ -99,6 +101,8 @@ pub trait Hal<const N: usize> {
     fn touch_channel(axis: vna_core::ui::TouchAxis) -> <Self::Adc as hal::Adc>::Channel;
     type Clock: Monotonic;
     type Audio: Audio;
+    /// Connect the shell transports after the panel and synthesizer are ready.
+    fn start_console(_clock: &Self::Clock) {}
 }
 
 pub struct Hardware<'a, H: Hal<N>, const N: usize> {
@@ -184,13 +188,15 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
     if H::Board::CAPS.backlight_dac {
         vna_drivers::lcd::set_brightness(&mut hw.dac, H::BACKLIGHT_CHANNEL, app.config.brightness);
     }
-    if app.vna_mode(app::vna_mode::FLIP_DISPLAY) {
-        port.panel.set_flip(&mut port.spi, true);
-    }
     let _ = port.synth.init(&mut port.i2c, port.clock, mode);
+    H::start_console(port.clock);
     let _ = port.card.initialize(&mut port.spi, port.clock);
     let _ = Tlv320Aic3204::init(&mut port.i2c);
     port.clock.delay(Ticks::from_ms(200));
+    port.audio.start();
+    if app.vna_mode(app::vna_mode::FLIP_DISPLAY) {
+        port.panel.set_flip(&mut port.spi, true);
+    }
     port.graph.init();
     port.console = Some(hw.console.insert((
         Console::default(),

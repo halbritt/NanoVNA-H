@@ -38,6 +38,10 @@ fn audio(seq: u32, gap: bool, block: &AudioBlock) {
 }
 #[unsafe(no_mangle)]
 extern "C" fn vna_rust_main() -> ! {
+    unsafe {
+        vna_start_console();
+        vna_start_audio();
+    }
     let mut board = Board::take().unwrap();
     board.set_audio_callback(audio);
     let mut echo = Echo {

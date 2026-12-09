@@ -92,6 +92,10 @@ int main(void) {
   ext_channel_enable(3, EXT_CH_MODE_RISING_EDGE | EXT_MODE_GPIOA);
   adc_init();
   startTimer(TIM3, 10);
+  vna_rust_main();
+}
+
+void vna_start_console(void) {
   sduObjectInit(&SDU1);
   sduStart(&SDU1, &serusbcfg);
   sdStart(&SD1, NULL);
@@ -101,8 +105,10 @@ int main(void) {
   observed_usb.event_cb = vna_usb_event;
   usbStart(&USBD1, &observed_usb);
   usbConnectBus(&USBD1);
+}
+
+void vna_start_audio(void) {
   initI2S((void *)audio_dma, sizeof(audio_dma) / sizeof(int16_t));
-  vna_rust_main();
 }
 
 bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
