@@ -10,13 +10,14 @@ on every row (`same_nan_any` for NaNs), and exact rational evaluation
 (`refmath.fft_err`) bounds every finite value.
 
 The committed fixtures (`rust/fixtures/math/fft-{F072,F303}.vec`) store a
-deterministic 35-row subset per target (selected cleanly by `_select_subset`
-from the full 290/546-row sequence seeded by `seed_for("math.fft", target)`,
+deterministic 36-row subset per target (selected cleanly by `_subset_indices`
+from the full 291/547-row sequence seeded by `seed_for("math.fft", target)`,
 keeping total size <= 4,000,000 bytes while representing every class, both
 directions, rev_nibble A..D indices, compiled-order reassociation, 2^118 large
-inputs, subnormals, NaN/Inf, and roundtrip).  The full 836-row set stays
-reproducible via `tests/reference-c/run.sh fft-full`, and `run.sh check`
-verifies its SHA-256 digests and byte-identical subset projection.
+inputs, 2^120 finite overflow inputs, subnormals, NaN/Inf, and roundtrip).
+The full 838-row set stays reproducible via `tests/reference-c/run.sh fft-full`,
+and `run.sh check` verifies its SHA-256 digests and byte-identical subset
+projection.
 """
 
 import hashlib
@@ -32,10 +33,12 @@ from armexec import ArmImage
 FFT_SIZE = {"F072": 256, "F303": 512}
 NIBBLE_ABCD = frozenset((0xA, 0xB, 0xC, 0xD))
 SUBSET_RULE = (
-    "deterministic 35-row subset per target from full seed sequence: "
-    "impulse dir=0 indices [0,1,2,15,10,11,12,13,173,N-37]; "
-    "impulse_inv dir=1 [10,173]; constant [0,1,2]; bin_tone [0,2,3,5]; "
-    "random [0,1,3,4]; all large (3); all subnormal (3); all nonfinite (4); roundtrip [0,1]"
+    "deterministic 36-row subset per target from full seed sequence: "
+    "impulse/impulse_abcd dir=0 input indices [0,1,2,15,10,11,12,13,173,N-37]; "
+    "impulse_inv dir=1 class positions [0,2] (inputs [10,173]); "
+    "constant positions [0,1,2]; bin_tone positions [0,2,3,5]; "
+    "random positions [0,1,3,4]; all large (4, incl. 2^120 finite overflow); "
+    "all subnormal (3); all nonfinite (4); roundtrip_fwd [0] and roundtrip_inv [0]"
 )
 
 
@@ -110,6 +113,9 @@ def _build_cases(rng, size_n, run_fwd_fn):
     vec_big[0], vec_big[1] = M.bits(2.0 ** 118), M.bits(-(2.0 ** 118))
     vec_big[20], vec_big[21] = M.bits(-(2.0 ** 117)), M.bits(2.0 ** 117)
     cases.append(("large", 0, vec_big))
+    # Finite inputs overflowing binary32 inside fft (Unbounded("may overflow")
+    # in refmath.py) while H4.elf, H-fft.elf, and written order agree bit-for-bit.
+    cases.append(("large", 0, [M.bits(2.0 ** 120), 0] * size_n))
 
     sub_choices = (0x00000001, 0x80000001, 0x00400000, 0x80400000, 0x00000000, 0x80000000)
     for d in (0, 1):
@@ -137,7 +143,7 @@ def _build_cases(rng, size_n, run_fwd_fn):
 
 
 def _subset_indices(cases, size_n):
-    """Return sorted row indices of the 35-row committed subset."""
+    """Return sorted row indices of the 36-row committed subset."""
     by_cls = {}
     for i, (cls, _d, _v) in enumerate(cases):
         by_cls.setdefault(cls, []).append(i)
@@ -228,7 +234,7 @@ def generate(ctx, build_info, seed_for, fail, full_out_dir=None):
             ]
             full_notes = base_notes + ["image (informational): shipped defective H.elf (wrong rev_nibble at nibbles A..D); not the oracle (ruling compat-fft)"]
             sub_notes = base_notes + [
-                "committed subset omits informational image column (shipped defective H.elf, verified separately by controls_fft.py and present in the full 290-row set)",
+                f"committed subset omits informational image column (shipped defective H.elf, verified separately by controls_fft.py and present in the full {len(cases)}-row set)",
                 f"subset rule ({len(subset_idx)} of {len(cases)} rows): {SUBSET_RULE}; full set reproduced by tests/reference-c/run.sh fft-full",
             ]
         else:

@@ -465,7 +465,7 @@
    "target": "F303"
   },
   {
-   "bytes": 1186685,
+   "bytes": 1220618,
    "crosscheck": {
     "bound_values": 15872,
     "class_counts": {
@@ -474,34 +474,34 @@
      "impulse": 4,
      "impulse_abcd": 6,
      "impulse_inv": 2,
-     "large": 3,
+     "large": 4,
      "nonfinite": 4,
      "random": 4,
      "roundtrip_fwd": 1,
      "roundtrip_inv": 1,
      "subnormal": 3
     },
-    "full_bytes": 11439640,
-    "full_rows": 290,
-    "full_sha256": "706377d729e35faea11e890e4ea2e655a1a2ea7d4e55e20adf39ca6456a68eb1",
+    "full_bytes": 11479072,
+    "full_rows": 291,
+    "full_sha256": "af9b1c9a33bdbf544abab05da0f766ef579588d2221897e0cb16e1926df77405",
     "max_err": 4.65018e+28,
     "max_tol": 5.62818e+29,
-    "model_equal": 35,
-    "rows": 35,
+    "model_equal": 36,
+    "rows": 36,
     "shipped_image_differs_rows": 24,
-    "unbounded_values": 2048,
+    "unbounded_values": 2560,
     "worst_bound_ratio": 0.118828
    },
    "oracle": "test-c+order",
    "path": "math/fft-F072.vec",
-   "rows": 35,
+   "rows": 36,
    "seed": "0x14a74f30f6795a19",
-   "sha256": "f81d3070076ee537244fa6704304a3f38323384ff9e8147c27daf491d340c1cb",
+   "sha256": "751c4b1c4258401e45674ab19f4a85d7c8923fc4cb499bd7d928658e30fa763b",
    "subject": "math.fft",
    "target": "F072"
   },
   {
-   "bytes": 2371485,
+   "bytes": 2439216,
    "crosscheck": {
     "bound_values": 31744,
     "class_counts": {
@@ -510,27 +510,27 @@
      "impulse": 4,
      "impulse_abcd": 6,
      "impulse_inv": 2,
-     "large": 3,
+     "large": 4,
      "nonfinite": 4,
      "random": 4,
      "roundtrip_fwd": 1,
      "roundtrip_inv": 1,
      "subnormal": 3
     },
-    "full_bytes": 36912763,
-    "full_rows": 546,
-    "full_sha256": "df36bdab2bf722225a7477d5afaad215eb6d1dfcbc7832d6f5eea513d0c4e460",
+    "full_bytes": 36980361,
+    "full_rows": 547,
+    "full_sha256": "e8310e58f027b3b7ac00ea15192f09a8a890159c49a1ae21e278524bb9d3056e",
     "max_err": 4.07072e+28,
     "max_tol": 6.30229e+29,
-    "rows": 35,
-    "unbounded_values": 4096,
+    "rows": 36,
+    "unbounded_values": 5120,
     "worst_bound_ratio": 0.174476
    },
    "oracle": "exact",
    "path": "math/fft-F303.vec",
-   "rows": 35,
+   "rows": 36,
    "seed": "0xb32e2b6f50b722e1",
-   "sha256": "5de95630b105f8dd7b893e7c7df289aeb7fe05578e1a6900e6a37880d3055465",
+   "sha256": "3c48096a5d971960bd4a59cd856fd3594a8a5ad4884e0b80c2f8267bc597ebdc",
    "subject": "math.fft",
    "target": "F303"
   },
@@ -675,32 +675,32 @@
  "full_sets": {
   "math.fft": {
    "F072": {
-    "bytes": 11439640,
+    "bytes": 11479072,
     "command": "tests/reference-c/run.sh fft-full",
     "max_err": 4.65018e+28,
     "max_tol": 5.62818e+29,
     "path": "math/fft-F072.vec",
-    "rows": 290,
-    "sha256": "706377d729e35faea11e890e4ea2e655a1a2ea7d4e55e20adf39ca6456a68eb1",
+    "rows": 291,
+    "sha256": "af9b1c9a33bdbf544abab05da0f766ef579588d2221897e0cb16e1926df77405",
     "worst_bound_ratio": 0.179142
    },
    "F303": {
-    "bytes": 36912763,
+    "bytes": 36980361,
     "command": "tests/reference-c/run.sh fft-full",
     "max_err": 4.07072e+28,
     "max_tol": 6.30229e+29,
     "path": "math/fft-F303.vec",
-    "rows": 546,
-    "sha256": "df36bdab2bf722225a7477d5afaad215eb6d1dfcbc7832d6f5eea513d0c4e460",
+    "rows": 547,
+    "sha256": "e8310e58f027b3b7ac00ea15192f09a8a890159c49a1ae21e278524bb9d3056e",
     "worst_bound_ratio": 0.178974
    }
   }
  },
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=8bdf35b07df8efc05b0dc93ada2c1e2e76cfd492 -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=ce67b84f602e9a4d0281ddf97a09f9804214a82b -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "8bdf35b07df8efc05b0dc93ada2c1e2e76cfd492"
+  "tree": "ce67b84f602e9a4d0281ddf97a09f9804214a82b"
  },
  "images": {
   "F072": {

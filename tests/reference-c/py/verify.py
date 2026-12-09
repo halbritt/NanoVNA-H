@@ -63,6 +63,7 @@ CAL_PAIRS = {
     "cal.apply": ("s11a", "s21a"),
 }
 _CAL_RULES = {"F072": ("exact", "nan_any"), "F303": ("exact", "nan_any", "bound")}
+_FFT_RULES = {"F072": ("exact", "nan_any"), "F303": ("exact", "nan_any", "bound")}
 FFT_SIZES = {"F072": 256, "F303": 512}
 
 
@@ -301,16 +302,23 @@ def fft_rule_problem(target, f):
     """Return why a math.fft fixture row's rules do not fit its target and
     expected values, or None."""
     size_n = FFT_SIZES.get(target)
-    allowed = _CAL_RULES.get(target)
+    allowed = _FFT_RULES.get(target)
     if size_n is None or allowed is None:
         return f"target {target} has no fft rules"
+    if f.get("dir") not in ("0", "1"):
+        return f"math.fft dir must be 0 or 1, got {f.get('dir')!r}"
     n = 2 * size_n
     if not isinstance(f.get("in"), list) or len(f["in"]) != n:
         return f"math.fft needs {n} values in column in"
     if not isinstance(f.get("out"), list) or len(f["out"]) != n:
         return f"math.fft needs {n} values in column out"
     vals = [(f"out[{i}]", tok) for i, tok in enumerate(f["out"])]
-    return _rule_list_problem("math.fft", target, f, vals, allowed)
+    problem = _rule_list_problem("math.fft", target, f, vals, allowed)
+    if problem:
+        return problem
+    if target == "F303" and "bound" in f["rule"] and any(r != "bound" for r in f["rule"]):
+        return "math.fft F303 cannot mix bound and non-bound rules in one row"
+    return None
 
 
 def outside_f303_sincos_domain(angle_bits):

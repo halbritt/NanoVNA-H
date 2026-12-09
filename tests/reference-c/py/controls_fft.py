@@ -189,3 +189,65 @@ def fft_controls(c):
                       vec, d, c.sin_table, size_n=n,
                       rev_fn=lambda x, b: M.reverse_bits_table(x, b, M.REV_NIBBLE_DEFECTIVE),
                       order="written")))
+
+            # Negative control on rule="exact" values in F303 (Inf/unbounded outputs).
+            exact_count = sum(
+                sum(1 for rk, ok in zip(v["rule"], v["out"]) if rk == "exact" and ok != "0x3f800000")
+                for v in (fx.split_row(cols, r) for r in rows)
+            )
+            if not exact_count:
+                raise SystemExit("controls_fft.py: fft F303 has no exact rule values to mutate")
+
+            def exact_to_one(_h, cls, rs):
+                out = []
+                for r in rs:
+                    v = fx.split_row(cls, r)
+                    toks = ["0x3f800000" if rk == "exact" and ok != "0x3f800000" else ok
+                            for rk, ok in zip(v["rule"], v["out"])]
+                    out.append(c.replace(cls, r, "out", toks) if toks != v["out"] else r)
+                return out
+
+            c.run("fft F303: 1.0 where rule is exact (Inf/unbounded)", rel, False,
+                  exact_to_one, min_failures=exact_count)
+
+    _fft_rule_controls(c)
+
+
+def _fft_rule_controls(c):
+    """Negative controls for verify.fft_rule_problem: malformed rules/dirs must fail."""
+    h0, c0, r0 = c.load("math/fft-F072.vec")
+    h3, c3, r3 = c.load("math/fft-F303.vec")
+
+    def check_rejects(name, header, cols, mutated):
+        fails = verify.judge(header, cols, mutated, mutated)
+        ok = len(fails) >= 1 and all("malformed fixture row" in msg for _idx, msg in fails)
+        got = f"rejected ({len(fails)} rows)" if ok else f"accepted or unexpected ({fails[:2]})"
+        c.results.append((ok, name, "reject", got))
+
+    bad_dir = list(r0)
+    bad_dir[0] = c.replace(c0, r0[0], "dir", "2")
+    check_rejects("fft F072 rule check: invalid dir=2 rejected", h0, c0, bad_dir)
+
+    bad_rule_f072 = list(r0)
+    v0 = fx.split_row(c0, r0[0])
+    bad_rule_f072[0] = c.replace(c0, r0[0], "rule", ["bound"] + v0["rule"][1:])
+    check_rejects("fft F072 rule check: rule=bound rejected on F072", h0, c0, bad_rule_f072)
+
+    bad_nan_f303 = list(r3)
+    v3_b = fx.split_row(c3, r3[0])
+    bad_nan_f303[0] = c.replace(c3, r3[0], "rule", ["nan_any"] + v3_b["rule"][1:])
+    check_rejects("fft F303 rule check: rule=nan_any on finite output rejected", h3, c3, bad_nan_f303)
+
+    mix_f303 = list(r3)
+    mix_f303[0] = c.replace(c3, r3[0], "rule", ["exact"] + v3_b["rule"][1:])
+    mix_f303[0] = c.replace(c3, mix_f303[0], "exact", [fx.tok_f64(0.0)] + v3_b["exact"][1:])
+    mix_f303[0] = c.replace(c3, mix_f303[0], "tol", [fx.tok_f64(0.0)] + v3_b["tol"][1:])
+    check_rejects("fft F303 rule check: mixed exact and bound in one row rejected", h3, c3, mix_f303)
+
+    for idx, row in enumerate(r3):
+        v = fx.split_row(c3, row)
+        if v["rule"][0] == "exact":
+            bad_tol = list(r3)
+            bad_tol[idx] = c.replace(c3, row, "tol", [fx.tok_f64(1.0)] + v["tol"][1:])
+            check_rejects("fft F303 rule check: nonzero tol on rule=exact rejected", h3, c3, bad_tol)
+            break
