@@ -2125,7 +2125,7 @@ fn brightness_click_ends_the_steps(
     };
 
     // Push and down in one sample, released 60 ms later, then C's way out at
-    // sample 2 (~410 ms < 500 ms): push down again with the other direction
+    // pass 2 (~410 ms < 500 ms): push down again with the other direction
     // gives zero in C and in the port, and a click closes the item. Equal to
     // C to its end.
     let inputs = "at 300 buttons 3\nat 360 buttons 0\n";
@@ -2133,6 +2133,36 @@ fn brightness_click_ends_the_steps(
     bench.check(
         &format!("{target} brightness way out"),
         &script(&format!("{inputs}{way_out}")),
+        reached,
+    );
+
+    // Push kept down while the direction is released or changed before 500 ms:
+    // C reads every 10 ms while the contacts match the stored state and returns
+    // zero at the first read that sees the direction change (dt < 500 ms).
+    for (label, change) in [
+        ("push kept down, direction released", 2),
+        ("push kept down, direction changed", 6),
+    ] {
+        bench.check(
+            &format!("{target} brightness {label}"),
+            &script(&format!(
+                "at 300 buttons 3\nat 600 buttons {change}\nat 700 buttons 0\n\
+                 at 1100 buttons 2\nat 1200 buttons 0\n"
+            )),
+            reached,
+        );
+    }
+
+    // L5 read-based way out: released at 360 ms, same contacts (3) pressed
+    // again at 600 ms so pass 2 re-enters the 10 ms read loop inside
+    // `btn_wait_release`, then direction released at 750 ms (dt ~ 440 ms < 500
+    // ms, between pass boundaries). Equal to C to its end.
+    bench.check(
+        &format!("{target} brightness way out via 10 ms read"),
+        &script(
+            "at 300 buttons 3\nat 360 buttons 0\nat 600 buttons 3\nat 750 buttons 2\n\
+             at 850 buttons 0\nat 1200 buttons 2\nat 1300 buttons 0\n",
+        ),
         reached,
     );
 
@@ -2320,6 +2350,34 @@ fn step_loops_end_at_the_release_of_the_push() {
             bench.check(
                 &format!("{label} way out"),
                 &format!("{inputs}at 150 buttons {other}\nat 400 buttons 0\nprocess 1\nstate\n"),
+                &mut reached,
+            );
+
+            // R41 extension (L5): push kept down while the direction is
+            // released or switched to the other direction before 500 ms, plus
+            // releasing and pressing the same contacts again to re-enter the
+            // 10 ms read loop inside `btn_wait_release` before releasing the
+            // direction at 260 ms (mid-pass, dt < 500 ms). All equal C to the
+            // end.
+            bench.check(
+                &format!("{label} push kept down, direction released"),
+                &format!(
+                    "{with_push}buttons {pushed}\nat 60 buttons 2\nat 400 buttons 0\nprocess 1\nstate\n"
+                ),
+                &mut reached,
+            );
+            bench.check(
+                &format!("{label} push kept down, direction changed"),
+                &format!(
+                    "{with_push}buttons {pushed}\nat 60 buttons {other}\nat 400 buttons 0\nprocess 1\nstate\n"
+                ),
+                &mut reached,
+            );
+            bench.check(
+                &format!("{label} way out via 10 ms read"),
+                &format!(
+                    "{inputs}at 150 buttons {pushed}\nat 260 buttons 2\nat 400 buttons 0\nprocess 1\nstate\n"
+                ),
                 &mut reached,
             );
 
