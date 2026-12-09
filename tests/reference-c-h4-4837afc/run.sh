@@ -37,11 +37,19 @@ pin_lines = dict(
 )
 tracked = [
     "c-4837afc.pin",
+    "pin-source.sh",
+    "run.sh",
+    "stubs/ch.h",
+    "stubs/chprintf.h",
+    "stubs/hal.h",
+    "stubs/halconf.h",
     "src/i2c_v2_oracle.c",
     "src/h4_includes.h",
     "src/h4_mocks_io.h",
     "src/h4_mocks_rf.h",
     "src/rf_dma_recovery_oracle.c",
+    "py/verify.py",
+    "py/controls.py",
     "fixtures/h4-4837afc-i2c-v2.json",
     "fixtures/h4-4837afc-rf-dma-recovery.json",
 ]
@@ -87,7 +95,7 @@ case "$cmd" in
         done
         python3 -B "$here/py/verify.py" --manifest "$here/fixtures/MANIFEST.json"
         python3 -B "$here/py/controls.py"
-        echo "H4 4837afc RF/DMA recovery oracle check PASSED (2 clean deterministic runs + manifest + 2 pos / 5 neg controls)."
+        echo "H4 4837afc RF/DMA recovery oracle check PASSED (2 clean deterministic runs + manifest + 2 pos / 15 neg controls)."
         ;;
     *)
         echo "usage: $0 [regen|check|controls]" >&2
