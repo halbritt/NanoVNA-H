@@ -219,13 +219,16 @@ pub fn touch_wait_release<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     }
 }
 
-/// Signed division as the firmware's libgcc does it (`__aeabi_idiv`, GCC 8
-/// lib1funcs.S): a zero divisor gives the largest value of the dividend's sign,
-/// and zero for a zero dividend. C divides by the calibration span without a
-/// test (ui.c:609, 611), so equal calibration corners reach this.
-fn divide(dividend: i32, divisor: i32) -> i32 {
+/// Signed division as each firmware does it for a zero divisor. C divides by
+/// the calibration span without a test (ui.c:609, 611), so equal calibration
+/// corners reach this. The H image calls libgcc (`__aeabi_idiv`, GCC 8
+/// lib1funcs.S): the largest value of the dividend's sign, and zero for a
+/// zero dividend. The H4 image has the `sdiv` instruction (H4.elf,
+/// 0x0800d9da and 0x0800d9f8), whose result is zero.
+fn divide(dividend: i32, divisor: i32, h4: bool) -> i32 {
     match dividend.checked_div(divisor) {
         Some(quotient) => quotient,
+        None if h4 => 0,
         None if dividend > 0 => i32::MAX,
         None if dividend < 0 => i32::MIN,
         None => 0,
@@ -233,9 +236,13 @@ fn divide(dividend: i32, divisor: i32) -> i32 {
 }
 
 /// One axis of `touch_position`, ui.c:609-612: the calibrated pixel, clamped.
-fn calibrated(raw: i16, low: i16, high: i16, size: u16) -> i32 {
+fn calibrated(raw: i16, low: i16, high: i16, size: u16, h4: bool) -> i32 {
     let span = size as i32 - 1 - 2 * CALIBRATION_OFFSET;
-    let scaled = divide(span * (raw as i32 - low as i32), high as i32 - low as i32);
+    let scaled = divide(
+        span * (raw as i32 - low as i32),
+        high as i32 - low as i32,
+        h4,
+    );
     scaled
         .wrapping_add(CALIBRATION_OFFSET)
         .clamp(0, size as i32 - 1)
@@ -251,8 +258,8 @@ pub fn touch_position<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> (i1
     }
     let app = host.app();
     let cal = app.config.touch_calibration;
-    let mut x = calibrated(x, cal[0], cal[2], H::BOARD.lcd_width);
-    let mut y = calibrated(y, cal[1], cal[3], H::BOARD.lcd_height);
+    let mut x = calibrated(x, cal[0], cal[2], H::BOARD.lcd_width, H::BOARD.h4);
+    let mut y = calibrated(y, cal[1], cal[3], H::BOARD.lcd_height, H::BOARD.h4);
     if app.vna_mode(vna_mode::FLIP_DISPLAY) {
         x = H::BOARD.lcd_width as i32 - 1 - x;
         y = H::BOARD.lcd_height as i32 - 1 - y;

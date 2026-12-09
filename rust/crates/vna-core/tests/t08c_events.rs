@@ -20,7 +20,7 @@ use std::sync::Mutex;
 
 use t08c_common::{MENUS, build_oracle, menu_name, unhex};
 use vna_core::app::{
-    AppState, H_DEFAULT_CONFIG, H4_DEFAULT_CONFIG, PlotHooks, sweep_mode, vna_mode,
+    AppState, H_DEFAULT_CONFIG, H4_DEFAULT_CONFIG, PlotHooks, redraw, sweep_mode, vna_mode,
 };
 use vna_core::cal;
 use vna_core::fmt::Decimal;
@@ -123,6 +123,13 @@ struct TestHost<const POINTS: usize, const H4: bool> {
     rtc_tr: u32,
     rtc_dr: u32,
     cable: f32,
+    /// The marker index of each `marker_search_dir`. The record leaves it
+    /// out where C reads it outside the marker array.
+    search_from: Vec<u16>,
+    /// The ticks of each wait, for a test that sets `ticks_only`: the wait
+    /// then keeps the clock and the record as they are.
+    waited: Vec<u32>,
+    ticks_only: bool,
     fault: Fault,
 }
 
@@ -257,6 +264,9 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             rtc_tr: 0x0012_3456,
             rtc_dr: 0x0024_a915,
             cable: 0.0,
+            search_from: Vec::new(),
+            waited: Vec::new(),
+            ticks_only: false,
             fault,
         }
     }
@@ -562,6 +572,11 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
     }
     fn wait(&mut self, ticks: u32) {
         assert!(ticks > 0 && ticks % 100 == 0);
+        if self.ticks_only {
+            assert!(self.waited.len() < 16, "{:?}", self.waited);
+            self.waited.push(ticks);
+            return;
+        }
         // A wait loop whose input never comes fails the test at once.
         self.sleeps += 1;
         assert!(
@@ -737,6 +752,7 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         self.record("marker_search".to_owned());
     }
     fn marker_search_dir(&mut self, from: u16, direction: i8) {
+        self.search_from.push(from);
         if self.app.props.active_marker < 0 {
             self.record(format!("marker_search_dir - {direction}"));
         } else {
@@ -1624,6 +1640,141 @@ fn message_box_and_modes_match_c() {
                 "sleep",
             ],
         );
+    }
+}
+
+/// Inputs for which the C source has no defined result. The oracle cannot
+/// give the expected values: a host build divides by zero with a signal and
+/// reads outside its arrays. The values here are what each firmware image
+/// does where that is known (the README names the instructions), and a
+/// fixed result where C reads memory that is not part of the object.
+#[test]
+fn inputs_without_a_defined_c_result() {
+    fn run<const POINTS: usize, const H4: bool>(config: &Config) {
+        let tables = PlotTables::default();
+        let board = TestHost::<POINTS, H4>::BOARD;
+        let new = || TestHost::<POINTS, H4>::new(config, &tables, Fault::None);
+
+        // `touch_position` with equal calibration corners divides by zero
+        // (ui.c:609, 611). H: libgcc gives the largest value of the sign of
+        // the dividend, which the clamp makes pixel 0, and zero for a zero
+        // dividend, which is the calibration offset. H4: `sdiv` gives zero.
+        for flip in [false, true] {
+            for (raw, h_pixel) in [(1500, 0), (500, 0), (1000, 16)] {
+                let mut host = new();
+                host.app.config.touch_calibration = [1000; 4];
+                if flip {
+                    host.app.config.mode |= 1 << vna_mode::FLIP_DISPLAY;
+                }
+                input::touch_prepare_sense(&mut host);
+                host.touch_down = true;
+                host.touch_x = raw;
+                host.touch_y = raw;
+                assert_eq!(input::touch_check(&mut host), input::touch::PRESSED);
+                let pixel = if H4 { 16 } else { h_pixel };
+                let expected = if flip {
+                    (
+                        board.lcd_width as i16 - 1 - pixel,
+                        board.lcd_height as i16 - 1 - pixel,
+                    )
+                } else {
+                    (pixel, pixel)
+                };
+                assert_eq!(
+                    input::touch_position(&mut host),
+                    expected,
+                    "h4 {H4} flip {flip} raw {raw}"
+                );
+            }
+        }
+
+        // `apply_VNA_mode` with a bit beyond the rows of `vna_mode_data`
+        // reads the redraw flags past the table (ui.c:1090). The port changes
+        // the bit as C does, requests the backup redraw only and calls no
+        // other module. A bit that the 16-bit mode word does not have
+        // changes nothing.
+        for index in vna_mode::USB_UID + 1..40 {
+            for operation in [0, 1, 2, 2] {
+                let mut host = new();
+                host.app.take_redraw_requests();
+                let before = host.app.config.mode;
+                let bit = 1u16.checked_shl(index as u32).unwrap_or(0);
+                let after = match operation {
+                    0 => before & !bit,
+                    1 => before | bit,
+                    _ => before ^ bit,
+                };
+                callbacks::apply_vna_mode(&mut host, index, operation);
+                assert_eq!(host.app.config.mode, after, "bit {index}");
+                let requested = if after == before { 0 } else { redraw::BACKUP };
+                assert_eq!(host.app.redraw_requests(), requested, "bit {index}");
+                assert!(host.log.is_empty(), "bit {index}: {:?}", host.log);
+            }
+        }
+
+        // `menu_marker_search_dir_cb` without an active marker reads
+        // `markers[-1].index` (ui.c:1287). The port searches from point 0.
+        let mut position = 0;
+        let mut index = Some(ui::menu_data::menu::MARKER);
+        let mut searches = 0;
+        while let Some(at) = index {
+            if menu::item_at(at).reference() == Some(ui::menu_data::cb::MARKER_SEARCH_DIR_CB) {
+                let mut host = new();
+                host.app.props.active_marker = -1;
+                menu::set_submenu(&mut host, ui::menu_data::menu::MARKER);
+                menu::mode_menu(&mut host);
+                menu::invoke(&mut host, position);
+                assert_eq!(host.search_from, [0], "h4 {H4} button {position}");
+                searches += 1;
+            }
+            position += 1;
+            index = menu::next_item(board.h4, at);
+        }
+        assert_eq!(searches, 2, "h4 {H4}");
+
+        // `1 << selection` without a selection (ui.c:3092): the shift count
+        // is -1, and the Thumb shift of both images gives zero. A lever step
+        // from no selection draws the one button that takes the focus.
+        let mut host = new();
+        menu::mode_menu(&mut host);
+        host.ui.set_selection(-1);
+        host.log.clear();
+        host.buttons = 4;
+        host.schedule
+            .push((host.now + 60 * 100, Some(Input::Buttons(0))));
+        host.requests = 1;
+        ui::process(&mut host);
+        assert_eq!(host.ui.selection(), 0, "h4 {H4}");
+        let labels = host
+            .log
+            .iter()
+            .filter(|line| line.starts_with("text "))
+            .count();
+        assert_eq!(labels, 1, "h4 {H4}: {:?}", host.log);
+    }
+    run::<H_POINTS, false>(&H_DEFAULT_CONFIG);
+    run::<H4_POINTS, true>(&H4_DEFAULT_CONFIG);
+}
+
+/// A timed message box with a delay that the tick counter cannot hold waits
+/// as long as the counter can, once. The firmware multiplies the delay by
+/// 100,000 in 32 bits (ui.c:571), so C waits another time from 42,950 ms on.
+#[test]
+fn message_box_delay_is_limited_to_the_tick_counter() {
+    for (delay, ticks) in [
+        (2_000, 200_000),
+        (42_949_672, 4_294_967_200),
+        (42_949_673, 4_294_967_200),
+        (u32::MAX, 4_294_967_200),
+    ] {
+        let mut host = TestHost::<H_POINTS, false>::new(
+            &H_DEFAULT_CONFIG,
+            &PlotTables::default(),
+            Fault::None,
+        );
+        host.ticks_only = true;
+        draw::message_box(&mut host, None, None, delay);
+        assert_eq!(host.waited, [ticks], "delay {delay}");
     }
 }
 

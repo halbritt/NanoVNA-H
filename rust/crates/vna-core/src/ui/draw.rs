@@ -264,8 +264,15 @@ pub fn message_box<const POINTS: usize, H: Host<POINTS>>(
         // This dialog completes on its timer, even if a remote touch is pending.
         host.app().clear_sweep_mode(sweep_mode::REMOTE_MODAL);
     }
+    // The console gives any delay (`msg`, main.c:3135). One that the tick
+    // counter cannot hold waits as long as the counter can.
+    let wait_ms = if delay_ms == 0 {
+        50
+    } else {
+        delay_ms.min(u32::MAX / TICKS_PER_MS)
+    };
     loop {
-        host.wait(if delay_ms == 0 { 50 } else { delay_ms } * TICKS_PER_MS);
+        host.wait(wait_ms * TICKS_PER_MS);
         if delay_ms != 0
             || input::btn_check(host) == event::CLICK
             || input::touch_check(host) == touch::PRESSED

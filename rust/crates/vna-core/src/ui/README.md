@@ -52,16 +52,16 @@ The split inside these functions is not measured. With about half of each on eit
 
 | Area | C, H | Rust, H | C, H4 | Rust, H4 |
 |---|---:|---:|---:|---:|
-| Buttons and touch | 900 | 840 | 940 | 786 |
+| Buttons and touch | 900 | 840 | 940 | 774 |
 | Process, modes, menu and keypad engine | 1,988 | 2,398 | 1,876 | 2,342 |
-| Drawing | 972 | 1,468 | 904 | 1,498 |
+| Drawing | 972 | 1,480 | 904 | 1,510 |
 | Menu callbacks | 3,597 | 4,316 | 3,403 | 4,362 |
 | Keypad callbacks | 1,338 | 1,488 | 1,346 | 1,388 |
 | Tables, texts and initial data | 5,867 | 3,939 | 5,972 | 3,939 |
 | Probe only: `Host` methods and shared code | 0 | 78 | 0 | 114 |
-| Total | 14,662 | 14,527 | 14,441 | 14,429 |
+| Total | 14,662 | 14,539 | 14,441 | 14,429 |
 
-The Rust code is 135 B (H) and 12 B (H4) below the part of `ui.o` that it replaces.
+The Rust code is 123 B (H) and 12 B (H4) below the part of `ui.o` that it replaces. The limit of the message box delay (review R34) is 12 B of this on both boards, and the `sdiv` result of a zero calibration span takes 12 B off H4.
 
 The areas and not the functions are compared: with link-time optimization a Rust function holds every function that it alone calls. `callbacks::call` (3,924 B on H) is all 49 menu callbacks, `keypad::callback` (1,488 B) is the 17 input callbacks and `ui_keyboard_cb`, and the exported `ui_process` (800 B) holds the lever and touch handlers of the menu and the keypad. `measure --symbols` lists the sections of the probe; `split.py` lists the C symbols and gives each its area.
 
@@ -191,10 +191,11 @@ The panel lines take the pin modes of `vna-hal` in the order of C. C sets the le
 Decisions that a reviewer should check:
 
 - `ui_process` clears all operation requests at its end, as C does (ui.c:4076). A lever or touch edge that arrives during the pass is dropped, as in C.
-- `touch_position` divides by the calibration span without a test in C (ui.c:609, 611). The Rust code gives the result of the firmware's libgcc for a zero divisor, so equal calibration corners do not panic.
+- `touch_position` divides by the calibration span without a test in C (ui.c:609, 611), so equal calibration corners divide by zero. The Rust code gives what each image does and does not panic. H calls libgcc (`__aeabi_idiv`): the largest value of the sign of the dividend, which the clamp makes pixel 0, and zero for a zero dividend, which gives pixel 16. H4 has the `sdiv` instruction (`H4.elf`, 0x0800d9da and 0x0800d9f8), whose result is zero: pixel 16. A flipped display mirrors the pixel.
 - `1 << selection` with no selection (ui.c:3092, 3109) is zero on the target (Thumb shift by 255). The Rust code gives zero.
+- A timed message box waits `delay` milliseconds. The firmware multiplies the delay by 100,000 in 32 bits (`MS2ST`, ui.c:571; `H.elf`, 0x0800fd6a), so from 42,950 ms on the product wraps and C waits another, shorter time. The port waits the given time up to 42,949,672 ms, the most that the tick counter holds, and that long for a larger delay. Only the console command `msg` gives a delay of its own (main.c:3135); the delays of the UI are 2,000 ms.
 - A menu label is a formatter pattern with at most one argument, which C takes from a union (`b->p1`). The port reads the conversion of the label and gives the formatter the argument of that type (`draw::label_argument`): `%d` signed, `%s` text, `%F` and `%f` float (the union bits), any other unsigned.
-- `apply_vna_mode` with a bit beyond the 11 rows of `vna_mode_data` reads past the table in C (ui.c:1090). The port requests the backup redraw only. The menu data and the name list of the console command give 0 to 10.
+- `apply_vna_mode` with a bit beyond the 11 rows of `vna_mode_data` reads past the table in C (ui.c:1090). The port changes bit 11 to 15 as C does and requests the backup redraw only; a bit from 16 on changes nothing, as in C. The menu data and the name list of the console command give 0 to 10.
 - `menu_marker_search_dir_cb` without an active marker reads `markers[-1].index` in C; the search then returns at once. The port passes 0.
 - `Host::system_reset` returns nothing so that a host can implement it; on the target it does not return. The code after it is what C has after `NVIC_SystemReset`.
 - `Host::rtc_bcd` gives the registers as `rtc_get_dr_bcd` and `rtc_get_tr_bcd` do, without the weekday and the reserved bits (hardware.h:107).
@@ -206,7 +207,7 @@ Decisions that a reviewer should check:
 Run each command under the host rule of the campaign, from `rust/`: `systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- env CARGO_BUILD_JOBS=3 <command>`.
 
 - `cargo test --locked -p vna-core --test t08c_menu` (3 tests): every item of every C menu table, the buttons that `menu_next_item` gives for each table, the 33 keypad modes with their names, the eight key layouts, the two key grids, the font of each board and the 132 bytes of the button icons, read back from the C compiled for the host. Negative controls: two reordered items of the top menu, and two swapped keys of each layout, are reported.
-- `cargo test --locked -p vna-core --test t08c_events` (8 tests): scripts of lever, touch and set-up events run against ui.c compiled for the host and against this module. Each side prints every display call, every wait, every call into another module and, after each event, the UI and application state (mode, menu level and name, selection, keypad state, touch state, and the fields of `AppState` that a callback can change). The two records must be equal line for line, for both boards.
+- `cargo test --locked -p vna-core --test t08c_events` (10 tests; two of them, `inputs_without_a_defined_c_result` and `message_box_delay_is_limited_to_the_tick_counter`, do not run C: they hold the results of the four decisions above for which C has no defined result, on both boards): scripts of lever, touch and set-up events run against ui.c compiled for the host and against this module. Each side prints every display call, every wait, every call into another module and, after each event, the UI and application state (mode, menu level and name, selection, keypad state, touch state, and the fields of `AppState` that a callback can change). The two records must be equal line for line, for both boards.
 - `crates/vna-core/tests/t08c_size/measure`: the size, helper and stack evidence above.
 
 | Test of `t08c_events` | Covers |
