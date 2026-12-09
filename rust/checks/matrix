@@ -761,9 +761,11 @@ def check_evidence_cell(
                 raise MatrixError("missing-test", matrix_path, lineno, f"fn {test_fn} not found in {rel_path}", row_id=row_id, board=board)
             if not info.has_test:
                 raise MatrixError("missing-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has no #[test] attribute", row_id=row_id, board=board)
-            if info.disallowed_attrs:
+            if any(a.startswith("#[ignore") for a in info.disallowed_attrs):
                 raise MatrixError("disabled-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has disallowed attr(s): {info.disallowed_attrs}", row_id=row_id, board=board)
             if not is_cargo_active_test(rel_path, test_fn, cargo_targets):
+                if info.disallowed_attrs:
+                    raise MatrixError("disabled-test-attr", matrix_path, lineno, f"fn {test_fn} in {rel_path} has disallowed attr(s): {info.disallowed_attrs}", row_id=row_id, board=board)
                 raise MatrixError("unlisted-test", matrix_path, lineno, f"fn {test_fn} in {rel_path} is not an active compiled Cargo test", row_id=row_id, board=board)
 
             # R-LINK: enforced whenever the fn has tags or strict require_links is enabled.
@@ -791,8 +793,6 @@ def check_evidence_cell(
                 if unknown_cls:
                     raise MatrixError("r-scope-unknown-class", matrix_path, lineno, f"{row_id} {item.kind.upper()} class(es) {unknown_cls} not in row Classes {list(row_classes)}", row_id=row_id, board=board)
         if item.kind == "partial":
-            if row_classes is not None and saw_tags_on_all_refs and set(row_classes).issubset(item.classes):
-                raise MatrixError("r-scope-should-be-plain", matrix_path, lineno, f"{row_id} PARTIAL covers all classes {list(row_classes)}; use plain ref", row_id=row_id, board=board)
             if saw_tags_on_all_refs:
                 missing = [c for c in item.classes if c not in covered_classes]
                 if missing:
@@ -1055,6 +1055,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
             handoff_src = "# Handoff\n\n| RET-ADC | desc |\n"
             test_rel = "rust/crates/sample_crate/tests/sample.rs"
             file_cfg_rel = "rust/crates/sample_crate/tests/file_cfg.rs"
+            file_true_cfg_rel = "rust/crates/sample_crate/tests/file_true_cfg.rs"
             unwired_rel = "rust/tests/unwired.rs"
             rust_v1 = "#[test]\nfn body_target() { assert_eq!(1, 1); }\n"
             rust_v2 = (
@@ -1071,6 +1072,7 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 "#[test]\nfn only_h4_test() {\n    // matrix: UI-ONLYH4 H4 [query]\n}\n"
                 "#[test]\n#[ignore]\nfn ignored_test() {}\n"
                 "#[test]\n#[cfg(any())]\nfn cfg_gated_test() {}\n"
+                "#[cfg(target_os = \"linux\")]\n#[test]\nfn cfg_true_fn_test() {\n    // matrix: CMD-scan H [usage]\n}\n"
                 "#[cfg(any())]\nmod gated_mod {\n    #[test]\n    fn hidden_in_mod() { // matrix: CMD-scan H [usage]\n    }\n}\n"
                 "// #[test]\nfn commented_test() {}\n"
                 "fn plain_helper() {}\n"
@@ -1079,12 +1081,14 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 "fn holder() {\n    let _ = r#\"\n#[test]\nfn fake_in_raw() {}\n\"#;\n}\n"
             )
             file_cfg_src = "#![cfg(any())]\n#[test]\nfn hidden_in_file() {\n    // matrix: CMD-scan H [usage]\n}\n"
+            file_true_cfg_src = "#![cfg(target_os = \"linux\")]\n#[test]\nfn linux_cfg_test() {\n    // matrix: UI-DISP H,H4 [query,effect]\n}\n"
             unwired_src = "#[test]\nfn unwired_test() {\n    // matrix: CMD-scan H [usage]\n}\n"
             (root / "docs/rust-port/INVENTORY.md").write_text(inv_base, encoding="utf-8")
             (root / "docs/rust-port/HARDWARE-HANDOFF.md").write_text(handoff_src, encoding="utf-8")
             (root / DISPATCH_REL).write_text(disp_src, encoding="utf-8")
             (root / test_rel).write_text(rust_v1, encoding="utf-8")
             (root / file_cfg_rel).write_text(file_cfg_src, encoding="utf-8")
+            (root / file_true_cfg_rel).write_text(file_true_cfg_src, encoding="utf-8")
             (root / unwired_rel).write_text(unwired_src, encoding="utf-8")
 
             hdr = "| Feature ID | " + " | ".join(EVIDENCE_COLS) + " | Applicability reason |\n"
@@ -1165,14 +1169,24 @@ def run_self_test(verbose: bool = False) -> list[str]:
             side_hash = run_git(root, "rev-parse", "HEAD").stdout.strip()
             assert run_git(root, "checkout", "main").returncode == 0
 
-            # Positive control in gate's exact default config (PARTIAL + multi-ref union plain + H_ONLY + H4_ONLY + CONTRACT + RET-ADC).
+            # Positive controls in gate's exact default config:
+            # (1) valid baseline (PARTIAL + multi-ref union plain + H_ONLY + H4_ONLY + CONTRACT + RET-ADC)
+            # (2) inline_test + true #[cfg(target_os = "linux")] fn/file + PARTIAL covering all declared row classes (missing op in note).
             write_files()
             st = verify_matrix(root)
             assert st.refs_checked == 10
-            write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::inline_test [usage]", power_h=f"CONTRACT {head_hash} {test_rel}::contract_power")
+            write_files(
+                scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::cfg_true_fn_test [usage]",
+                power_h=f"CONTRACT {head_hash} {test_rel}::contract_power",
+                disp_h=f"PARTIAL {head_hash[:7]} {file_true_cfg_rel}::linux_cfg_test [query,effect]",
+                disp_reason="Classes: query, effect. Missing one op.",
+            )
             st2 = verify_matrix(root)
-            assert st2.refs_checked == 10
-            reports.append("PASS valid-reference (exact gate config, multi-ref union, h_only, h4_only, CONTRACT, inline_test)")
+            assert st2.refs_checked == 9
+            write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::inline_test [usage]", power_h=f"CONTRACT {head_hash} {test_rel}::contract_power")
+            st3 = verify_matrix(root)
+            assert st3.refs_checked == 10
+            reports.append("PASS valid-reference (exact gate config, multi-ref union, h_only, h4_only, CONTRACT, inline_test, active-linux-cfg, partial-all-classes)")
 
             def mutate_inv(old: str, new: str) -> None:
                 write_files()
@@ -1232,7 +1246,6 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 ("partial-unknown-class", "r-scope-unknown-class", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage,query]")),
                 ("partial-untested-class", "r-scope-untested-class", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage,set]")),
                 ("contract-untested-class", "r-scope-untested-class", "CMD-power", "H", lambda: write_files(power_h=f"CONTRACT {head_hash[:7]} {test_rel}::contract_power [usage,set]")),
-                ("partial-covers-all", "r-scope-should-be-plain", "CMD-scan", "H", lambda: write_files(scan_h=f"PARTIAL {head_hash[:7]} {test_rel}::real_scan [usage,set,effect]")),
                 ("plain-misses-general-class", "r-scope-incomplete-plain", "UI-DISP", "H", lambda: write_files(disp_h=f"{head_hash[:7]} {test_rel}::disp_query")),
                 ("dirty-test-file", "dirty-test-file", None, None, lambda: (write_files(), (root / test_rel).write_text(rust_v2 + "\n#[test]\nfn dirty_only() {}\n", encoding="utf-8"))),
                 ("dirty-cargo-manifest", "dirty-test-file", None, None, lambda: (write_files(), (root / "rust/Cargo.toml").write_text('# dirty\n[workspace]\nresolver = "2"\nmembers = ["crates/sample_crate", "crates/nanovna-h", "crates/nanovna-h4"]\n', encoding="utf-8"))),
