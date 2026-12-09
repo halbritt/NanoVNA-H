@@ -14,10 +14,8 @@ vna-core = { path = "crates/vna-core" }
 vna-hal = { path = "crates/vna-hal" }
 vna-drivers = { path = "crates/vna-drivers" }
 vna-fatfs = { path = "crates/vna-fatfs" }
-cortex-m-rt = { version = "0.7.7", features = ["paint-stack"] }
 cortex-m = { version = "0.7.10", features = ["critical-section-single-core"] }
 critical-section = "1.2"
-stm32-metapac = { version = "21", features = ["rt"] }
 
 [profile.release]
 opt-level = "z"

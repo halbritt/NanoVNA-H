@@ -12,10 +12,13 @@ pub mod dsp;
 
 pub mod math;
 
+pub mod spi_clock;
 pub mod storage;
 
 pub mod sweep;
-
-pub mod runtime;
-
 pub mod fmt;
+
+/// Yield one millisecond between paused instrument passes.
+pub fn idle(clock: &impl vna_hal::Monotonic) {
+    clock.delay(vna_hal::Ticks::from_ms(1));
+}

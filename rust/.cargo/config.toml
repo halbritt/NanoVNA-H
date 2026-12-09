@@ -1,0 +1,7 @@
+[target.thumbv6m-none-eabi]
+linker = "backend/retained-lld"
+rustflags = ["-C", "linker-flavor=ld.lld"]
+
+[target.thumbv7em-none-eabihf]
+linker = "backend/retained-lld"
+rustflags = ["-C", "linker-flavor=ld.lld"]
