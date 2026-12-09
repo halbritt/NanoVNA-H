@@ -2,8 +2,12 @@ use vna_fatfs::{DiskBackend, FatError, File, FileInfo, OpenMode, Volume, attr};
 use vna_hal::workspace::StorageWorkspace;
 
 use super::{
-    ClosedFile, Entry, Error, FileSize, FileSystem, FsError, Open, OpenFile, SCRATCH_BYTES, Scratch,
+    ClosedFile, Entry, Error, FileSize, FileSystem, FsError, Open, OpenFile, SCRATCH_BYTES,
+    Scratch,
+    script::{SCRIPT_BYTES, ScriptScratch},
 };
+
+const OBJECT_BYTES: usize = SCRATCH_BYTES - SCRIPT_BYTES;
 
 /// Run one file operation using the board's SD disk and the shared workspace.
 /// The operation mounts on demand. Its directory and file operations share
@@ -13,17 +17,30 @@ pub fn with_fatfs<T>(
     disk: &mut dyn DiskBackend,
     operation: impl FnOnce(&mut dyn FileSystem, &mut Scratch) -> T,
 ) -> T {
-    let (scratch, objects) = storage.parts();
+    with_script_fatfs(storage, disk, |fs, scratch, _| operation(fs, scratch))
+}
+
+/// Keep the script read and line buffers beside FATFS/FIL, leaving the entire
+/// first half available for drawing between file reads.
+pub fn with_script_fatfs<T>(
+    storage: &mut StorageWorkspace<'_, SCRATCH_BYTES>,
+    disk: &mut dyn DiskBackend,
+    operation: impl FnOnce(&mut dyn FileSystem, &mut Scratch, &mut ScriptScratch) -> T,
+) -> T {
+    let (scratch, second_half) = storage.parts();
+    let (objects, script) = second_half.split_at_mut(OBJECT_BYTES);
+    let objects = objects.try_into().unwrap();
+    let script = script.try_into().unwrap();
     let mut fs = FatFs {
         objects: Some(objects),
         volume: None,
         disk,
     };
-    operation(&mut fs, scratch)
+    operation(&mut fs, scratch, script)
 }
 
 struct FatFs<'w, 'd> {
-    objects: Option<&'w mut Scratch>,
+    objects: Option<&'w mut [u8; OBJECT_BYTES]>,
     volume: Option<Volume<'w>>,
     disk: &'d mut dyn DiskBackend,
 }

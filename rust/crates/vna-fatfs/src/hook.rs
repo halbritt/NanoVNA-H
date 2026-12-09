@@ -2,7 +2,7 @@
 
 use crate::error::FatError;
 use crate::sys::FatRc;
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use vna_sd::sd::{DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SdError, SpiBus};
@@ -26,9 +26,26 @@ pub trait DiskBackend {
 /// into [`DiskBackend`].
 pub struct SdDisk<'a, B, C, F> {
     pub card: &'a mut SdCard,
-    pub bus: &'a mut B,
+    bus: DiskBus<'a, B>,
     pub clock: &'a C,
     pub fattime_fn: &'a mut F,
+}
+
+enum DiskBus<'a, B> {
+    Exclusive(&'a mut B),
+    Shared(&'a RefCell<&'a mut B>),
+}
+
+impl<B> DiskBus<'_, B> {
+    fn with<T>(&mut self, operation: impl FnOnce(&mut B) -> T) -> Option<T> {
+        match self {
+            Self::Exclusive(bus) => Some(operation(bus)),
+            Self::Shared(bus) => {
+                let mut bus = bus.try_borrow_mut().ok()?;
+                Some(operation(&mut **bus))
+            }
+        }
+    }
 }
 
 impl<B, C, F> SdDisk<'_, B, C, F> {
@@ -40,7 +57,23 @@ impl<B, C, F> SdDisk<'_, B, C, F> {
     ) -> SdDisk<'a, B, C, F> {
         SdDisk {
             card,
-            bus,
+            bus: DiskBus::Exclusive(bus),
+            clock,
+            fattime_fn,
+        }
+    }
+
+    /// Borrow SPI for each synchronous disk call. A script may borrow the
+    /// same bus for drawing between calls while FatFs keeps its file open.
+    pub fn new_shared<'a>(
+        card: &'a mut SdCard,
+        bus: &'a RefCell<&'a mut B>,
+        clock: &'a C,
+        fattime_fn: &'a mut F,
+    ) -> SdDisk<'a, B, C, F> {
+        SdDisk {
+            card,
+            bus: DiskBus::Shared(bus),
             clock,
             fattime_fn,
         }
@@ -58,9 +91,9 @@ fn sd_to_disk_result(res: Result<(), SdError>) -> DiskResult {
 
 impl<B: SpiBus, C: Monotonic, F: FnMut() -> u32> DiskBackend for SdDisk<'_, B, C, F> {
     fn initialize(&mut self) -> u8 {
-        match self.card.initialize(self.bus, self.clock) {
-            Ok(status) => status,
-            Err(_) => STA_NOINIT,
+        match self.bus.with(|bus| self.card.initialize(bus, self.clock)) {
+            Some(Ok(status)) => status,
+            _ => STA_NOINIT,
         }
     }
 
@@ -69,15 +102,21 @@ impl<B: SpiBus, C: Monotonic, F: FnMut() -> u32> DiskBackend for SdDisk<'_, B, C
     }
 
     fn read(&mut self, sector: u32, dst: &mut [u8]) -> DiskResult {
-        sd_to_disk_result(self.card.read_sectors(self.bus, self.clock, sector, dst))
+        self.bus
+            .with(|bus| self.card.read_sectors(bus, self.clock, sector, dst))
+            .map_or(DiskResult::Error, sd_to_disk_result)
     }
 
     fn write(&mut self, sector: u32, src: &[u8]) -> DiskResult {
-        sd_to_disk_result(self.card.write_sectors(self.bus, self.clock, sector, src))
+        self.bus
+            .with(|bus| self.card.write_sectors(bus, self.clock, sector, src))
+            .map_or(DiskResult::Error, sd_to_disk_result)
     }
 
     fn sync(&mut self) -> DiskResult {
-        sd_to_disk_result(self.card.sync(self.bus, self.clock))
+        self.bus
+            .with(|bus| self.card.sync(bus, self.clock))
+            .map_or(DiskResult::Error, sd_to_disk_result)
     }
 
     fn sector_count(&self) -> Option<u32> {
