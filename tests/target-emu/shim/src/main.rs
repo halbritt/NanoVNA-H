@@ -1,9 +1,11 @@
-//! Pure marshalling shim exporting production `vna-core` functions with C ABI
+//! Marshalling shim exporting production `vna-core` functions with C ABI
 //! symbols for Unicorn execution on `thumbv6m-none-eabi` and
 //! `thumbv7em-none-eabihf`.
 //!
-//! No arithmetic, tables, or copied algorithms belong here: every entry calls
-//! the production Rust function directly.
+//! Production algorithms and tables live in `vna-core`. Where a fixture asks
+//! for a summary classification (e.g. all-0xFF "erased" vs invalid recall) or a
+//! derived size constant not exported singly by the pinned storage revision,
+//! `storage.rs` labels that shim-side glue explicitly.
 
 #![no_std]
 #![no_main]

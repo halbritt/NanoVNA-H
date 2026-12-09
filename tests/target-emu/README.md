@@ -17,16 +17,27 @@ tests/target-emu/run [--rust-rev R] [--storage-rev S] [--math-rev M] \
 
 ## Metrics and linked-image mode (M2)
 
-- `--metrics` measures exact per-call stack high-water depth (bytes written
-  below entry `SP`, reported alongside the Cortex-M exception frame allowance:
-  +32 B on M0, +104 B on M4F with lazy FP stacking) and exact per-call executed
-  instruction counts (`min`, `mean`, `max`, `total`) via Unicorn hooks,
-  snapshotted before negative controls run.
+- `--metrics` measures exact per-call stack descent (`sp_entry - min_sp`,
+  tracked in `_on_code` on every executed instruction, alongside
+  `sp_entry - min_stack_write` for memory stores) and exact per-call executed
+  instruction counts (`min`, `mean`, `max`, `total`), snapshotted before
+  negative controls run. Stack depth is reported with the Cortex-M exception
+  frame allowance (+32 B on M0, +104 B on M4F with lazy FP stacking). Under
+  `VERIFICATION.md §6`, measured dynamic stack descent alone is **not** the
+  stack gate — the gate also requires the static call-graph figure
+  (`max(dynamic_max, static_callgraph) + irq_frame`). Instruction counts
+  include the `emu_*` marshalling wrapper and are executed instructions, not
+  CPU cycles.
 - `--linked-elf ELF --target F072|F303 [--symbol-map MAP.json]` skips building
-  the shim and executes functions directly inside a pre-linked target firmware
-  ELF (ready for T13/T14 integrated images). On `F072`, it still verifies
-  `libgcc` float symbols and ABI disassembly against the linked ELF and records
-  `"execution_mode": "linked-image"` with the image's SHA-256 in `result.json`.
+  the shim and executes functions inside a pre-linked target ELF.
+  **Export requirement:** every invoked entry point MUST follow the C ABI
+  (`extern "C"` `emu_*` signatures in [ABI.md](ABI.md)). Mapping `emu_*`
+  directly to unstable Rust-ABI (`pub fn`) symbols fails on `F072` (for
+  example, `vna_core::math::sincosf` takes `r0` and returns `r0:r1` in Rust
+  ABI rather than AAPCS `sret` in `r0`) and passes on `F303` only by ABI
+  coincidence; integrated T13 images currently export no `emu_*` symbols. Do
+  not cite any verification claim or `MATRIX.md` cell from `--linked-elf`
+  until a real integrated firmware image with explicit C-ABI exports runs.
 
 ## Subjects covered (all 9 fixture subjects, 16 target runs, 4,434 rows)
 
@@ -46,10 +57,13 @@ Every run (unless `--no-controls`) executes runnable negative controls that must
 each produce a new `FAIL` in `verify.py` (any unexpected `PASS` fails the run):
 
 - Modified fixture refused by `verify.py --self-check`
-- One output bit flipped in candidate (`storage.checksum`, `dsp.gamma`, `math.sincos`)
-- Swapped output columns (`storage.layout`, `dsp.gamma`, `math.sincos`)
-- Wrong calling convention on `thumbv7em-none-eabihf` (`f303_float_arg_in_r0` and `f303_read_result_from_r0`)
-- `F303Accumulator` run on the `F072` accumulation fixture (`dsp/accumulate-F072.vec`)
+- Code-level ELF instruction-patch controls re-executed under Unicorn for every
+  group and target (`storage.checksum` F072/F303, `dsp.table` F072/F303,
+  `dsp.accumulate` F303 + `F303Accumulator` on F072, `dsp.gamma` F072/F303,
+  `math.sincos` F072 + two F303 ABI controls), each requiring a new `FAIL`
+- Unwritten declared output buffer rejected by `TargetEmu` (`storage.checksum` F072/F303)
+- Judge-level controls: one output bit flipped (`storage.checksum`, `dsp.gamma`,
+  `math.sincos`) and swapped output columns (`storage.layout`, `dsp.gamma`, `math.sincos`)
 
 - All scratch checkouts, Cargo build outputs, candidates, and `result.json` live
   under `~/.cache/build/nanovna-rust-port/t12/` (paths under `/tmp` are refused).
@@ -64,10 +78,19 @@ each produce a new `FAIL` in `verify.py` (any unexpected `PASS` fails the run):
 - Before running any subject, the harness runs `verify.py --self-check` on the
   extracted fixture tree and aborts if any file is modified.
 
-## Scope and limits
+## Scope, limits, and MATRIX rule
 
-- This harness compiles the same production Rust source with a pure marshalling
-  shim (`tests/target-emu/shim`), not the linked firmware image's bytes.
+- Default mode (`source-shim`) compiles production Rust source with a
+  marshalling shim (`tests/target-emu/shim`), not the linked firmware image's
+  bytes. Production algorithms live in `vna-core`; shim-derived classifications
+  (such as all-`0xFF` `"erased"` status and `region_payload_checksum` slice
+  selection) and constants not exported singly by production are marked
+  explicitly in `shim/src/storage.rs`.
+- `MATRIX.md` citation rule (adopted from review R20): a `PASS` by emulation
+  goes **only** into the **build or emulation** columns, labelled
+  `source-shim` with the T12, Rust, and judge commit revisions; never into
+  simulation or hardware columns, and never for timing, IRQ/DMA, flash writes,
+  SD/FatFs, `RET-*`, the stack gate, or an integrated image.
 - This is CPU emulation under Unicorn; it makes no claim about hardware timing,
   interrupt latency, peripheral behavior, or silicon fidelity.
 - See [ABI.md](ABI.md) for the explicit per-target calling convention table and

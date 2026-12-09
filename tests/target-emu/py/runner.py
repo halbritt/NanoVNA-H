@@ -114,7 +114,10 @@ def parse_args(argv):
     ap.add_argument(
         "--linked-elf",
         default=None,
-        help="Run functions directly inside a pre-linked target ELF (M2 linked-image mode; requires single --target)",
+        help=(
+            "Run C-ABI emu_* exports inside a pre-linked target ELF (requires single --target; "
+            "Rust-ABI symbols do not match on F072; do not cite until a real firmware image runs)"
+        ),
     )
     ap.add_argument(
         "--symbol-map",
@@ -189,7 +192,9 @@ def _execute_once(args, repo, arm_bin, out_dir):
                 for sym in SUBJECTS[s]["symbols"]
             }
         )
-        float_info = {"runtime": "hardware FPv4-SP (AAPCS-VFP hard-float)"}
+        float_info = {
+            "runtime": "hardware FPv4-SP (AAPCS-VFP hard-float); 64-bit __aeabi_l2f from Rust compiler-builtins, not libgcc"
+        }
         if target == "F072":
             libgcc_path, _objs, libgcc_sym_sizes = bld.extract_libgcc_f072(
                 arm_bin, out_dir / "build" / "libgcc-f072"
@@ -278,6 +283,7 @@ def _execute_once(args, repo, arm_bin, out_dir):
                 fixture_mod.split_row,
                 target=target,
                 fixtures_dir=fx_bundle["fixtures_dir"],
+                math_emu=emus.get(("math-dsp", target)),
             )
             cand_lines = replace_outputs(
                 columns, raw_rows, fixture_mod.split_row, spec["outputs"], computed
@@ -317,7 +323,10 @@ def _execute_once(args, repo, arm_bin, out_dir):
         (g, t): emus[(g, t)].metrics_summary() for (g, t) in builds
     }
     if args.metrics:
-        print("[metrics] per-call stack depth (bytes) and executed instructions:")
+        print(
+            "[metrics] per-call dynamic stack descent (sp_entry - min_sp; NOT alone the "
+            "VERIFICATION.md §6 static+dynamic gate) and executed instructions (incl. emu_* wrapper, not cycles):"
+        )
         seen_emus = set()
         for (g, t) in sorted(builds):
             if id(emus[(g, t)]) in seen_emus:
@@ -327,7 +336,8 @@ def _execute_once(args, repo, arm_bin, out_dir):
             for fn, m in sorted(metrics_snapshot[(g, t)].items()):
                 print(
                     f"  {t} {fn:28s} calls={m['calls']:5d} "
-                    f"stack={m['min_stack_bytes']}..{m['max_stack_bytes']}B (+{exc_frame}B IRQ) "
+                    f"stack={m['min_stack_bytes']}..{m['max_stack_bytes']}B "
+                    f"(write_max={m['max_stack_write_bytes']}B, +{exc_frame}B IRQ) "
                     f"insns={m['min_insns']}..{m['max_insns']} (mean {m['mean_insns']})"
                 )
 
@@ -401,6 +411,25 @@ def _execute_once(args, repo, arm_bin, out_dir):
                         f"storage.checksum-{target}",
                     )
                 )
+        if not args.linked_elf:
+            for (subj, target) in sorted(ctrls.ELF_CODE_MUTATIONS):
+                if (subj, target) in candidate_paths:
+                    fx_path, _, base_out = candidate_paths[(subj, target)]
+                    grp = SUBJECTS[subj]["group"]
+                    control_results.append(
+                        ctrls.control_elf_code_patch(
+                            fx_bundle["verify_py"],
+                            fixture_mod,
+                            fx_path,
+                            fx_bundle["fixtures_dir"],
+                            builds[(grp, target)]["elf"],
+                            arm_bin,
+                            subj,
+                            target,
+                            ctrl_dir,
+                            baseline_output=base_out,
+                        )
+                    )
         for cr in control_results:
             tag = "OK-FAIL" if cr["ok"] else "UNEXPECTED-PASS"
             print(f"[control {tag}] {cr['name']}: {cr['judge_output']}")
@@ -410,11 +439,16 @@ def _execute_once(args, repo, arm_bin, out_dir):
     # 5. Write structured result record.
     exec_mode = "linked-image" if args.linked_elf else "source-shim"
     mode_note = (
-        "Direct execution of functions inside a pre-linked target ELF image (--linked-elf). "
+        "Execution of C-ABI emu_* exports inside a pre-linked target ELF (--linked-elf; "
+        "Rust-ABI symbols do not match on F072; do not cite until a real integrated image runs). "
         if args.linked_elf
-        else "Build of the same production Rust source with a pure marshalling shim, "
-        "not the linked firmware image's bytes. "
-    ) + "CPU emulation under Unicorn only: no claim about hardware timing, interrupts, or silicon behavior."
+        else "Build of production Rust source with a marshalling shim (source-shim), "
+        "not the linked firmware image's bytes. MATRIX citations go only into build-or-emulation columns. "
+    ) + (
+        "CPU emulation under Unicorn only: no claim about hardware timing, interrupts, or silicon behavior. "
+        "Dynamic stack descent (sp_entry - min_sp) is not alone the VERIFICATION.md §6 stack gate; "
+        "instruction counts include the emu_* wrapper and are executed instructions, not cycles."
+    )
     record = {
         "schema": "nanovna-target-emu/1",
         "execution_mode": exec_mode,
@@ -462,10 +496,15 @@ def main(argv=None):
         rc2, rec2 = _execute_once(args, repo, arm_bin, out_dir / "repro-2")
         c1 = [(v["subject"], v["target"], v["candidate_sha256"], v["status"], v["judge_output"]) for v in rec1["verdicts"]]
         c2 = [(v["subject"], v["target"], v["candidate_sha256"], v["status"], v["judge_output"]) for v in rec2["verdicts"]]
-        if c1 != c2:
-            print("[repro FAIL] two clean runs produced different candidates or verdicts!", file=sys.stderr)
+        e1 = sorted((k, b["elf_sha256"]) for k, b in rec1["builds"].items())
+        e2 = sorted((k, b["elf_sha256"]) for k, b in rec2["builds"].items())
+        if c1 != c2 or e1 != e2:
+            print("[repro FAIL] two clean runs produced different ELFs, candidates, or verdicts!", file=sys.stderr)
             return 1
-        print(f"[repro PASS] two clean runs produced identical candidates and verdicts ({len(c1)} subject-target pairs)")
+        print(
+            f"[repro PASS] two clean runs produced identical ELFs ({len(e1)}), candidates, "
+            f"and verdicts ({len(c1)} subject-target pairs)"
+        )
         return 1 if (rc1 != 0 or rc2 != 0) else 0
     rc, _rec = _execute_once(args, repo, arm_bin, out_dir)
     return rc

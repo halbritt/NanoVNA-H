@@ -132,23 +132,31 @@ pub extern "C" fn emu_constant(
 ) -> u32 {
     let caps = if board_id == 0 { board::H } else { board::H4 };
     let val = match index {
+        // Production constants directly exported by storage / board / cal / app / hal:
         0 => CONFIG_MAGIC,
         1 => PROPERTIES_MAGIC,
         2 => FLASH_BASE,
+        // Shim-derived from production board::Storage::flash_end - storage::FLASH_BASE:
         3 => caps.storage.flash_end - FLASH_BASE,
         4 => PAGE_SIZE,
-        5 => caps.storage.slots as u32,
+        5 => if board_id == 0 { storage::H.slots() as u32 } else { storage::H4.slots() as u32 },
         6 => CONFIG_REGION_SIZE,
-        7 => caps.storage.slot_bytes,
+        7 => if board_id == 0 { storage::H.slot_size() } else { storage::H4.slot_size() },
+        // Shim-derived from production board::Storage::{flash_end, start}:
         8 => caps.storage.flash_end - caps.storage.start,
-        9 => caps.storage.config_start(),
-        10 => caps.storage.start,
+        9 => if board_id == 0 { storage::H.config_address() } else { storage::H4.config_address() },
+        10 => if board_id == 0 { storage::H.storage_start() } else { storage::H4.storage_start() },
         11 => caps.max_points as u32,
+        // Shim-derived array lengths from production HProperties field sizes
+        // (format::TRACE_COUNT / MARKER_COUNT are crate-private in 5178cf9):
         12 => (field_size(|p: &HProperties| &p.traces) / mem::size_of::<Trace>()) as u32,
         13 => (field_size(|p: &HProperties| &p.markers) / mem::size_of::<Marker>()) as u32,
         14 => cal::TERM_COUNT as u32,
+        // Shim-derived fallback for standalone storage-only runs; full runs call
+        // production vna_core::dsp::AUDIO_ADC_FREQ via emu_dsp_audio_adc_freq:
         15 => MEASURES_PER_SECOND * AUDIO_FRAMES as u32,
         16 => AUDIO_FRAMES as u32,
+        // Shim-derived i16 element count from production vna_hal::AudioBlock:
         17 => (mem::size_of::<AudioBlock>() / mem::size_of::<i16>()) as u32,
         18 => FREQUENCY_OFFSET as u32,
         19 => cal::APPLY as u32,
@@ -194,6 +202,9 @@ impl<'a> Flash for ReadOnlyFlash<'a> {
     }
 }
 
+// Shim-side slice selection: computes the production `storage::checksum_step`
+// over the record payload `[0..region.len() - 4]` (excluding the trailing u32
+// checksum field, matching C `checksum_area`).
 fn region_payload_checksum(region: &[u8]) -> u32 {
     let payload_words = (region.len() - 4) / 4;
     // SAFETY: Caller places flash image at a 4-byte aligned scratch address and
@@ -223,10 +234,12 @@ pub extern "C" fn emu_device_check_slot(
 
     let flash = ReadOnlyFlash { base, image: img };
     let mut store = HStorage::new(storage::H);
+    // Production `recall_slot` returns only Loaded / Err; the shim classifies
+    // non-Loaded regions as "erased" (all-0xFF) vs "invalid" for the fixture.
     match store.recall_slot(&flash, slot as u16, props) {
-        Ok(Recall::Loaded) => 0, // valid
-        _ if region.iter().all(|&b| b == 0xFF) => 1, // erased
-        _ => 2, // invalid
+        Ok(Recall::Loaded) => 0, // valid (production)
+        _ if region.iter().all(|&b| b == 0xFF) => 1, // erased (shim all-0xFF check)
+        _ => 2, // invalid (production Err)
     }
 }
 
@@ -247,10 +260,12 @@ pub extern "C" fn emu_device_check_config(
 
     let flash = ReadOnlyFlash { base, image: img };
     let store = HStorage::new(storage::H);
+    // Production `recall_config` returns only Ok / Err; the shim classifies
+    // Err regions as "erased" (all-0xFF) vs "invalid" for the fixture.
     match store.recall_config(&flash, cfg) {
-        Ok(()) => 0, // valid
-        _ if region.iter().all(|&b| b == 0xFF) => 1, // erased
-        _ => 2, // invalid
+        Ok(()) => 0, // valid (production)
+        _ if region.iter().all(|&b| b == 0xFF) => 1, // erased (shim all-0xFF check)
+        _ => 2, // invalid (production Err)
     }
 }
 

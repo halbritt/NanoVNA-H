@@ -4,12 +4,15 @@ Every control MUST produce FAIL (non-zero exit from verify.py). If any control
 unexpectedly passes, the control suite fails the run.
 """
 
+import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
-from subjects import replace_outputs, tok_x32, write_candidate
+from emu import Elf32, TargetEmu
+from subjects import SUBJECTS, replace_outputs, tok_x32, write_candidate
 
 
 def _run_verify(verify_py, args):
@@ -250,4 +253,151 @@ def control_unwritten_output_rejected(emu, sym, args, label):
         "ok": False,
         "exit_code": 0,
         "judge_output": "TargetEmu did not reject unwritten output buffer",
+    }
+
+
+# Code-level ELF instruction mutations tying candidate output directly to
+# executed machine code for every group and target (review R20 B2).
+ELF_CODE_MUTATIONS = {
+    ("storage.checksum", "F072"): (
+        "checksum_step",
+        r"movs\s+r3,\s*#31\b",
+        (0x231E,),
+        "movs r3,#31->#30",
+    ),
+    ("storage.checksum", "F303"): (
+        "checksum_step",
+        r"add\.w\s+r0,\s*r3,\s*r0,\s*ror #31\b",
+        (0xEB03, 0x70B0),
+        "ror #31->#30",
+    ),
+    ("dsp.table", "F072"): (
+        "emu_dsp_table",
+        r"movs\s+r1,\s*#63\b",
+        (0x213E,),
+        "0.5f->0.125f",
+    ),
+    ("dsp.table", "F303"): (
+        "emu_dsp_table",
+        r"vmov\.f32\s+s0,\s*#96\b",
+        (0xEEB7, 0x0A00),
+        "0.5f->1.0f",
+    ),
+    ("dsp.accumulate", "F303"): (
+        "emu_f303_acc_process",
+        r"cmp\s+r3,\s*#48\b",
+        (0x2B2F,),
+        "48->47 frames",
+    ),
+    ("dsp.gamma", "F072"): (
+        "accumulator5gamma",
+        r"ldr\s+r0,\s*\[r1,\s*#8\]",
+        (0x68C8,),
+        "load ref_c instead of ref_s",
+    ),
+    ("dsp.gamma", "F303"): (
+        "accumulator5gamma",
+        r"vmla\.f32\s+s4,\s*s2,\s*s2\b",
+        (0xEE01, 0x2A41),
+        "vmla->vmls",
+    ),
+    ("math.sincos", "F072"): (
+        "trig7sincosf",
+        r"movs\s+r1,\s*#17\b",
+        (0x2110,),
+        "movs r1,#17->#16",
+    ),
+}
+
+
+def _patch_elf_instruction(elf_path, arm_bin, sym_substr, insn_re, new_halfwords, out_elf):
+    objdump = Path(arm_bin) / "arm-none-eabi-objdump"
+    dis = subprocess.check_output([str(objdump), "-d", str(elf_path)], text=True)
+    in_func = False
+    match_info = None
+    pat = re.compile(insn_re)
+    insn_line_re = re.compile(r"^\s*([0-9a-f]+):\s+([0-9a-f]{4})(?:\s+([0-9a-f]{4}))?\s+(.+)$")
+    for line in dis.splitlines():
+        if line.endswith(">:"):
+            sym = line.split("<", 1)[1].split(">", 1)[0]
+            in_func = sym_substr in sym
+            continue
+        if not in_func:
+            continue
+        m = insn_line_re.match(line)
+        if m and pat.search(m.group(4)):
+            vaddr = int(m.group(1), 16)
+            hws = [int(m.group(2), 16)]
+            if m.group(3):
+                hws.append(int(m.group(3), 16))
+            match_info = (vaddr, tuple(hws), m.group(4).strip())
+            break
+    if match_info is None:
+        raise RuntimeError(f"ELF patch target not found: sym~{sym_substr!r}, re={insn_re!r}")
+    vaddr, orig_hws, orig_asm = match_info
+    if len(orig_hws) != len(new_halfwords):
+        raise RuntimeError(f"halfword count mismatch at 0x{vaddr:08x}: {orig_hws} vs {new_halfwords}")
+    orig_bytes = struct.pack(f"<{len(orig_hws)}H", *orig_hws)
+    new_bytes = struct.pack(f"<{len(new_halfwords)}H", *new_halfwords)
+    elf = Elf32(elf_path)
+    file_off = None
+    for off, seg_vaddr, _paddr, filesz, _memsz in elf.segments:
+        if seg_vaddr <= vaddr and vaddr + len(orig_bytes) <= seg_vaddr + filesz:
+            file_off = off + (vaddr - seg_vaddr)
+            break
+    if file_off is None:
+        raise RuntimeError(f"vaddr 0x{vaddr:08x} not in any PT_LOAD segment of {elf_path}")
+    raw = bytearray(Path(elf_path).read_bytes())
+    if bytes(raw[file_off : file_off + len(orig_bytes)]) != orig_bytes:
+        raise RuntimeError(f"ELF bytes at 0x{vaddr:08x} did not match disassembly {orig_bytes.hex()}")
+    raw[file_off : file_off + len(orig_bytes)] = new_bytes
+    out_elf.write_bytes(bytes(raw))
+    return vaddr, orig_asm
+
+
+def control_elf_code_patch(
+    verify_py,
+    fixture_py_mod,
+    fixture_path,
+    fixtures_dir,
+    elf_path,
+    arm_bin,
+    subject,
+    target,
+    work_dir,
+    baseline_output="",
+):
+    """Mutate one target instruction in a copy of the built ELF, re-execute under
+    Unicorn via the real subject driver, and require at least one NEW FAIL row."""
+    sym_substr, insn_re, new_hws, desc = ELF_CODE_MUTATIONS[(subject, target)]
+    tag = f"{subject.replace('.', '-')}-{target}"
+    patched_elf = Path(work_dir) / f"ctrl-code-{tag}.elf"
+    vaddr, _asm = _patch_elf_instruction(elf_path, arm_bin, sym_substr, insn_re, new_hws, patched_elf)
+    patched_emu = TargetEmu(patched_elf, target)
+    spec = SUBJECTS[subject]
+    _hdr, cols, rows = fixture_py_mod.parse(str(fixture_path))
+    computed = spec["driver"](
+        patched_emu,
+        cols,
+        rows,
+        fixture_py_mod.split_row,
+        target=target,
+        fixtures_dir=fixtures_dir,
+    )
+    cand_lines = replace_outputs(cols, rows, fixture_py_mod.split_row, spec["outputs"], computed)
+    mut_cand = Path(work_dir) / f"ctrl-code-{tag}.vec"
+    write_candidate(fixture_path, mut_cand, cand_lines)
+    rc, out = _run_verify(
+        verify_py, ["--fixture", str(fixture_path), "--candidate", str(mut_cand)]
+    )
+    new_fails = _failure_lines(out) - _failure_lines(baseline_output)
+    ok = rc != 0 and bool(new_fails)
+    first_new = sorted(new_fails)[0] if new_fails else (out.splitlines()[0] if out else "")
+    return {
+        "name": f"elf-code-patch ({subject}-{target}: {desc} @0x{vaddr:08x})",
+        "expected": "FAIL",
+        "actual": "FAIL" if ok else "PASS",
+        "ok": ok,
+        "exit_code": rc,
+        "judge_output": first_new,
     }

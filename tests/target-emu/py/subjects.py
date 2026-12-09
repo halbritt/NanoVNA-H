@@ -269,13 +269,19 @@ def run_storage_layout(emu, columns, raw_rows, split_row_fn, target, **_kw):
     return results
 
 
-def run_storage_constants(emu, columns, raw_rows, split_row_fn, target, **_kw):
+def run_storage_constants(emu, columns, raw_rows, split_row_fn, target, math_emu=None, **_kw):
     board_id = 0 if target == "F072" else 1
     _props_sz, _cfg_sz, app_sz = _storage_sizes(emu)
     results = []
     for raw_row in raw_rows:
         v = split_row_fn(columns, raw_row)
         idx = CONST_INDEX[v["name"]]
+        if v["name"] == "AUDIO_ADC_FREQ" and math_emu is not None:
+            # Read production vna_core::dsp::AUDIO_ADC_FREQ directly when math-dsp ELF is loaded.
+            math_emu.scratch_reset()
+            val = math_emu.call("emu_dsp_audio_adc_freq", args=[], result="u32")
+            results.append({"value": tok_x32(val)})
+            continue
         emu.scratch_reset()
         app_addr = emu.alloc(bytes(app_sz), align=8)
         out_addr = emu.alloc(4, align=4)

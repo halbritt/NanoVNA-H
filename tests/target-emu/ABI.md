@@ -24,7 +24,7 @@ floats behind integer bit-pattern wrappers.
 | Stack alignment at entry | 8-byte aligned (`SP` restored exactly on return) | 8-byte aligned (`SP` restored exactly on return) |
 | Return sentinel | `LR = 0x2FFF0001` (`RETURN_ADDR | 1`); `PC == 0x2FFF0000` verified | `LR = 0x2FFF0001` (`RETURN_ADDR | 1`); `PC == 0x2FFF0000` verified |
 | Memory write guard (`UC_HOOK_MEM_WRITE`) | Stack `[0x2FF00000, 0x2FF10000)` + declared outputs + implicit 8 B `sret` buffer | Stack `[0x2FF00000, 0x2FF10000)` + declared outputs |
-| Float runtime | GNU Arm Embedded 8-2018-q4 `libgcc.a` (`thumb/v6-m/nofp`), verified by symbol size against `.o` members; zero `compiler_builtins::float` | Hardware FPv4-SP instructions (`vadd.f32`, `vmul.f32`, `vdiv.f32`, etc.) |
+| Float runtime | GNU Arm Embedded 8-2018-q4 `libgcc.a` (`thumb/v6-m/nofp`), verified by symbol size against `.o` members; zero `compiler_builtins::float` | Hardware FPv4-SP instructions (`vadd.f32`, `vmul.f32`, `vdiv.f32`, etc.); 64-bit integer-to-float conversion (`__aeabi_l2f`) comes from Rust `compiler-builtins`, not `libgcc` |
 
 ## Entry-point mapping verified against `arm-none-eabi-objdump -d`
 
@@ -44,4 +44,8 @@ Toolchains: `rustc 1.99.1 (58cf8f9c3 2026-10-13)`, release profile (`opt-level="
 | `emu_f072_acc_*` | `(acc, [table, block | out])` | `r0=acc`, `r1=table/out`, `r2=block` | `r0=acc`, `r1=table/out`, `r2=block` |
 | `emu_f303_acc_*` | `(acc, [table, block | out])` | `r0=acc`, `r1=table/out`, `r2=block` (incl. `emu_f303_acc_read_f32` control) | `r0=acc`, `r1=table/out`, `r2=block` |
 
-Every run programmatically re-checks the disassembly of each built ELF via `inspect_disassembly_abi` in `tests/target-emu/py/build.py` and records the result in `result.json`.
+What is checked automatically on every run:
+- `build.py:inspect_disassembly_abi` disassembles each built ELF (`arm-none-eabi-objdump -d`), verifies every expected `emu_*` symbol exists, verifies zero VFP instructions on `F072`, and verifies VFP instructions are present on `F303` float entries (`emu_sincosf`, `emu_gamma_f072`, `emu_gamma_f303`, following tail-calls). Results are recorded in `result.json`.
+- `emu.py:TargetEmu.call` enforces the runtime ABI invariants on every call: per-call varying caller-saved register and output poison, `sret` and output byte-for-byte write coverage, entry-point `UC_HOOK_CODE` `hits == 1`, `r4`–`r11` (and `s16`–`s31` on `F303`) canaries, exact `SP` restoration, `FPSCR == 0` at entry and clean control bits on `F303`, and write allow-list enforcement.
+- The two `F303` ABI negative controls (`f303_float_arg_in_r0`, `f303_read_result_from_r0`) prove at runtime that passing/reading `f32` in core registers instead of `s0`/`s1` fails `verify.py`.
+- The full register-by-register mapping in the table above was verified by manual `arm-none-eabi-objdump -d` inspection of both targets. All entries in `--linked-elf` mode must likewise be `extern "C"` C-ABI exports; Rust-ABI `pub fn` symbols do not match this table on `F072`.

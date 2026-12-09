@@ -167,6 +167,7 @@ class TargetEmu:
         self._metrics_log = {}
         self._sp_entry = STACK_BASE + STACK_SIZE - 64
         self._min_stack_write = self._sp_entry
+        self._min_sp = self._sp_entry
         self._insn_count = 0
         self._counting = False
         self._call_seq = 0
@@ -188,9 +189,12 @@ class TargetEmu:
                 out.append((lo, hi))
         return out
 
-    def _on_code(self, _uc, _addr, _size, _user):
+    def _on_code(self, uc, _addr, _size, _user):
         if self._counting:
             self._insn_count += 1
+            sp = uc.reg_read(A.UC_ARM_REG_SP) & 0xFFFFFFFF
+            if STACK_BASE <= sp < self._min_sp:
+                self._min_sp = sp
 
     def _on_write(self, _uc, _access, address, size, _value, _user):
         if STACK_BASE <= address < self._sp_entry and address < self._min_stack_write:
@@ -256,13 +260,15 @@ class TargetEmu:
             out[name] = rec
         return out
 
-    def _record_metric(self, name, stack_bytes, insns):
+    def _record_metric(self, name, stack_bytes, write_stack_bytes, sp_stack_bytes, insns):
         cur = self._metrics_log.get(name)
         if cur is None:
             self._metrics_log[name] = {
                 "calls": 1,
                 "min_stack_bytes": stack_bytes,
                 "max_stack_bytes": stack_bytes,
+                "max_stack_write_bytes": write_stack_bytes,
+                "max_sp_descent_bytes": sp_stack_bytes,
                 "min_insns": insns,
                 "max_insns": insns,
                 "total_insns": insns,
@@ -273,6 +279,12 @@ class TargetEmu:
                 cur["min_stack_bytes"] = stack_bytes
             if stack_bytes > cur["max_stack_bytes"]:
                 cur["max_stack_bytes"] = stack_bytes
+            if write_stack_bytes > cur["max_stack_write_bytes"]:
+                cur["max_stack_write_bytes"] = write_stack_bytes
+            if sp_stack_bytes is not None and (
+                cur["max_sp_descent_bytes"] is None or sp_stack_bytes > cur["max_sp_descent_bytes"]
+            ):
+                cur["max_sp_descent_bytes"] = sp_stack_bytes
             if insns is not None:
                 if insns < cur["min_insns"]:
                     cur["min_insns"] = insns
@@ -387,6 +399,7 @@ class TargetEmu:
         self._bad_writes = []
         self._sp_entry = sp_entry
         self._min_stack_write = sp_entry
+        self._min_sp = sp_entry
         self._insn_count = 0
         self._counting = self.measure_metrics
         self._ensure_entry_hook(func)
@@ -437,10 +450,18 @@ class TargetEmu:
                     f"{self.target} {name}: output 0x{lo:08x}+{hi - lo} had {missing} unwritten byte(s)"
                 )
 
-        stack_bytes = sp_entry - self._min_stack_write
+        write_stack_bytes = sp_entry - self._min_stack_write
+        sp_stack_bytes = (sp_entry - self._min_sp) if self.measure_metrics else None
+        stack_bytes = (
+            max(write_stack_bytes, sp_stack_bytes)
+            if sp_stack_bytes is not None
+            else write_stack_bytes
+        )
         self._record_metric(
             name,
             stack_bytes,
+            write_stack_bytes,
+            sp_stack_bytes,
             self._insn_count if self.measure_metrics else None,
         )
 

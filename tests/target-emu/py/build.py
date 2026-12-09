@@ -11,9 +11,16 @@ import shutil
 import subprocess
 from pathlib import Path
 
-EXPECTED_MANIFEST_SHA256 = (
-    "5db2b330431a9d12b940f02282cc56367a136c5b7064f7617379f04ecf2e48cb"
-)
+# Expected MANIFEST.json SHA-256 for known pinned fixture commits; enforced in
+# extract_fixtures_and_judge so silent manifest drift fails immediately.
+PINNED_MANIFEST_SHA256 = {
+    "67baf7f2592cb48c0e58cbc53d912ec8dbe5cb6c": (
+        "5db2b330431a9d12b940f02282cc56367a136c5b7064f7617379f04ecf2e48cb"
+    ),
+    "08d5f8c8e7f221389ff8f44f2e31bd741916c1d4": (
+        "bd790c28f3e09dd496198a1d4585c070c8b0bf5970b4e74f1fb2ad37668978ff"
+    ),
+}
 
 TARGETS = {
     "F072": "thumbv6m-none-eabi",
@@ -102,6 +109,11 @@ def extract_fixtures_and_judge(repo, fixtures_rev, out_dir):
     )
     manifest = root / "rust/fixtures/MANIFEST.json"
     manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    expected_sha = PINNED_MANIFEST_SHA256.get(sha)
+    if expected_sha is not None and manifest_sha != expected_sha:
+        raise RuntimeError(
+            f"MANIFEST.json sha256 mismatch at {sha}: got {manifest_sha}, expected {expected_sha}"
+        )
     return {
         "rev": sha,
         "root": root,
@@ -321,7 +333,9 @@ def build_shim(
         )
         libgcc_info["linked_symbols"] = linked_float
     else:
-        libgcc_info = {"runtime": "hardware FPv4-SP (AAPCS-VFP hard-float)"}
+        libgcc_info = {
+            "runtime": "hardware FPv4-SP (AAPCS-VFP hard-float); 64-bit __aeabi_l2f from Rust compiler-builtins, not libgcc"
+        }
 
     return {
         "rust_rev": sha,
