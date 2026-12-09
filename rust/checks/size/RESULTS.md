@@ -412,8 +412,9 @@ $L probeflash                                    # E2 table, probe flash: $S/wor
 $L project                                       # section 3: $S/work/project-*.json
 ```
 
-Arithmetic replay and boot check, with a Python that has unicorn (T04's
-oracle venv, `$S/oracle-t04-base/venv/bin/python`), from `$S/src/t01/rust`
+Use the common parent of the T01 and T04 directories printed by `$L setup`
+as `refs`. Run the arithmetic replay and boot check from `$refs/t01/rust`
+with T04's Unicorn interpreter, `$S/oracle-t04-base/venv/bin/python`
 (B=`$S/target/boot-LABEL/<target>/release/nanovna-h`):
 
 ```sh
@@ -423,7 +424,7 @@ python -B -c 'import sys; sys.path.insert(0, "checks"); import boot; boot.run(sy
 ```
 
 T04's own size figure: `ORACLE_DIR=$S/oracle-t04-base ./run size` in
-`$S/clone-t04/rust/crates/vna-core/tests/math_dsp_oracle`.
+`$refs/clone-t04/rust/crates/vna-core/tests/math_dsp_oracle`.
 
 ## Measurement limits
 

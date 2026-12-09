@@ -1996,9 +1996,11 @@ def cmd_project(args) -> int:
     for key, r in results.items():
         c = r.get("c") or {}
         for name in list(c.get("symbols", {})) + list(c.get("named_data", {})):
-            if name in seen:
-                raise ToolError(f"C symbol {name} is counted by both {seen[name]} and {key}")
-            seen[name] = key
+            # Match c_symbols' GCC clone grouping and retain any object qualifier.
+            symbol = c_base(name)
+            if symbol in seen:
+                raise ToolError(f"C symbol {name} is counted by both {seen[symbol]} and {key}")
+            seen[symbol] = key
     ported = [r for r in results.values() if r.get("c")]
     # A module linked by several probes is counted once, in the probe where it is largest;
     # the smaller instances are assumed to be subsets of it (both bounds are printed).
@@ -2101,7 +2103,7 @@ def cmd_project(args) -> int:
             if qualified in credited:
                 raise ToolError(f"--c-in-f: {name} repeats the same C symbol")
             credited.add(qualified)
-            for alias in (name, bare, qualified):
+            for alias in (bare, qualified):
                 if alias in seen:
                     raise ToolError(f"--c-in-f: {name} is in the C set of {seen[alias]}")
             code_n = e["columns"].get("text", 0)
