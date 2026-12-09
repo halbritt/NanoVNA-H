@@ -4,7 +4,7 @@ use vna_core::gfx::{CELL_BYTES, ColorState, DEFAULT_PALETTE, DisplayTarget, Draw
 use vna_hal::workspace::Workspace;
 use vna_hal::{GpioPin, SpiBus};
 
-use super::{CellRect, HLineSpan, Lcd, PanelFamily, Rotation};
+use super::{HLineSpan, Lcd, PanelFamily, Rotation};
 
 /// Encoded header length (`6`-byte opcode/CRLF + four LE `i16` values) matching `remote_region_t` (`nanovna.h:400-411`).
 pub const REMOTE_HEADER_LEN: usize = 14;
@@ -219,14 +219,7 @@ where
                 self.port.spi,
                 self.workspace,
                 self.port.remote,
-                |buf| {
-                    next(buf).map(|r| CellRect {
-                        x: r.x,
-                        y: r.y,
-                        w: r.w,
-                        h: r.h,
-                    })
-                },
+                next,
             )
             .is_ok()
     }

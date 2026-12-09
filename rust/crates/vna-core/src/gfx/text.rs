@@ -76,7 +76,8 @@ impl<const N: usize> TextSink for BoundedText<N> {
     }
 }
 
-/// Screen rectangle in pixels shared by [`Screen`] display operations.
+/// Screen rectangle in pixels shared by [`Screen`] display operations and driver cell streaming.
+#[repr(C, align(4))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rect {
     pub x: u16,

@@ -28,14 +28,8 @@ pub enum Rotation {
     Deg270 = 3,
 }
 
-/// Rectangular cell coordinate for double-buffered `Workspace` streaming.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CellRect {
-    pub x: u16,
-    pub y: u16,
-    pub w: u16,
-    pub h: u16,
-}
+/// Rectangular cell coordinate for double-buffered `Workspace` streaming (shared with `vna_core::gfx::Rect`).
+pub use vna_core::gfx::Rect as CellRect;
 
 /// Horizontal pixel run descriptor matching C `lcd_line` SPI windowing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -293,7 +287,7 @@ impl PanelFamily for DynamicPanel {
 /// the HAL bus until the next **reporting** call (`init`, `send_register`, `stream_cells`, or
 /// `read_memory`). `Error::BufferTooSmall` validation exits likewise leave any latched SPI
 /// fault intact without clearing it.
-pub struct Lcd<P, Panel = DynamicPanel> {
+pub struct Lcd<P, Panel> {
     panel: Panel,
     rst: P,
     flipped: bool,
@@ -607,7 +601,6 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
         F: FnMut(&mut [u8; HALF]) -> Option<CellRect>,
     {
         let (mut active, mut spare) = workspace.cells();
-        let mut faulted = false;
         if let Some(mut rect) = next_cell(active) {
             let mut tx = spi.select(SpiMode::DisplayWrite);
             loop {
@@ -616,23 +609,14 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
                     drop(tx);
                     return Err(Error::BufferTooSmall);
                 };
-                if tx.faulted() {
-                    faulted = true;
-                    break;
-                }
                 if byte_len != 0 {
                     write_window_cmd(&mut tx, rect.x, rect.y, rect.w, rect.h, RAMWR);
-                    if tx.faulted() {
-                        faulted = true;
-                        break;
-                    }
                 }
                 let mut next = None;
                 tx.start_write(payload, &mut || {
                     next = next_cell(spare);
                 });
                 if tx.faulted() {
-                    faulted = true;
                     break;
                 }
                 if byte_len != 0 {
@@ -648,7 +632,7 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
             }
             drop(tx);
         }
-        if spi.take_fault() || faulted {
+        if spi.take_fault() {
             Err(Error::SpiFault)
         } else {
             Ok(())

@@ -1135,7 +1135,7 @@ fn sleep_inversion_brightness_and_error_guards() {
         Some(CellRect { x: 0, y: 0, w: 8, h: 8 })
     });
     assert_eq!(err, Err(Error::SpiFault));
-    assert_eq!(calls, 1, "cell 0 pre-render ran; loop stopped on tx.faulted() before sending");
+    assert_eq!(calls, 2, "single fault check after start_write allows one spare pre-render on held fault");
     assert_eq!(model.borrow().trace.len(), trace_before, "faulted stream_cells skips wire traffic");
     assert!(!spi.take_fault(), "fault latch must be cleared after stream_cells");
 
@@ -1167,7 +1167,7 @@ fn sleep_inversion_brightness_and_error_guards() {
     }
 
     // Fault on/after the LAST cell (when next_cell already returned None) still returns SpiFault.
-    for tx_only in [false, true] {
+    {
         let mut dma_spi = MockSpi {
             model: &model,
             defer_start_write: true,
@@ -1179,22 +1179,17 @@ fn sleep_inversion_brightness_and_error_guards() {
                 1 => Some(CellRect { x: 0, y: 0, w: 4, h: 4 }),
                 2 => Some(CellRect { x: 4, y: 0, w: 4, h: 4 }),
                 _ => {
-                    if tx_only {
-                        model.borrow_mut().tx_only_fault = true;
-                    } else {
-                        model.borrow_mut().fault_after_start_write = Some(0);
-                    }
+                    model.borrow_mut().fault_after_start_write = Some(0);
                     None
                 }
             }
         });
-        assert_eq!(err, Err(Error::SpiFault), "last-cell fault (tx_only={tx_only}) must fail");
+        assert_eq!(err, Err(Error::SpiFault), "last-cell fault must fail");
         assert_eq!(calls, 3);
-        model.borrow_mut().tx_only_fault = false;
         assert!(!dma_spi.take_fault());
     }
 
-    // Fault raised inside write_window_cmd (RAMWR) stops before start_write renders next cell.
+    // Fault raised inside write_window_cmd (RAMWR) stops after start_write before sending next cell.
     model.borrow_mut().fault_after_cmd = Some(0x2C);
     let mut calls = 0usize;
     let err = lcd.stream_cells(&mut spi, &mut ws, |_| {
@@ -1202,7 +1197,7 @@ fn sleep_inversion_brightness_and_error_guards() {
         Some(CellRect { x: 0, y: 0, w: 4, h: 4 })
     });
     assert_eq!(err, Err(Error::SpiFault));
-    assert_eq!(calls, 1, "fault during RAMWR window cmd stops before start_write pre-render");
+    assert_eq!(calls, 2, "single post-start_write fault check allows spare pre-render then stops");
     assert!(!spi.take_fault());
 
     // Run the full fault-stop and BufferTooSmall contract through production LcdDisplay::stream_cells.
@@ -1229,7 +1224,7 @@ fn sleep_inversion_brightness_and_error_guards() {
             c += 1;
             rect4
         }));
-        assert_eq!(c, 1);
+        assert_eq!(c, 2);
     }
     assert_eq!(model.borrow().trace.len(), wire_before);
     assert!(!model.borrow().fault_latched);
@@ -1253,8 +1248,8 @@ fn sleep_inversion_brightness_and_error_guards() {
         assert!(!dma_spi.take_fault());
     }
 
-    // Last-cell fault (both tx_only modes) -> false, latch cleared
-    for tx_only in [false, true] {
+    // Last-cell DMA fault -> false, latch cleared
+    {
         let mut dma_spi = MockSpi { model: &model, defer_start_write: true };
         let mut c = 0usize;
         {
@@ -1264,22 +1259,17 @@ fn sleep_inversion_brightness_and_error_guards() {
                 match c {
                     1 | 2 => rect4,
                     _ => {
-                        if tx_only {
-                            model.borrow_mut().tx_only_fault = true;
-                        } else {
-                            model.borrow_mut().fault_after_start_write = Some(0);
-                        }
+                        model.borrow_mut().fault_after_start_write = Some(0);
                         None
                     }
                 }
             }));
         }
         assert_eq!(c, 3);
-        model.borrow_mut().tx_only_fault = false;
         assert!(!dma_spi.take_fault());
     }
 
-    // RAMWR cmd fault -> false, 1 render, latch cleared
+    // RAMWR cmd fault -> false, 2 renders, latch cleared
     model.borrow_mut().fault_after_cmd = Some(0x2C);
     {
         let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, &FontSet::H, &mut no_remote);
@@ -1288,7 +1278,7 @@ fn sleep_inversion_brightness_and_error_guards() {
             c += 1;
             rect4
         }));
-        assert_eq!(c, 1);
+        assert_eq!(c, 2);
     }
     assert!(!model.borrow().fault_latched);
 
@@ -1466,7 +1456,7 @@ fn gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote(
     assert_eq!(model.borrow().madctl, BGR_ROTATIONS[3]);
     let mut ws2 = HWorkspace::new();
     let mut no_remote = NoRemote;
-    model.borrow_mut().tx_only_fault = true;
+    model.borrow_mut().fault_after_start_write = Some(0);
     {
         let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws2, &FontSet::H, &mut no_remote);
         let mut once = false;
@@ -1476,7 +1466,7 @@ fn gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote(
             Some(Rect { x: 0, y: 0, w: 2, h: 1 })
         }));
     }
-    model.borrow_mut().tx_only_fault = false;
+    assert!(!model.borrow().fault_latched);
 }
 
 #[test]
