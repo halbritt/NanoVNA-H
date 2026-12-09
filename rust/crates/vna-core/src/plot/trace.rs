@@ -159,6 +159,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
 
     /// `plot_into_index`: places every enabled trace after new data or a new
     /// scale, and moves a tracking marker.
+    #[inline(never)]
     pub(super) fn place_traces<O: Overlay<N>>(&mut self, state: &mut AppState<N>, overlay: &mut O) {
         self.mark_all_markers(state);
         for t in 0..TRACES {

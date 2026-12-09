@@ -186,6 +186,7 @@ fn lever_edelay<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u8) 
 }
 
 /// `ui_normal_lever`, ui.c:3969.
+#[inline(never)]
 pub fn lever<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u8) {
     if status & event::CLICK != 0 {
         menu::mode_menu(host);
@@ -281,7 +282,7 @@ fn touch_made_screenshot<const POINTS: usize, H: Host<POINTS>>(
         return false;
     }
     input::touch_wait_release(host);
-    callbacks::call(host, cb::SDCARD_CB, browser::format::BMP, None);
+    callbacks::activate(host, cb::SDCARD_CB, browser::format::BMP);
     true
 }
 
@@ -333,6 +334,7 @@ fn touch_lever_mode_select<const POINTS: usize, H: Host<POINTS>>(
 }
 
 /// `ui_normal_touch`, ui.c:4018.
+#[inline(never)]
 pub fn touch<const POINTS: usize, H: Host<POINTS>>(host: &mut H, x: i16, y: i16) {
     if touch_pickup_marker(host, x, y)
         || touch_made_screenshot(host, x, y)

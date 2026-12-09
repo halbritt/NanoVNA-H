@@ -136,6 +136,7 @@ impl<const N: usize> plot::Overlay<N> for Measurements {
     fn set_flag(&mut self, flag: u8) {
         self.0.set_flag(flag);
     }
+    #[inline(never)]
     fn prepare<P: PlotHooks>(
         &mut self,
         state: &mut AppState<N>,
@@ -155,6 +156,7 @@ impl<const N: usize> plot::Overlay<N> for Measurements {
             markers: change.markers,
         })
     }
+    #[inline(never)]
     fn draw(&mut self, state: &AppState<N>, text: &mut dyn plot::CellText, x0: i32, y0: i32) {
         self.0
             .draw(&View::Read(state), &mut Text(text), board::<N>(), x0, y0);

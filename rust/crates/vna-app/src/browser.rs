@@ -114,7 +114,7 @@ fn select_browser_name<'a>(
     kind: Kind,
     ordinal: u16,
     delete: bool,
-    name: &'a mut [u8; ui::FILE_NAME_BYTES],
+    name: &'a mut [u8; ui::ENTRY_NAME_BYTES],
 ) -> Result<&'a [u8], ui::BrowserFile> {
     let mut entry = files::Entry::empty();
     files::browser::select(fs, kind, ordinal.into(), &mut entry)
@@ -166,6 +166,7 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
         Some(value)
     }
 
+    #[inline(never)]
     pub(super) fn files_page(
         &mut self,
         index: u8,
@@ -215,12 +216,13 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
         Some(count)
     }
 
+    #[inline(never)]
     pub(super) fn open_browser_file(
         &mut self,
         index: u8,
         ordinal: u16,
         delete: bool,
-        name: &mut [u8; ui::FILE_NAME_BYTES],
+        name: &mut [u8; ui::ENTRY_NAME_BYTES],
     ) -> ui::BrowserFile {
         let Some(kind) = kind(index) else {
             return ui::BrowserFile::None;
@@ -321,6 +323,7 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
         })
     }
 
+    #[inline(never)]
     pub(super) fn save_browser_file(
         &mut self,
         index: u8,
