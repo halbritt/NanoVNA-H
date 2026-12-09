@@ -289,9 +289,9 @@ fn format_key(pattern: &[u8], args: &[Arg<'_>], decimal: Decimal) -> String {
 #[derive(Default)]
 struct Landed {
     served: usize,
-    /// Refused as out of range: a finite float whose integer part does not fit
-    /// 32 bits, which C converts undefined.
-    refused: usize,
+    /// Calls with a value too large to print, which C converts undefined: not
+    /// compared, since `vna_core::fmt` leaves that field empty.
+    too_large: usize,
     /// The calls whose text or count differs from the reference, each with what
     /// `vna_core::fmt` printed.
     differing: std::collections::BTreeSet<String>,
@@ -303,6 +303,36 @@ thread_local! {
     static LANDED: std::cell::RefCell<Option<Landed>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Whether a call has a value too large to print: `%f` of a finite value of
+/// 2^32 or more, or `%F` of one still that large after its largest SI prefix.
+fn has_too_large_value(pattern: &[u8], args: &[Arg<'_>]) -> bool {
+    let mut args = args.iter();
+    let mut bytes = pattern.iter();
+    while let Some(&byte) = bytes.next() {
+        if byte != b'%' {
+            continue;
+        }
+        let Some(&kind) = bytes.find(|b| !b"-+ .0123456789".contains(b)) else {
+            break;
+        };
+        if kind == b'%' {
+            continue;
+        }
+        let Some(&arg) = args.next() else {
+            break;
+        };
+        let fixed = 4_294_967_296.0f32;
+        let limit = if kind == b'F' { fixed * 1e24 } else { fixed };
+        if let Arg::Float(v) = arg
+            && v.is_finite()
+            && v.abs() >= limit
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn compare_landed(
     pattern: &[u8],
     args: &[Arg<'_>],
@@ -312,17 +342,17 @@ fn compare_landed(
     LANDED.with_borrow_mut(|report| {
         let Some(report) = report else { return };
         let mut text = [0; 256];
-        match vna_core::fmt::format_buf(&mut text, pattern, args, decimal) {
-            Err(vna_core::fmt::Error::NumberOutOfRange) => report.refused += 1,
-            result => {
-                let length = result.expect("a pattern the formatter takes");
-                report.served += 1;
-                if text[..length] != reference.0[..] || length != reference.1 {
-                    let printed = String::from_utf8_lossy(&text[..length]);
-                    let key = format_key(pattern, args, decimal);
-                    report.differing.insert(format!("{key} {printed:?}"));
-                }
-            }
+        let length = vna_core::fmt::format_buf(&mut text, pattern, args, decimal)
+            .expect("a pattern the formatter takes");
+        if has_too_large_value(pattern, args) {
+            report.too_large += 1;
+            return;
+        }
+        report.served += 1;
+        if text[..length] != reference.0[..] || length != reference.1 {
+            let printed = String::from_utf8_lossy(&text[..length]);
+            let key = format_key(pattern, args, decimal);
+            report.differing.insert(format!("{key} {printed:?}"));
         }
     });
 }
@@ -1494,10 +1524,10 @@ fn the_landed_formatter_prints_what_c_prints() {
     }
     let report = LANDED.take().unwrap();
     println!(
-        "{} formatter calls, {} refused as out of range",
-        report.served, report.refused
+        "{} formatter calls, {} with a value too large to print",
+        report.served, report.too_large
     );
-    assert!(report.served > 1000 && report.refused * 100 < report.served);
+    assert!(report.served > 1000 && report.too_large * 100 < report.served);
     let differing: Vec<String> = report.differing.into_iter().collect();
     assert_eq!(
         differing,
@@ -1506,6 +1536,38 @@ fn the_landed_formatter_prints_what_c_prints() {
             r#"0 252e33462573 f739dc5ae s1e "25000008Y\u{1e}""#,
         ]
     );
+}
+
+/// A value too large to print leaves its field empty, sign and prefix included,
+/// and the line goes on: all else is as C prints it with a value that fits.
+#[test]
+fn a_value_too_large_leaves_its_field_empty() {
+    let _guard = lock(H_BOARD);
+    let print = |pattern: &[u8], args: &[Arg<'_>]| {
+        let mut text = [0; 64];
+        let length = vna_core::fmt::format_buf(&mut text, pattern, args, Decimal::Dot).unwrap();
+        text[..length].to_vec()
+    };
+    for (pattern, fits, too_large, field) in [
+        (
+            b"%.2f %+.1f\x1F".as_slice(),
+            [Arg::Float(1.0), Arg::Float(90.0)],
+            [Arg::Float(1.8e19), Arg::Float(90.0)],
+            b"1.00".as_slice(),
+        ),
+        (
+            b"[%+.3F%s]".as_slice(),
+            [Arg::Float(-2500.0), Arg::Str(b"dB")],
+            [Arg::Float(-1.0e36), Arg::Str(b"dB")],
+            b"-2.5k".as_slice(),
+        ),
+    ] {
+        let (whole, _) = c_format(H_BOARD, pattern, &fits, Decimal::Dot);
+        let at = whole.windows(field.len()).position(|w| w == field).unwrap();
+        let rest = [&whole[..at], &whole[at + field.len()..]].concat();
+        assert_eq!(print(pattern, &too_large), rest);
+        assert!(has_too_large_value(pattern, &too_large) && !has_too_large_value(pattern, &fits));
+    }
 }
 
 /// The oracle's formatter must be the firmware's: with float support, which
@@ -1847,9 +1909,9 @@ fn dump_frames() {
     std::fs::write(format!("{path}.calls"), calls.join("\n")).unwrap();
     if let Some(report) = LANDED.take() {
         eprintln!(
-            "landed formatter against the image: {} calls, {} refused, {} differ",
+            "landed formatter against the image: {} calls, {} too large, {} differ",
             report.served,
-            report.refused,
+            report.too_large,
             report.differing.len()
         );
         assert!(report.differing.is_empty(), "{:#?}", report.differing);

@@ -476,7 +476,7 @@ fn out_of_range_floats_do_not_emit_a_field() {
         for value in [bound, f32::from_bits(bound.to_bits() + 16), f32::MAX] {
             assert_eq!(
                 fmt::format(&mut sink, pattern, &[Arg::Float(value)], Decimal::Dot),
-                Err(Error::NumberOutOfRange),
+                Ok(0),
                 "{:08x}",
                 value.to_bits()
             );
