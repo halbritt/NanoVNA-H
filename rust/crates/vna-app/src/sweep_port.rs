@@ -41,8 +41,6 @@ pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) synth: Si5351,
     pub(crate) system: H::System,
     pub(crate) inputs: H::Inputs,
-    pub(crate) sweep_color: u16,
-    pub(crate) grid_color: u16,
 }
 
 impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
@@ -117,10 +115,20 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
         H::drive_scan_led(&mut self.system, !active);
     }
     fn draw_progress(&mut self, app: &mut AppState<N>, from: u16, width: u16) {
-        self.progress(app, from, width, self.sweep_color);
+        self.progress(
+            app,
+            from,
+            width,
+            app.config.palette[vna_core::gfx::ColorId::SweepLine as usize],
+        );
     }
     fn erase_progress(&mut self, app: &mut AppState<N>, width: u16) {
-        self.progress(app, 0, width, self.grid_color);
+        self.progress(
+            app,
+            0,
+            width,
+            app.config.palette[vna_core::gfx::ColorId::Grid as usize],
+        );
     }
     fn poll_console(&mut self, app: &mut AppState<N>) -> bool {
         self.service_nested(app);
