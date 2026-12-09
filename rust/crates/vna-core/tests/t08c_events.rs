@@ -1614,7 +1614,7 @@ fn every_measure_and_band_mode_matches_c() {
                     continue;
                 }
                 let mut script = String::new();
-                for (position, (callback, data)) in buttons.iter().enumerate() {
+                for (position, _) in buttons.iter().enumerate() {
                     script += &format!(
                         "{setup}mode_normal\nset {name}\nmode_menu\npoke selection {position}\n"
                     );
@@ -3469,11 +3469,13 @@ fn browser_matches_c() {
                 lever(&mut script, 2);
                 script += "state\nprocess 2\nprocess 1\nstate\n";
                 // The edges of the thirds.
-                for x in [width / 3 - 1, width * 2 / 3 - 1] {
+                for (x, exits) in [(width / 3 - 1, false), (width * 2 / 3 - 1, true)] {
                     script += &open(2, 3);
-                    script += "poke selection 5\n";
+                    script += "poke selection 5\nat 200 buttons 0\n";
                     script += &format!("at 600 remote 1 {x} 50\nat 750 remote 2 -1 -1\n");
-                    script += "at 1500 buttons 2\nat 1610 buttons 0\n";
+                    if !exits {
+                        script += "at 1500 buttons 2\nat 1610 buttons 0\n";
+                    }
                     lever(&mut script, 2);
                     script += "state\nprocess 2\nprocess 1\nstate\n";
                 }
@@ -3570,7 +3572,10 @@ fn browser_matches_c() {
         }
         for format in [2u8, 6] {
             let mut script = open(format, 5);
-            script += "poke direct 1\npoke selection 5\nat 800 buttons 2\nat 910 buttons 0\n";
+            script += "poke direct 1\npoke selection 5\n";
+            if format == 2 {
+                script += "at 200 buttons 0\nat 800 buttons 2\nat 910 buttons 0\n";
+            }
             lever(&mut script, 2);
             script += "state\nprocess 1\nstate\npoke direct 0\nprocess 1\nstate\n";
             bench.check(

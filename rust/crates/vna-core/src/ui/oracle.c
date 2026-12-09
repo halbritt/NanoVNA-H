@@ -199,6 +199,9 @@ static void host_release_sd(void);
 static int host_capture, host_card_restore;
 #define shell_ui_release_sd() host_release_sd()
 #define draw_all() host_log("draw_all")
+// The viewer loop of `browser_open_file` (vna_browser.c:188) spins for 100 ms
+// in `delayMilliseconds`; the port waits 100 ms in `Host::wait`.
+#define delayMilliseconds(ms) host_sleep(ms)
 #define prepare_touchstone_export(channels) ((void)(channels), (touchstone_capture_t)host_capture)
 #define restore_domain_mode() ((void)0)
 #define restore_after_cal_read_error(domain) ((void)(domain), host_card_restore != 0)
@@ -573,7 +576,7 @@ void adc_stop_analog_watchdog(void) { host_log("wdg 0"); }
 // formatter prints them, which keeps the line count and the length rule.
 static int host_vrender(char *out, int size, const char *fmt, va_list ap) {
   int n = 0;
-#define PUT(c) do { if (n < size - 1) out[n++] = (c); } while (0)
+#define PUT(c) do { char _c = (c); if (n < size - 1) out[n++] = _c; } while (0)
   for (; *fmt; fmt++) {
     if (*fmt != '%') { PUT(*fmt); continue; }
     const char *spec = ++fmt;
@@ -584,7 +587,7 @@ static int host_vrender(char *out, int size, const char *fmt, va_list ap) {
     if (conversion == 's') {
       const char *s = va_arg(ap, const char *);
       if (s == NULL) s = "(null)";
-      while (*s) PUT(*s++);
+      for (; *s; s++) PUT(*s);
       continue;
     }
     char value[32];
