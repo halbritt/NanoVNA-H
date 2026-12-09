@@ -31,6 +31,7 @@ pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) storage: vna_core::storage::Storage<N>,
     pub(crate) rtc: H::Rtc,
     pub(crate) adc: H::Adc,
+    pub(crate) dac: H::Dac,
     pub(crate) last_battery: i16,
     pub(crate) command_break: bool,
     pub(crate) i2c: H::I2c,
@@ -106,11 +107,9 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
     }
     fn poll_console(&mut self, app: &mut AppState<N>) -> bool {
         self.service(app, false);
-        self.command_break
-            || self
-                .console
-                .as_ref()
-                .is_some_and(|(console, _)| console.has_pending())
+        self.console
+            .as_ref()
+            .is_some_and(|(console, _)| console.has_pending())
     }
     fn idle(&mut self) {
         self.system.idle();
@@ -123,6 +122,9 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
 impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
     fn run_console_commands(&mut self, app: &mut AppState<N>) {
         self.service(app, true);
+    }
+    fn transform_domain(&mut self, app: &mut AppState<N>, mask: u16) {
+        H::Board::transform(app, mask, self.workspace);
     }
     fn ui_process(&mut self, app: &mut AppState<N>) {
         self.process_input(app);
@@ -138,7 +140,13 @@ impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
         self.flip_redraw_pending = false;
         self.draw(app);
         if flip && self.ui.mode() == ui::mode::MENU {
-            ui::menu::draw(&mut Device { state: app, port: self }, u32::MAX);
+            ui::menu::draw(
+                &mut Device {
+                    state: app,
+                    port: self,
+                },
+                u32::MAX,
+            );
         }
     }
 }

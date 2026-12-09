@@ -291,6 +291,25 @@ fn mode_commands_apply_grid_backup_and_transport_changes() {
 }
 
 #[test]
+fn sweep_poll_reports_only_commands_still_stored_after_service() {
+    use vna_core::sweep::{Frontend, Instrument};
+
+    with_board::<H, N>(|_, _| {}, |app, port, io| {
+        io.input.borrow_mut().extend(b"offset\r");
+        assert!(port.poll_console(app));
+        port.run_console_commands(app);
+        assert!(!port.poll_console(app));
+
+        io.input.borrow_mut().extend(b"data 0\r");
+        assert!(port.poll_console(app));
+        app.set_sweep_mode(sweep_mode::UI_BUSY);
+        assert!(app.try_begin_measurement_io());
+        assert!(!port.poll_console(app));
+        assert!(io.output.borrow().ends_with(b"err: busy\r\nch> "));
+    });
+}
+
+#[test]
 fn two_console_flips_coalesce_at_the_next_draw_point() {
     with_board::<H, N>(
         |_, _| {},
@@ -323,11 +342,7 @@ fn a_script_flip_waits_for_its_workspace_and_does_not_block_a_later_draw() {
             let flipped = port.panel.is_flipped();
             let mut dev = Device { state: app, port };
             dev.ui_claim(sweep_mode::UI_BUSY);
-            let pair = dev.port.console.take().unwrap();
-            assert!(
-                console::execute_script(&mut dev, &mut pair.1, H::CAPS, b"config flip 2").is_ok()
-            );
-            dev.port.console = Some(pair);
+            assert!(console::execute_script(&mut dev, H::CAPS, b"config flip 2").is_ok());
             assert_ne!(dev.state.sweep_mode() & sweep_mode::UI_BUSY, 0);
             assert_ne!(dev.port.panel.is_flipped(), flipped);
             dev.port.draw_all(dev.state);
@@ -487,27 +502,61 @@ fn resume_rebuilds_the_configured_grid() {
     );
 }
 #[test]
-fn unavailable_console_commands_terminate_their_own_reply() {
+fn capture_returns_every_lcd_pixel_and_the_following_prompt() {
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |app, port, io| {
+                let result = shell(app, port, io, b"capture");
+                let pixels = result
+                    .strip_prefix(b"capture\r\n")
+                    .unwrap()
+                    .strip_suffix(b"ch> ")
+                    .unwrap();
+                let (width, height) = B::CAPS.lcd_size;
+                assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 2);
+                assert!(pixels.iter().all(|&byte| byte == 0xff));
+                assert!(shell(app, port, io, b"version").ends_with(b"1.2.50\r\nch> "));
+            },
+        );
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
+fn console_info_matches_the_version_screen_and_transform_sets_the_live_mode() {
+    use vna_core::{app::props_mode, ui::Host};
     with_board::<H, N>(
         |_, _| {},
         |app, port, io| {
-            for line in [
-                &b"capture"[..],
-                b"touchtest",
-                b"touchcal",
-                b"msg 10 hello",
-                b"transform on",
-            ] {
-                let mut expected = line.to_vec();
-                expected.extend_from_slice(b"\r\nerr: unavailable\r\nch> ");
-                assert_eq!(shell(app, port, io, line), expected);
+            let reply = shell(app, port, io, b"info");
+            let info = reply
+                .strip_prefix(b"info\r\n")
+                .unwrap()
+                .strip_suffix(b"ch> ")
+                .unwrap();
+            let mut device = Device { state: app, port };
+            let lines: std::vec::Vec<_> = info
+                .split(|&c| c == b'\n')
+                .filter_map(|s| s.strip_suffix(b"\r"))
+                .collect();
+            assert_eq!(lines.len(), 8);
+            for (i, line) in lines.into_iter().enumerate() {
+                assert_eq!(device.info_line(i as u8), Some(line));
             }
-            vna_core::ui::Host::pending_screen(&mut Device { state: app, port }, 0, 0);
-            io.output.borrow_mut().clear();
-            port.service(app, false);
-            assert!(io.output.borrow().is_empty());
-            let reply = shell(app, port, io, b"version");
-            assert!(!reply.windows(3).any(|v| v == b"err"));
+            assert_eq!(device.info_line(8), None);
+            assert!(
+                shell(device.state, device.port, io, b"transform on step maximum")
+                    .ends_with(b"\r\nch> ")
+            );
+            assert_eq!(
+                device.state.props.mode
+                    & (props_mode::DOMAIN_MODE | props_mode::TD_FUNC | props_mode::TD_WINDOW),
+                props_mode::DOMAIN_TIME
+                    | props_mode::TD_FUNC_LOWPASS_STEP
+                    | props_mode::TD_WINDOW_MAXIMUM
+            );
         },
     );
 }

@@ -20,7 +20,8 @@ use vna_hal::{self as hal, Flash, Monotonic, Ticks, board};
 
 mod commands;
 mod display;
-mod fatfs;
+#[cfg(test)]
+mod fatfs_test;
 mod files;
 mod measurement;
 pub use display::Graph;
@@ -31,9 +32,37 @@ mod tests;
 mod user_interface;
 pub use sweep_port::Port;
 
+macro_rules! info_text {
+    ($board:literal, $profile:literal, $arch:literal, $platform:literal) => {
+        concat!(
+            "Board: ",
+            $board,
+            "\r\n",
+            "2019-2026 Copyright NanoVNA.com\r\n",
+            "based on  @DiSlord @edy555 ... source\r\n",
+            "Licensed under GPL.\r\n",
+            "Version: 1.2.50 [",
+            $profile,
+            "]\r\n",
+            "Build Time: ",
+            env!("VNA_BUILD_TIME"),
+            "\r\n",
+            "Architecture: ",
+            $arch,
+            "\r\n",
+            "Platform: ",
+            $platform,
+            "\r\n",
+        )
+        .as_bytes()
+    };
+}
+
 pub trait Profile<const N: usize>: plot::Board {
     type Panel: PanelFamily;
     const NAME: &'static [u8];
+    const INFO: &'static [u8];
+    fn transform(app: &mut AppState<N>, mask: u16, workspace: &mut vna_hal::workspace::HWorkspace);
     const CAPS: &'static board::Capabilities;
     const UI: vna_core::ui::Board;
     const LAYOUT: Layout<N>;
@@ -44,6 +73,19 @@ pub trait Profile<const N: usize>: plot::Board {
 impl Profile<{ storage::H_POINTS }> for plot::H {
     type Panel = HPanel;
     const NAME: &'static [u8] = b"NanoVNA-H";
+    const INFO: &'static [u8] = info_text!(
+        "NanoVNA-H",
+        "p:101, IF:12k, ADC:192k, Lcd:320x240",
+        "ARMv6-M Core Variant: Cortex-M0",
+        "STM32F072xB Entry Level Medium Density devices"
+    );
+    fn transform(
+        app: &mut AppState<{ storage::H_POINTS }>,
+        mask: u16,
+        workspace: &mut vna_hal::workspace::HWorkspace,
+    ) {
+        sweep::transform_domain(app, mask, fft_workspace::<256>(workspace));
+    }
     const CAPS: &'static board::Capabilities = &board::H;
     const UI: vna_core::ui::Board = vna_core::ui::H;
     const LAYOUT: Layout<{ storage::H_POINTS }> = storage::H;
@@ -56,6 +98,19 @@ impl Profile<{ storage::H_POINTS }> for plot::H {
 impl Profile<{ storage::H4_POINTS }> for plot::H4 {
     type Panel = H4Panel;
     const NAME: &'static [u8] = b"NanoVNA-H 4";
+    const INFO: &'static [u8] = info_text!(
+        "NanoVNA-H 4",
+        "p:401, IF:12k, ADC:384k, Lcd:480x320",
+        "ARMv7E-M Core Variant: Cortex-M4F",
+        "STM32F303xC Analog & DSP"
+    );
+    fn transform(
+        app: &mut AppState<{ storage::H4_POINTS }>,
+        mask: u16,
+        workspace: &mut vna_hal::workspace::HWorkspace,
+    ) {
+        sweep::transform_domain(app, mask, fft_workspace::<512>(workspace));
+    }
     const CAPS: &'static board::Capabilities = &board::H4;
     const UI: vna_core::ui::Board = vna_core::ui::H4;
     const LAYOUT: Layout<{ storage::H4_POINTS }> = storage::H4;
@@ -66,6 +121,20 @@ impl Profile<{ storage::H4_POINTS }> for plot::H4 {
     }
 }
 
+fn fft_workspace<const FFT: usize>(
+    workspace: &mut vna_hal::workspace::HWorkspace,
+) -> &mut [[f32; 2]; FFT] {
+    const {
+        assert!(
+            core::mem::size_of::<[[f32; 2]; FFT]>()
+                <= core::mem::size_of::<vna_hal::workspace::HWorkspace>()
+        );
+    }
+    // The workspace is 4-byte aligned. All f32 bit patterns are valid and the
+    // exclusive borrow excludes display and FatFs use until the transform ends.
+    unsafe { &mut *workspace.display().as_mut_ptr().cast::<[[f32; 2]; FFT]>() }
+}
+
 /// The interrupt producer and its handoff belong to this instrument instance.
 pub trait Audio {
     type Sums: sweep::Accumulator;
@@ -73,13 +142,14 @@ pub trait Audio {
     fn start(&mut self) {}
     fn gate(&self) -> &sweep::Acquisition<Self::Sums>;
     fn reference(&mut self, offset: i32);
+    /// Write signed little-endian samples and wait for the last producer write.
     fn capture(
         &mut self,
         now: u32,
         delay: u32,
         bandwidth: u16,
         lane: Option<bool>,
-        samples: &mut [i16; 192],
+        samples: &mut [[u8; 2]; 192],
         system: &mut impl hal::SystemControl,
     );
 }
@@ -103,6 +173,10 @@ pub trait Hal<const N: usize> {
     type Audio: Audio;
     /// Connect the shell transports after the panel and synthesizer are ready.
     fn start_console(_clock: &Self::Clock) {}
+    fn working_i2c(_i2c: &mut Self::I2c) {}
+    fn rtc_on_crystal() -> bool {
+        false
+    }
 }
 
 pub struct Hardware<'a, H: Hal<N>, const N: usize> {
@@ -172,6 +246,7 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         flash: hw.flash,
         rtc: hw.rtc,
         adc: hw.adc,
+        dac: hw.dac,
         system: hw.system,
         inputs: hw.inputs,
         i2c: hw.i2c,
@@ -186,7 +261,11 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
     let _ = port.panel.init(&mut port.spi, port.clock);
     port.draw_boot(&app.config.palette);
     if H::Board::CAPS.backlight_dac {
-        vna_drivers::lcd::set_brightness(&mut hw.dac, H::BACKLIGHT_CHANNEL, app.config.brightness);
+        vna_drivers::lcd::set_brightness(
+            &mut port.dac,
+            H::BACKLIGHT_CHANNEL,
+            app.config.brightness,
+        );
     }
     let _ = port.synth.init(&mut port.i2c, port.clock, mode);
     H::start_console(port.clock);
@@ -194,6 +273,7 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
     let _ = Tlv320Aic3204::init(&mut port.i2c);
     port.clock.delay(Ticks::from_ms(200));
     port.audio.start();
+    H::working_i2c(&mut port.i2c);
     if app.vna_mode(app::vna_mode::FLIP_DISPLAY) {
         port.panel.set_flip(&mut port.spi, true);
     }
