@@ -187,19 +187,29 @@ void vna_uart_baud(uint32_t baud) {
 
 /* The original register driver supplies the pin clocks and bus timing. The
    blocking transfer adds bounded flag waits, error recovery and NBYTES reload. */
-static uint8_t i2c_wait(uint32_t mask, bool set) {
-  uint32_t start = vna_ticks();
+static uint8_t i2c_wait(uint32_t mask, bool set, uint32_t start) {
+#ifndef NANOVNA_F303
+  start = vna_ticks();
+#endif
   for (;;) {
     uint32_t status = I2C1->ISR;
+#ifdef NANOVNA_F303
+    /* ES0204 section 2.5.7: a spurious master BERR does not stop a transfer. */
+    if (status & I2C_ISR_BERR) I2C1->ICR = I2C_ICR_BERRCF;
+#endif
     if (status & I2C_ISR_NACKF) return 1;
-    if (status & (I2C_ISR_BERR | I2C_ISR_ARLO | I2C_ISR_OVR)) return 3;
+    uint32_t bus_errors = I2C_ISR_ARLO | I2C_ISR_OVR;
+#ifndef NANOVNA_F303
+    bus_errors |= I2C_ISR_BERR;
+#endif
+    if (status & bus_errors) return 3;
     if (((status & mask) != 0) == set) return 0;
     if (vna_ticks() - start >= 2000) return 2;
   }
 }
 
 static uint8_t i2c_phase(uint8_t addr, const uint8_t *tx, uint8_t *rx,
-                         size_t len, bool reading, bool stop) {
+                         size_t len, bool reading, bool stop, uint32_t started_at) {
   uint32_t start = I2C_CR2_START;
   do {
     unsigned count = len > 255 ? 255 : (unsigned)len;
@@ -211,12 +221,12 @@ static uint8_t i2c_phase(uint8_t addr, const uint8_t *tx, uint8_t *rx,
     I2C1->CR2 = command;
     start = 0;
     while (count--) {
-      uint8_t error = i2c_wait(reading ? I2C_ISR_RXNE : I2C_ISR_TXIS, true);
+      uint8_t error = i2c_wait(reading ? I2C_ISR_RXNE : I2C_ISR_TXIS, true, started_at);
       if (error) return error;
       if (reading) *rx++ = I2C1->RXDR;
       else I2C1->TXDR = *tx++;
     }
-    uint8_t error = i2c_wait(len ? I2C_ISR_TCR : stop ? I2C_ISR_STOPF : I2C_ISR_TC, true);
+    uint8_t error = i2c_wait(len ? I2C_ISR_TCR : stop ? I2C_ISR_STOPF : I2C_ISR_TC, true, started_at);
     if (error) return error;
   } while (len);
   return 0;
@@ -224,15 +234,31 @@ static uint8_t i2c_phase(uint8_t addr, const uint8_t *tx, uint8_t *rx,
 
 uint8_t vna_i2c_transfer(uint8_t addr, const uint8_t *tx, size_t wn, uint8_t *rx, size_t rn) {
   const uint32_t clear = I2C_ICR_STOPCF | I2C_ICR_NACKCF | I2C_ICR_BERRCF | I2C_ICR_ARLOCF | I2C_ICR_OVRCF;
+  uint32_t started_at = 0;
+#ifdef NANOVNA_F303
+  if (!wn && !rn) return 3;
+  /* One budget covers bus acquisition, every byte, repeated START and STOP. */
+  started_at = vna_ticks();
+  I2C1->CR1 |= I2C_CR1_PE;
+#endif
   I2C1->ICR = clear;
-  uint8_t error = i2c_wait(I2C_ISR_BUSY, false);
-  if (!error && (wn || !rn)) error = i2c_phase(addr, tx, NULL, wn, false, !rn);
-  if (!error && rn) error = i2c_phase(addr, NULL, rx, rn, true, true);
+  uint8_t error = i2c_wait(I2C_ISR_BUSY, false, started_at);
+  if (!error && (wn || !rn)) error = i2c_phase(addr, tx, NULL, wn, false, !rn, started_at);
+  if (!error && rn) error = i2c_phase(addr, NULL, rx, rn, true, true, started_at);
+#ifdef NANOVNA_F303
+  if (error) {
+    /* RM0316 requires PE low for at least three APB clocks. The next
+       transfer enables PE again with the same TIMINGR. */
+    I2C1->CR1 &= ~I2C_CR1_PE;
+    for (unsigned i = 0; i < 3; ++i) (void)I2C1->CR1;
+  }
+#else
   if (error) {
     if (I2C1->ISR & I2C_ISR_BUSY) I2C1->CR2 |= I2C_CR2_STOP;
     i2c_set_timings(I2C1->TIMINGR);
   }
   I2C1->ICR = clear;
+#endif
   return error;
 }
 

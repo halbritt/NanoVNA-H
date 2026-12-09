@@ -1110,3 +1110,137 @@ fn console_info_matches_the_version_screen_and_transform_sets_the_live_mode() {
         },
     );
 }
+
+#[test]
+fn console_save_and_recall_validate_whole_slot_tokens_without_flash_or_state_mutation() {
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(
+            |_, _| {},
+            |app, port, io| {
+                let last = B::CAPS.storage.slots - 1;
+                let past_last = std::format!("{}", B::CAPS.storage.slots);
+                let save_usage = std::format!("usage: save 0..{last}\r\nch> ");
+                let recall_usage = std::format!("usage: recall 0..{last}\r\nch> ");
+
+                // Save distinct states to slot 2 (+0b010), 3 (0o003), 4 (0x04), and last slot (overlapping slot 4 on H).
+                let valid_saves = [
+                    (b"save +0b010".as_slice(), 2_u16, 0_u8, 12_000_000_u32),
+                    (b"save 0o003".as_slice(), 3_u16, 1_u8, 13_000_000_u32),
+                    (b"save 0x04".as_slice(), 4_u16, 2_u8, 14_000_000_u32),
+                ];
+                for &(cmd, expected_slot, pwr, start) in &valid_saves {
+                    app.props.power = pwr;
+                    app.props.sweep_start = start;
+                    let reply = shell(app, port, io, cmd);
+                    assert_eq!(&reply[cmd.len()..], b"\r\nch> ");
+                    assert_eq!(port.storage.last_slot(), Some(expected_slot));
+                }
+
+                let save_last = std::format!("save {last}");
+                app.props.power = 3;
+                app.props.sweep_start = 16_000_000;
+                let reply = shell(app, port, io, save_last.as_bytes());
+                assert_eq!(&reply[save_last.len()..], b"\r\nch> ");
+                assert_eq!(port.storage.last_slot(), Some(u16::from(last)));
+
+                use vna_core::storage::Flash;
+                let flash_len = (B::CAPS.storage.flash_end - storage::FLASH_BASE) as usize;
+
+                // Snapshot flash, live properties, and last_slot before testing rejections.
+                app.props.power = 7;
+                app.props.sweep_start = 99_000_000;
+                app.take_redraw_requests();
+                let flash_snapshot = port
+                    .flash
+                    .view(storage::FLASH_BASE, flash_len)
+                    .unwrap()
+                    .to_vec();
+                let props_snapshot = app.props.encode().to_vec();
+                let last_slot_snapshot = port.storage.last_slot();
+
+                let mut bad_lines: std::vec::Vec<std::vec::Vec<u8>> = std::vec![
+                    b"save".to_vec(),
+                    b"save 1 2".to_vec(),
+                    b"recall".to_vec(),
+                    b"recall 1 2".to_vec(),
+                ];
+                let bad_tokens: &[&[u8]] = &[
+                    past_last.as_bytes(),
+                    b"bad",
+                    b"2junk",
+                    b"4294967296",
+                    b"0x",
+                    b"+0x",
+                    b"0b",
+                    b"0o",
+                    b"+",
+                    b"-1",
+                    b"0b2",
+                    b"0o8",
+                    b"0xa",
+                    b"0X1",
+                    b"0b111",
+                    b"0o10",
+                    b"0x10",
+                ];
+                for token in bad_tokens {
+                    bad_lines.push([b"save ".as_slice(), token].concat());
+                    bad_lines.push([b"recall ".as_slice(), token].concat());
+                }
+
+                for line in &bad_lines {
+                    let expected = if line.starts_with(b"save") {
+                        &save_usage
+                    } else {
+                        &recall_usage
+                    };
+                    let reply = shell(app, port, io, line);
+                    assert_eq!(
+                        &reply[line.len() + 2..],
+                        expected.as_bytes(),
+                        "{:?}",
+                        std::string::String::from_utf8_lossy(line)
+                    );
+                    assert_eq!(
+                        port.flash.view(storage::FLASH_BASE, flash_len).unwrap(),
+                        flash_snapshot.as_slice()
+                    );
+                    assert_eq!(app.props.encode(), props_snapshot.as_slice());
+                    assert_eq!(port.storage.last_slot(), last_slot_snapshot);
+                    assert_eq!(app.redraw_requests() & redraw::CAL_STATUS, 0);
+                }
+
+                // Valid radix-prefixed recalls restore exact flash contents without mutation bugs.
+                for &(cmd, expected_slot, pwr, start) in &[
+                    (b"recall +0b010".as_slice(), 2_u16, 0_u8, 12_000_000_u32),
+                    (b"recall 0o003".as_slice(), 3_u16, 1_u8, 13_000_000_u32),
+                ] {
+                    app.props.power = 7;
+                    app.props.sweep_start = 99_000_000;
+                    let reply = shell(app, port, io, cmd);
+                    assert_eq!(&reply[cmd.len()..], b"\r\nch> ");
+                    assert_eq!(port.storage.last_slot(), Some(expected_slot));
+                    assert_eq!(app.props.power, pwr);
+                    assert_eq!(app.props.sweep_start, start);
+                }
+                let recall_last = std::format!("recall {last}");
+                let reply = shell(app, port, io, recall_last.as_bytes());
+                assert_eq!(&reply[recall_last.len()..], b"\r\nch> ");
+                assert_eq!(port.storage.last_slot(), Some(u16::from(last)));
+                assert_eq!(app.props.power, 3);
+                assert_eq!(app.props.sweep_start, 16_000_000);
+
+                // Verify 0x04 resolves to slot 4 without overwriting prior distinct slots.
+                app.props.power = 7;
+                app.props.sweep_start = 99_000_000;
+                let reply = shell(app, port, io, b"recall 0x04");
+                assert_eq!(&reply[b"recall 0x04".len()..], b"\r\nch> ");
+                assert_eq!(port.storage.last_slot(), Some(4));
+                assert_eq!(app.props.power, if last == 4 { 3 } else { 2 });
+                assert_eq!(app.props.sweep_start, if last == 4 { 16_000_000 } else { 14_000_000 });
+            },
+        );
+    }
+    check::<plot::H4, { storage::H4_POINTS }>();
+    check::<H, N>();
+}

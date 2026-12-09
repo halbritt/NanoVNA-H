@@ -400,6 +400,39 @@ pub(super) fn cal(
     Ok(())
 }
 
+/// Parse a whole `save`/`recall` slot token using the later C shell's unsigned
+/// radices (`8933d67` `shell_slot`), rejecting trailing junk, empty prefixes,
+/// signs, out-of-radix digits, or overflow onto an unintended slot.
+fn parse_slot(args: &[&[u8]], slots: u8) -> Option<u8> {
+    let [token] = args else {
+        return None;
+    };
+    let rest = token.strip_prefix(b"+").unwrap_or(token);
+    let (radix, digits) = match rest {
+        [b'0', b'x', tail @ ..] => (16, tail),
+        [b'0', b'o', tail @ ..] => (8, tail),
+        [b'0', b'b', tail @ ..] => (2, tail),
+        _ => (10, rest),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let limit = u32::from(slots);
+    let mut slot = 0u32;
+    for &b in digits {
+        // Supported slot indices on H (0..=4) and H4 (0..=6) fit in a decimal digit.
+        let digit = u32::from(b).wrapping_sub(u32::from(b'0'));
+        if digit > 9 || digit >= radix {
+            return None;
+        }
+        slot = slot * radix + digit;
+        if slot >= limit {
+            return None;
+        }
+    }
+    u8::try_from(slot).ok()
+}
+
 pub(super) fn slot(
     context: &mut Context<'_, '_>,
     cmd: Command,
@@ -408,11 +441,7 @@ pub(super) fn slot(
     let backend = &mut *context.backend;
     let wire = context.wire;
     let board = context.board;
-    let slot = match args {
-        [number] => unsigned(number),
-        _ => u32::MAX,
-    };
-    if slot >= u32::from(board.storage.slots) {
+    let Some(slot) = parse_slot(args, board.storage.slots) else {
         return wire.print(
             b"usage: %s 0..%d\r\n",
             &[
@@ -424,12 +453,12 @@ pub(super) fn slot(
                 Signed(i32::from(board.storage.slots) - 1),
             ],
         );
-    }
+    };
     if cmd == Command::Save {
-        if !backend.save_slot(slot as u8) {
+        if !backend.save_slot(slot) {
             return wire.write(b"Save failed\r\n");
         }
-    } else if !backend.recall_slot(slot as u8) {
+    } else if !backend.recall_slot(slot) {
         return wire.write(b"Err, default load\r\n");
     }
     Ok(())
