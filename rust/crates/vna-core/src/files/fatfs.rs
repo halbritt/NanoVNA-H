@@ -115,16 +115,13 @@ impl FileSystem for FatFs<'_, '_> {
     ) -> Result<(), FsError> {
         let volume = self.volume.as_mut().ok_or(FsError::Io)?;
         let mut info = FileInfo::empty();
-        let (mut dir, mut next) = if let Some(pattern) = pattern {
-            let (dir, found) = volume.find_first(self.disk, b"", pattern, &mut info)?;
-            (dir, Ok(found))
-        } else {
-            let mut dir = volume.opendir(self.disk, b"")?;
-            let found = dir.read_next(self.disk, &mut info);
-            (dir, found)
-        };
+        let mut dir = volume.opendir_matching(self.disk, b"", pattern)?;
         let mut entry = Entry::empty();
-        while let Ok(true) = next {
+        let result = loop {
+            match dir.next_entry(self.disk, &mut info, pattern.is_some()) {
+                Ok(true) => {}
+                result => break result,
+            }
             entry.name.fill(0);
             for (dst, src) in entry.name.iter_mut().zip(info.name_bytes()) {
                 *dst = *src;
@@ -132,15 +129,11 @@ impl FileSystem for FatFs<'_, '_> {
             entry.size = FileSize::from(info.size);
             entry.directory = info.attrib & attr::DIRECTORY != 0;
             if !visit(&entry) {
-                break;
+                break Ok(false);
             }
-            next = match pattern {
-                Some(_) => dir.find_next(self.disk, &mut info),
-                None => dir.read_next(self.disk, &mut info),
-            };
-        }
+        };
         let close = dir.close(self.disk);
-        next.and(close).map_err(FsError::from)
+        result.and(close).map_err(FsError::from)
     }
 
     fn unlink(&mut self, name: &[u8]) -> Result<(), FsError> {

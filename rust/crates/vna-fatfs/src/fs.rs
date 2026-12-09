@@ -437,9 +437,22 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
         disk: &mut dyn DiskBackend,
         path: &[u8],
     ) -> Result<Dir<'v, 'm, V>, FatError> {
+        self.opendir_matching(disk, path, None)
+    }
+
+    pub fn opendir_matching<'v>(
+        &'v mut self,
+        disk: &mut dyn DiskBackend,
+        path: &[u8],
+        pattern: Option<&[u8]>,
+    ) -> Result<Dir<'v, 'm, V>, FatError> {
         self.ensure_mounted()?;
         let mut c_path = [0 as c_char; PATH_CAP];
         encode_c_path(path, &mut c_path)?;
+        let mut pat_buf = [0 as c_char; PATH_CAP];
+        if let Some(pattern) = pattern {
+            encode_c_path(pattern, &mut pat_buf)?;
+        }
         let mut raw = V::zeroed_dir();
         let rc = {
             let _hook = V::hook_slot().enter(disk);
@@ -449,7 +462,7 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
         FatError::from_fresult(rc)?;
         Ok(Dir {
             raw,
-            pat_buf: [0; PATH_CAP],
+            pat_buf,
             open: true,
             _vol: PhantomData,
         })
@@ -611,18 +624,7 @@ impl<V: FatFsVariant> Dir<'_, '_, V> {
         disk: &mut dyn DiskBackend,
         out: &mut V::Info,
     ) -> Result<bool, FatError> {
-        let mut fno = V::zeroed_filinfo();
-        let rc = {
-            let _hook = V::hook_slot().enter(disk);
-            // SAFETY: `self.raw` was opened by `f_opendir` and `fno` is valid.
-            unsafe { V::f_readdir(&mut self.raw, &mut fno) }
-        };
-        FatError::from_fresult(rc)?;
-        let found = V::filinfo_has_entry(&fno);
-        if found {
-            V::fill_filinfo(&fno, out);
-        }
-        Ok(found)
+        self.next_entry(disk, out, false)
     }
 
     pub fn find_next(
@@ -630,12 +632,28 @@ impl<V: FatFsVariant> Dir<'_, '_, V> {
         disk: &mut dyn DiskBackend,
         out: &mut V::Info,
     ) -> Result<bool, FatError> {
+        self.next_entry(disk, out, true)
+    }
+
+    #[inline(never)]
+    pub fn next_entry(
+        &mut self,
+        disk: &mut dyn DiskBackend,
+        out: &mut V::Info,
+        matching: bool,
+    ) -> Result<bool, FatError> {
         let mut fno = V::zeroed_filinfo();
-        V::set_dir_pat(&mut self.raw, self.pat_buf.as_ptr());
+        let next = if matching {
+            V::set_dir_pat(&mut self.raw, self.pat_buf.as_ptr());
+            V::f_findnext
+        } else {
+            V::f_readdir
+        };
         let rc = {
             let _hook = V::hook_slot().enter(disk);
-            // SAFETY: `self.raw.pat` points into `self.pat_buf` pinned in `&mut self` during this call.
-            unsafe { V::f_findnext(&mut self.raw, &mut fno) }
+            // SAFETY: `self.raw` is open, and a matching scan's pattern stays
+            // valid in `self.pat_buf` for the duration of this call.
+            unsafe { next(&mut self.raw, &mut fno) }
         };
         V::set_dir_pat(&mut self.raw, core::ptr::null());
         FatError::from_fresult(rc)?;
