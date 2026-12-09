@@ -3,6 +3,7 @@
 pub mod browser;
 pub mod calibration;
 pub mod image;
+pub(crate) mod packbits;
 pub mod script;
 pub mod shell;
 pub mod touchstone;
