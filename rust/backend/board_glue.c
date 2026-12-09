@@ -7,10 +7,11 @@
 #include <stdatomic.h>
 
 static void vna_require_unlocked(void);
+void vna_uart_baud(uint32_t baud);
 extern void vna_rust_main(void) __attribute__((noreturn));
 extern void vna_spi_init(void);
 _Static_assert(sizeof(config_t) == 116 && _Alignof(config_t) == 4, "Rust config image ABI");
-_Static_assert(offsetof(config_t, _vna_mode) == 20 && offsetof(config_t, _vbat_offset) == 24, "retained config readers");
+_Static_assert(offsetof(config_t, _vna_mode) == 20 && offsetof(config_t, _vbat_offset) == 24 && offsetof(config_t, _serial_speed) == 96, "retained config readers");
 _Static_assert(sizeof(systime_t) == 4 && CH_CFG_ST_FREQUENCY == 100000, "TIM2 10 us clock");
 
 /* I2S DMA writes 96 halfwords per half. Both halves are word-aligned. */
@@ -98,7 +99,9 @@ int main(void) {
 void vna_start_console(void) {
   sduObjectInit(&SDU1);
   sduStart(&SDU1, &serusbcfg);
-  sdStart(&SD1, NULL);
+  uint32_t baud = config._serial_speed;
+  uint32_t divisor = baud ? SD1.clock / baud : 0;
+  vna_uart_baud(divisor >= 16 && divisor <= UINT16_MAX ? baud : SERIAL_DEFAULT_BITRATE);
   usbDisconnectBus(&USBD1);
   chThdSleepMilliseconds(100);
   observed_usb = usbcfg;

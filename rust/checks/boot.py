@@ -70,7 +70,7 @@ def elapse_sleep(uc):
     uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
 
 
-def run(path, h4, *, stop_at_instrument=False):
+def run(path, h4, *, stop_at_instrument=False, saved_config=None):
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4 if h4 else UC_CPU_ARM_CORTEX_M0)
     for base, size in (
@@ -87,6 +87,8 @@ def run(path, h4, *, stop_at_instrument=False):
     uc.mem_write(RAM, b"\xa5" * (0xA000 if h4 else 0x4000))
     syms = symbols(path)
     load_image(uc, path)
+    if saved_config is not None:
+        uc.mem_write(0x0803F800 if h4 else 0x0801F800, saved_config)
 
     def rd(a):
         return int.from_bytes(uc.mem_read(a, 4), "little")
