@@ -1,10 +1,12 @@
 # Assumptions of bound.py for the H4 instrument image (package nanovna-h4, --features instrument,
 # thumbv7em-none-eabihf, release): the roots, the targets of the register calls that the tool cannot
 # resolve by itself, bounded recursion, interrupt masking, and the two stacks.
-# Every entry states its evidence from the 805ddb2cde release ELF (nanovna-h4.elf, sha256
-# 525fb5c266eea3946654324740d7e922e4b932071859fed3cd3a5c7284b67f47) with the full-DWARF build of
-# 805ddb2cde as --dwarf (sha256 2e302cde9f04b3913429ba3bf64b2f9b70b8f0fb8f7213ee6afc2fc56ac5b287)
-# and the pinned C baseline (cb6427c9c20002ebe26efd55808e50daee837bce).
+# Every entry states its evidence from the 6ace87b93b release ELF (nanovna-h4, sha256
+# 8ee0ccf31852774d124732f5d714625e43960a3415e17d42c3b3476a0594bc39) with the full-DWARF build of
+# 6ace87b93b as --dwarf (sha256 0976ff2705b728795418a4ec7b3bd574a6279ddf92ecff0fcd8bfa554e6ec1af)
+# and the pinned C baseline (cb6427c9c20002ebe26efd55808e50daee837bce); unchanged site descriptions
+# preserve baseline provenance established on 805ddb2cde and re-verified on 6ace87b93b (all 29
+# offset-keyed register calls audited against 6ace87b93b disassembly).
 # When bound.py stops on a stale key, a changed call count, stale callers or an unknown function,
 # re-establish that entry from the new image and its sources; do not widen it to make the run pass.
 
@@ -305,14 +307,14 @@ why = "Compressed capture view.row(y) (file.rs:117): slot +20 of ScreenRead vtab
 [site."vna_core::console::run"]
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
-callers = ["<vna_core::console::Console>::poll"]
-why = "console::run (console/mod.rs:290-308, sole caller Console::poll+0xbe, 0 address-taken refs) invokes CommandSpec::run (dispatch.rs:158-160, blx r4 at +0x2a 0x8011ce2); every CommandSpec comes from COMMANDS."
+callers = ["<vna_core::console::Console>::poll_once"]
+why = "console::run @ 0x8011d88 (console/mod.rs:337-366, sole caller Console::poll_once @ 0x8011c74 +0xc0 = 0x8011d34 via inlined Console::admit::<false>, 0 non-.text address-taken refs) invokes CommandSpec::run (dispatch.rs:158-160, blx r4 at +0x2a 0x8011db2); every CommandSpec comes from COMMANDS."
 
 [site."<vna_app::sweep_port::Port<nanovna_h4::plain::TargetHal, 401: usize>>::service_at::<false: bool>"]
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
 callers = ["vna_rust_main"]
-why = "Sole caller vna_rust_main+0x9e (0x800e676): Console::dispatch is inlined into service_at::<false> and invokes the pending CommandSpec's handler at +0xf8 (0x800234c, blx r12); every pending CommandSpec comes from COMMANDS. (The direct-arm run stays out of line in Console::poll -> console::run.)"
+why = "Sole caller vna_rust_main+0x9e (0x800e676): Console::dispatch is inlined into service_at::<false> and invokes the pending CommandSpec's handler at +0xf8 (0x800234c, blx r12); every pending CommandSpec comes from COMMANDS. (The direct-arm run stays out of line in Console::poll_once -> console::run.)"
 
 [site."vna_core::console::run_script_line::{closure#0}"]
 calls = 1

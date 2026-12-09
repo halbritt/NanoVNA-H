@@ -2539,6 +2539,42 @@ def dwarf_type_traits(d, root_t):
     return out
 
 
+def dwarf_type_ref(d, off):
+    """Return DW_AT_type of DIE `off`, following DW_AT_abstract_origin / DW_AT_specification
+    chains (for concrete out-of-line instances of inlined subprograms, variables, and params)."""
+    t, cur, seen = d.ref(off), off, {off}
+    while t is None:
+        nxt = d.ref(cur, "DW_AT_abstract_origin")
+        if nxt is None:
+            nxt = d.ref(cur, "DW_AT_specification")
+        if nxt is None or nxt in seen:
+            break
+        seen.add(nxt)
+        cur = nxt
+        t = d.ref(cur)
+    return t
+
+
+def dwarf_subprogram_rets(d):
+    """Map each subprogram low_pc (Thumb bit cleared) to its qualified DWARF return type name,
+    following DW_AT_abstract_origin / DW_AT_specification so out-of-line inlined closures keep
+    their real Fn* Output type instead of collapsing to '()'."""
+    def qualname(off):
+        parts, up = [d.name(off)], d.dies[off]["parent"]
+        while up is not None and d.dies[up]["tag"] in ("DW_TAG_namespace", "DW_TAG_structure_type",
+                                                       "DW_TAG_union_type", "DW_TAG_enumeration_type"):
+            parts.append(d.name(up))
+            up = d.dies[up]["parent"]
+        return "::".join(reversed(parts))
+    rets = {}
+    for off, die in d.dies.items():
+        if die["tag"] == "DW_TAG_subprogram" and "DW_AT_low_pc" in die:
+            low = int(re.match(r"(0x[0-9a-f]+)", die["DW_AT_low_pc"]).group(1), 16) & ~1
+            t = dwarf_type_ref(d, off)
+            rets.setdefault(low, qualname(t) if t is not None else "()")
+    return rets
+
+
 def dwarf_info(dwarf_elf, img, readelf):
     """Vtable views (expand_vtables), the dyn traits of each function of img, and the verified
     static globals of img holding dyn traits."""
@@ -2562,20 +2598,7 @@ def dwarf_info(dwarf_elf, img, readelf):
             if addr is not None and sec.addr <= addr <= sec.addr + sec.size - 4:
                 return struct.unpack_from("<I", dimg.data, sec.offset + addr - sec.addr)[0]
         return None
-    def qualname(off):
-        """A type's name with the namespaces that hold it, as a `dyn` type's name writes it."""
-        parts, up = [d.name(off)], d.dies[off]["parent"]
-        while up is not None and d.dies[up]["tag"] in ("DW_TAG_namespace", "DW_TAG_structure_type",
-                                                       "DW_TAG_union_type", "DW_TAG_enumeration_type"):
-            parts.append(d.name(up))
-            up = d.dies[up]["parent"]
-        return "::".join(reversed(parts))
-    rets = {}
-    for off, die in d.dies.items():
-        if die["tag"] == "DW_TAG_subprogram" and "DW_AT_low_pc" in die:
-            low = int(re.match(r"(0x[0-9a-f]+)", die["DW_AT_low_pc"]).group(1), 16) & ~1
-            t = d.ref(off)
-            rets.setdefault(low, qualname(t) if t is not None else "()")
+    rets = dwarf_subprogram_rets(d)
     raw = []
     for off, die in d.dies.items():
         if die["tag"] != "DW_TAG_variable" or not d.name(off).endswith("::{vtable}"):
@@ -2632,7 +2655,7 @@ def dwarf_info(dwarf_elf, img, readelf):
         if not lows:
             continue
         found = set()
-        rt = d.ref(off)
+        rt = dwarf_type_ref(d, off)
         if rt is not None:
             found |= dwarf_type_traits(d, rt)
         stack = list(die["children"])
@@ -2642,9 +2665,7 @@ def dwarf_info(dwarf_elf, img, readelf):
             stack.extend(cd["children"])
             if cd["tag"] not in ("DW_TAG_variable", "DW_TAG_formal_parameter"):
                 continue
-            t, o = d.ref(c), c
-            while t is None and (o := d.ref(o, "DW_AT_abstract_origin")) is not None:
-                t = d.ref(o)
+            t = dwarf_type_ref(d, c)
             if t is not None:
                 found |= dwarf_type_traits(d, t)
         for low in lows:
@@ -3751,7 +3772,8 @@ CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_view
             "control_basepri_lock", "control_t2_writeback", "control_t2_quiet_callee",
             "control_outlined_inline", "control_outlined_refuse", "control_compiler_helpers",
             "control_vmov_taint", "control_widen_cycle",
-            "control_dwarf_trait_walk", "control_vtable_base_provenance")
+            "control_dwarf_trait_walk", "control_vtable_base_provenance",
+            "control_abstract_origin_subprogram_return")
 
 
 def controls(check, raises, failures):
@@ -5093,6 +5115,74 @@ def control_vtable_base_provenance(check, raises):
           run([("ldr", f"r5, [pc, #{lit - ((F + 8) & ~3)}]"), ("ldr", "r1, [r5, #12]"),
                ("ldr", "r2, [r1, #12]"), ("blx", "r2")], globals_traits=[(GLOB, 12, frozenset({"T"}))]),
           ([], 1))
+
+
+def control_abstract_origin_subprogram_return(check, raises):
+    """Concrete out-of-line subprograms with DW_AT_abstract_origin / DW_AT_specification must
+    recover DW_AT_type so Fn* vtables keep their real Output type instead of collapsing to None
+    and spuriously matching incompatible Output bindings (e.g. false self-recursion on 2115ab5)."""
+    class FakeDwarf:
+        def __init__(self, dies):
+            self.dies = dies
+        def name(self, off):
+            return self.dies[off].get("name", "")
+        def ref(self, off, attr="DW_AT_type"):
+            return self.dies[off].get(attr)
+
+    C_RES, C_RES_SHIM, C_BOOL, C_BOOL_SHIM = 0x3100, 0x3140, 0x3200, 0x3240
+    VT_RES, VT_BOOL = 0x8000, 0x8040
+    d = FakeDwarf({
+        1: {"tag": "DW_TAG_namespace", "name": "core", "parent": None, "children": []},
+        2: {"tag": "DW_TAG_namespace", "name": "result", "parent": 1, "children": []},
+        30: {"tag": "DW_TAG_structure_type", "name": "Result<(), Err>", "parent": 2, "children": []},
+        40: {"tag": "DW_TAG_base_type", "name": "bool", "parent": None, "children": []},
+        10: {"tag": "DW_TAG_subprogram", "DW_AT_low_pc": f"{C_RES:#x}", "DW_AT_abstract_origin": 20, "parent": None, "children": []},
+        20: {"tag": "DW_TAG_subprogram", "name": "{closure#0}", "DW_AT_type": 30, "parent": None, "children": []},
+        11: {"tag": "DW_TAG_subprogram", "DW_AT_low_pc": f"{C_RES_SHIM:#x}", "DW_AT_type": 30, "parent": None, "children": []},
+        12: {"tag": "DW_TAG_subprogram", "DW_AT_low_pc": f"{C_BOOL:#x}", "DW_AT_type": 40, "parent": None, "children": []},
+        13: {"tag": "DW_TAG_subprogram", "DW_AT_low_pc": f"{C_BOOL_SHIM:#x}", "DW_AT_type": 40, "parent": None, "children": []},
+        14: {"tag": "DW_TAG_subprogram", "DW_AT_low_pc": "0x3300", "DW_AT_specification": 15, "parent": None, "children": []},
+        15: {"tag": "DW_TAG_subprogram", "DW_AT_type": 40, "parent": None, "children": []},
+        100: {"tag": "DW_TAG_subprogram", "DW_AT_abstract_origin": 101, "parent": None, "children": []},
+        101: {"tag": "DW_TAG_subprogram", "DW_AT_abstract_origin": 100, "parent": None, "children": []},
+    })
+    rets = dwarf_subprogram_rets(d)
+    check("abstract_origin subprogram recovers return type", rets.get(C_RES), "core::result::Result<(), Err>")
+    check("specification subprogram recovers return type", rets.get(0x3300), "bool")
+    check("cyclic abstract_origin terminates safely", dwarf_type_ref(d, 100), None)
+
+    vt_words = {
+        VT_RES: [0, 8, 4, C_RES_SHIM | 1, C_RES | 1],
+        VT_BOOL: [0, 8, 4, C_BOOL_SHIM | 1, C_BOOL | 1],
+    }
+    def dword(a):
+        for base, ws in vt_words.items():
+            if base <= a < base + 4 * len(ws):
+                return ws[(a - base) // 4]
+        return None
+    names = {
+        C_RES_SHIM: {"<ResClos as core::ops::function::FnOnce<(&[u8],)>>::call_once::{shim:vtable#0}"},
+        C_RES: {"ResClos"},
+        C_BOOL_SHIM: {"<BoolClos as core::ops::function::FnOnce<(&[u8],)>>::call_once::{shim:vtable#0}"},
+        C_BOOL: {"BoolClos"},
+    }
+    raw = [
+        {"addr": VT_RES, "type": "ResClos", "trait": "core::ops::function::FnMut<(&[u8])>", "n": 5, "supers": []},
+        {"addr": VT_BOOL, "type": "BoolClos", "trait": "core::ops::function::FnMut<(&[u8])>", "n": 5, "supers": []},
+    ]
+    vts = expand_vtables(raw, dword, lambda a: names.get(a, set()), lambda a: [a], rets.get)
+    res_mut = next(v for v in vts if v["addr"] == VT_RES and v["base"] == "core::ops::function::FnMut<(&[u8])>")
+    check("FnMut vtable keeps Result Output via abstract_origin", res_mut["output"], "core::result::Result<(), Err>")
+
+    # Closure C_RES invokes captured &mut dyn FnMut<(&[u8]), Output=bool>; must resolve ONLY to C_BOOL (no self-edge).
+    code_res = [(C_RES, "push", "{r7, lr}"), (C_RES + 2, "ldrd", "r0, r3, [r0]"),
+                (C_RES + 6, "ldr", "r3, [r3, #16]"), (C_RES + 8, "blx", "r3"), (C_RES + 10, "pop", "{r7, pc}")]
+    code_bool = [(C_BOOL, "push", "{r7, lr}"), (C_BOOL + 2, "pop", "{r7, pc}")]
+    b = one("ResClos", code_res, extra={C_BOOL: ("BoolClos", code_bool), C_RES_SHIM: ("ResShim", code_bool), C_BOOL_SHIM: ("BoolShim", code_bool)},
+            vtables=vts, traits={C_RES: {"core::ops::function::FnMut<(&[u8]), Output=bool>"}})
+    res_targets = [r[3] for r in b.resolved if r[0] == C_RES]
+    check("Output=bool call inside Output=Result closure resolves only to BoolClos (no self-recursion)",
+          (res_targets, len(b.unresolved)), ([[C_BOOL]], 0))
 
 
 def run_controls(other=None):
