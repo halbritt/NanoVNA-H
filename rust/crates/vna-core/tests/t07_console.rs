@@ -1021,8 +1021,38 @@ fn observe_effect(fixture: &Fixture<'_>, line: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
+fn report_saturated_trace(
+    target: &str,
+    expected: &[u8],
+    actual: &[u8],
+    result: Result<(), WireError>,
+) -> bool {
+    const PREFIX: &[u8] = b"0 LOGMAG S11 ";
+    const SCALE: &[u8] = b"4294967040.000000000";
+    const SUFFIX: &[u8] = b" 0.000000000\r\n";
+
+    if expected.len() != 47 || !expected.starts_with(PREFIX) || !expected.ends_with(SUFFIX) {
+        eprintln!("{target} trace: unexpected C readback layout: {expected:?}");
+        return false;
+    }
+    let scale_field = PREFIX.len()..expected.len() - SUFFIX.len();
+    if &expected[scale_field.clone()] == SCALE {
+        eprintln!(
+            "{target} trace: C now prints the saturated scale. Recheck the COMPAT.md decision."
+        );
+        return false;
+    }
+
+    let mut expected_rust = expected.to_vec();
+    expected_rust[scale_field].copy_from_slice(SCALE);
+    report_transcript(target, b"trace", &expected_rust, actual, result)
+}
+
 #[test]
 fn extended_command_replies_match_c() {
+    // COMPAT.md, "Float formatting exceeds the 32-bit integer range":
+    // C's conversion in chprintf.c:175-188 is undefined for this scale.
+    let trace_saturation: &[&[u8]] = &[b"trace 0 scale 1e10", b"trace"];
     // All these commands are present on both pinned targets. Each row runs
     // on a fresh device, with state retained for commands within that row.
     let cases: &[&[&[u8]]] = &[
@@ -1040,7 +1070,7 @@ fn extended_command_replies_match_c() {
         &[b"reset", b"@reset"],
         &[b"usart ping 5", b"@serial"],
         &[b"info"],
-        &[b"trace 0 scale 1e10", b"trace"],
+        trace_saturation,
     ];
     let mut failures = 0;
     for (target, board) in [("F072", &H), ("F303", &H4)] {
@@ -1067,7 +1097,11 @@ fn extended_command_replies_match_c() {
                     Some(effect) => (Ok(()), effect),
                     None => run_command_with_fixture(&mut fixture, board, line),
                 };
-                matching &= report_transcript(target, line, expected, &actual, result);
+                matching &= if steps == trace_saturation && line == b"trace" {
+                    report_saturated_trace(target, expected, &actual, result)
+                } else {
+                    report_transcript(target, line, expected, &actual, result)
+                };
             }
             assert!(unread.is_empty());
             compared += 1;
