@@ -122,20 +122,9 @@ struct Fixture<'io> {
 impl Fixture<'_> {
     fn new(mode: u8, compressed: bool) -> Self {
         let activity = match mode {
-            1 => Activity {
-                ui: true,
-                workspace_busy: true,
-                ..Activity::default()
-            },
-            2 => Activity {
-                measurement_io: true,
-                ..Activity::default()
-            },
-            3 => Activity {
-                ui: true,
-                remote_modal: true,
-                ..Activity::default()
-            },
+            1 => Activity::UI | Activity::WORKSPACE_BUSY,
+            2 => Activity::MEASUREMENT_IO,
+            3 => Activity::UI | Activity::REMOTE_MODAL,
             _ => Activity::default(),
         };
         Self {
@@ -188,7 +177,7 @@ impl DispatchControl for Fixture<'_> {
         self.breaks += 1;
     }
     fn set_console_command_active(&mut self, active: bool) {
-        self.activity.console_command_active = active;
+        self.activity.set(Activity::CONSOLE_COMMAND_ACTIVE, active);
     }
 }
 impl SweepControl for Fixture<'_> {
@@ -297,17 +286,17 @@ impl UiControl for Fixture<'_> {
         self.change();
     }
     fn message(&mut self, delay: u32, _: Option<&[u8]>, _: Option<&[u8]>) {
-        self.message_active = Some(self.activity.console_command_active);
+        self.message_active = Some(self.activity.intersects(Activity::CONSOLE_COMMAND_ACTIVE));
         self.change();
         if delay == 0
             && let Some((mut console, mut wire)) = self.script_console.take()
         {
-            let remote = self.activity.remote_modal;
-            self.activity.remote_modal = true;
+            let remote = self.activity.intersects(Activity::REMOTE_MODAL);
+            self.activity.set(Activity::REMOTE_MODAL, true);
             for _ in 0..3 {
                 assert!(console.poll(self, &mut wire, &H).is_ok());
             }
-            self.activity.remote_modal = remote;
+            self.activity.set(Activity::REMOTE_MODAL, remote);
             self.script_console = Some((console, wire));
         }
     }
@@ -711,7 +700,7 @@ fn scan_waits_for_the_sweep_point_and_writes_short_chunks_once() {
 #[test]
 fn pending_config_waits_in_an_ordinary_modal_and_replies_busy_in_a_remote_modal() {
     let mut fixture = Fixture::new(0, false);
-    fixture.activity.ui = true;
+    fixture.activity.set(Activity::UI, true);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
         input: b"config flip 1\r".iter().copied().collect(),
@@ -727,7 +716,7 @@ fn pending_config_waits_in_an_ordinary_modal_and_replies_busy_in_a_remote_modal(
     output.borrow_mut().clear();
     assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
     assert!(output.borrow().is_empty());
-    fixture.activity.remote_modal = true;
+    fixture.activity.set(Activity::REMOTE_MODAL, true);
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     assert_eq!(*output.borrow(), b"err: busy\r\nch> ");
     fixture.activity = Activity::default();
@@ -754,8 +743,8 @@ fn ui_claim_cancels_even_a_command_allowed_to_run_during_the_modal() {
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     assert!(output.borrow().is_empty());
 
-    fixture.activity.ui = true;
-    fixture.activity.workspace_busy = true;
+    fixture.activity.set(Activity::UI, true);
+    fixture.activity.set(Activity::WORKSPACE_BUSY, true);
     assert!(console.cancel_pending(&fixture, &mut wire).is_ok());
     fixture.activity = Activity::default();
     assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
@@ -788,7 +777,11 @@ fn a_wait_during_an_interactive_command_has_no_service_point() {
     assert!(console.poll(&mut fixture, &mut wire, &H).is_ok());
     assert!(console.dispatch(&mut fixture, &mut wire, &H).is_ok());
     assert_eq!(fixture.message_active, Some(true));
-    assert!(!fixture.activity.console_command_active);
+    assert!(
+        !fixture
+            .activity
+            .intersects(Activity::CONSOLE_COMMAND_ACTIVE)
+    );
 }
 
 #[test]
@@ -870,35 +863,18 @@ fn line_echo_limits_and_connection_transport() {
 fn dispatch_and_script_flags_are_applied() {
     assert_eq!(COMMANDS.len(), 47);
     for cmd in COMMANDS {
-        assert!(
-            cmd.admission(Activity {
-                measurement_io: true,
-                ..Activity::default()
-            }) == Admission::Busy
-        );
+        assert!(cmd.admission(Activity::MEASUREMENT_IO) == Admission::Busy);
     }
     let capture = lookup(b"capture").unwrap();
-    assert!(
-        capture.admission(Activity {
-            ui: true,
-            ..Activity::default()
-        }) == Admission::Busy
-    );
+    assert!(capture.admission(Activity::UI) == Admission::Busy);
     let config = lookup(b"config").unwrap();
     assert!(matches!(
-        config.admission(Activity {
-            ui: true,
-            ..Activity::default()
-        }),
+        config.admission(Activity::UI),
         Admission::SweepUi { .. }
     ));
     let touch = lookup(b"touch").unwrap();
     assert!(matches!(
-        touch.admission(Activity {
-            ui: true,
-            workspace_busy: true,
-            ..Activity::default()
-        }),
+        touch.admission(Activity::UI | Activity::WORKSPACE_BUSY),
         Admission::Direct { .. }
     ));
     assert!(console::script_command(b"pause", &mut Tokens::default()).is_some());
