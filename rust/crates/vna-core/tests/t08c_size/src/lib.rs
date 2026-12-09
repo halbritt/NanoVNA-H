@@ -11,7 +11,8 @@
 use vna_core::app::{AppState, PlotHooks};
 use vna_core::storage::Trace;
 use vna_core::ui::{
-    self, Arg, Board, FILE_NAME_BYTES, FileLoaded, FileSaved, Host, PinMode, TouchAxis, TouchLine, Ui,
+    self, Arg, Board, FILE_NAME_BYTES, FileLoaded, FileSaved, Host, PinMode, TouchAxis, TouchLine,
+    Ui,
 };
 
 #[cfg(feature = "h4")]
@@ -467,12 +468,7 @@ impl Host<POINTS> for Image {
         unsafe { files_browser_file(self, kind, index, delete, name, &mut loaded) }
             .then_some(loaded)
     }
-    fn save_file(
-        &mut self,
-        kind: u8,
-        named: bool,
-        name: &mut [u8; FILE_NAME_BYTES],
-    ) -> FileSaved {
+    fn save_file(&mut self, kind: u8, named: bool, name: &mut [u8; FILE_NAME_BYTES]) -> FileSaved {
         match unsafe { files_save(self, kind, named, name) } {
             -2 => FileSaved::MissingChannel,
             -1 => FileSaved::WriteFailed,

@@ -2074,11 +2074,7 @@ fn normal_touch_matches_c() {
             );
         }
         bench.check(&format!("{target} touch areas"), &script, &mut reached);
-        assert_reached(
-            target,
-            &reached,
-            &["release_sd", "digit", "area", "claim"],
-        );
+        assert_reached(target, &reached, &["release_sd", "digit", "area", "claim"]);
     }
 }
 
@@ -3752,7 +3748,11 @@ fn save_file_matches_c() {
         assert_eq!(formats, [0, 1, 2, 4, 5], "{target}");
         let mut reached = BTreeSet::new();
         let text_layout = keypad::layout::TEXT;
-        let enter_key = key_centre(board, text_layout, key_id(text_layout, key::TEXT_ENTER).unwrap());
+        let enter_key = key_centre(
+            board,
+            text_layout,
+            key_id(text_layout, key::TEXT_ENTER).unwrap(),
+        );
         let name_keys: Vec<(i32, i32)> = b"A1"
             .iter()
             .map(|&ch| key_centre(board, text_layout, key_id(text_layout, ch).unwrap()))
@@ -3851,7 +3851,11 @@ fn save_file_matches_c() {
                 shot += "state\n";
             }
         }
-        bench.check(&format!("{target} touch screenshot card"), &shot, &mut reached);
+        bench.check(
+            &format!("{target} touch screenshot card"),
+            &shot,
+            &mut reached,
+        );
         assert_reached(
             target,
             &reached,
