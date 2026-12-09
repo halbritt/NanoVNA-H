@@ -1,9 +1,5 @@
 //! Front-panel file operations share the display workspace and the SD/LCD SPI bus.
-use crate::{
-    Hal, Port, Profile, Settings,
-    commands::Device,
-    display::DrawScratch,
-};
+use crate::{Hal, Port, Profile, Settings, commands::Device, display::DrawScratch};
 use core::cell::RefCell;
 use vna_core::{
     app::{AppState, Stimulus, capture, props_mode, redraw, sweep_mode},
@@ -224,7 +220,7 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
         let display_domain = (self.state.props.mode
             & (props_mode::DOMAIN_MODE | props_mode::TD_FUNC | props_mode::TD_WINDOW))
             as u8;
-        let frozen = kind != Kind::Cal && self.state.capture_flags() & capture::FROZEN != 0;
+        let frozen = kind != Kind::Cal && self.state.sweep_capture_is_frozen();
         let io = self.with_ui_files(|device, fs, scratch, script| {
             if fs.mount().is_err() {
                 return Err(ui::BrowserFile::MountFailed);
@@ -302,7 +298,11 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
                     LoadStatus::Remeasured
                 };
                 sweep::remeasure_import_grid(self.state, self.port, frozen);
-                outcome
+                if outcome == LoadStatus::Remeasured && self.state.trace_unavailable() {
+                    LoadStatus::Failed(Error::TraceUnavailable)
+                } else {
+                    outcome
+                }
             }
             Err(err) => LoadStatus::Failed(err),
         };
@@ -367,6 +367,7 @@ impl<H: Hal<N>, const N: usize> Device<'_, '_, H, N> {
         match result {
             Ok(()) => ui::FileSaved::Name(filename.len() as u8),
             Err(Error::MissingChannel) => ui::FileSaved::MissingChannel,
+            Err(Error::TraceUnavailable) => ui::FileSaved::TraceUnavailable,
             Err(_) => ui::FileSaved::WriteFailed,
         }
     }
@@ -406,6 +407,7 @@ impl<H: Hal<N>, const N: usize> touchstone::Export for FileDevice<'_, '_, '_, H,
             sweep::TouchstoneCapture::Ready => touchstone::Capture::Ready,
             sweep::TouchstoneCapture::RestoreTime => touchstone::Capture::RestoreTime,
             sweep::TouchstoneCapture::MissingChannel => touchstone::Capture::MissingChannel,
+            sweep::TouchstoneCapture::Unavailable => touchstone::Capture::Unavailable,
         }
     }
     fn points(&self) -> u16 {

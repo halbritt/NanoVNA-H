@@ -25,7 +25,17 @@ use core::cell::Cell;
 use critical_section::Mutex;
 
 use crate::cal::Sample;
-use crate::storage::{Config, Properties, Trace};
+use crate::storage::{Config, H4_POINTS, Properties, Trace};
+
+/// Which capture can be presented while H4 waits for the audio clock to recover.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DmaRecovery {
+    Idle,
+    DisplayGrid,
+    FrozenGrid,
+    Verify,
+}
 
 /// Plot effects of a state change. The plot (T08b) implements this trait; the
 /// methods are the C functions that the setters in main.c call directly.
@@ -93,6 +103,7 @@ pub struct AppState<const POINTS: usize> {
     measurement_io: bool,
     /// `direct_command_active`, main.c:129.
     direct_command: bool,
+    dma_recovery: DmaRecovery,
     /// `redraw_request`, plot.c:27.
     redraw: u16,
     /// `p_sweep`, main.c:147: the point at which an interrupted sweep continues.
@@ -140,6 +151,7 @@ impl<const POINTS: usize> AppState<POINTS> {
             smooth_factor: 0,
             measurement_io: false,
             direct_command: false,
+            dma_recovery: DmaRecovery::Idle,
         }
     }
 
@@ -148,6 +160,7 @@ impl<const POINTS: usize> AppState<POINTS> {
     pub fn init(&mut self, config: &Config) {
         self.config = *config;
         self.sweep_mode = sweep_mode::ENABLE;
+        self.dma_recovery = DmaRecovery::Idle;
         self.pre_scan_points = POINTS_COUNT_DEFAULT;
     }
 
@@ -222,12 +235,18 @@ impl<const POINTS: usize> AppState<POINTS> {
     /// `mark_imported_sweep`, main.c:394: an installed Touchstone file defines
     /// both channels on the active grid and is frozen.
     pub fn mark_imported_sweep(&mut self) {
+        if self.dma_recovery() != DmaRecovery::Idle {
+            self.dma_recovery = DmaRecovery::Verify;
+        }
         self.capture = capture::FROZEN | capture::CH0 | capture::CH1;
         self.sweep_point = self.props.sweep_points;
     }
 
     /// `invalidate_sweep_capture`, main.c:402.
     pub fn invalidate_sweep_capture(&mut self) {
+        if self.dma_recovery() != DmaRecovery::Idle {
+            self.dma_recovery = DmaRecovery::DisplayGrid;
+        }
         self.capture = 0;
         self.sweep_point = 0;
     }
@@ -241,7 +260,58 @@ impl<const POINTS: usize> AppState<POINTS> {
 
     /// `sweep_capture_is_frozen`, main.c:1561.
     pub fn sweep_capture_is_frozen(&self) -> bool {
-        self.capture & capture::FROZEN != 0
+        self.capture & capture::FROZEN != 0 || self.dma_recovery() == DmaRecovery::FrozenGrid
+    }
+
+    pub fn dma_recovery(&self) -> DmaRecovery {
+        if POINTS == H4_POINTS {
+            self.dma_recovery
+        } else {
+            DmaRecovery::Idle
+        }
+    }
+
+    pub fn trace_unavailable(&self) -> bool {
+        matches!(
+            self.dma_recovery(),
+            DmaRecovery::DisplayGrid | DmaRecovery::FrozenGrid
+        )
+    }
+
+    pub fn acquisition_unavailable(&self) -> bool {
+        self.dma_recovery() != DmaRecovery::Idle
+    }
+
+    pub(crate) fn defer_grid(&mut self, frozen: bool) {
+        self.capture = 0;
+        self.sweep_point = 0;
+        self.dma_recovery = if frozen {
+            DmaRecovery::FrozenGrid
+        } else {
+            DmaRecovery::DisplayGrid
+        };
+        self.request_to_redraw(redraw::AREA | redraw::PLOT);
+    }
+
+    /// A failed auxiliary acquisition leaves a previously complete frame intact.
+    pub fn dma_capture_timed_out(&mut self) {
+        if POINTS == H4_POINTS {
+            if self.capture & (capture::CH0 | capture::CH1) != 0 {
+                self.dma_recovery = DmaRecovery::Verify;
+            } else {
+                self.defer_grid(self.sweep_mode & sweep_mode::SCAN_GRID != 0);
+            }
+        }
+    }
+
+    pub(crate) fn dma_recovered(&mut self) {
+        self.dma_recovery = DmaRecovery::Idle;
+    }
+
+    pub(crate) fn resume_dma_grid(&mut self) {
+        if self.dma_recovery() == DmaRecovery::Verify {
+            self.defer_grid(false);
+        }
     }
 
     // The measurement-IO guard (WI-12, main.c:126–143 and 3478–3501).

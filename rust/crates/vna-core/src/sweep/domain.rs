@@ -6,7 +6,7 @@
 //! H, 4 KiB on the H4. C uses `spi_buffer`. Here the board lends it through
 //! [`super::Frontend::transform_domain`].
 
-use super::{Frontend, reacquire_sweep};
+use super::Frontend;
 use crate::app::{AppState, capture, props_mode, redraw, sweep_mask};
 use crate::cal::Sample;
 use crate::math::{Direction, KAISER_BETA_MAXIMUM, KAISER_BETA_NORMAL, Response, Window, fft};
@@ -152,7 +152,11 @@ pub fn remeasure_import_grid<const POINTS: usize, P: Frontend<POINTS>>(
     port: &mut P,
     frozen: bool,
 ) {
-    reacquire_sweep(app, port);
+    if !super::sweep_with_wait(app, port, false, app.reacquire_mask(), true) {
+        app.defer_grid(frozen);
+        return;
+    }
+    app.dma_recovered();
     if frozen {
         app.set_capture_flags(app.capture_flags() | capture::FROZEN);
     } else {

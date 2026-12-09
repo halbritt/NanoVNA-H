@@ -72,6 +72,7 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
     const SWEEP_START_DELAY: u32 = sweep_start_delay(H::Board::TARGET).0;
     const CHANNEL_CHANGE_DELAY: u32 = 20;
     const PLOT_WIDTH: u16 = H::Board::WIDTH as u16;
+    const BOUND_DMA: bool = N == vna_core::storage::H4_POINTS;
 
     fn acquisition(&self) -> &Acquisition<Self::Accumulator> {
         self.audio.gate()
@@ -140,6 +141,9 @@ impl<H: Hal<N>, const N: usize> sweep::Instrument<N> for Port<'_, H, N> {
     }
     fn wait_for_interrupt(&mut self) {
         self.system.wait_for_interrupt();
+    }
+    fn sleep_dma_ticks(&mut self, ticks: u32) {
+        self.system.sleep_dma_ticks(vna_hal::Ticks(ticks));
     }
 }
 

@@ -595,6 +595,7 @@ fn saved_notice<const POINTS: usize, H: Host<POINTS>>(host: &mut H, saved: FileS
         FileSaved::Name(length) => name.get(..length as usize).unwrap_or(&[]),
         FileSaved::WriteFailed => b"  Fail write  ",
         FileSaved::MissingChannel => b"Scan lacks channel",
+        FileSaved::TraceUnavailable => b"Trace unavailable",
     };
     draw::message_box(host, Some(b"SD CARD SAVE"), Some(message), 2000);
     host.app()

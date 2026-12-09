@@ -116,8 +116,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         };
     }
     fn lcd_text(&mut self, x: i16, y: i16, bytes: &[u8]) {
-        self.port
-            .draw_text(&mut self.draw, self.state, x, y, bytes);
+        self.port.draw_text(&mut self.draw, self.state, x, y, bytes);
     }
     fn lcd_bitmap(&mut self, x: i16, y: i16, width: u8, height: u8, bits: &[u8]) {
         self.port.draw_ui(
@@ -159,7 +158,8 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         } else {
             fmt::Decimal::Dot
         };
-        self.port.draw_print(&mut self.draw, self.state, x, y, pattern, args, decimal);
+        self.port
+            .draw_print(&mut self.draw, self.state, x, y, pattern, args, decimal);
     }
     fn lcd_clear(&mut self) {
         let (w, h) = H::Board::CAPS.lcd_size;
@@ -175,9 +175,15 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         }
     }
     fn distance_to_index(&mut self, trace: u8, index: u16, x: i16, y: i16) -> i32 {
+        if self.state.trace_unavailable() {
+            return i32::MAX;
+        }
         self.port.graph.distance_to_index(trace.into(), index, x, y)
     }
     fn search_nearest_index(&mut self, x: i32, y: i32, trace: i8) -> i32 {
+        if self.state.trace_unavailable() {
+            return -1;
+        }
         usize::try_from(trace)
             .ok()
             .and_then(|t| {
@@ -243,7 +249,10 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         plot::symbol(kind)
     }
     fn trace_value(&mut self, kind: u8, channel: u8, index: u16) -> Option<f32> {
-        if kind >= plot::kind::COUNT || matches!(kind, plot::kind::SMITH | plot::kind::POLAR) {
+        if self.state.trace_unavailable()
+            || kind >= plot::kind::COUNT
+            || matches!(kind, plot::kind::SMITH | plot::kind::POLAR)
+        {
             return None;
         }
         Some(plot::value::<Platform<N>, N>(

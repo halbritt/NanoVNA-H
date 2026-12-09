@@ -129,6 +129,7 @@ pub enum Error {
     PartialImport,
     Scratch,
     MissingChannel,
+    TraceUnavailable,
     Display,
 }
 

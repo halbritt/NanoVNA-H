@@ -76,6 +76,9 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     /// `marker_search`: moves the active marker to the point of the current
     /// trace that is highest on screen, or lowest with the search mode bit.
     pub fn marker_search(&mut self, state: &mut AppState<N>) {
+        if state.trace_unavailable() {
+            return;
+        }
         let Some((marker, points)) = self.search_target(state) else {
             return;
         };
@@ -96,6 +99,9 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     /// `marker_search_dir`: moves the active marker to the next extreme to the
     /// left (`step` -1) or right (`step` 1) of `from`.
     pub fn marker_search_dir(&mut self, state: &mut AppState<N>, from: i16, step: i16) {
+        if state.trace_unavailable() {
+            return;
+        }
         let Some((marker, points)) = self.search_target(state) else {
             return;
         };

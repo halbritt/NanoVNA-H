@@ -146,6 +146,8 @@ pub enum FileSaved {
     /// The scan in memory lacks a channel of the format
     /// (`TOUCHSTONE_MISSING_CHANNEL`); no file was created.
     MissingChannel,
+    /// The active grid is incomplete or needs audio before it can be exported.
+    TraceUnavailable,
 }
 
 /// What [`Host::browser_file`] reports of a file that a loader has read.

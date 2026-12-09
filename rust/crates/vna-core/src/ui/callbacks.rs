@@ -231,6 +231,9 @@ fn marker_select<const POINTS: usize, H: Host<POINTS>>(
 /// the active marker.
 fn marker_op<const POINTS: usize, H: Host<POINTS>>(host: &mut H, data: u8) {
     let (app, plot) = host.app_plot();
+    if app.trace_unavailable() {
+        return;
+    }
     let active = app.props.active_marker;
     let previous = app.props.previous_marker;
     let mut frequency = app.marker_frequency(active as i32);
@@ -469,9 +472,22 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
         }
         cb::CALOP_ACB => {
             let Some(b) = button else {
+                if app.acquisition_unavailable() {
+                    let text = if app.trace_unavailable() {
+                        b"Trace unavailable".as_slice()
+                    } else {
+                        b"Acquisition unavailable"
+                    };
+                    message_box(host, Some(b"Error"), Some(text), 1000);
+                    return;
+                }
                 // Forget the lever state, as C does before the long sweep.
                 host.ui().buttons = 0;
                 host.cal_collect(data);
+                if host.app().trace_unavailable() {
+                    message_box(host, Some(b"Error"), Some(b"Trace unavailable"), 1000);
+                    return;
+                }
                 host.ui().selection = CALOP_NEXT.get(data as usize).copied().unwrap_or(0);
                 return;
             };

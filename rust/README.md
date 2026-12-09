@@ -6,7 +6,7 @@ For a direct board build, run Cargo **from `rust/`** so it selects the pinned Ru
 
 `rust/run negative` requires each board to reject an oversized flash load. `rust/run boot` executes the actual reset vectors through the retained C board setup and checks the blocking instrument loop's first 1 ms pulse. Set `BOOT_PYTHON` to a Python with Unicorn 2.1.4. The fixture scripts peripheral readiness and elapsed startup sleeps.
 
-`rust/run instrument` links the full H4 instrument and runs eight scenarios on each board. The normal H link must fail solely because the instrument exceeds the application flash region. For the emulator the check links a separate H image in a temporary directory with the original RAM limits. It removes that directory after the run. Both `instrument` and `check` use `BOOT_PYTHON` when set. Otherwise they try the current Python and then the link-probe virtual environment under `~/.cache/nanovna-rust-feasibility`.
+`rust/run instrument` links the full H4 instrument and runs eight scenarios on each board, plus a missing-audio recovery scenario on H4. The normal H link must fail solely because the instrument exceeds the application flash region. For the emulator the check links a separate H image in a temporary directory with the original RAM limits. It removes that directory after the run. Both `instrument` and `check` use `BOOT_PYTHON` when set. Otherwise they try the current Python and then the link-probe virtual environment under `~/.cache/nanovna-rust-feasibility`.
 
 `rust/run e1` links the F072 measurement image with all board interfaces reachable from a synthetic consumer. The reset path never invokes that consumer. For module attribution run `rust/checks/size-report ELF ARM_GCC_BIN --map LLD_MAP --module vna_core::cal --baseline-map H.map --c-object data_storage.o`. It reports named input sections and keeps arithmetic libraries separate. Inlined functions and merged anonymous constants need separate interpretation. See the campaign architecture and E1 size report for the measurement scope.
 
@@ -49,3 +49,18 @@ into the first byte and leaves the second byte at the `0xaa` sentinel.
 The candidate length case exercises empty-transfer rejection. C also rejects
 lengths above 255. The separate Rust reload check exercises a 256-byte write
 and a 257-byte read across counter wrap. The regular C baseline is `cb6427c`.
+
+H4 audio acquisition waits through settling, the requested 25-tick DMA
+buffers, and a 2,000-tick margin. A timeout cancels the accumulation. A real
+callback while idle authorizes one bounded retry. A failed acquisition hides
+the incomplete grid from the console, plot, markers, and Touchstone export
+until the whole grid has been reacquired. A valid paused import stays readable,
+plottable and exportable while a separate accumulation verifies DMA. Resuming
+requests a new display grid.
+
+The retry waits and capture availability follow the DMA cases in the approved
+`f1a425d` reference for C `4837afc`. H4 also bounds ordinary acquisition and
+dump waits, including waits where later C still uses its unbounded DSP loop.
+F072 retains its historical wait behavior. The host tests exercise the console
+and FAT import and export paths. The linked H4 scenario withholds callbacks,
+injects one late callback, and restores delivery through the actual IRQ.
