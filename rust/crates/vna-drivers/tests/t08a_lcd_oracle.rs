@@ -7,9 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use vna_core::gfx::{
+    ColorId, ColorState, DEFAULT_PALETTE, DisplayTarget, FontSet, Gfx, Pixel, REFERENCE_BITMAP,
+    REFERENCE_HEIGHT, REFERENCE_WIDTH, Rect, Screen,
+};
 use vna_drivers::lcd::commands::{BGR_ROTATIONS, ST7789_ROTATIONS};
 use vna_drivers::lcd::{
-    CellRect, Error, Lcd, PanelFamily, Rotation, brightness_dac_code, set_brightness,
+    CellRect, Error, HLineSpan, Lcd, LcdDisplay, NoRemote, PanelFamily, REMOTE_HEADER_LEN,
+    RemoteMirror, Rotation, brightness_dac_code, encode_remote_header, set_brightness,
 };
 use vna_hal::board::{self, DisplayController};
 use vna_hal::workspace::{H4Workspace, HWorkspace};
@@ -726,6 +731,26 @@ int main(int argc, char **argv) {
   g_gram = malloc(sizeof(uint16_t) * LCD_WIDTH * LCD_HEIGHT);
   for (size_t i = 0; i < LCD_WIDTH * LCD_HEIGHT; i++) g_gram[i] = 0xA55A;
 
+  // 6. Rotations & flip
+  if (argc > 2 && strcmp(argv[2], "gfx") == 0) {
+    memset(g_gram, 0, sizeof(uint16_t) * LCD_WIDTH * LCD_HEIGHT);
+    lcd_set_colors(LCD_FG_COLOR, LCD_BG_COLOR);
+    lcd_fill(10, 10, 80, 40);
+    lcd_drawstring(12, 12, "VNA");
+    static const uint8_t bmp5[5] = {0xF8, 0x88, 0x88, 0x88, 0xF8};
+    lcd_blitBitmap(50, 12, 5, 5, bmp5);
+    lcd_line(10, 10, 42, 26);
+    lcd_line(42, 26, 10, 10);
+    lcd_line(15, 5, 15, 30);
+    lcd_line(20, 40, 60, 40);
+    emit_u32((uint32_t)g_trace_len);
+    fwrite(g_trace, sizeof(trace_entry_t), g_trace_len, stdout);
+    emit_u32(LCD_WIDTH * LCD_HEIGHT);
+    fwrite(g_gram, sizeof(uint16_t), LCD_WIDTH * LCD_HEIGHT, stdout);
+    emit_u32(0);
+    return 0;
+  }
+
   // 1. Controller init sequence only (same reset + get_lcd_init() loop as lcd_init)
   const uint8_t *seq = get_lcd_init();
   while (*seq) {
@@ -777,6 +802,10 @@ int main(int argc, char **argv) {
 "#;
 
 fn run_c_oracle(target: &str, rddid: u32) -> (Vec<TraceByte>, Vec<u16>, Vec<u16>) {
+    run_c_oracle_with_mode(target, rddid, "lcd")
+}
+
+fn run_c_oracle_with_mode(target: &str, rddid: u32, mode: &str) -> (Vec<TraceByte>, Vec<u16>, Vec<u16>) {
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo = crate_dir.join("../../..");
@@ -816,7 +845,7 @@ fn run_c_oracle(target: &str, rddid: u32) -> (Vec<TraceByte>, Vec<u16>, Vec<u16>
         String::from_utf8_lossy(&compiled.stderr)
     );
 
-    let run = Command::new(&exe).arg(format!("{rddid}")).output().unwrap();
+    let run = Command::new(&exe).args([format!("{rddid}"), mode.to_string()]).output().unwrap();
     assert!(
         run.status.success(),
         "C LCD oracle failed: {}",
@@ -1168,4 +1197,128 @@ fn stream_cells_overlap_and_mounted_scratch_rules() {
         assert_eq!(line_out[0], 0x3412);
         assert_eq!(line_out[32], 0x3512);
     }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RemoteEvent {
+    Fill([u8; REMOTE_HEADER_LEN], u16),
+    Bulk([u8; REMOTE_HEADER_LEN], Vec<u8>),
+}
+
+#[derive(Default)]
+struct RecordingRemote {
+    events: Vec<RemoteEvent>,
+}
+
+impl RemoteMirror for RecordingRemote {
+    fn on_fill(&mut self, x: u16, y: u16, w: u16, h: u16, pixel_le: u16) {
+        self.events.push(RemoteEvent::Fill(
+            encode_remote_header(*b"fill\r\n", x, y, w, h),
+            pixel_le,
+        ));
+    }
+
+    fn on_bulk(&mut self, x: u16, y: u16, w: u16, h: u16, pixels: &[u8]) {
+        self.events.push(RemoteEvent::Bulk(
+            encode_remote_header(*b"bulk\r\n", x, y, w, h),
+            pixels.to_vec(),
+        ));
+    }
+}
+
+#[test]
+fn gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote() {
+    for (target, caps, fonts) in [
+        ("F072", &board::H, &FontSet::H),
+        ("F303", &board::H4, &FontSet::H4),
+    ] {
+        let (c_trace, c_gram, _) = run_c_oracle_with_mode(target, 0, "gfx");
+        let model = RefCell::new(DisplayModel::new(caps.controllers[0], caps.lcd_size.0, caps.lcd_size.1, 0));
+        // C baseline uses 0x0000 for unfilled gram in GFX_THROUGH_LCD_ORACLE_C.
+        model.borrow_mut().gram.fill(0);
+        let mut spi = MockSpi { model: &model, defer_start_write: false };
+        let mut lcd = Lcd::for_board(caps, RstPin(&model));
+        let mut ws = HWorkspace::new();
+        let mut remote = RecordingRemote::default();
+        let mut gfx = Gfx::new(ColorState::default(), fonts);
+        gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
+
+        {
+            let mut adapter = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, fonts, &mut remote);
+            let mut ctx = adapter.draw_ctx();
+            gfx.fill(&mut ctx, 10, 10, 80, 40);
+            gfx.draw_text_bytes(&mut ctx, 12, 12, b"VNA");
+            gfx.blit_bitmap(&mut ctx, 50, 12, 5, 5, &[0xF8, 0x88, 0x88, 0x88, 0xF8]);
+            gfx.draw_line(&mut ctx, 10, 10, 42, 26);
+            gfx.draw_line(&mut ctx, 42, 26, 10, 10);
+            gfx.draw_line(&mut ctx, 15, 5, 15, 30);
+            gfx.draw_line(&mut ctx, 20, 40, 60, 40);
+        }
+
+        assert_eq!(model.borrow().trace, c_trace, "{target} LcdDisplay SPI trace mismatch");
+        assert_eq!(model.borrow().gram, c_gram, "{target} LcdDisplay GRAM mismatch");
+        // First remote event is the fill(10, 10, 80, 40); then glyphs and 5x5 bitmap bulk events.
+        assert_eq!(
+            remote.events[0],
+            RemoteEvent::Fill(
+                encode_remote_header(*b"fill\r\n", 10, 10, 80, 40),
+                DEFAULT_PALETTE[ColorId::Bg as usize],
+            )
+        );
+        assert!(matches!(remote.events.last(), Some(RemoteEvent::Bulk(..))));
+    }
+
+    // Directly prove Lcd::fill_hline_spans uses window height = 1 (not 2) via wrap behavior and 0x2B params.
+    let model = RefCell::new(DisplayModel::new(DisplayController::Ili9341, 320, 240, 0));
+    let mut spi = MockSpi { model: &model, defer_start_write: false };
+    let mut lcd = Lcd::for_h(RstPin(&model));
+    lcd.fill_hline_spans(&mut spi, 0x1234, [HLineSpan { x: 318, y: 10, window_w: 2, count: 4 }]);
+    let m = model.borrow();
+    assert_eq!((m.row_start, m.row_end), (10, 10), "fill_hline_spans window height must be 1");
+    assert_eq!(m.gram[10 * 320 + 318], 0x1234);
+    assert_eq!(m.gram[10 * 320 + 319], 0x1234);
+    assert_eq!(m.gram[11 * 320 + 318], 0xA55A, "row y+1 must never be overwritten by wrapped span");
+    drop(m);
+
+    // Exercise Screen trait + DisplayTarget passthrough + stream_cells -> bool + RemoteMirror on LcdDisplay.
+    let model = RefCell::new(DisplayModel::new(DisplayController::Ili9341, 320, 240, 0));
+    let mut spi = MockSpi { model: &model, defer_start_write: true };
+    let mut lcd = Lcd::for_h(RstPin(&model));
+    let mut ws = HWorkspace::new();
+    let mut remote = RecordingRemote::default();
+    {
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, &FontSet::H, &mut remote);
+        assert_eq!(DisplayTarget::width(&screen), 320);
+        assert_eq!(DisplayTarget::height(&screen), 240);
+        Screen::fill(&mut screen, Rect { x: 1, y: 2, w: 4, h: 3 }, Pixel(0x1111));
+        Screen::small_text(&mut screen, 10, 20, b"hi", Pixel(0x2222), Pixel(0x0000));
+        Screen::bitmap(&mut screen, Rect { x: 30, y: 40, w: REFERENCE_WIDTH, h: REFERENCE_HEIGHT }, &REFERENCE_BITMAP, Pixel(0x3333), Pixel(0x0000));
+        DisplayTarget::bulk(&mut screen, 0, 0, 2, 1, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        DisplayTarget::set_rotation(&mut screen, 3);
+        let mut cell_idx = 0usize;
+        assert!(Screen::stream_cells(&mut screen, &mut |buf| {
+            if cell_idx >= 2 {
+                return None;
+            }
+            buf[..8].copy_from_slice(&[0x44, 0x55, 0x44, 0x55, 0x44, 0x55, 0x44, 0x55]);
+            let r = Rect { x: (cell_idx as u16) * 2, y: 0, w: 2, h: 1 };
+            cell_idx += 1;
+            Some(r)
+        }));
+    }
+    assert!(remote.events.iter().any(|e| matches!(e, RemoteEvent::Bulk(h, _) if &h[..6] == b"bulk\r\n")));
+    assert_eq!(model.borrow().madctl, BGR_ROTATIONS[3]);
+    let mut ws2 = HWorkspace::new();
+    let mut no_remote = NoRemote;
+    model.borrow_mut().tx_only_fault = true;
+    {
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws2, &FontSet::H, &mut no_remote);
+        let mut once = false;
+        assert!(!Screen::stream_cells(&mut screen, &mut |_| {
+            if once { return None; }
+            once = true;
+            Some(Rect { x: 0, y: 0, w: 2, h: 1 })
+        }));
+    }
+    model.borrow_mut().tx_only_fault = false;
 }

@@ -305,6 +305,7 @@ dependencies = [
 name = "vna-drivers"
 version = "0.1.0"
 dependencies = [
+ "vna-core",
  "vna-hal",
 ]
 

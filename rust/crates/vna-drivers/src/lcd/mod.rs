@@ -1,6 +1,9 @@
 //! Display controller driver for ILI9341, ST7789, and ST7796S over `vna-hal`.
 
+pub mod adapter;
 pub mod commands;
+
+pub use adapter::{LcdDisplay, LcdPort, NoRemote, REMOTE_HEADER_LEN, RemoteMirror, encode_remote_header};
 
 use vna_hal::board::{self, DisplayController};
 use vna_hal::workspace::Workspace;
@@ -552,51 +555,67 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
         &mut self,
         spi: &mut S,
         workspace: &mut Workspace<HALF>,
+        next_cell: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(&mut [u8; HALF]) -> Option<CellRect>,
+    {
+        let mut no_remote = NoRemote;
+        self.stream_cells_with_remote(spi, workspace, &mut no_remote, next_cell)
+    }
+
+    pub(crate) fn stream_cells_with_remote<S: SpiBus, R: RemoteMirror, const HALF: usize, F>(
+        &mut self,
+        spi: &mut S,
+        workspace: &mut Workspace<HALF>,
+        remote: &mut R,
         mut next_cell: F,
     ) -> Result<(), Error>
     where
         F: FnMut(&mut [u8; HALF]) -> Option<CellRect>,
     {
         let (mut active, mut spare) = workspace.cells();
-        let Some(mut rect) = next_cell(active) else {
-            return Ok(());
-        };
-        let mut tx = spi.select(SpiMode::DisplayWrite);
         let mut faulted = false;
-        loop {
-            if tx.faulted() {
-                faulted = true;
-                break;
-            }
-            let byte_len = usize::from(rect.w) * usize::from(rect.h) * 2;
-            let Some(payload) = active.get(..byte_len) else {
-                drop(tx);
-                return Err(Error::BufferTooSmall);
-            };
-            if byte_len != 0 {
-                write_window_cmd(&mut tx, rect.x, rect.y, rect.w, rect.h, RAMWR);
+        if let Some(mut rect) = next_cell(active) {
+            let mut tx = spi.select(SpiMode::DisplayWrite);
+            loop {
                 if tx.faulted() {
                     faulted = true;
                     break;
                 }
-            }
-            let mut next = None;
-            tx.start_write(payload, &mut || {
-                next = next_cell(spare);
-            });
-            if tx.faulted() {
-                faulted = true;
-                break;
-            }
-            match next {
-                Some(next_rect) => {
-                    rect = next_rect;
-                    core::mem::swap(&mut active, &mut spare);
+                let byte_len = usize::from(rect.w) * usize::from(rect.h) * 2;
+                let Some(payload) = active.get(..byte_len) else {
+                    drop(tx);
+                    return Err(Error::BufferTooSmall);
+                };
+                if byte_len != 0 {
+                    write_window_cmd(&mut tx, rect.x, rect.y, rect.w, rect.h, RAMWR);
+                    if tx.faulted() {
+                        faulted = true;
+                        break;
+                    }
                 }
-                None => break,
+                let mut next = None;
+                tx.start_write(payload, &mut || {
+                    next = next_cell(spare);
+                });
+                if tx.faulted() {
+                    faulted = true;
+                    break;
+                }
+                if byte_len != 0 {
+                    remote.on_bulk(rect.x, rect.y, rect.w, rect.h, payload);
+                }
+                match next {
+                    Some(next_rect) => {
+                        rect = next_rect;
+                        core::mem::swap(&mut active, &mut spare);
+                    }
+                    None => break,
+                }
             }
+            drop(tx);
         }
-        drop(tx);
         if spi.take_fault() || faulted {
             Err(Error::SpiFault)
         } else {
