@@ -52,12 +52,20 @@ int main(void) {
   CHECK(half(BASE) == 0x0000 && half(BASE + 2 * PAGE) == 0x1234);
   /* an erased location can be programmed again */
   CHECK(flash_model_program(&f, BASE + PAGE + 2, &v2, 1) == 0 && half(BASE + PAGE + 2) == 0x5678);
+  CHECK(f.programs == 5); /* the 5 half-words written so far; the PGERR wrote none */
+
+  /* 3.2.2: 16 bits at a time, so a buffer of n half-words is n program
+   * operations, however the caller splits it. A PGERR stops the buffer; the
+   * half-words before it were separate operations and stay written. */
+  CHECK(flash_model_program(&f, BASE + 3 * PAGE, (const uint16_t[]){1, 2, 3}, 3) == 0 && f.programs == 8);
+  CHECK(flash_model_program(&f, BASE + 3 * PAGE - 2, (const uint16_t[]){9, 9}, 2) == -1);
+  CHECK(half(BASE + 3 * PAGE - 2) == 9 && half(BASE + 3 * PAGE) == 1 && f.programs == 9 && f.errors == 2);
 
   /* Outside the flash, nothing happens and the operation fails. */
   CHECK(flash_model_erase_page(&f, BASE + sizeof mem) == -1);
   CHECK(flash_model_erase_page(&f, BASE - 1) == -1);
   CHECK(flash_model_program(&f, BASE + sizeof mem - 2, (const uint16_t[]){1, 2}, 2) == -1);
   CHECK(half(BASE + sizeof mem - 2) == 0xFFFF);
-  CHECK(f.erases == 1 && f.programs == 7 && f.errors == 4);
+  CHECK(f.erases == 1 && f.programs == 9 && f.errors == 5);
   return test_report("flash (ST RM0091 Rev 10)");
 }

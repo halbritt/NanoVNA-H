@@ -1,6 +1,8 @@
-# Whole-application C host oracle (T12a, slice 1)
+# Whole-application C host oracle (T12a)
 
-**Status: slice 1, accepted.** The layout and formats below follow the M0 proposal with the
+**Status: slice 1 accepted and landed (master `9a54b7e`); slice 2 in work.** Slice 2 adds
+scenarios one at a time; the first is S2, the flash through the console ("S2: flash through the
+console" below), not reviewed yet. Slice 1: The layout and formats below follow the M0 proposal with the
 changes agent-3609 (acceptance owner) required in the M0 answer. Review R26b (agent-3613)
 approved `1b7af09`, and agent-3609 accepted it at `1b7af09`, reproduced in a separate build
 directory; `expected/S1.SHA256SUMS` holds the accepted outputs of S1. The commits were rebased
@@ -11,7 +13,7 @@ This directory builds the C firmware of the baseline
 `cb6427c9c20002ebe26efd55808e50daee837bce` (F072 configuration) into one host program,
 `refapp`. The firmware talks to small bus-level device models. A line-based scenario drives the
 console. Each run writes a console transcript, framebuffers, an I2C trace, an LCD bus trace, an
-event log and a manifest. The outputs are integration references for T06, T07, T08 and T10.
+event log, the firmware's flash save area and a manifest. The outputs are integration references for T06, T07, T08 and T10.
 Slice 1 follows the V6 memo (agent-3609, VERIFICATION.md section 7) and nothing more.
 
 ## Commands
@@ -29,12 +31,12 @@ tests/reference-app/run.sh arm
 |---|---|
 | `build` | Source farm from the pinned copy plus `patches/series`; macro rule, `bridge.h` rule, ABI probe, `CHPRINTF_USE_FLOAT`; builds `O0`, `O2` and `san`; dependency rule on every object; negative controls of the source rule |
 | `run VARIANT SCENARIO OUTDIR` | One scenario with one build; writes the outputs, `SHA256SUMS` and `manifest.json`; `OUTDIR.stderr` beside it |
-| `check` | `build`; the run scope check; the shared models' tests (`tests/sim-models/check.sh`, with the sanitizers); S1 at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/S1.SHA256SUMS`; 19 scenario controls; the limit controls; the 2 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
+| `check` | `build`; the run scope check; the shared models' tests (`tests/sim-models/check.sh`, with the sanitizers); each scenario in `scenarios/` (S1, S2) at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/NAME.SHA256SUMS`; 29 scenario controls; the limit controls; the 3 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
 | `arm` | The ARM object comparison of each patch entry |
 
 Build output: `~/.cache/build/nanovna-rust-port/reference-app/<worktree>/` (`REFAPP_BUILD`
 names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the repository or to
-`rust/fixtures`. `check` takes about 80 s on proximal.
+`rust/fixtures`. `check` takes about 70 s on proximal.
 
 ## Layout
 
@@ -52,9 +54,9 @@ names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the rep
 | `glue/runner.c` | Scenario reader, bus wiring, checks and outputs (host flags) |
 | `glue/abi_probe.c` | The ABI probe |
 | `../sim-models/` | The device models, shared with T11: `lcd_ili9341`, `i2c_bus`, `tone_dut`, `flash`, `cdc_pipe`, each with its own test against datasheet facts (`tests/sim-models/README.md`) |
-| `scenarios/S1.scn` | Scenario S1 |
-| `expected/S1.SHA256SUMS` | The expected outputs of S1; a change is reviewed like a fixture change |
-| `controls/*.patch` | Seeded firmware changes for the negative controls, each naming the outputs it must change |
+| `scenarios/S1.scn`, `scenarios/S2.scn` | The scenarios; `check` runs every `scenarios/*.scn` |
+| `expected/NAME.SHA256SUMS` | The expected outputs of each scenario; a change is reviewed like a fixture change |
+| `controls/*.patch` | Seeded firmware changes for the negative controls. Each names the outputs it must change (`# must-change:`); optional `# scenario: NAME` (default S1) and `# must-exit: N` |
 
 ## Baseline rule
 
@@ -217,7 +219,7 @@ use it. `refapp --limits` prints the limits as JSON, and the manifest records th
 The models latch their first error (`max_bytes` reached, or a request a model does not handle).
 From then on they drop every record write, so a trace never has a gap or a partial last line.
 The runner checks the models after each bus access. `tests/sim-models/test_limits.c` tests
-this for `cdc_pipe`, `i2c_bus` and `lcd_ili9341`. The flash model keeps counts and no trace.
+this for `cdc_pipe`, `i2c_bus` and `lcd_ili9341`. The flash model keeps counts and no trace: pages erased, half-words written and failed calls.
 
 **Run scope.** `run.sh` runs every program it builds through `scoped`: refapp, the ABI probes
 and the model tests. `scoped` is `systemd-run --user --scope --collect` with `MemoryMax=6G`,
@@ -231,7 +233,8 @@ exit 143 and leave no unit and no process. The manifest records the scope (`run_
 ## Device at tick 0
 
 USB active (`USBD1` in `USB_ACTIVE`, the console is `SDU1`). Flash: 128 KiB at 0x08000000,
-erased to 0xFF, so the firmware loads its defaults, `CALSTAT_APPLY` is clear and data is raw.
+erased to 0xFF; the firmware names its save area, 0x08018000..0x08020000, through
+`bus_flash_save_area`. With no valid record the firmware loads its defaults, `CALSTAT_APPLY` is clear and data is raw.
 RTC: TR 0x00120000, DR 0x00265208 (2026-12-08 12:00:00), clocked from LSE; the registers do
 not advance. Battery 4100 mV. No touch, no button. Backup registers 0. No SD card (MISO reads
 0xFF). Output pins as `board.h` initializes them. The manifest states the same.
@@ -254,14 +257,19 @@ directives after the header (see "Limits").
 | `expect-capture` | The reply to the last send, which must be `capture\r`, is exactly 153,600 bytes and equals the framebuffer now |
 | `expect-magnitude scan s11=X s21=Y tol=T` | The last send is `scan START STOP POINTS MASK\r` (text output); `s11` needs MASK bit 2, `s21` bit 4; the reply has exactly POINTS rows of strictly parsed decimals; every selected complex value has the magnitude within T |
 | `expect-magnitude data s=X points=N tol=T` | The last send is a `data` command; exactly N rows of two decimals; every magnitude within T |
+| `expect-reply "BYTES"` | The reply to the last send, anchored as below, is exactly BYTES; `""` for a command that prints nothing |
+| `expect-flash record at=A size=N magic=M` | The N bytes at A lie in the save area; the first word is M, and the last word is the checksum of the words before it by the INVENTORY P-CHECKSUM rule (from zero: rotate left by one, add each little-endian word). A, N and M are decimal or `0x` hex; A and N whole words, N at least 8 |
+| `expect-flash erased at=A size=N` | The N bytes at A lie in the save area and are all 0xFF |
 | `end` | Required last line |
 
 Unknown or repeated header directives, anything after `end`, a missing `end` and a scenario
 over a limit are refused before the run (exit 2). The reply to a send is anchored at both ends: after the echo of the
 line and the echoed CR LF, up to the prompt `ch> ` that ends the console output at the next
 console-wait. It is never searched for inside binary data. An `expect-*` needs a console-wait
-after its send. A failed check is logged and the run exits 1 at the end; model and scheduler
-errors and reached limits exit 3.
+after its send. `expect-flash` reads the flash model when it runs; the save area comes from the
+firmware at run time, so an address outside it fails the check rather than the reader. A failed
+check is logged and the run exits 1 at the end; model and scheduler errors and reached limits
+exit 3.
 
 ## Outputs
 
@@ -273,11 +281,40 @@ errors and reached limits exit 3.
 | `i2c.trace` | Header line, then one line per write: tick, 7-bit address, bytes; codec (0x18) page and selected input decoded |
 | `lcd.trace` | Header line (tick unit, CRC-32/ISO-HDLC as `zlib.crc32`), then one line per command; RAMWR/RAMRD as window, pixel count, CRC |
 | `events.log` | Header, each directive with its tick and result, the summary line (scheduler, LCD, I2C, flash, console counts) |
+| `flash.bin` | The firmware's save area at the end of the run: `SAVE_FULL_AREA_SIZE` bytes from `SAVE_PROP_CONFIG_ADDR` (pinned `hardware.h`; F072 0x08018000..0x08020000: slots 0 to 4 of 6,144 bytes, then the config page at 0x0801f800). Written in every run since slice 2, as agreed with T11 for R33 F1; S1's sums gained this one line, 32 KiB of 0xFF |
 | `SHA256SUMS` | sha256 of every file except itself and `manifest.json` |
 | `manifest.json` | Sorted keys, final newline: baseline, scenario sha256, variant and flags, compiler, defines, float rules, sources, replaced code, patches, tick unit, device at tick 0, exit status, limits, run scope, bench status. No absolute path, no time: two runs of one variant give the same bytes |
 
 The LCD model fails the run on a MADCTL write other than 0x28, the value init writes
 (`lcd.c:447`), because slice 1 does not model the memory access order.
+
+## S2: flash through the console
+
+`scenarios/S2.scn`, from the erased flash: `recall 1` of an empty slot; `sweep 2000000 20000000 21`
+and `save 1`; another sweep, then `recall 1` and `sweep` to read the range back; `saveconfig`;
+`clearconfig` with a wrong key and with 1234; `recall 1` again; `save 0`; a frame. Every reply is
+checked with `expect-reply`, and the flash after each write with `expect-flash`: slot 1 at
+0x08019800 and slot 0 at 0x08018000 (4,252-byte `properties_t`, magic 0x434f4e54), the config
+at 0x0801f800 (116 bytes, magic 0x434f4e56), all 32 KiB erased at boot and after the clear, and
+slots 1 to 4 with the config page erased at the end. The addresses, sizes and magics are the
+INVENTORY rows P-SLOTS, P-PROPS and P-CONFIG.
+
+Result (`run.sh run O2`): all 17 checks pass; `flash_erases=23` (3 pages for each properties
+save, 1 for the config, 16 for the clear) and `flash_programs=4310`: half-words written, 2,126
+for each properties record and 58 for the config. The model counts half-words, not calls
+(RM0091 3.2.2: one program operation per half-word), so the C glue's one call per record and
+vna-core's calls of 32 half-words give the same count (agreed with T11 for review R33b,
+finding C). Slot 0 and slot 1 hold the same record (checksum 0x3954ad68). A recall of an erased
+slot prints `Err, default load` but keeps the current properties: `caldata_recall` returns
+before its `memcpy`, and the `save 0` after the failed recall stores the 2 MHz to 20 MHz sweep.
+
+C evidence for the MATRIX rows CMD-save, CMD-recall, CMD-saveconfig, CMD-clearconfig, P-CONFIG,
+P-PROPS, P-SLOTS, P-CHECKSUM and RET-FLASH.
+
+Control `flash-checksum`: the firmware's checksum rotates right by 30 instead of 31. The firmware
+still verifies its own records, so its replies do not change; `flash.bin` and `events.log` must
+change and the run must exit 1, because `expect-flash record` computes the documented checksum
+itself.
 
 ## Acceptance points (judged by agent-3609)
 
@@ -323,14 +360,17 @@ oracle (review R26, Low notes; not fixed in slice 1):
   model's tests check that framebuffer against the ILI9341 datasheet; nothing here compares it
   with a real panel.
 
-## Line counts (landing)
+## Line counts (S2)
 
-`shim/` 434 (with `override/`), `glue/` 1639 (`runner.c` 873, `app.c` 375, `os.c` 279, the
-rest 112), `run.sh` 493, `tools/checks.py` 264. The shared models in `tests/sim-models/`: 655,
+`shim/` 434 (with `override/`), `glue/` 1776 (`runner.c` 1008, `app.c` 376, `os.c` 279, the
+rest 113), `run.sh` 520, `tools/checks.py` 264. The shared models in `tests/sim-models/`: 655,
 their tests 500, `check.sh` 39.
 
-## Slice 2 proposals (not in this slice)
+## Slice 2 plan (lead agent-3639, 2026-12-08)
 
-Conditions on firmware events ("one sweep done"); the SD card model with FatFs; touch and
-buttons; F303; an RTC that advances with virtual time; a Si5351 register decode to check the
-frequency the firmware sets against `si5351_get_frequency()`.
+In this order: S2 (above); S3 calibration, with a `dut` directive that switches the tone DUT to
+open, short, load, thru and isolation (for agent-3609's calibration milestone); S4 stimulus and
+settings once `tone_dut` takes its frequency from `si5351_decode` (agreed with T11 for R33 F4);
+S5 the SD card only on the lead's word (the SD path has its own oracles, T09a and T09b). Later:
+conditions on firmware events ("one sweep done"), touch and buttons, F303, an RTC that advances
+with virtual time.

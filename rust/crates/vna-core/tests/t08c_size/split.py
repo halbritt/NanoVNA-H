@@ -3,7 +3,7 @@
 
 Each row is marked UI (task T08c), T09b (file formats, file flows and directory
 reading) or shared (one C function holds code of both). A UI row that the port
-does not replace before milestone M2 or M3 is marked "UI later"; a UI row whose
+does not replace before milestone M3 is marked "UI later"; a UI row whose
 content has another owner in the port is marked "UI elsewhere". The sizes are
 the input sections of ui.o in the linker maps, each counted up to the next map
 entry, so the rows add up to the object's share of the linked image.
@@ -27,27 +27,28 @@ load_snp bmp_header_v4 save_bmp load_bmp tif_header save_tiff load_tiff save_cal
 cal_crc_warning load_cal save_bin load_cmd file_opt sd_close_file sd_findnext
 units""".split())
 SHARED = {"ui_save_file", "browser_key_press", "browser_draw_page"}
-# What milestones M2 (normal mode, touch calibration and test, version, DFU and
-# brightness screens, start-up) and M3 (file browser, save notice) replace.
-LATER = set("""ui_normal_lever ui_normal_touch step_round ui_touch_cal_exec ui_touch_draw_test
-getTouchPoint touch_bitmap menu_config_cb ui_enter_dfu menu_dfu_cb menu_brightness_acb
-lcd_setBrightness ui_init browser_btn browser_draw_button browser_draw_buttons
+# What milestone M3 (file browser, save notice) replaces.
+LATER = set("""browser_btn browser_draw_button browser_draw_buttons
 browser_get_button_pos browser_get_max browser_mode current_page file_count page_count
 ui_browser_lever ui_browser_touch ui_mode_browser save_retry_notice""".split())
 # The text of the save notice in `ui_process` comes with M3; its code is ported.
 LATER_KEYS = {("ui_process", "strings")}
-# The two interrupt handlers and their flag word. In the port the request
+# The two interrupt handlers and their flag word: in the port the request
 # flags are behind `Host::requests` and belong to the sweep service (T06).
-ELSEWHERE = {"handle_button_interrupt", "handle_touch_interrupt", "operation_requested"}
+# `ui_init` starts the ADC, the lever interrupts and the 10 ms timer, which is
+# the start-up of the image; its two UI calls are `input::touch_prepare_sense`
+# and `input::touch_start_watchdog`.
+ELSEWHERE = {"handle_button_interrupt", "handle_touch_interrupt", "operation_requested",
+             "ui_init"}
 KIND = {"text": "code", "rodata": "rodata", "data": "data", "bss": "bss"}
 
 # The areas of the comparison with the Rust probe. With link-time optimization
 # a Rust function holds the functions that it calls once, so only groups of
 # functions can be set against each other.
-INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, TABLES, GLUE = (
+INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, PLOT, TABLES, GLUE = (
     "Buttons and touch", "Process, modes, menu and keypad engine", "Drawing",
-    "Menu callbacks", "Keypad callbacks", "Tables, texts and initial data",
-    "Probe only: `Host` methods and shared code")
+    "Menu callbacks", "Keypad callbacks", "Lever and touch over the plot, screens",
+    "Tables, texts and initial data", "Probe only: `Host` methods and shared code")
 C_AREAS = {
     INPUT: """btn_check btn_wait_release get_buttons touch_check touch_position
         touch_prepare_sense touch_start_watchdog touch_stop_watchdog touch_wait_release
@@ -58,6 +59,11 @@ C_AREAS = {
     DRAWING: "ui_draw_button ui_message_box menu_draw keypad_draw_button",
     MENU_CB: "apply_VNA_mode select_lever_mode ui_set_slot_label",
     KEYPAD_CB: "keyboard_get_float keyboard_get_freq",
+    # The version screen is part of `menu_config_cb` and the brightness
+    # screen is `menu_brightness_acb`; the port has both in `screens`.
+    PLOT: """ui_normal_lever ui_normal_touch step_round ui_touch_cal_exec ui_touch_draw_test
+        getTouchPoint ui_enter_dfu lcd_setBrightness menu_config_cb menu_dfu_cb
+        menu_brightness_acb""",
 }
 
 
@@ -83,9 +89,10 @@ def rust_area(section):
         return None
     if section.startswith(".rodata"):
         return TABLES
-    exported = {"t08c_ui_process": ENGINE, "t08c_remote_touch_set": INPUT,
+    exported = {"t08c_ui_process": ENGINE, "t08c_remote_touch": INPUT,
                 "t08c_touch_position": INPUT, "t08c_apply_vna_mode": MENU_CB,
-                "t08c_message_box": DRAWING}
+                "t08c_message_box": DRAWING, "t08c_touch_calibration": PLOT,
+                "t08c_touch_test": PLOT, "t08c_enter_dfu": PLOT, "t08c_set_brightness": PLOT}
     if section[len(".text."):] in exported:
         return exported[section[len(".text."):]]
     path = re.search(r"8vna_core2ui(.*)", section)
@@ -103,7 +110,9 @@ def rust_area(section):
     if (module, function) == ("menu", "draw"):
         return DRAWING  # it holds `draw::menu`
     areas = {"input": INPUT, "menu": ENGINE, "mode_normal": ENGINE, "process": ENGINE,
-             "draw": DRAWING, "callbacks": MENU_CB, "Host": GLUE}
+             "draw": DRAWING, "callbacks": MENU_CB, "Host": GLUE, "normal": PLOT,
+             "screens": PLOT, "touch_calibration": PLOT, "touch_test": PLOT,
+             "message": DRAWING, "remote_touch": INPUT}
     if module not in areas:
         sys.exit(f"no area for the probe section {section}")
     return areas[module]
@@ -134,7 +143,7 @@ def probe(paths):
                 rust[area][board] += int(fields[1])
     print("| Area | C, H | Rust, H | C, H4 | Rust, H4 |")
     print("|---|---:|---:|---:|---:|")
-    for area in (INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, TABLES, GLUE):
+    for area in (INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, PLOT, TABLES, GLUE):
         print(f"| {area} | {c[area][0]} | {rust[area][0]} | {c[area][1]} | {rust[area][1]} |")
     totals = [sum(v[i] for v in c.values()) for i in range(2)], [sum(v[i] for v in rust.values()) for i in range(2)]
     print(f"| Total | {totals[0][0]} | {totals[1][0]} | {totals[0][1]} | {totals[1][1]} |")
@@ -224,8 +233,8 @@ def main():
     print("| Owner | H flash | H4 flash |")
     print("|---|---:|---:|")
     replaced = [flash["UI"][board] - later[board] - elsewhere[board] for board in range(2)]
-    print(f"| UI, replaced through M1 | {replaced[0]} | {replaced[1]} |")
-    print(f"| UI, later milestones | {later[0]} | {later[1]} |")
+    print(f"| UI, replaced through M2 | {replaced[0]} | {replaced[1]} |")
+    print(f"| UI, milestone M3 | {later[0]} | {later[1]} |")
     print(f"| UI, another owner in the port | {elsewhere[0]} | {elsewhere[1]} |")
     for name in ("UI", "shared", "T09b"):
         print(f"| {name} | {flash[name][0]} | {flash[name][1]} |")

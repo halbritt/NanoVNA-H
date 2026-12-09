@@ -16,6 +16,8 @@ pub mod input;
 pub mod keypad;
 pub mod menu;
 pub mod menu_data;
+pub mod normal;
+pub mod screens;
 
 use crate::app::{AppState, PlotHooks, op, redraw, sweep_mode};
 
@@ -55,6 +57,18 @@ pub struct Board {
     /// The image has a second, smaller font for crowded menu buttons
     /// (`_USE_FONT_ != _USE_SMALL_FONT_`, ui.c:3040).
     pub small_font: bool,
+    /// `OFFSETX` and `HEIGHT`, nanovna.h:550-560 and 605-615: the left edge
+    /// and the height of the plot grid.
+    pub offset_x: u8,
+    pub grid_height: u16,
+    /// `FREQUENCIES_XPOS2` and `FREQUENCIES_XPOS3`, nanovna.h:586-587 and
+    /// 641-642: where the second frequency and the centre text begin.
+    pub frequencies_x2: u16,
+    pub frequencies_x3: u16,
+    /// `MARKER_PICKUP_DISTANCE`, nanovna.h:541 and 596.
+    pub marker_pickup: u8,
+    /// `BOARD_NAME`, board.h.
+    pub name: &'static [u8],
 }
 
 /// NanoVNA-H: 320x240, font 6x10.
@@ -68,6 +82,12 @@ pub const H: Board = Board {
     font_width: 6,
     font_height: 10,
     small_font: true,
+    offset_x: 10,
+    grid_height: 232,
+    frequencies_x2: 205,
+    frequencies_x3: 130,
+    marker_pickup: 20,
+    name: b"NanoVNA-H",
 };
 
 /// NanoVNA-H4: 480x320, font 7x11.
@@ -81,6 +101,12 @@ pub const H4: Board = Board {
     font_width: 7,
     font_height: 11,
     small_font: false,
+    offset_x: 15,
+    grid_height: 304,
+    frequencies_x2: 326,
+    frequencies_x3: 206,
+    marker_pickup: 30,
+    name: b"NanoVNA-H 4",
 };
 
 /// The four lines of the resistive panel (board.h: `GPIOA_XP` 6, `GPIOA_YP` 7,
@@ -103,18 +129,8 @@ pub enum TouchAxis {
 /// One argument of a text pattern: the argument type of `vna_core::fmt` (T07).
 pub use crate::fmt::Arg;
 
-/// The screens and flows of later milestones, for [`Host::pending_screen`].
+/// The screens and flows of the last milestone, for [`Host::pending_screen`].
 pub mod screen {
-    /// `ui_touch_cal_exec`, ui.c:592 (M2).
-    pub const TOUCH_CAL: u8 = 0;
-    /// `ui_touch_draw_test`, ui.c:630 (M2).
-    pub const TOUCH_TEST: u8 = 1;
-    /// `ui_show_version`, ui.c:658 (M2).
-    pub const VERSION: u8 = 2;
-    /// `ui_enter_dfu`, ui.c:724 (M2).
-    pub const DFU: u8 = 3;
-    /// The brightness screen of `menu_brightness_acb`, ui.c:1430 (M2, H4).
-    pub const BRIGHTNESS: u8 = 4;
     /// `ui_mode_browser`, vna_browser.c (M3). The argument is the file format.
     pub const BROWSER: u8 = 5;
     /// `ui_save_file` with an automatic name, ui.c:2170 (M3). The argument is
@@ -184,6 +200,9 @@ pub trait Host<const POINTS: usize> {
     fn lcd_fill(&mut self, x: i16, y: i16, width: i16, height: i16);
     /// `lcd_printf(x, y, "%s", text)`: text with its colour and line codes.
     fn lcd_text(&mut self, x: i16, y: i16, text: &[u8]);
+    /// `lcd_printf`: format `pattern` with `args` as `vna_core::fmt` does and
+    /// draw the text.
+    fn lcd_print(&mut self, x: i16, y: i16, pattern: &[u8], args: &[Arg<'_>]);
     /// `lcd_set_font`: the small font or the normal one. Called only where
     /// [`Board::small_font`] is set.
     fn lcd_font(&mut self, small: bool);
@@ -198,6 +217,13 @@ pub trait Host<const POINTS: usize> {
     fn lcd_text_size(&mut self, text: &[u8], x: i16, y: i16, size: u8);
     /// `lcd_set_flip`.
     fn lcd_set_flip(&mut self, flip: bool);
+    /// `lcd_clear_screen`: fill the screen with the background colour.
+    fn lcd_clear(&mut self);
+    /// `lcd_line` in the foreground colour.
+    fn lcd_line(&mut self, x0: i16, y0: i16, x1: i16, y1: i16);
+    /// `dac_setvalue_ch2`: the DAC code of the backlight, `Dac::write`. Called
+    /// only where [`Board::h4`] is set.
+    fn backlight(&mut self, code: u16);
 
     // ---- Text: `vna_core::fmt` (T07) and the console number parser (T03) ----
 
@@ -237,6 +263,15 @@ pub trait Host<const POINTS: usize> {
     /// `getStoredTraces` and `toogleStoredTrace`, plot.c.
     fn stored_traces(&mut self) -> u8;
     fn toggle_stored_trace(&mut self, index: u8);
+    /// `distance_to_index`, plot.c:1051: the squared distance in pixels from
+    /// a point of the plot area to a measured point of a trace.
+    fn distance_to_index(&mut self, trace: u8, index: u16, x: i16, y: i16) -> i32;
+    /// `search_nearest_index`, plot.c:1058: the measured point of a trace
+    /// nearest to a point of the plot area, or -1 when none is near. The
+    /// point is an `int` pair in C, which plot.c:1063 narrows to `int16_t`.
+    fn search_nearest_index(&mut self, x: i32, y: i32, trace: i8) -> i32;
+    /// `redraw_marker`, plot.c:1641: invalidate a marker and its text.
+    fn redraw_marker(&mut self, marker: i8);
 
     // ---- Measure modules: `vna_core::measure` (T08d) ----
 
@@ -287,6 +322,14 @@ pub trait Host<const POINTS: usize> {
     fn reset_console(&mut self);
     /// `NVIC_SystemReset`. It does not return on the target.
     fn system_reset(&mut self);
+    /// `boardDFUEnter`: `SystemControl::enter_dfu`. It does not return on the
+    /// target.
+    fn enter_dfu(&mut self);
+    /// `info_about[index]`, main.c:160: a line of the version screen, `None`
+    /// at the end of the list.
+    fn info_line(&mut self, index: u8) -> Option<&'static [u8]>;
+    /// `adc_vbat_read`: the battery voltage in millivolts.
+    fn battery_millivolts(&mut self) -> i16;
     /// `rtc_clock_output_enabled` and `rtc_clock_output_toggle`, ui.c:2800.
     fn rtc_output(&mut self) -> bool;
     fn toggle_rtc_output(&mut self);
@@ -299,14 +342,21 @@ pub trait Host<const POINTS: usize> {
     /// `rtc_get_cal` and `rtc_set_cal`, in ppm.
     fn rtc_trim(&mut self) -> f32;
     fn set_rtc_trim(&mut self, ppm: f32);
+    /// `rtc_get_dr_bin` and `rtc_get_tr_bin`, rtc_v2.c:22: date 0x00YYMMDD
+    /// and time 0x00HHMMSS with binary fields. The time register is read
+    /// first.
+    fn rtc_binary(&mut self) -> (u32, u32);
+    /// The RTC runs from the 32.768 kHz crystal (`STM32_RTCSEL_LSE` in
+    /// `RCC->BDCR`, ui.c:722), not from the internal oscillator.
+    fn rtc_on_crystal(&mut self) -> bool;
 
     // ---- Not ported yet: each method goes away with its milestone ----
 
-    /// A screen or flow of [`screen`] (M2 and M3).
+    /// A screen or flow of [`screen`] (M3).
     fn pending_screen(&mut self, screen: u8, argument: u8);
-    /// The lever handler of the normal and browser modes (M2 and M3).
+    /// The lever handler of the browser mode (M3).
     fn pending_lever(&mut self, mode: u8, status: u8);
-    /// The touch handler of the normal and browser modes (M2 and M3).
+    /// The touch handler of the browser mode (M3).
     fn pending_touch(&mut self, mode: u8, x: i16, y: i16);
 }
 
@@ -466,6 +516,7 @@ pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
         if status != 0 {
             let mode = host.ui().mode;
             match mode {
+                mode::NORMAL => normal::lever(host, status),
                 mode::MENU => menu::lever(host, status),
                 mode::KEYPAD => keypad::lever(host, status),
                 _ => host.pending_lever(mode, status),
@@ -479,6 +530,7 @@ pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
             let (x, y) = input::touch_position(host);
             let mode = host.ui().mode;
             match mode {
+                mode::NORMAL => normal::touch(host, x, y),
                 mode::MENU => menu::touch(host, x, y),
                 mode::KEYPAD => keypad::touch(host, x, y),
                 _ => host.pending_touch(mode, x, y),
@@ -487,6 +539,49 @@ pub fn process<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     }
     input::touch_start_watchdog(host);
     host.clear_requests();
+}
+
+/// The console command `touchcal` (main.c:2583): `ui_touch_cal_exec`, then
+/// the four words that the command prints. The command requests the redraw
+/// of the whole screen after its print.
+pub fn touch_calibration<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> [i16; 4] {
+    screens::touch_cal_exec(host);
+    host.app().config.touch_calibration
+}
+
+/// The console command `touchtest` (main.c:2595): `ui_touch_draw_test`. The
+/// command redraws nothing afterwards, as in C.
+pub fn touch_test<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
+    screens::touch_draw_test(host);
+}
+
+/// The console command `msg` (main.c:3129): `ui_message_box` with the
+/// arguments in the order of the command, delay, text and header.
+pub fn message<const POINTS: usize, H: Host<POINTS>>(
+    host: &mut H,
+    delay_ms: u32,
+    text: Option<&[u8]>,
+    header: Option<&[u8]>,
+) {
+    draw::message_box(host, header, text, delay_ms);
+}
+
+/// The console commands `touch` and `release` (main.c:3036-3049):
+/// `remote_touch_set`. `x` and `y` are LCD pixels, or -1 to keep the last
+/// one. The result is the request that the caller raises ([`op::TOUCH`]), as
+/// C calls `handle_touch_interrupt`.
+pub fn remote_touch<const POINTS: usize, H: Host<POINTS>>(
+    host: &mut H,
+    pressed: bool,
+    x: i16,
+    y: i16,
+) -> u8 {
+    let state = if pressed {
+        input::remote::PRESS
+    } else {
+        input::remote::RELEASE
+    };
+    input::remote_touch_set(host, state, x, y)
 }
 
 /// The part of `touch_check` that C runs when a UI wait has consumed a remote

@@ -64,6 +64,7 @@ static cdc_pipe console;
 static i2c_bus i2c;
 static lcd_ili9341 lcd;
 static flash_model flash;
+static uint32_t save_base, save_size; /* the firmware's save area: the window flash.bin holds */
 static tone_dut dut;
 static uint64_t dut_samples;
 static int pin_lcd_cs = 1, pin_lcd_dc = 1, pin_sd_cs = 1;
@@ -126,6 +127,7 @@ static void write_traces(void) {
   free(a);
   free(b);
   put_file("console.bin", console.tx, console.tx_len);
+  if (save_size) put_file("flash.bin", flash.mem + (save_base - flash.base), save_size);
 }
 
 static void summary(void) {
@@ -211,6 +213,13 @@ void bus_flash_map(uint32_t base, uint32_t size, uint32_t pagesize) {
   if (p != (void *)(uintptr_t)base) fail_run(3, "cannot map the flash at 0x%08x: %s", (unsigned)base, strerror(errno));
   flash_model_init(&flash, p, base, size, pagesize);
 }
+void bus_flash_save_area(uint32_t base, uint32_t size) {
+  if (!flash.mem || !size || base < flash.base || size > flash.size || base - flash.base > flash.size - size ||
+      base % flash.pagesize || size % flash.pagesize)
+    fail_run(3, "the save area 0x%08x+0x%x is not whole pages of the mapped flash", (unsigned)base, (unsigned)size);
+  save_base = base;
+  save_size = size;
+}
 int32_t bus_flash_erase_page(uint32_t addr) { return flash_model_erase_page(&flash, addr); }
 int32_t bus_flash_program(uint32_t addr, const uint16_t *src, uint32_t count) {
   return flash_model_program(&flash, addr, src, count);
@@ -225,18 +234,22 @@ int32_t bus_flash_program(uint32_t addr, const uint16_t *src, uint32_t count) {
 #define D_EXPECT_SCAN 6
 #define D_EXPECT_DATA 7
 #define D_END 8
+#define D_EXPECT_REPLY 9
+#define D_EXPECT_FLASH_RECORD 10
+#define D_EXPECT_FLASH_ERASED 11
 
 typedef struct {
   int kind;
   int line;
   char text[1024];     /* the directive as written, for events.log */
   uint64_t ticks;      /* run for / limit */
-  uint8_t *bytes;      /* send */
+  uint8_t *bytes;      /* send; expect-reply */
   size_t nbytes;
   char name[64];       /* frame */
   int has_s11, has_s21;
   double s11, s21, s, tol;
   long points;
+  uint32_t at, size, magic; /* expect-flash */
 } directive;
 
 static directive *dirs;
@@ -368,6 +381,23 @@ static int has_key(const tokens *t, int i, const char *key) {
   return i < t->n && !t->quoted[i] && !strncmp(t->tok[i], key, k) && t->tok[i][k] == '=';
 }
 
+/* KEY=N for expect-flash: decimal or 0x hexadecimal, the whole token, at most
+ * 32 bits. */
+static uint32_t keyu32(const tokens *t, int i, const char *key, int line) {
+  size_t k = strlen(key);
+  if (i >= t->n || t->quoted[i] || strncmp(t->tok[i], key, k) || t->tok[i][k] != '=') bad(line, "expected %s=N", key);
+  const char *v = t->tok[i] + k + 1;
+  int hex = v[0] == '0' && (v[1] == 'x' || v[1] == 'X');
+  const char *digits = hex ? v + 2 : v;
+  if (!*digits || strspn(digits, hex ? "0123456789abcdefABCDEF" : "0123456789") != strlen(digits))
+    bad(line, "bad number in %s", t->tok[i]);
+  errno = 0;
+  char *end;
+  unsigned long long n = strtoull(digits, &end, hex ? 16 : 10);
+  if (errno || *end || n > 0xFFFFFFFFull) bad(line, "%s does not fit 32 bits", t->tok[i]);
+  return (uint32_t)n;
+}
+
 static void parse_scenario(const char *path) {
   scenario_path = path;
   FILE *f = fopen(path, "rb");
@@ -485,6 +515,30 @@ static void parse_scenario(const char *path) {
       if (pts < 1 || pts > 100000 || pts != floor(pts)) bad(line, "bad points=");
       d->points = (long)pts;
       d->tol = keyval(&t, 4, "tol", line);
+    } else if (word(&t, 0, "expect-reply") && t.n == 2 && t.quoted[1]) {
+      d->kind = D_EXPECT_REPLY;
+      d->nbytes = t.qlen[1];
+      d->bytes = malloc(d->nbytes + 1);
+      if (!d->bytes) {
+        fputs("refapp: out of memory\n", stderr);
+        exit(3);
+      }
+      memcpy(d->bytes, t.tok[1], d->nbytes);
+    } else if (word(&t, 0, "expect-reply")) {
+      bad(line, "expected 'expect-reply \"BYTES\"'");
+    } else if (word(&t, 0, "expect-flash") && word(&t, 1, "record") && t.n == 5) {
+      d->kind = D_EXPECT_FLASH_RECORD;
+      d->at = keyu32(&t, 2, "at", line);
+      d->size = keyu32(&t, 3, "size", line);
+      d->magic = keyu32(&t, 4, "magic", line);
+      if (d->at % 4 || d->size % 4 || d->size < 8) bad(line, "a record needs at= and size= in whole words and size= at least 8");
+    } else if (word(&t, 0, "expect-flash") && word(&t, 1, "erased") && t.n == 4) {
+      d->kind = D_EXPECT_FLASH_ERASED;
+      d->at = keyu32(&t, 2, "at", line);
+      d->size = keyu32(&t, 3, "size", line);
+      if (!d->size) bad(line, "size=0 checks nothing");
+    } else if (word(&t, 0, "expect-flash")) {
+      bad(line, "expected 'expect-flash record at=A size=N magic=M' or 'expect-flash erased at=A size=N'");
     } else if (word(&t, 0, "end") && t.n == 1) {
       d->kind = D_END;
       ended = 1;
@@ -530,6 +584,38 @@ static const uint8_t *reply(size_t *n, char *why, size_t nwhy) {
   if (memcmp(out + total - npr, prompt, npr)) { snprintf(why, nwhy, "the console output does not end with the prompt"); return NULL; }
   *n = total - echo - nnl - npr;
   return out + echo + nnl;
+}
+
+/* Bytes as the body of a C string literal, cut at the buffer's end. */
+static void escaped(char *dst, size_t ndst, const uint8_t *s, size_t n) {
+  size_t o = 0, i = 0;
+  for (; i < n && o + 8 < ndst; i++) {
+    uint8_t c = s[i];
+    const char *e = c == '\r' ? "\\r" : c == '\n' ? "\\n" : c == '\t' ? "\\t" : c == '"' ? "\\\"" : c == '\\' ? "\\\\" : NULL;
+    if (e) o += (size_t)snprintf(dst + o, ndst - o, "%s", e);
+    else if (c < 0x20 || c > 0x7e) o += (size_t)snprintf(dst + o, ndst - o, "\\x%02x", c);
+    else dst[o++] = (char)c;
+  }
+  if (i < n) o += (size_t)snprintf(dst + o, ndst - o, "...");
+  dst[o] = 0;
+}
+
+static uint32_t le32(const uint8_t *p) {
+  return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* The flash bytes at [at, at + size). They must lie in the save area that
+ * flash.bin holds; NULL with a reason otherwise. */
+static const uint8_t *flash_bytes(uint32_t at, uint32_t size, char *why, size_t nwhy) {
+  if (!save_size) {
+    snprintf(why, nwhy, "the firmware has not mapped its save area");
+    return NULL;
+  }
+  if (at < save_base || (uint64_t)at + size > (uint64_t)save_base + save_size) {
+    snprintf(why, nwhy, "outside the save area 0x%08x..0x%08x", (unsigned)save_base, (unsigned)(save_base + save_size));
+    return NULL;
+  }
+  return flash.mem + (at - flash.base);
 }
 
 /* Split the reply into lines that end in the newline; fields separated by one
@@ -779,6 +865,55 @@ static void run_directives(void) {
       event("%s -> %s %ld rows, largest deviation %.3e", d->text, ok ? "pass" : "FAIL", d->points, worst);
       if (!ok) nchecks_failed++;
       free(v);
+      break;
+    }
+    case D_EXPECT_REPLY: {
+      size_t n = 0;
+      const uint8_t *r = reply(&n, why, sizeof why);
+      if (!r) {
+        event("%s -> FAIL %s", d->text, why);
+        nchecks_failed++;
+      } else if (n != d->nbytes || (n && memcmp(r, d->bytes, n))) {
+        char got[512];
+        escaped(got, sizeof got, r, n);
+        event("%s -> FAIL the reply is \"%s\" (%zu bytes)", d->text, got, n);
+        nchecks_failed++;
+      } else {
+        event("%s -> pass %zu bytes", d->text, n);
+      }
+      break;
+    }
+    /* P-CHECKSUM (docs/rust-port/INVENTORY.md): from zero, rotate the sum left
+     * by one and add each little-endian word; the last word of the record is
+     * the checksum of all the words before it. */
+    case D_EXPECT_FLASH_RECORD:
+    case D_EXPECT_FLASH_ERASED: {
+      const uint8_t *m = flash_bytes(d->at, d->size, why, sizeof why);
+      if (!m) {
+        event("%s -> FAIL %s", d->text, why);
+        nchecks_failed++;
+      } else if (d->kind == D_EXPECT_FLASH_ERASED) {
+        uint32_t k = 0;
+        while (k < d->size && m[k] == 0xFF) k++;
+        if (k < d->size) {
+          event("%s -> FAIL the byte at 0x%08x is 0x%02x", d->text, (unsigned)(d->at + k), m[k]);
+          nchecks_failed++;
+        } else {
+          event("%s -> pass %u bytes erased", d->text, (unsigned)d->size);
+        }
+      } else {
+        uint32_t magic = le32(m), stored = le32(m + d->size - 4), sum = 0;
+        for (uint32_t k = 0; k < d->size - 4; k += 4) sum = ((sum << 1) | (sum >> 31)) + le32(m + k);
+        if (magic != d->magic) {
+          event("%s -> FAIL magic 0x%08x", d->text, (unsigned)magic);
+          nchecks_failed++;
+        } else if (sum != stored) {
+          event("%s -> FAIL checksum 0x%08x, the record holds 0x%08x", d->text, (unsigned)sum, (unsigned)stored);
+          nchecks_failed++;
+        } else {
+          event("%s -> pass magic, checksum 0x%08x", d->text, (unsigned)sum);
+        }
+      }
       break;
     }
     case D_END:

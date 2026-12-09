@@ -469,7 +469,7 @@ impl CdcPipeModel {
         let ptr = NonNull::new(unsafe { shim_cdc_new(max_bytes) }).expect("cdc_pipe alloc");
         Self { ptr, max_bytes, limit_hit: None }
     }
-    fn check_c_error(&mut self) -> Result<(), LimitExceeded> {
+    fn check_c_error(&mut self, attempted: usize) -> Result<(), LimitExceeded> {
         if let Some(err) = &self.limit_hit {
             return Err(err.clone());
         }
@@ -480,7 +480,7 @@ impl CdcPipeModel {
             } else {
                 // SAFETY: `self.ptr` is valid and initialized.
                 let bytes = unsafe { shim_cdc_total_bytes(self.ptr.as_ptr()) };
-                LimitExceeded::ConsoleBytes { bytes, cap: self.max_bytes }
+                LimitExceeded::ConsoleBytes { bytes, attempted, cap: self.max_bytes }
             };
             self.limit_hit = Some(err.clone());
             return Err(err);
@@ -493,7 +493,7 @@ impl CdcPipeModel {
         }
         // SAFETY: `self.ptr` is exclusively owned; `bytes` is valid for `bytes.len()`.
         unsafe { shim_cdc_host_send(self.ptr.as_ptr(), bytes.as_ptr(), bytes.len()) };
-        self.check_c_error()
+        self.check_c_error(bytes.len())
     }
     pub fn rx_available(&self) -> usize {
         // SAFETY: `self.ptr` is valid and initialized.
@@ -509,7 +509,7 @@ impl CdcPipeModel {
         }
         // SAFETY: `self.ptr` is exclusively owned; `src` is valid for `src.len()`.
         unsafe { shim_cdc_device_write(self.ptr.as_ptr(), src.as_ptr(), src.len()) };
-        self.check_c_error()
+        self.check_c_error(src.len())
     }
     pub fn rx_reset(&mut self) {
         // SAFETY: `self.ptr` is exclusively owned and initialized.

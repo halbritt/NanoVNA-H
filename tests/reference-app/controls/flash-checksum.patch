@@ -1,0 +1,23 @@
+Negative control (not a patch-list entry): a seeded change in the flash
+record checksum. data_storage.c properties_checksum_step rotates the running
+sum right by 31 (left by one, INVENTORY P-CHECKSUM); the control rotates it
+right by 30. The firmware writes and verifies its records with the same
+changed sum, so its replies do not change. run.sh check builds S2 with this
+change at O2 and requires that flash.bin and events.log differ from the clean
+run, and that the run exits 1: expect-flash record computes the documented
+checksum itself, so each of its three record checks must fail.
+# must-change: flash.bin events.log
+# scenario: S2
+# must-exit: 1
+
+--- a/data_storage.c
++++ b/data_storage.c
+@@ -39,7 +39,7 @@
+   const uint32_t *p = (const uint32_t *)start;
+   len = (len + sizeof(uint32_t) - 1) / sizeof(uint32_t);
+   while (len-- > 0)
+-    value = __ROR(value, 31) + *p++;
++    value = __ROR(value, 30) + *p++;
+   return value;
+ }
+ 

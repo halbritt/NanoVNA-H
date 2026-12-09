@@ -80,9 +80,9 @@ The Python driver runs from a venv whose packages are pinned with hashes
 Build output goes under `~/.cache/build/nanovna-rust-port/reference-c/`, and
 `run.sh` refuses a build directory under `/tmp`.
 
-Results for this revision: `run.sh check` exits 0 in 1–2 minutes on the
-shared build host. It writes 22 fixture files (1,090,341 bytes, 4,840 rows),
-and 84 of 84 controls behave as designed.
+Results for this revision: `run.sh check` exits 0 in about 2 minutes on the
+shared build host. It writes 28 fixture files (2,963,260 bytes, 7,679 rows),
+and 172 of 172 controls behave as designed.
 
 ## 2. Oracles and what each build proves
 
@@ -126,7 +126,7 @@ was found at the baseline, and what was done about each:
 |---|---|---|
 | Struct layout | `arm/layout.c` is compiled with the exact command line the production build used for `main.c`. Its 59 offsets and sizes per target equal the host's. The image objects `config` and `current_props` are 116 and 4,252 bytes (F072) and 116 and 16,252 bytes (F303). | The ARM compiler governs layout; the host is checked against it. |
 | Float contraction | F303 contracts. `calculate_gamma` fuses `rr` (`vfma.f32` at H4.elf 0x080095ac) and both numerators (0x0800960c, 0x08009610). `vna_sincosf` fuses both interpolations (0x080120e6, 0x080120ea). F072 is soft float. The host build (SSE, no FMA, `-ffp-contract=off`) matches F072 bit for bit on every non-exempt case. | F303 floats are judged against exact references. The host is a functional cross-check for F303, not an oracle. |
-| Compiler transforms (`-ffast-math`) | Both images compute the DSP step as `(float)offset * 0x36aec33e` (fl(1/192000)), not as a division: H.elf `generate_DSP_Table` 0x0800943c, H4.elf 0x08009488. R01 reports one division replaced by a reciprocal in `apply_CH0_error_term`. T04 reports reassociation in the F072 `fft` and `vna_cbrtf`. | F072 bit-exactness is claimed only where the image's operation sequence was read from its disassembly and an independent model reproduces it on every case. |
+| Compiler transforms (`-ffast-math`) | Both images compute the DSP step as `(float)offset * 0x36aec33e` (fl(1/192000)), not as a division: H.elf `generate_DSP_Table` 0x0800943c, H4.elf 0x08009488. R01 reports one division replaced by a reciprocal in `apply_CH0_error_term`; H.elf does the same in Es and Et, and H4.elf divides twice (section 3.7). T04 reports reassociation in the F072 `fft` and `vna_cbrtf`. | F072 bit-exactness is claimed only where the image's operation sequence was read from its disassembly and an independent model reproduces it on every case. |
 | x87 excess precision | None: x86-64 SSE. `FLT_EVAL_METHOD == 0` is asserted at compile time (`oracle_core.c:24`). `gen.py` refuses an MXCSR with flush-to-zero, denormals-are-zero or non-nearest rounding. | — |
 | Plain `char` | Signed on x86-64, unsigned on ARM (`__CHAR_UNSIGNED__`; found in review R10). The covered sources use plain `char` only for ASCII strings and declarations. | The host is built with `-funsigned-char`, which later subjects (chprintf, console, Touchstone) need. |
 | Enum size | 4 bytes on x86-64; on ARM the smallest type that holds the values (both images: `Tag_ABI_enum_size: small`). No struct that the covered subjects read holds an enum (`config_t`, `properties_t`). | The host is built with `-fshort-enums`, so that later subjects whose structs hold enums lay out as on ARM. The fixtures are unchanged by it. |
@@ -150,6 +150,9 @@ was found at the baseline, and what was done about each:
 | Gamma F303 | `dsp/gamma-F303.vec` | exact reference | F303 image and host both within the bound | bound |
 | sincos F072 | `math/sincos-F072.vec` | F072 image | host; Python model; conversion model (libgcc); exact reference | exact |
 | sincos F303 | `math/sincos-F303.vec` | exact reference; out-of-range angles: F303 image, or the F072 rule (`oracle contract`, section 3.3) | F303 image within the bound; Python model of the image; conversion model (VCVT, and libgcc on the contract rows) | bound; contract rows bit for bit |
+| Calibration terms | `cal/eterm-{T}.vec` | F072 image; F303: exact reference, with decisions and unbounded values from the F072 image (section 3.7) | Python model of each image; source formulas; F303 image within the bound | F072 exact; F303 bound per value |
+| Calibration interpolation | `cal/interpolate-{T}.vec` | as above | as above | as above |
+| Calibration correction | `cal/apply-{T}.vec` | as above | as above | as above |
 
 ## 3. Numerical acceptance policy
 
@@ -489,6 +492,202 @@ measurement must show:
 - zero missed half-buffers;
 - the Rust/C worst-case ratio, per cell and overall.
 
+### 3.7 Calibration: error terms, interpolation and correction
+
+**Subjects.** The functions are static in `main.c`:
+
+- `cal.eterm`: `cal_done()` (`main.c:2167`) on a one-point calibration. It
+  calls `eterm_calc_es`, `eterm_calc_er(±1)` and `eterm_calc_et`, sets the
+  defaults and the status flags. The arithmetic of each point does not
+  depend on the number of points, so one point is enough.
+- `cal.interpolate`: `cal_interpolate(-1, f, data)` (`main.c:2206`) after
+  `si5351_set_band_mode(band_mode)`, with `config._harmonic_freq_threshold`
+  set by the row.
+- `cal.apply`: `apply_CH0_error_term` and `apply_CH1_error_term`
+  (`main.c:2044`, `2057`) at one point of `sweep()`.
+
+**Harness** (`arm/calexec.py`). It runs the unmodified images; no byte is
+changed.
+
+- `cal_done` and `cal_interpolate` are called directly. Every cell of the
+  calibration table holds the NaN `0x7fc00001` except the cells that the row
+  gives. An implementation that reads another point therefore gives a NaN and
+  fails. The calls keep the `armexec` checks: the write allow-list
+  (`current_props`, `redraw_request`, `lastsaveid`, or the output), poisoned
+  outputs, canaries and the sentinel return. The harness also counts the
+  entries of `eterm_calc_er` and `memcpy`, which show the branch taken.
+- GCC inlined both corrections into `sweep()`, so `sweep()` runs whole, with
+  mask `channels | SWEEP_APPLY_CALIBRATION`. Code hooks at function entries
+  answer the drivers:
+  - `si5351_set_frequency` returns 0;
+  - `tlv320aic3204_select` returns;
+  - `calculate_gamma` stores the next queued sample as the measured value;
+  - the two `WFI` in `DSP_WAIT` clear `wait_count` and are skipped;
+  - `lcd_fill` and `applyEDelay` must not be reached.
+
+  The timer and GPIO regions are mapped as RAM that reads zero. Each sweep
+  must consume every queued sample, call `calculate_gamma` once per channel
+  and point, enter `cal_interpolate` once per point and return 1.
+- `band_modes` and the initial harmonic threshold are read from both images
+  and must equal `si5351.c`.
+
+**F072: exact.** The compiled order was read from H.elf. Each function of
+`py/models.py` cites its address range. With `-ffast-math`, GCC changed the
+written order in these ways:
+
+- **Es** (inlined in `cal_done` 0x08007d10, at 0x08007d6c–0x08007e56): Ed
+  cancels in the denominator, so a + jb = open − short. The numerator is
+  `((open + short) − Ed) − Ed` per component. One reciprocal `1.0f/d` and
+  two products replace the two divisions.
+- **Er** (`eterm_calc_er` 0x0800533c): the negations move into the operands.
+- **Et** (0x08007ef0–0x08007f6c): conj(e)·(1/|e|²), one reciprocal.
+- **CH0** (`sweep` 0x08006a28, at 0x08006b64): `err = (s'r·Es_r + Er_r) −
+  s'i·Es_i` and `eri = (s'r·Es_i + s'i·Es_r) + Er_i`, then one reciprocal of
+  `err² + eri²`. R01 reported this reciprocal.
+- **CH1** (0x08006cc0): the enhanced factor is `(Es_i·d1 + 1) − Es_r·d0`.
+- **Interpolation** (`cal_interpolate` 0x0800550c): `((hi − lo)·k) + lo`,
+  with `k = fl(fl(f − src_f0)/fl(delta))`, ±1.0f at a harmonic boundary.
+
+The models reproduce H.elf on every row that H.elf runs: every F072 row,
+and the inputs of every F303 row except 115 interpolation rows. Those rows
+have more calibration points than H.elf's 101-point table, so their expected
+values come from the model. The rule is `exact`, and `nan_any` for a NaN
+value. Columns `exact` and `tol` are informational on F072. They let the
+judge say whether a failing value is inside the derived bound.
+
+**F303: bound.** The expected values are H.elf's results for the same
+inputs, because Rust uses the H order on both targets (COMPAT.md, "F303
+reciprocal in calibration division"). The rules are per output value:
+
+- A computed value with a finite bound has rule `bound`: it must be finite,
+  with |out − exact| ≤ tol.
+- Every other value is judged against H.elf's result, bit for bit (`exact`),
+  or with a NaN matching any NaN (`nan_any`). These are copies, constants,
+  guard results, an unmeasured channel (+0 +0), and computed values without
+  a finite bound.
+- The decisions follow H.elf. These are the guards `d <= 1e-12f ||
+  isnan(d)` with d summed unfused (the COMPAT row: unfused sums on H and on a
+  test-only H4), the branches of `cal_done`, the status flags and the
+  interpolation window.
+
+**The bound** (`refmath.Err`). Each value carries an exact rational v, the
+value of the H.elf tree for exact inputs, and a bound e on the error of the
+computed value:
+
+- inputs: e = 0;
+- an integer conversion (`f − src_f0`, `delta`): its actual rounding error;
+- a sum or difference: e = e₁ + e₂ + u(|v| + e₁ + e₂);
+- a product: p = |v₁|e₂ + |v₂|e₁ + e₁e₂, then e = p + u(|v| + p) + 2⁻¹⁵⁰;
+- a reciprocal or quotient: the propagated error when the denominator's
+  bound is below its value, plus u(|v| + p) + 2⁻¹⁵⁰;
+- each bound is rounded up to 64 significant bits.
+
+A value has no finite bound when an intermediate may reach 2¹²⁸ − 2¹⁰³ (it
+may overflow) or when a denominator's bound reaches its value. Otherwise
+tol = e + |v − binary64(v)|, rounded up to binary64. Here u = 2⁻²⁴.
+
+The same bound covers the evaluations that the policy allows:
+
+- **Fused multiply-adds.** A fused step rounds once where the tree rounds
+  twice. Its error is at most the propagated error plus one rounding of the
+  sum, and the product's 2⁻¹⁵⁰ covers a subnormal result.
+- **Division in place of the reciprocal.** x/d rounds once. Its propagated
+  error, (|x|e_d/|d| + e_x)/(|d| − e_d), is at most the product's p with
+  the reciprocal's bound, and the reciprocal adds a rounding of its own.
+
+**Source check.** In every row, v equals the source formula of `main.c`
+evaluated in exact complex arithmetic (`refmath.es_source` … `ch1_source`),
+so the compiler's transforms change only the rounding.
+
+**The F303 image** (column `image`, informational). It fuses the
+multiply-adds, divides twice, and decides the guards with a fused d:
+
+- `cal_done` 0x08007ee8: Es at 0x08007f30–0x08007fa2, Et at 0x08008038;
+- `eterm_calc_er` 0x0800582c;
+- `cal_interpolate` 0x08005940: `fma(hi − lo, k, lo)`;
+- `sweep` 0x08006d8c: CH0 at 0x08006ea4, CH1 at 0x08006f8c.
+
+A Python model of that order (`models.*_h4`) reproduces H4.elf on every row.
+H4.elf is within the bound on every bound value, except the values that
+depend on a guard in the 25 rows of classes `fused_es` and `fused_et` (Es
+and Er, or Et). In those rows d lies within one rounding of 1e-12f, and the
+fused d decides the guard the other way. On values without a bound, H4.elf
+differs from H.elf in 24 values (those `fused_*` rows) and in 37
+`cal.apply` values (28 `ill_conditioned`, 9 `extreme`), where the result
+depends on rounding. The port reproduces the H order there, and the
+controls show that the shipped H4 results fail on exactly those values.
+
+**Measured bounds** (F303 fixtures). The width of a bound is tol in units of
+u·max(|exact_re|, |exact_im|) of its output:
+
+| Fixture | bound / exact / nan_any values | ≤ 8u | ≤ 32u | ≤ 1024u | > 1024u |
+|---|---|---|---|---|---|
+| `cal/eterm-F303.vec` | 2,038 / 2,647 / 45 | 1,576 | 431 | 17 | 14 (`degenerate` 10, `random_bits` 4) |
+| `cal/interpolate-F303.vec` | 2,473 / 1,258 / 29 | 2,462 | 4 | 7 | 0 |
+| `cal/apply-F303.vec` | 1,418 / 668 / 190 | 782 | 511 | 48 | 77 (`ill_conditioned` 57, `extreme` 20) |
+
+The wide bounds are near-singular inputs whose results depend on rounding.
+The F072 order and the variants in section 5 are within every bound, and
+H4.elf is within every bound outside the values named above.
+
+**Classes.**
+
+- **`cal.eterm`** (473 rows on each target):
+  - `device_terms` (101 rows): raw standards made from the bench unit's
+    slot-0 calibration (status 0x1f1, 101 points, 50 kHz–900 MHz):
+    load = Ed, open = Ed + Er/(1 − Es), short = Ed − Er/(1 + Es),
+    thru = Ex + 1/Et, isoln = Ex, computed in binary64 and rounded to
+    binary32. They are synthetic inputs made from device data, not
+    measurements.
+  - `full`, `partial` (every combination of the five raw standards; some
+    slots hold solved terms), `status_bits` (random status words, and words
+    with APPLY set but no standard or term, where `cal_done` must keep
+    APPLY) and `grid` (the INTERPOLATED flag against the sweep grid).
+  - `threshold_es` and `threshold_et`: a lattice around |d| = 1e-12f, and
+    pairs whose unfused d is 1e-12f itself, the binary32 below it or the
+    binary32 above it. On F303, the rows where the fused d decides
+    differently are named `fused_es` and `fused_et`.
+  - `degenerate` (open = short, thru = isoln, underflow, overflow,
+    subnormals, zeros), `nonfinite` and `random_bits`.
+- **`cal.interpolate`** (379 F072 and 376 F303 rows):
+  - `interp`, `endpoint`, `exact_point` (f on a calibration point, a copy);
+  - `harmonic`: f beside a band limit, extrapolated from the previous or the
+    next two points, and the limits at the first and last points (copies);
+  - `band_mode`: modes 1, 2, 3 and 255 (3 and above select mode 0);
+  - `threshold`: thresholds 0, 1, 19, 20, 2³² − 1, 60 and 150 MHz, and
+    default + 1 MHz, including rows where only the threshold moves the
+    window;
+  - `convert` (spans above 2²⁴, where the conversions round), `tiny_span`
+    (spans of 2–60 Hz over many points, so delta is 0, where k = 0, or 1),
+    `one_point`, `nonfinite` and `random_bits`.
+- **`cal.apply`** (569 rows on each target):
+  - `device_terms` (101 rows): the bench unit's terms at each point with a
+    synthetic Γ (|Γ| ≤ 1) and S21, measured back through the terms;
+  - `typical` and `raw_random`, for each channel mask and enhanced setting;
+  - `ill_conditioned` (Er + Es·S11m′ small), `singular` (Es = Er = 0, so
+    sq = 0 and S11a is a NaN), `extreme`, `nonfinite` and `status_bits`.
+
+**Undefined behaviour.** `cal_interpolate` divides by `src_points =
+cal_sweep_points − 1` (`main.c:2223–2224`) when the calibration has one point
+and start < f < stop. No row has that input. The firmware does not create
+it: `set_sweep_points` clamps to at least 21 points (`main.c:1464`), the SD
+CAL loader rejects fewer than 21 (`ui.c:2028`), and
+`restore_after_cal_read_error` does too (`main.c:1157`). Only a saved slot
+with a valid checksum and `_cal_sweep_points < 2` would reach it, because
+`caldata_recall` checks `_sweep_points` but not `_cal_sweep_points`
+(`data_storage.c:138`). The same slot with `_cal_sweep_points` 0 (`src_points`
+wraps to 65535) or above `POINTS_COUNT` makes the call read outside
+`cal_data`. These paths need `idx = -1`, which `sweep()` passes when
+INTERPOLATED is set; `update_frequencies` sets it whenever the sweep grid
+differs from the calibration grid (`main.c:1740`). Class `one_point` covers the
+one-point calibration where the call copies: f at or outside start and stop.
+
+**Decision** (lead, ledger `compat-cal-points-recall`): the port's recall
+rejects a slot whose `_cal_sweep_points` is outside the range in which C's
+`cal_interpolate` is defined (0, 1, or above `POINTS_COUNT`), with the same
+result as for a bad `_sweep_points`. The storage owner implements it with a
+test and a COMPAT row; the calibration fixtures do not test recall.
+
 ## 4. Fixtures and provenance
 
 **Format.** `nanovna-fixture 1`, defined in `tests/reference-c/py/fixture.py`:
@@ -598,11 +797,11 @@ The full provenance, including the console record, is in
 ## 5. Negative controls
 
 `tests/reference-c/py/controls.py` (run by `run.sh check` and `run.sh
-controls`) defines 84 controls:
+controls`) and `controls_cal.py` define 172 controls:
 
-- 20 positive controls: correct independent implementations that the judge
+- 50 positive controls: correct independent implementations that the judge
   must accept, and an unchanged fixture copy passed through the command.
-- 64 negative controls: deliberate mutations that the judge must reject.
+- 122 negative controls: deliberate mutations that the judge must reject.
 
 The negative controls include:
 
@@ -636,6 +835,33 @@ The negative controls include:
     rows.
 - **Layout:** one offset moved by 4 bytes.
 - **Device:** one bit flipped in slot 0; `_sweep_points` read 2 bytes early.
+- **Calibration** (`controls_cal.py`; the positive controls recompute every
+  output from the row's inputs with `py/models.py`):
+  - both targets, must fail: the guard with `<` instead of `<=`, or without
+    `isnan`; the open-only branch with `eterm_calc_er(-1)`; Et not
+    conjugated; APPLY never set, or recomputed from its condition (cleared
+    where no term is present); INTERPOLATED never set, or kept from before
+    the call; lo and hi swapped; harmonic boundaries ignored; interpolation
+    with k = 0 where the call copies a point; the default threshold for
+    every row; the enhanced response ignored; 1 + Es·S11a; Ex not
+    subtracted; a CH1-only sweep corrected with S11m instead of +0 +0;
+    1.0 where the expected value is NaN (on every NaN value). Another NaN
+    payload must pass.
+  - F072, must fail: **one ulp in one value**; Es, CH0 and the CH1 enhanced
+    factor as written; division instead of the reciprocal; the fused
+    interpolation; k from the exact quotient; the H4 order of the terms
+    with unfused guards, and the H4 order of the corrections.
+  - F303, must pass on every bound value: division instead of the
+    reciprocal (as test-only H4, built with `-ffp-contract=off`, divides),
+    the H4 order of the terms with unfused guards (fused, divided), the
+    fused interpolation, k from the exact quotient, the H4 order of the
+    corrections, column `image`, and the binary32 nearest to the exact
+    value. On the values without a bound each must pass where it equals the
+    H order, and otherwise fail on exactly the values where it differs
+    (`cal.apply`: 10 for division, 37 for the H4 order and the image).
+  - F303, must fail: the first binary32 above exact + tol, on every bound
+    value; the shipped H4 guards, and column `image`, on the `fused_*`
+    rows.
 - **Console data:** one ulp added to one value; rounding toward zero; S11 and
   S21 values swapped; the first read used for both reads. The last two must
   fail on every value that differs. The positive control parses each decimal
@@ -839,10 +1065,10 @@ The full assessment is in the T02 notice to the lead.
   will come from C built with the corrected table (a test-only build) and an
   independent exact DFT, with a bound derived for the radix-2 binary32
   transform. The F303 FFT (RBIT) is judged against the same exact DFT.
-- **Calibration** error terms, application and interpolation (`main.c`
-  static functions). R01 reports a division turned into a reciprocal there,
-  so the F072 order must be read from the image. These need a bound that
-  accounts for conditioning.
+- **Calibration flow:** `cal_collect` (`main.c:2078`), which averages the
+  measured standards into the table, and `sweep()` with
+  `SWEEP_USE_INTERPOLATION` (`main.c:1310`). The fixtures cover `cal_done`,
+  `cal_interpolate` and the two corrections that these call.
 - **Frequency grid arithmetic.**
 - **`chprintf` formats.**
 - **Touchstone and CAL** write and parse, including the SD files above.

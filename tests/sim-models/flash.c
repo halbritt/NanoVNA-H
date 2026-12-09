@@ -37,7 +37,7 @@ int flash_model_program(flash_model *f, uint32_t addr, const uint16_t *src, uint
       p[1] = (uint8_t)(src[done] >> 8);
     }
   }
-  f->programs++;
+  f->programs += done; /* half-words written: one program operation each (flash.h) */
   if (rc) f->errors++;
   return rc;
 }

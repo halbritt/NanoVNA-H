@@ -70,6 +70,12 @@ fn tokenize(line: &str, lineno: usize) -> Result<Vec<Token>, String> {
                     raw.push(bytes[i]);
                     i += 1;
                 } else {
+                    if bytes[i] < 0x20 || bytes[i] > 0x7e {
+                        return Err(format!(
+                            "line {lineno}: raw control or non-ASCII byte 0x{:02x} in a string (use \\xHH)",
+                            bytes[i]
+                        ));
+                    }
                     raw.push(bytes[i]);
                     i += 1;
                 }

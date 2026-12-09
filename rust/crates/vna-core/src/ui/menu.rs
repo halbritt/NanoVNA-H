@@ -80,7 +80,9 @@ pub const fn item_h4(kind: u32, data: u8, label: u16, reference: u16) -> u32 {
 }
 
 /// The item at `index` of the packed table. An index outside the table gives
-/// the end of a menu, so no access can fail.
+/// the end of a menu, so no access can fail. Out of line: its callers are
+/// smaller with a call than with the table read (20 B on the H).
+#[inline(never)]
 pub fn item_at(index: u16) -> Item {
     Item(
         ITEMS
@@ -182,7 +184,9 @@ pub fn draw<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mask: u32) {
 }
 
 /// `1 << selection` of ui.c:3092, 3100 and 3109. With no selection (-1) the
-/// Thumb shift gives zero, so no button is redrawn.
+/// Thumb shift gives zero, so no button is redrawn. Out of line: the probe
+/// is 12 B smaller on the H.
+#[inline(never)]
 fn selection_bit(selection: i8) -> u32 {
     1u32.checked_shl(selection as u32).unwrap_or(0)
 }

@@ -279,12 +279,12 @@ mod tests {
         assert_eq!(uart.write(b"12345678", Ticks::ZERO), 4);
         assert_eq!(upipe.borrow().tx_bytes(), b"1234");
 
-        // F3: byte cap aborts immediately via SimAbort(ConsoleBytes).
+        // F3 + R33b nit: byte cap aborts immediately via SimAbort(ConsoleBytes) with attempted len.
         let big = [b'X'; 200];
         let abort = catch_sim_abort(|| {
             let _ = cdc.write(&big, Ticks::ZERO);
         });
-        assert!(matches!(abort, Err(LimitExceeded::ConsoleBytes { .. })));
+        assert!(matches!(abort, Err(LimitExceeded::ConsoleBytes { attempted: 200, cap: 128, .. })));
     }
 
     #[test]
@@ -381,7 +381,7 @@ run for 300ms
 frame main
 send \"info\\r\"
 run until console-wait
-send \"café\\r\"
+send \"caf\\xc3\\xa9\\r\"
 send \"data 0\\r\"
 run until console-wait limit 10s
 expect-magnitude data s=0.5 points=101 tol=1e-4
@@ -391,11 +391,13 @@ end
         assert_eq!(sc.name, "S0_m1");
         assert_eq!(sc.board, BoardKind::F072);
         assert_eq!(sc.directives.len(), 8);
-        // F9: non-ASCII UTF-8 bytes inside send string must not be double-encoded.
+        // F9 + R33b nit: \xHH preserves raw bytes without UTF-8 double-encoding; raw non-ASCII is rejected (matching runner.c:305).
         assert_eq!(
             sc.directives[4],
             Directive::Send { line: 9, bytes: b"caf\xc3\xa9\r".to_vec() }
         );
+        let raw_non_ascii = good.replace("\\xc3\\xa9", "é");
+        assert!(parse_scenario(&raw_non_ascii).is_err());
         assert!(parse_scenario("scenario missing_header\nend\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 5us\nend\n").is_err());

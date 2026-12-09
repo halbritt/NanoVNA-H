@@ -48,7 +48,20 @@ OUTPUTS = {
     "dsp.accumulate": ("acc",),
     "dsp.gamma": ("gamma",),
     "math.sincos": ("sin", "cos"),
+    "cal.eterm": ("ed", "es", "er", "et", "ex", "status_out"),
+    "cal.interpolate": ("ed", "es", "er", "et", "ex"),
+    "cal.apply": ("s11a", "s21a"),
 }
+
+# The complex outputs of the calibration subjects.  Their values, re before
+# im in the order of the output columns, have one rule each in column rule,
+# and exact and tol hold the reference and tolerance in the same positions.
+CAL_PAIRS = {
+    "cal.eterm": ("ed", "es", "er", "et", "ex"),
+    "cal.interpolate": ("ed", "es", "er", "et", "ex"),
+    "cal.apply": ("s11a", "s21a"),
+}
+_CAL_RULES = {"F072": ("exact", "nan_any"), "F303": ("exact", "nan_any", "bound")}
 
 
 def _f32(tok):
@@ -98,6 +111,11 @@ def judge(header, columns, fixture_rows, candidate_rows):
                   image) or contract (F303 rows outside the domain where COMPAT.md
                   compares H4.elf); a fixture row whose marking does not fit its
                   rule and angle is malformed, and failures name the oracle.
+      cal.eterm, cal.interpolate, cal.apply: one rule per output value
+                  (column rule, re before im in the order of the output
+                  columns); status_out equal.  F072 uses exact and nan_any, F303
+                  also bound; a fixture row whose rules do not fit its target
+                  and expected values is malformed (cal_rule_problem).
     """
     subject = header["subject"]
     if subject not in OUTPUTS:
@@ -126,6 +144,11 @@ def judge(header, columns, fixture_rows, candidate_rows):
             if problem:
                 fails.append((i, f"malformed fixture row: {problem}"))
                 continue
+        if subject in CAL_PAIRS:
+            problem = cal_rule_problem(subject, header.get("target"), f)
+            if problem:
+                fails.append((i, f"malformed fixture row: {problem}"))
+                continue
         for name, _typ in columns:
             if name not in outs and f[name] != c[name]:
                 fails.append((i, f"input column {name} changed"))
@@ -134,6 +157,8 @@ def judge(header, columns, fixture_rows, candidate_rows):
             fails += [(i, tag + m) for m in _judge_gamma(f, c)]
         elif subject == "math.sincos":
             fails += [(i, tag + m) for m in _judge_sincos(f, c)]
+        elif subject in CAL_PAIRS:
+            fails += [(i, m) for m in _judge_cal(subject, f, c)]
         else:
             for name in outs:
                 want, got = f[name], c[name]
@@ -188,6 +213,57 @@ def _judge_gamma(f, c):
 
 def _judge_sincos(f, c):
     return _judge_rule(f["rule"], ("sin", "cos"), f, c, f["exact"], f["tol"])
+
+
+def _cal_values(names, row):
+    """[("es.re", token), ("es.im", token), ...] of the complex outputs names."""
+    return [(f"{name}.{part}", tok) for name in names for part, tok in zip(("re", "im"), row[name])]
+
+
+def _judge_cal(subject, f, c):
+    pairs = CAL_PAIRS[subject]
+    out = []
+    for i, ((label, want), (_l, got)) in enumerate(zip(_cal_values(pairs, f), _cal_values(pairs, c))):
+        out += _judge_rule(f["rule"][i], (label,), {label: want}, {label: got}, [f["exact"][i]], [f["tol"][i]])
+    if "status_out" in f and f["status_out"] != c["status_out"]:
+        out.append(f"status_out {c['status_out']} != {f['status_out']}")
+    return out
+
+
+def cal_rule_problem(subject, target, f):
+    """Return why a calibration fixture row's rules do not fit its target and
+    its expected values, or None.  Each output value has one rule:
+      exact     the expected value is not a NaN;
+      nan_any   the expected value is a NaN;
+      bound     F303 only: the expected value (the F072 order's) is finite,
+                tol > 0, and the value is within its own bound.
+    On F303 an exact or nan_any value has exact = tol = 0 (no arithmetic, or
+    no finite bound); on F072 exact and tol are informational and finite."""
+    pairs = CAL_PAIRS[subject]
+    allowed = _CAL_RULES.get(target)
+    if allowed is None:
+        return f"target {target} has no calibration rules"
+    n = 2 * len(pairs)
+    for col in ("rule", "exact", "tol"):
+        if not isinstance(f.get(col), list) or len(f[col]) != n:
+            return f"{subject} needs {n} values in column {col}"
+    for i, (label, want) in enumerate(_cal_values(pairs, f)):
+        rule, ex, tol = f["rule"][i], _f64_value(f["exact"][i]), _f64_value(f["tol"][i])
+        if rule not in allowed:
+            return f"{label}: rule {rule} is not used for {subject} on {target}"
+        if not (math.isfinite(ex) and math.isfinite(tol)) or tol < 0:
+            return f"{label}: exact and tol must be finite, tol >= 0"
+        if (rule == "nan_any") != _is_nan32(_f32(want)):
+            return f"{label}: rule {rule} does not fit the expected value {want}"
+        if rule == "bound":
+            if tol <= 0.0:
+                return f"{label}: rule bound needs tol > 0"
+            ok, why = _within(want, f["exact"][i], f["tol"][i])
+            if not ok:
+                return f"{label}: the expected value is outside its own bound ({why})"
+        elif target == "F303" and (ex != 0.0 or tol != 0.0):
+            return f"{label}: rule {rule} on F303 has exact and tol 0"
+    return None
 
 
 def outside_f303_sincos_domain(angle_bits):
@@ -268,6 +344,11 @@ def self_check(root):
                 break
             if header["subject"] == "math.sincos":
                 problem = sincos_oracle_problem(header["target"], vals)
+                if problem:
+                    problems.append(f"{rel}: row {i}: {problem}")
+                    break
+            if header["subject"] in CAL_PAIRS:
+                problem = cal_rule_problem(header["subject"], header["target"], vals)
                 if problem:
                     problems.append(f"{rel}: row {i}: {problem}")
                     break
