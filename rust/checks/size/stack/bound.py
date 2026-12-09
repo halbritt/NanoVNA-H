@@ -33,8 +33,10 @@ depth of the instruction. A branch past the start of another function (libgcc's 
 paths) counts as a call of that whole function; a branch to no function stops the tool. A
 computed jump through pc is a jump table, and every entry is read: an entry inside the function
 is an edge of its graph, an entry elsewhere is a call at the depth of the jump. LLVM's inline
-table (`add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1; add pc, rN`) and its inline table
-of addresses (`adr rT, TABLE; ...; ldr rN, [rT, rI]; mov pc, rN`) are read up to the first
+tables (`add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1; add pc, rN`, or `adr rM, TABLE;
+[lsls rI, rI, #1;] ldrb/ldrh rN, [rM, rI]; lsls rN, rN, #1; add pc, rN`, with no other path into
+them after the adr) and its inline table of addresses (`adr rT, TABLE; ...; ldr rN, [rT, rI];
+mov pc, rN`) are read up to the first
 instruction at or after the table or the first later constant that a pc-relative load reads. A
 table of addresses elsewhere (`ldr rT, [pc, #X]; ...; ldr rN, [rT, rI]; ...; mov pc, rN`) needs
 its number of entries from the assumption file. A jump of another form is unresolved.
@@ -134,7 +136,9 @@ Assumption file (TOML; every entry states its evidence in `why`):
   [[context]]                   in the functions that `inside` calls, directly or not, the
                                 calls to `exclude`, the calls made by `exclude_from`, the
                                 sites `exclude_sites` and the calls `exclude_calls = [[FROM,
-                                TO]...]` are not taken
+                                TO]...]` are not taken; with `direct = true`, only in the
+                                functions that `inside` calls directly (a call whose target
+                                the caller chooses, such as a closure that it passes)
   [stacks.psp] size, roots, interrupt
                                 bound = max(deepest chain, deepest interruptible chain +
                                 interrupt): the allowance is stacked only where interrupts
@@ -1292,7 +1296,7 @@ class Bound:
                                self.functions(r.get("exclude", []), "context"),
                                self.functions(r.get("exclude_from", []), "context"),
                                {a for x in r.get("exclude_sites", []) for a in self.site_keys(x)},
-                               edges))
+                               edges, bool(r.get("direct", False))))
         self.check_callers(assume)
         self.check_pins(assume)
 
@@ -1404,19 +1408,30 @@ class Bound:
         ins = flow.ins
         mn, reg = ins[k][1], ins[k][2].split(",")[1].strip()
         if mn == "add":
-            # LLVM's Thumb-1 jump table: add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1;
-            # add pc, rN (no other path into them); then the table, inline, as far as inline_end
-            # allows (the next instruction, or the constant pool that may follow the table).
+            # LLVM's Thumb-1 jump tables: add rM, pc; ldrb/ldrh rN, [rM, #OFF]; lsls rN, rN, #1;
+            # add pc, rN, or adr rM, TABLE; ...; ldrb/ldrh rN, [rM, rI]; lsls rN, rN, #1; add pc,
+            # rN with the adr at most two instructions before the load (a halfword index is
+            # scaled between them); no other path into them. Then the table, inline, as far as
+            # inline_end allows (the next instruction, or the constant pool that may follow it).
             if k < 3 or any(flow.preds[i] != [i - 1] for i in (k - 2, k - 1, k)):
                 return None
             (a0, m0, o0), (_, m1, o1), (_, m2, o2) = ins[k - 3], ins[k - 2], ins[k - 1]
+            if m1 not in ("ldrb", "ldrh") or m2 != "lsls" or o2 != f"{reg}, {reg}, #1":
+                return None
             ma = re.match(r"(r\d+), pc$", o0)
             ml = re.match(r"(r\d+), \[(r\d+), #(\d+)\]$", o1)
-            if not (m0 == "add" and ma and m1 in ("ldrb", "ldrh") and ml and ml.group(1) == reg
-                    and ml.group(2) == ma.group(1) and m2 == "lsls" and o2 == f"{reg}, {reg}, #1"):
+            mr = re.match(r"(r\d+), \[(r\d+), (r\d+)\]$", o1)
+            if m0 == "add" and ma and ml and ml.group(1) == reg and ml.group(2) == ma.group(1):
+                start = a0 + 4 + int(ml.group(3))
+            elif mr and mr.group(1) == reg:
+                j = flow.def_index(k - 2, mr.group(2))
+                mj = re.match(r"r\d+, pc, #(\d+)$", ins[j][2]) if j is not None and ins[j][1] == "add" else None
+                if not mj or j < k - 4 or any(flow.preds[i] != [i - 1] for i in range(j + 1, k + 1)):
+                    return None
+                start = ((ins[j][0] + 4) & ~3) + int(mj.group(1))
+            else:
                 return None
             w = 1 if m1 == "ldrb" else 2
-            start = a0 + 4 + int(ml.group(3))
             end = self.inline_end(f, k, start)
             data = img.read(start, end - start) if end > start else None
             if not data:
@@ -1667,7 +1682,7 @@ class Bound:
         ex_from = set().union(*(rules[i][2] for i in ctx))
         ex_s = set().union(*(rules[i][3] for i in ctx))
         ex_e = set().union(*(rules[i][4] for i in ctx))
-        sub = frozenset(ctx | {i for i, r in enumerate(rules) if f in r[0]})
+        sub = frozenset({i for i in ctx if not rules[i][5]} | {i for i, r in enumerate(rules) if f in r[0]})
         own = [] if f in ex_from else [c for c in self.calls.get(f, []) if c[1] not in ex_f and c[2] not in ex_s
                                        and (f, c[1]) not in ex_e]
         return own, sub
@@ -1996,6 +2011,15 @@ def selftest():
     rule = bound({**base, "context": [{"inside": "root", "exclude_calls": [["b", "c"]], "why": "test"}]})
     check("context rule: exclude_calls", rule.totals({X, A})[0](R), 8 + 24)
     check("context rule: exclude_calls keeps other edges", rule.totals({X, B})[0](R), 8 + 28 + 8 + 8)
+    # direct: only in the functions that `inside` calls directly (a is one of root's, c is not)
+    rule = bound({**base, "context": [{"inside": "root", "direct": True, "exclude_calls": [["a", "c"]], "why": "test"}]})
+    check("direct rule: a direct callee", rule.totals({X, B})[0](R), 8 + 28 + 8)
+    rule = bound({**base, "context": [{"inside": "root", "direct": True, "exclude_calls": [["c", "leaf"]], "why": "test"}]})
+    check("direct rule: not below a direct callee", rule.totals({X, B})[0](R), 8 + 28 + 8 + 8)
+    rule = bound({**base, "context": [{"inside": "root", "exclude_calls": [["c", "leaf"]], "why": "test"}]})
+    check("rule without direct: below a direct callee too", rule.totals({X, B})[0](R), 8 + 28 + 8)
+    rule = bound({**base, "context": [{"inside": "a", "direct": True, "exclude_calls": [["c", "leaf"]], "why": "test"}]})
+    check("direct rule: its inside's direct callee", rule.totals({X, B})[0](R), 8 + 28 + 8)
     raises("context rule: stale exclude_calls", lambda: bound({**base, "context": [{"inside": "root",
            "exclude_calls": [["b", "a"]]}]}), "does not call")
     # an except list needs the callers it depends on, and they are checked
@@ -2092,6 +2116,21 @@ def selftest():
     check("inline table of addresses", [(n, out) for f, a, n, out in tb.jumps if f == T], [(2, [K])])
     check("inline table of addresses: a call", (8, K, T + 8) in tb.calls[T], True)
     check("inline table of addresses: padding before it", [a for _, a, _, _ in tb.jumps if a == T + 8], [T + 8])
+    H = 0x1E40  # LLVM's inline halfword table after adr and a scaled index (adr reaches H + 12)
+    hcode = [(H, "push", "{r4, lr}"), (H + 2, "add", "r1, pc, #8"), (H + 4, "lsls", "r0, r0, #1"),
+             (H + 6, "ldrh", "r0, [r1, r0]"), (H + 8, "lsls", "r0, r0, #1"), (H + 10, "add", "pc, r0"),
+             (H + 16, "movs", "r0, #1"), (H + 18, "pop", "{r4, pc}")]
+    hmem = {H + 12: 1, H + 13: 0, H + 14: 2, H + 15: 0}
+
+    def hb(ins):
+        return Bound(FakeImage({**jfuncs, H: ("h", 0x14)}, {**jcode, H: ins}, jwords, mem={**hmem, **{
+            J + 10 + i: e for i, e in enumerate((1, 2, 1, 2))}}), with_g)
+    check("inline table after adr", [(n, out) for f, a, n, out in hb(hcode).jumps if f == H], [(2, [])])
+    check("inline table after adr: its edges", [5 in p for p in hb(hcode).flow[H].preds[6:]], [True, True])
+    check("inline table after another base: unresolved", [u[1] for u in hb(
+        [x if x[0] != H + 2 else (H + 2, "mov", "r1, r2") for x in hcode]).unresolved], [hex(H + 10)])
+    check("inline table after adr, another path in: unresolved", [u[1] for u in hb(
+        [x if x[0] != H + 16 else (H + 16, "b", f"{H + 4:x} <h+0x4>") for x in hcode]).unresolved], [hex(H + 10)])
     nowhere = {**jcode, M: [(M, "push", "{r7, lr}"), (M + 2, "bl", "7000 <x>"), (M + 6, "pop", "{r7, pc}")]}
     raises("branch outside every function", lambda: Bound(FakeImage(jfuncs, nowhere, jwords), with_g), "outside every function")
     controls(check, raises, failures)
