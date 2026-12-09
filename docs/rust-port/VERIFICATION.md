@@ -682,6 +682,12 @@ INTERPOLATED is set; `update_frequencies` sets it whenever the sweep grid
 differs from the calibration grid (`main.c:1740`). Class `one_point` covers the
 one-point calibration where the call copies: f at or outside start and stop.
 
+**Decision** (lead, ledger `compat-cal-points-recall`): the port's recall
+rejects a slot whose `_cal_sweep_points` is outside the range in which C's
+`cal_interpolate` is defined (0, 1, or above `POINTS_COUNT`), with the same
+result as for a bad `_sweep_points`. The storage owner implements it with a
+test and a COMPAT row; the calibration fixtures do not test recall.
+
 ## 4. Fixtures and provenance
 
 **Format.** `nanovna-fixture 1`, defined in `tests/reference-c/py/fixture.py`:
