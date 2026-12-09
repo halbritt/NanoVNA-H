@@ -2,7 +2,7 @@
 # T13a lever measurements for rust/checks/size/RESULTS.md. Scratch only: this
 # changes no workspace file, profile or rust/rust-toolchain.toml.
 #
-#   levers.sh setup            git archive and clones of the measured commits
+#   levers.sh setup            stage the measured Rust commits with the pinned firmware inputs
 #   levers.sh boot LABEL...    build agent-3611's boot image (T01) per lever and size it
 #   levers.sh e2 VARIANT...    T04's E2 cycle model and exact check per variant
 #   levers.sh table PROBE...   size.py table for every build configuration
@@ -21,13 +21,12 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 RUST=$(cd "$HERE/../../.." && pwd)
-REPO=${REPO:-$(git -C "$RUST" rev-parse --show-toplevel)}
 S=${S:-$HOME/.cache/build/nanovna-rust-port/t13a}
 C=${C_ELF:-$S/c-cb6427c-relocs/f072/H.elf}
 SIZE=(python3 "$RUST/checks/size/size.py")
 N=nightly-2026-12-07
-T01=ad90eec  # agent-3611's boot image: rust/run build-h
-T04=e24b4b9  # T04 math and DSP with the E2 model: tests/math_dsp_oracle/run e2
+T01=ad90eec476729be5313334cdb4c4a5238cdc1691  # agent-3611's boot image
+T04=e24b4b946690e4858a62b2e8bf46c8744d073ddd  # T04 math and DSP with the E2 model
 NFLAGS=$'-Zunstable-options\x1f-Cpanic=immediate-abort\x1f-Zlocation-detail=none'
 STD=(-Zbuild-std=core,compiler_builtins -Zbuild-std-features=optimize_for_size,compiler-builtins-mem)
 STD_ENV=(CARGO_UNSTABLE_BUILD_STD=core,compiler_builtins
@@ -36,27 +35,51 @@ STD_ENV=(CARGO_UNSTABLE_BUILD_STD=core,compiler_builtins
 export UV_OFFLINE=1 CARGO_NET_OFFLINE=true
 mkdir -p "$S/work"
 
-setup() {
-  if [[ ! -e $S/src/t01/.complete ]]; then
-    mkdir -p "$S/src/t01"
-    git -C "$REPO" archive "$T01" | tar -x -C "$S/src/t01" && touch "$S/src/t01/.complete"
+case ${1:-} in
+  setup|boot|e2|probeflash)
+    baseline=$("$RUST/checks/c-baseline") || exit 1
+    # Skip pre-pin scratch trees and keep links to different baseline caches apart.
+    cache_key=$(printf '%s' "$baseline" | sha256sum)
+    refs=$S/references/${cache_key%% *}
+    ;;
+esac
+
+setup() (
+  set -e
+  if [[ ! -d $refs ]]; then
+    local repo=${REPO:-} stage clone v
+    if [[ -z $repo ]]; then
+      repo=$(git -C "$RUST" rev-parse --show-toplevel)  # c-source-guard: allow (local clone source for the two pinned Rust commits)
+    fi
+    mkdir -p "$S/references"
+    stage=$(mktemp -d "$S/references/build.XXXXXXXX")
+    trap 'if [[ -d $stage ]]; then chmod -R u+w "$stage" && rm -rf -- "$stage"; fi' EXIT
+    shopt -s dotglob
+    mkdir -p "$stage/t01/rust"
+    ln -s -t "$stage/t01" -- "$baseline"/*
+    git -C "$repo" archive "$T01:rust" | tar -x -C "$stage/t01/rust"  # c-source-guard: allow (only the pinned T01 Rust subtree)
+    for v in "" -o2 -fn; do
+      clone=$stage/clone-t04$v
+      git clone --quiet --shared --no-checkout "$repo" "$clone"
+      git -C "$clone" update-ref --no-deref HEAD "$T04"
+      git -C "$clone" read-tree "$T04"
+      git -C "$clone" restore --worktree -- rust docs
+      # The historical E2 oracle verifies regular tracked files against its C pin.
+      cp -a -t "$clone" -- "$baseline"/*
+      git -C "$clone" diff --quiet
+    done
+    git -C "$stage/clone-t04-o2" apply "$HERE/t04-crate-o2.patch"
+    git -C "$stage/clone-t04-fn" apply "$HERE/t04-optimize-speed.patch"
+    mv -T "$stage" "$refs" || [[ -d $refs ]]
   fi
-  local v
-  for v in "" -o2 -fn; do
-    [[ -d $S/clone-t04$v ]] && continue
-    git clone --quiet --shared --no-checkout "$REPO" "$S/clone-t04$v"
-    git -C "$S/clone-t04$v" checkout --quiet --detach "$T04"
-  done
-  git -C "$S/clone-t04-o2" diff --quiet && git -C "$S/clone-t04-o2" apply "$HERE/t04-crate-o2.patch"
-  git -C "$S/clone-t04-fn" diff --quiet && git -C "$S/clone-t04-fn" apply "$HERE/t04-optimize-speed.patch"
   mkdir -p "$S/nofp-bin" && ln -sfn "$HERE/cargo-nofp" "$S/nofp-bin/cargo"
-  echo "setup: $S/src/t01 ($T01), $S/clone-t04{,-o2,-fn} ($T04), $S/nofp-bin/cargo"
-}
+  echo "setup: $refs/t01 ($T01), $refs/clone-t04{,-o2,-fn} ($T04), $S/nofp-bin/cargo"
+)
 
 boot() {
   local label
   for label in "$@"; do (
-    cd "$S/src/t01/rust" || exit 1
+    cd "$refs/t01/rust" || exit 1
     export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only CARGO_TARGET_DIR=$S/target/boot-$label
     local base=(build --locked --offline --release --package nanovna-h) cmd
     case $label in
@@ -69,7 +92,7 @@ boot() {
         cmd=(cargo "+$N" "${base[@]}" --target thumbv6m-none-eabi "${STD[@]}") ;;
       nightly-nofp|nightly-nofp-builtins|nightly-nofp-s)
         export CARGO_ENCODED_RUSTFLAGS=$'-Clinker-flavor=ld.lld\x1f'"$NFLAGS"
-        export CARGO_TARGET_THUMBV6M_NONE_EABI_NOFP_LINKER=$S/src/t01/rust/backend/retained-lld
+        export CARGO_TARGET_THUMBV6M_NONE_EABI_NOFP_LINKER=$refs/t01/rust/backend/retained-lld
         [[ $label == *builtins ]] && export VNA_ARITHMETIC=builtins
         [[ $label == *-s ]] && export CARGO_PROFILE_RELEASE_OPT_LEVEL=s
         cmd=(cargo "+$N" "${base[@]}" --target "$RUST/toolchain/thumbv6m-none-eabi-nofp.json" "${STD[@]}"
@@ -86,6 +109,8 @@ boot() {
 
 e2() {
   local v clone env dir
+  CHIBIOS=$("$RUST/checks/c-baseline" chibios) || return 1
+  export CHIBIOS
   for v in "$@"; do
     clone=clone-t04 env=()
     case $v in
@@ -99,7 +124,7 @@ e2() {
       nightly-ab-fn-speed) clone=clone-t04-fn env=("PATH=$S/nofp-bin:$PATH" RUSTUP_TOOLCHAIN=$N "${STD_ENV[@]}") ;;
       *) echo "e2: unknown variant $v" >&2; continue ;;
     esac
-    dir=$S/$clone/rust/crates/vna-core/tests/math_dsp_oracle
+    dir=$refs/$clone/rust/crates/vna-core/tests/math_dsp_oracle
     (cd "$dir" && env "ORACLE_DIR=$S/oracle-t04-$v" "${env[@]}" ./run e2) > "$S/t04-e2-$v.log" 2>&1
     echo "e2 exit $?" >> "$S/t04-e2-$v.log"
     (cd "$dir" && env "ORACLE_DIR=$S/oracle-t04-$v" "${env[@]}" ./run check) > "$S/t04-check-$v.log" 2>&1
@@ -168,8 +193,8 @@ probeflash() {
   # #[optimize(speed)] tree (setup's clone-t04-fn) under levers a and a+b.
   local spec label rest
   for spec in "stable-o2|--config stable --crate-opt vna-core=2" \
-              "nightly-fn|--config nightly --tree-dir t04=$S/clone-t04-fn" \
-              "nightly-nofp-fn|--config nightly-nofp --tree-dir t04=$S/clone-t04-fn"; do
+              "nightly-fn|--config nightly --tree-dir t04=$refs/clone-t04-fn" \
+              "nightly-nofp-fn|--config nightly-nofp --tree-dir t04=$refs/clone-t04-fn"; do
     label=${spec%%|*} rest=${spec#*|}
     # shellcheck disable=SC2086  # the arguments column is split on purpose
     "${SIZE[@]}" table $rest --label "$label" --probe t04 --c-elf "$C" \
