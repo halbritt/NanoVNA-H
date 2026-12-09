@@ -138,6 +138,7 @@ pub enum ImageError {
     Magic,
     Checksum,
     SweepPoints,
+    CalibrationPoints,
 }
 
 impl Config {
@@ -271,8 +272,13 @@ impl<const POINTS: usize> Properties<POINTS> {
         raw::bytes(raw::seal(self, PROPERTIES_MAGIC))
     }
 
+    /// Writable C-layout image for the two-pass SD calibration reader.
+    pub fn file_image_mut(&mut self) -> &mut [u8] {
+        raw::record_bytes(self)
+    }
+
     /// Decode a checksummed record exactly as stored. Flash recall also
-    /// checks sweep points and normalizes the calibration apply bit.
+    /// checks sweep and calibration points and normalizes the calibration apply bit.
     pub fn decode_into(&mut self, image: &[u8]) -> Result<(), ImageError> {
         raw::decode(image, self, PROPERTIES_MAGIC, 0)
     }

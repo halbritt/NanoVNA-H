@@ -6,9 +6,10 @@ T13) on the host over `vna-sim` against shared plain-C bus-level device models
 T12a whole-application C host oracle (`tests/reference-app/`), and compares
 both records with one mechanical comparator (`py/compare.py`).
 
-## Current status (M1 groundwork)
+## Current status (M1 + M2 host-sim runner and comparator)
 
-Built and verified before `rust/crates/vna-app` lands from T13:
+Built to run standalone (`80f18a9`, without `vna-app`) and integrated against
+pinned `vna-app` revisions (`HOST_SIM_HAL_PIN=5cd5427`, etc.):
 
 - `tests/sim-models/si5351_decode.{c,h}` + `test_si5351_decode.c`: plain-C11
   Skyworks/Silicon Labs AN619 register-file decoder (`0x60` I²C writes ->
@@ -19,7 +20,7 @@ Built and verified before `rust/crates/vna-app` lands from T13:
   points (`50 kHz..900 MHz`, bands `1/1` and `3/5`) of the real C `S0_m1`
   `i2c.trace`.
 - `tests/host-sim/`: standalone harness (`Cargo.toml`, `build.rs`,
-  `csrc/models_shim.c`, `src/{limits,ffi,adapters,scenario,record,lib,main}.rs`)
+  `csrc/models_shim.c`, `src/{limits,ffi,adapters,scenario,record,runner,lib,main}.rs`)
   implementing the `vna-hal` adapters (`SimDisplaySpi`/`SimLcdResetPin` over
   `lcd_ili9341` + `vna_sim::TimedSpi`, `SimI2c` over `i2c_bus` +
   `si5351_decode`, `SimFlash` over 4-byte-aligned `flash` matching the board's
@@ -30,17 +31,52 @@ Built and verified before `rust/crates/vna-app` lands from T13:
   and `delay`). `rust/crates/vna-sim` keeps `#![forbid(unsafe_code)]`; all FFI
   stays in `tests/host-sim/` with `// SAFETY:` comments and dynamic frame sizing.
 - `scenarios/S0_m1.scn` + `expected/S0_m1.SHA256SUMS`: verified C-side record
-  from T12a (`9a54b7e` on pinned baseline `cb6427c`), deterministic across
-  `O2` twice, `O0`, and ASan/UBSan (`data 0` 101 rows, max dev `3.536e-05`).
-- `py/compare.py` + `py/check_mutants.py`: mechanical three-tier comparator
-  requiring `--scenario` (fails if missing or if its SHA-256 disagrees with
-  either manifest's `scenario.sha256` / `scenario_sha256`), strict C fixed-point
-  float syntax (no leading `+`, no leading zero before another digit),
-  `events.log` `FAIL` and `-> FAIL` rejection, mandatory `flash.bin` whenever
-  `flash_erases > 0` or `flash_programs > 0` on either side, 57 isolated
-  negative controls (`--self-check`), and an AST reporting-site + regex/logic
-  mutation audit executed inside `tests/host-sim/run check` (and standalone via
-  `tests/host-sim/run mutants`).
+  from T12a (`658fa92` on pinned baseline `cb6427c`), deterministic across
+  `O2` twice, `O0`, and ASan/UBSan (`data 0` 101 rows, max dev `3.536e-05`,
+  32 KiB erased `flash.bin`).
+- `py/compare.py` + `py/check_mutants.py`: mechanical comparator requiring
+  `--scenario` (tokenized and validated with the exact `nanovna-scenario 1`
+  runner grammar, parity-checked against `nanovna-host-sim parse-scenario --json`,
+  and failing if missing, malformed, or SHA-256-mismatched with either
+  manifest), independent `SHA256SUMS` self-integrity and file-name-set checks
+  (raw `SHA256SUMS`, `manifest.json`, `events.log`, and `lcd.trace` differ
+  across C and Rust; the comparator checks per-bundle integrity, manifest
+  integer `exit_status == 0` [rejecting booleans] / scenario SHA-256 /
+  `schema == "nanovna-host-sim/1"` and `spi_timing` intake on the Rust side
+  [the surrogate C-vs-C exception requires BOTH explicit `--allow-c-candidate`
+  AND the recognized `nanovna-reference-app-manifest 1` shape], numeric tick
+  prefixes on `events.log` and all trace files [invalid UTF-8 and non-numeric
+  prefixes fail cleanly with JSON `ok: false` rather than raising a traceback
+  or being stripped], zero `FAIL` / `-> FAIL` lines, validated `expect-flash`
+  `-> pass` receipts [address, size, magic, erased byte length, C-vs-Rust
+  equality on retained `expect-flash record` checksums, and direct agreement
+  with each side's final `flash.bin` magic, stored checksum, independently
+  recomputed `P-CHECKSUM`, and erased bytes for every `expect-flash` after the
+  final `send`] matching the scenario's `expect-flash` directives, equal flash
+  counts in `events.log`, non-empty `i2c.trace` validated against the exact
+  `i2c_bus.c` codec-decode state machine on both sides (plus 7-bit address and
+  `>= 1` payload byte), `lcd.trace` RAMWR/MADCTL invariants on both sides,
+  exact board save-area extent `flash.bin` (`32768 B` for `F072`, `116736 B`
+  for `F303`), exact board-sized `*.rgb565` frames verified bit-exact against
+  their companion `*.ppm` files, strict numeric-tick-stripped `i2c.trace` with
+  one narrow `COMPAT.md` Group 1 initial boot console-wait 4 ms sweep-phasing
+  rule (exact `+400`-tick pre-send boot window shift in `events.log`, `1..=16`
+  extra free-running sweep-register writes / `<= 4` codec input selects
+  strictly in `(t_c_win, t_r_win]`, exact prefix and suffix equality around
+  `t_c_win`, and byte-exact continuation of every earlier occurrence of the
+  preceding sweep point inside C's free-running sweep), and
+  wire-format-framed console replies — decoding firmware terminal backspace
+  (`\x08 \x08\0`), high-bit (`0x80..0xff`) echo, quoted arguments, and `uint16`
+  point narrowing, rejecting bare interior CR and leading `+` on scenario
+  integers at intake, enforcing unasserted `data` row counts and `capture`
+  board byte counts, comparing finite fixed-point numbers with exact `Decimal`
+  precision above `2^53`, normalizing only the `Build Time:` line in place on
+  `info` when `--allow-build-time-diff` is passed, and enforcing `expect-reply`,
+  `expect-capture`, and `expect-magnitude` uniformly across all commands), full
+  positive/negative-control suite (`--self-check`), and an AST reporting-site +
+  regex/logic mutation audit killing 100% of reporting sites with zero
+  allow-list exemptions (executed inside `tests/host-sim/run check` and
+  standalone via `tests/host-sim/run mutants`).
 
 ## Usage (host rule: 6 GiB memory cap, max 3 jobs)
 
@@ -50,12 +86,124 @@ systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
 ```
 
 By default `run` builds strictly against pinned commits (`HOST_SIM_HAL_PIN=80f18a9`,
-`HOST_SIM_T12A_PIN=9a54b7edc358705d785622bccba15eaa39f822ef`) and never silently swaps in working-tree files.
+`HOST_SIM_T12A_PIN=658fa92d58efebf2d3ca5ee81cb79ee78e4e5fe1`) and never silently swaps in working-tree files.
 Pass `--use-tree` (or `HOST_SIM_USE_TREE=1`) to explicitly build against the
 working tree; full 40-char provenance is always logged and written to
 `$HOST_SIM_OUT/provenance.json`. Because `rust/Cargo.toml` sets `panic = "abort"`,
 `run` passes `--config 'profile.dev.panic="unwind"'` so `SimAbort` and
 `vna_sim::SimExit` unwind cleanly (enforced at compile time in `src/limits.rs`).
+For staged archive builds (`HOST_SIM_HAL_PIN=...`), `run` exports
+`NANOVNA_C_BASELINE_REPOSITORY` from the enclosing Git repository automatically
+so `vna-fatfs`'s `checks/c-baseline` resolves cleanly without manual environment
+setup (override `NANOVNA_C_BASELINE_REPOSITORY` if invoking staged Cargo builds
+directly outside a Git checkout).
+
+Interface selection against `crates/vna-app` is explicit and compile-checked
+(with zero `build.rs` text/substring probing):
+
+- Default when `crates/vna-app` is present: if `HOST_SIM_VNA_APP_ABI` is unset
+  or empty (an empty value `HOST_SIM_VNA_APP_ABI=""` is treated identically to
+  unset), `run` defaults to `integration` (`--features instrument`) and records
+  `"vna_app_abi": "integration"` in `$HOST_SIM_OUT/provenance.json`. This mode
+  unconditionally implements `vna_app::Audio::start`,
+  `vna_app::Audio::capture(&mut [[u8; 2]; 192])`, and `vna_app::Hal::start_console`
+  (used by `5cd5427` and later pins). Building a legacy pre-boot-hooks pin
+  (such as `58405c5`) under this default fails compilation with `E0407`
+  (`Audio::start` and `Hal::start_console` are not members of those traits) and
+  `E0053` (`Audio::capture` signature mismatch); the runner also asserts at
+  runtime that `vna_app::boot` invokes both hooks once before returning.
+- Explicit `HOST_SIM_VNA_APP_ABI=legacy` builds `--features legacy-vna-app`,
+  selecting the historical pre-boot-hooks `i16` capture ABI (e.g. `58405c5`).
+  A compile-time negative trait guard fails compilation (`E0034`) if the pinned
+  `vna-app` crate defines either `Audio::start` or `Hal::start_console`, so an
+  existing boot hook can never silently fall back to a default no-op.
+- Unknown `HOST_SIM_VNA_APP_ABI` values, or setting a non-empty value on a pin
+  without `crates/vna-app`, fail immediately (when unset or empty on a pin
+  without `crates/vna-app`, `provenance.json` records `"vna_app_abi": "none"`).
+  `tests/host-sim/run check` exercises live compile-time and boot-behavior
+  regression controls (including whitespace-reformatted `fn start_console (`,
+  wrong-feature builds, missing hooks, and injected hooks).
+
+## Meaning of a PASS
+
+A `compare.py: PASS` (exit 0, JSON `ok: true`) applies to fresh trusted records
+produced by the pinned C oracle (`tests/reference-app/run.sh`) and Rust
+host-sim (`tests/host-sim/run run-rust --spi-timing zero-tick`, or
+`tests/host-sim/run compare-rust`). By contrast, `tests/host-sim/run check`
+(`ALL HOST-SIM CHECKS PASSED`) validates the simulator, device models, ABI
+fail-closed controls, comparator self-check, and mutant audit; it does **not**
+assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
+
+### Per-scenario coverage (F072)
+
+- **`S0_m1`** (`scenarios/S0_m1.scn`): initial boot and first tone sweep
+  (`refl=0.5`, `trans=0.8`). Compares the `boot` and `main` frames,
+  `info` / `sweep` / `data 0` console replies, and 101 acquired rows with
+  `|S11|` within `1e-4` of `0.5`.
+- **`S1`** (`tests/reference-app/scenarios/S1.scn` at the T12a pin): adds
+  `version` and `frequencies`, an 11-point `scan 1000000 10000000 11 7` with
+  `|S11|` and `|S21|` within `1e-4` of `0.5` and `0.8`, 11 `data 0` rows,
+  `pause` / `sweep` / invalid `bogus` / `resume`, and an exact 153600-byte raw
+  `capture` verified against its framebuffer. Compares all four declared
+  snapshots (`boot`, `main`, `capture`, `after_scan`).
+- **`S2`** (`tests/reference-app/scenarios/S2.scn` at the T12a pin): console
+  flash lifecycle from erased flash through empty `recall 1`, saving and
+  restoring a 21-point sweep in slot 1, `saveconfig`, wrong (`4321`) and right
+  (`1234`) `clearconfig` keys, post-clear `recall 1`, and `save 0`. Checks all
+  asserted replies, six ordered `expect-flash` range/magic/erasure receipts
+  (and equal `expect-flash record` checksums across C and Rust), equal flash
+  counters, bit-exact final 32768-byte `flash.bin` verified directly against
+  the final slot-0 record (magic, stored checksum, independently recomputed
+  `P-CHECKSUM`, and receipt checksum) and final erased range, and the `saved`
+  frame. **Runner attestation limit**: the final `flash.bin` image cannot
+  independently prove the contents of earlier overwritten or erased slots
+  (for example, slot 1 and config before `clearconfig 1234`, before the final
+  `send`); those intermediate states rely on the runners' `events.log`
+  receipts.
+
+### Common coverage and non-claims
+
+- **Checked across all scenarios**: scenario SHA-256 digest and integer
+  `exit_status == 0`; per-bundle `SHA256SUMS` self-integrity and equal file
+  sets; Rust `manifest.json` `schema` and `spi_timing`; wire-framed
+  `console.bin` at the configured `--data-tol` and documented in-place
+  `Build Time:` exception (`--allow-build-time-diff`); bit-exact board-sized
+  `*.rgb565` snapshots and matching `*.ppm` images; exact board-extent
+  `flash.bin` (`32768 B` for `F072`, `116736 B` for `F303`) verified against
+  every trailing `expect-flash` directive after the final `send`; equal ordered
+  `i2c.trace` payload text with numeric ticks stripped, replayed against the
+  exact `tests/sim-models/i2c_bus.c:58-75` codec-decode state machine from
+  initial `codec_page = 0` (`addr == 0x18` and `n >= 2` required for
+  annotations, at most one `| page=<u8>` per transfer at `reg == 0`, exact
+  `| p1r37=<XX> input=<-1|0|1>` when `codec_page == 1` and `reg == 0x37`), plus
+  two comparator-level NanoVNA transfer bounds not enforced by `i2c_bus.c`
+  itself (7-bit address `00..7F` and `>= 1` payload byte), plus the narrow
+  `COMPAT.md` Group 1 initial boot console-wait 4 ms sweep-phasing rule when
+  `events.log` shows the exact `+400`-tick pre-send boot window shift and the
+  extra `1..=16` sweep-register writes (`<= 4` codec input selects) strictly in
+  `(t_c_win, t_r_win]` continue every prior free-running C sweep cycle
+  byte-for-byte with exact prefix and suffix equality; per-side `lcd.trace`
+  RAMWR (`2C`) and MADCTL (`36 == 28`) invariants; and clean JSON `ok: false`
+  errors on invalid UTF-8 in text traces/logs.
+- **Not proved by a PASS**:
+  - **No LCD stream equality**: raw `lcd.trace` command streams differ across C
+    and Rust (only per-side RAMWR/MADCTL invariants and snapshot pixels are
+    checked).
+  - **No boot or bus timing equality**: virtual timestamps are stripped from
+    `i2c.trace`/`flash.trace` and `events.log` ticks are not compared globally
+    (only the narrow Group 1 pre-send `+400`-tick boot window checks timestamps
+    when accepting the extra free-running sweep points in `(t_c_win, t_r_win]`).
+  - **No untaken-command or untaken-board equivalence**: only exercised
+    directives on the scenario's board are checked (slice-1 Rust runner wires
+    `F072` only).
+  - **No ARM or physical-device behavior**: host x86-64 runs do not prove ARM
+    codegen/ABI/soft-float/FPU (T12 Unicorn) or retained hardware/ISR behavior
+    (T16 hardware).
+  - **No producer authenticity from hashes/schema alone**: on externally
+    imported records, `SHA256SUMS`, manifest schema, and trace/extent grammar
+    reject malformed or mismatched bundles, but cannot by themselves prove
+    which binary generated two identically-crafted records or verify
+    intermediate overwritten flash states beyond runner attestation.
 
 ## Committed hard limits (`src/limits.rs`)
 
@@ -72,18 +220,51 @@ with frozen time or converting trace caps into bus faults:
 
 ## Agreed T11/T12a interface contract
 
-- **Record & flash comparison (F1, R33b C)**: `compare.py` enforces identical
-  file sets in `SHA256SUMS` (no unhashed files), `manifest.json`
-  `exit_status == 0`, `events.log` zero `FAIL` / `-> FAIL` lines, and matching
-  bus-level flash counts (`flash_erases`, `flash_programs`, `flash_errors`; C
-  two-thread scheduler counters are not compared). Agreed Option B with T12a:
-  `tests/sim-models/flash.c` counts programmed halfwords (`f->programs += done`,
-  matching RM0091 16-bit flash writes regardless of call chunking) so
-  `flash_programs` stays in `FLASH_KEYS`. Slice 1 omits `flash.bin` on both
-  sides; both harnesses emit 32 KiB `flash.bin` (`0x08018000..0x08020000` on
-  F072) in the first slice that writes flash, and `compare.py` demands
-  byte-exact `flash.bin` whenever `flash_erases > 0` or `flash_programs > 0` on
-  either side (plus tick-stripped `flash.trace` if present).
+- **Record & flash comparison (F1, R33b C, R53/b/c)**: `compare.py` checks
+  independent bundle self-integrity (`SHA256SUMS`: no malformed lines, missing
+  targets, tampered files, or unhashed files) and matching file-name sets,
+  `manifest.json` (integer `exit_status == 0`, scenario SHA-256, and
+  `schema == "nanovna-host-sim/1"` + `spi_timing == expected_spi_timing`
+  [default `zero-tick`] on the Rust candidate; C-vs-C surrogate comparisons
+  must pass `--allow-c-candidate` explicitly and still match the recognized C
+  reference-app manifest shape `format == "nanovna-reference-app-manifest 1"`
+  with dict `scenario.sha256` and no Rust markers), `events.log` (numeric tick
+  prefix on every line, zero `FAIL` / `-> FAIL` lines, matching ordered
+  `expect-flash` `-> pass` receipts validating address, size, magic, erased
+  byte length, and C-vs-Rust equality of retained `expect-flash record`
+  checksums for every scenario `expect-flash` directive, and matching
+  bus-level flash counts `flash_erases`, `flash_programs`, `flash_errors`; raw
+  event lines and C two-thread scheduler counters differ and are not compared
+  byte-for-byte; any `expect-flash` directive after the final `send` is
+  verified directly against each side's final `flash.bin` image (magic, stored
+  checksum, independently recomputed `P-CHECKSUM`, receipt checksum, and erased
+  bytes), while earlier pre-final overwritten or erased flash states rely on
+  the runners' validated `events.log` receipts [runner attestation]), and
+  `lcd.trace` invariants on both C and Rust (numeric tick prefixes, non-zero
+  RAMWR `2C`, valid `MADCTL == 0x28`; raw LCD traces differ across C and Rust).
+  Console segmentation frames binary `capture` and `scan`/`scan_bin` replies by
+  wire length before searching for `ch> ` (with firmware quote stripping,
+  `uint16` point narrowing, and terminal backspace / high-bit echo decoding),
+  enforces unasserted `data` row counts and `capture` board byte counts, and
+  enforces scenario-declared prompt/command completion boundaries (so boot-only
+  no-prompt runs and unwaited tail commands pass while empty or short consoles
+  fail). Cross-language byte-exact checks apply to scenario-matched board-sized
+  `*.rgb565` frames (plus bit-exact companion `*.ppm` verification), exact
+  board-extent `flash.bin` (`32768 B` for `F072`, `116736 B` for `F303`;
+  required whenever `flash_erases > 0`, `flash_programs > 0`, or the scenario
+  has final `expect-flash` directives), and non-float console replies; strict
+  non-empty numeric-tick-stripped exact checks apply to `i2c.trace` (replaying
+  the exact `i2c_bus.c:58-75` codec-decode state machine on both sides, plus
+  7-bit address `00..7F` and `>= 1` payload byte, which `i2c_bus.c` itself does
+  not restrict, and allowing only the `COMPAT.md` Group 1 pre-send `+400`-tick
+  boot sweep-phasing continuation inside `(t_c_win, t_r_win]`) and `flash.trace`
+  (invalid UTF-8 and non-numeric tick prefixes fail cleanly with JSON
+  `ok: false`).
+  Agreed Option B with T12a: `tests/sim-models/flash.c` counts programmed
+  halfwords (`f->programs += done`, matching RM0091 16-bit flash writes
+  regardless of call chunking) so `flash_programs` stays in `FLASH_KEYS`.
+  Starting at `e46b490`/`658fa92`, both harnesses emit 32 KiB `flash.bin`
+  (`0x08018000..0x08020000` on F072) in every run.
 - **DUT audio feed (F4)**: T11 drives `tone_dut` from `si5351_decode` at the
   physical 26 MHz crystal, emitting exact silence (all zeros) when outputs are
   disabled/unlocked, `IF == 0`, `|IF| < 1 Hz`, or `|IF| >= fs/2`, and
@@ -93,8 +274,9 @@ with frozen time or converting trace caps into bus faults:
   in its follow-up (`i2c.trace` equality already catches synthesizer register
   differences meanwhile).
 - **M2 runner guard**: a loop that only reads `Monotonic::now()` advances no
-  virtual time; the M2 runner that binds `vna-app` will enforce an outer
-  wall-clock timeout in addition to the virtual-time and interrupt caps.
+  virtual time; the M2 runner (`src/runner.rs`) enforces an outer wall-clock
+  timeout (`DEFAULT_WALL_TIMEOUT_MS`, configurable via `--wall-timeout-ms`,
+  exit code 3) in addition to the virtual-time and interrupt caps.
 
 ## Hardware vs. model acceptance limits
 

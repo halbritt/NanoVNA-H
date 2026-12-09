@@ -22,8 +22,10 @@ from fractions import Fraction
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "arm"))
 
 import controls_cal    # noqa: E402
+import controls_fft    # noqa: E402
 import fixture as fx   # noqa: E402
 import models          # noqa: E402
 import refmath         # noqa: E402
@@ -50,7 +52,7 @@ class Controls:
         passed = not fails
         ok = passed if expect_pass else len(fails) >= min_failures
         self.results.append((ok, name, "pass" if expect_pass else "fail",
-                             "pass" if passed else f"fail ({len(fails)} rows)"))
+                             "pass" if passed else f"fail ({len(fails)} values)"))
 
     # -- helpers --------------------------------------------------------------
     @staticmethod
@@ -695,6 +697,7 @@ def main():
     layout_controls(c)
     device_controls(c)
     controls_cal.cal_controls(c)
+    controls_fft.fft_controls(c)
     judge_cli_controls(c)
     bad = 0
     for ok, name, expect, got in c.results:

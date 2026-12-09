@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::cal::{
     APPLY, ENHANCED_RESPONSE, Grid, Sample, Standard, TERM_COUNT, can_apply, correct_reflection,
@@ -27,10 +28,26 @@ fn c_baseline() -> PathBuf {
 
 fn compile_oracle(module: &str, target: &str, sources: impl FnOnce(&Path, &Path)) -> Vec<u8> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    compile_oracle_source(
+        module,
+        &crate_dir.join("src").join(module).join("oracle.c"),
+        target,
+        sources,
+    )
+}
+
+fn compile_oracle_source(
+    tag: &str,
+    source_file: &Path,
+    target: &str,
+    sources: impl FnOnce(&Path, &Path),
+) -> Vec<u8> {
     let repo = c_baseline();
     let test_binary = std::env::current_exe().unwrap();
     let output_dir = test_binary.parent().unwrap();
-    let scratch = output_dir.join(format!("t05-{module}-{target}-{}", std::process::id()));
+    static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let scratch = output_dir.join(format!("t05-{tag}-{target}-{}-{seq}", std::process::id()));
     fs::create_dir(&scratch).unwrap();
     let scratch = Scratch(scratch);
     sources(&repo, &scratch.0);
@@ -54,7 +71,7 @@ fn compile_oracle(module: &str, target: &str, sources: impl FnOnce(&Path, &Path)
         .arg(format!("-INANOVNA_STM32_{target}"))
         .arg("-I")
         .arg(&scratch.0)
-        .arg(crate_dir.join("src").join(module).join("oracle.c"))
+        .arg(source_file)
         .arg("-o")
         .arg(&executable);
     if target == "F303" {
@@ -63,16 +80,50 @@ fn compile_oracle(module: &str, target: &str, sources: impl FnOnce(&Path, &Path)
     let compiled = compiler.output().unwrap();
     assert!(
         compiled.status.success(),
-        "C {module} oracle did not compile: {}",
+        "C {tag} oracle did not compile: {}",
         String::from_utf8_lossy(&compiled.stderr)
     );
     let run = Command::new(executable).output().unwrap();
     assert!(
         run.status.success(),
-        "C {module} oracle failed: {}",
+        "C {tag} oracle failed: {}",
         String::from_utf8_lossy(&run.stderr)
     );
     run.stdout
+}
+
+fn extract_main_c_definitions(baseline: &Path, definitions: &[&str]) -> String {
+    let main = fs::read_to_string(baseline.join("main.c")).unwrap();
+    let mut source = String::new();
+    for definition in definitions {
+        let body = main
+            .match_indices(definition)
+            .map(|(offset, _)| &main[offset..])
+            .find(|rest| {
+                rest.split_once([';', '{'])
+                    .is_some_and(|(head, _)| rest.as_bytes()[head.len()] == b'{')
+            })
+            .unwrap_or_else(|| panic!("missing C definition {definition}"));
+        let start = body.find('{').unwrap();
+        let mut depth = 0;
+        let end = body[start..]
+            .char_indices()
+            .find_map(|(index, byte)| match byte {
+                '{' => {
+                    depth += 1;
+                    None
+                }
+                '}' => {
+                    depth -= 1;
+                    (depth == 0).then_some(start + index + 1)
+                }
+                _ => None,
+            })
+            .unwrap();
+        source.push_str(&body[..end]);
+        source.push('\n');
+    }
+    source
 }
 
 struct Scratch(PathBuf);
@@ -302,6 +353,15 @@ fn recall_rejects_invalid_images_before_mutating_live_properties() {
         );
     }
     stored.sweep_points = 21;
+    for cal_points in [0, 1, H_POINTS as u16 + 1] {
+        stored.calibration_points = cal_points;
+        storage.save_slot(&mut flash, 0, &mut stored).unwrap();
+        assert_eq!(
+            storage.recall_slot(&flash, 0, &mut live),
+            Err(Error::Image(ImageError::CalibrationPoints))
+        );
+    }
+    stored.calibration_points = 21;
     storage.save_slot(&mut flash, 0, &mut stored).unwrap();
     let offset = flash.offset(address);
     flash.bytes[offset + Properties::<H_POINTS>::CHECKSUM_OFFSET - 1] ^= 1;
@@ -375,10 +435,14 @@ fn failures_invalidate_only_the_selected_slot_being_written() {
 
 #[test]
 fn solve_apply_and_interpolate_match_c() {
-    // matrix: ACQ-SWEEP H [query,set,error,effect]
-    // matrix: UI-CAL H [query,set,error,effect]
-    let c = compile_oracle("cal", "F072", |repo, output_dir| {
-        let main = fs::read_to_string(repo.join("main.c")).unwrap();
+    // matrix: ACQ-SWEEP H,H4 [query,set,error,effect]
+    // matrix: UI-CAL H,H4 [query,set,error,effect]
+    solve_apply_and_interpolate_for::<H_POINTS>("F072", 21);
+    solve_apply_and_interpolate_for::<H4_POINTS>("F303", H4_POINTS as u16);
+}
+
+fn solve_apply_and_interpolate_for<const POINTS: usize>(target: &str, points: u16) {
+    let c = compile_oracle("cal", target, |baseline, output_dir| {
         // Select definitions rather than the declarations or calls in main.c.
         let definitions = [
             "static bool needInterpolate(",
@@ -394,50 +458,22 @@ fn solve_apply_and_interpolate_match_c() {
             "void\ncal_done(",
             "static void cal_interpolate(",
         ];
-        let mut source = String::new();
-        for definition in definitions {
-            let body = main
-                .match_indices(definition)
-                .map(|(offset, _)| &main[offset..])
-                .find(|rest| {
-                    rest.split_once([';', '{'])
-                        .is_some_and(|(head, _)| rest.as_bytes()[head.len()] == b'{')
-                })
-                .unwrap_or_else(|| panic!("missing C definition {definition}"));
-            let start = body.find('{').unwrap();
-            let mut depth = 0;
-            let end = body[start..]
-                .char_indices()
-                .find_map(|(index, byte)| match byte {
-                    '{' => {
-                        depth += 1;
-                        None
-                    }
-                    '}' => {
-                        depth -= 1;
-                        (depth == 0).then_some(start + index + 1)
-                    }
-                    _ => None,
-                })
-                .unwrap();
-            source.push_str(&body[..end]);
-            source.push('\n');
-        }
+        let source = extract_main_c_definitions(baseline, &definitions);
         fs::write(output_dir.join("cal-oracle-functions.inc"), source).unwrap();
     });
     let grid = Grid {
         start: 10_000,
         stop: 30_657,
-        points: 21,
+        points,
     };
     let frequencies = [0, 10_000, 11_033, 20_050, 20_201, 21_100, 30_657, 40_000];
     let mut c = c.as_slice();
     for scenario in 0..34 {
-        let mut cal = Properties::<H_POINTS>::default();
+        let mut cal = Properties::<POINTS>::default();
         cal.set_calibration_grid(grid);
         cal.calibration_power = 0x55;
         let mut input = core::array::from_fn::<_, TERM_COUNT, _>(|term| {
-            core::array::from_fn::<_, H_POINTS, _>(|i| {
+            core::array::from_fn::<_, POINTS, _>(|i| {
                 [
                     (term as i32 * 17 - 24 + i as i32 * 2) as f32 / 128.0,
                     (term as i32 * 9 + 19 - i as i32 * 3) as f32 / 256.0,
@@ -492,16 +528,35 @@ fn solve_apply_and_interpolate_match_c() {
             let s11 = correct_reflection([0.25, -0.375], &terms);
             let enhanced = (cal.calibration_status & ENHANCED_RESPONSE != 0).then_some(s11);
             let s21 = correct_transmission([0.625, 0.125], &terms, enhanced);
-            if scenario == 31 && frequency == 20_201 {
-                let mut expected = c;
-                let expected = f32::from_bits(word(&mut expected));
-                assert!(!matches_host_c(s11[0] + 0.03125, expected));
+            if target == "F072" {
+                if scenario == 31 && frequency == 20_201 {
+                    let mut expected = c;
+                    let expected = f32::from_bits(word(&mut expected));
+                    assert!(!matches_host_c(s11[0] + 0.03125, expected));
+                }
+                samples_match(s11, &mut c, scenario);
+                samples_match(s21, &mut c, scenario);
+            } else {
+                // F303 applied S11/S21 values are covered by the T02 exact-rational
+                // bounds in `cal_golden.rs` (`cal_f303_matches_oracle_fixture`), per
+                // COMPAT.md ("F303 reciprocal in calibration division").
+                skip_samples(s11, &mut c, scenario);
+                skip_samples(s21, &mut c, scenario);
             }
-            samples_match(s11, &mut c, scenario);
-            samples_match(s21, &mut c, scenario);
         }
     }
     assert!(c.is_empty());
+}
+
+fn skip_samples(actual: Sample, c: &mut &[u8], scenario: u16) {
+    for value in actual {
+        let expected = f32::from_bits(word(c));
+        assert_eq!(
+            value.is_nan(),
+            expected.is_nan(),
+            "scenario {scenario}: NaN mismatch ({value} vs {expected})"
+        );
+    }
 }
 
 fn samples_match(actual: Sample, c: &mut &[u8], scenario: u16) {
@@ -634,4 +689,84 @@ fn invalid_calibration_grid_cannot_index_samples() {
         assert_eq!(cal.calibration_status, 0);
         assert_eq!(cal.calibration_power, 0);
     }
+}
+
+fn cal_points_recall_bounds_match_c<const POINTS: usize>(target: &str, layout: Layout<POINTS>) {
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let oracle_out = compile_oracle_source(
+        "cal-recall",
+        &crate_dir.join("tests/t05_cal_recall_oracle.c"),
+        target,
+        |baseline, output_dir| {
+            let source = extract_main_c_definitions(baseline, &["static void cal_interpolate("]);
+            fs::write(output_dir.join("cal-interpolate.inc"), source).unwrap();
+        },
+    );
+    let mut c = oracle_out.as_slice();
+    let frequencies = [0, 10_000, 15_000, 20_050, 20_201, 25_000, 30_657, 40_000];
+    let mut flash = TestFlash::new(layout);
+    let mut storage = Storage::new(layout);
+    let slot0_addr = layout.slot_address(0).unwrap();
+    let slot0_off = flash.offset(slot0_addr);
+
+    // Accepted boundary counts (2 and POINTS): load C-saved flash images and
+    // compare recalled record and cal_interpolate outputs directly against C.
+    for count in [2u16, POINTS as u16] {
+        let (saved_image, rest) = c.split_at(Properties::<POINTS>::SIZE);
+        let (recalled_c, rest) = rest.split_at(Properties::<POINTS>::SIZE);
+        c = rest;
+        flash.bytes[slot0_off..slot0_off + Properties::<POINTS>::SIZE].copy_from_slice(saved_image);
+        let mut live = Properties::<POINTS>::default();
+        assert_eq!(
+            storage.recall_slot(&flash, 0, &mut live),
+            Ok(Recall::Loaded),
+            "{target} cal_points={count}"
+        );
+        assert_eq!(storage.last_slot(), Some(0));
+        assert_eq!(live.calibration_points, count);
+        assert_eq!(live.encode(), recalled_c, "{target} cal_points={count}");
+        for frequency in frequencies {
+            let mut terms = [[0.0; 2]; TERM_COUNT];
+            live.interpolate(frequency, &|hz| u32::from(hz > 20_200), &mut terms)
+                .unwrap();
+            for term in terms {
+                samples_match(term, &mut c, count);
+            }
+        }
+    }
+    assert!(c.is_empty());
+
+    // Rejected counts (0, 1, POINTS + 1): valid checksum & sweep_points, rejected
+    // identically to a bad checksum (slot detached, live properties unchanged).
+    let mut live = Properties::<POINTS>::default();
+    live.sweep_start = 123_456;
+    live.sweep_points = 51;
+    live.calibration_points = 21;
+    live.calibration_data[4][POINTS - 1] = [13.5, -2.25];
+    let sentinel = live.encode().to_vec();
+
+    let mut stored = Properties::<POINTS>::default();
+    stored.sweep_points = 21;
+    for bad in [0u16, 1, POINTS as u16 + 1] {
+        stored.calibration_points = bad;
+        storage.save_slot(&mut flash, 0, &mut stored).unwrap();
+        assert_eq!(storage.last_slot(), Some(0));
+        assert_eq!(
+            storage.recall_slot(&flash, 0, &mut live),
+            Err(Error::Image(ImageError::CalibrationPoints)),
+            "{target} cal_points={bad}"
+        );
+        assert_eq!(storage.last_slot(), None);
+        assert_eq!(live.encode(), sentinel.as_slice());
+    }
+}
+
+#[test]
+fn h_cal_points_recall_bounds_match_c() {
+    cal_points_recall_bounds_match_c("F072", H);
+}
+
+#[test]
+fn h4_cal_points_recall_bounds_match_c() {
+    cal_points_recall_bounds_match_c("F303", H4);
 }

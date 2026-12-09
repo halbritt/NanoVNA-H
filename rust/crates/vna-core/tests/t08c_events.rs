@@ -1115,7 +1115,7 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         kind: u8,
         index: u16,
         delete: bool,
-        name: &mut [u8; FILE_NAME_BYTES],
+        name: &mut [u8; vna_core::ui::ENTRY_NAME_BYTES],
     ) -> BrowserFile {
         if !self.card {
             return BrowserFile::MountFailed;

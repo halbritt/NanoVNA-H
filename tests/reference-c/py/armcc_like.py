@@ -16,7 +16,43 @@ import subprocess
 import sys
 
 
+def link_like():
+    log, src_dir, old_obj, new_obj, out_elf, out_map = sys.argv[2:8]
+    found = []
+    with open(log, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            try:
+                toks = shlex.split(line)
+            except ValueError:
+                continue
+            if toks and toks[0].endswith("arm-none-eabi-gcc") and "-nostartfiles" in toks and old_obj in toks:
+                found.append(toks)
+    if len(found) != 1:
+        sys.exit(f"armcc_like: expected one link command with {old_obj}, found {len(found)}")
+    toks = found[0]
+    cmd, i = [], 0
+    while i < len(toks):
+        t = toks[i]
+        if t == old_obj:
+            cmd.append(new_obj)
+        elif t == "-o":
+            cmd += ["-o", out_elf]
+            i += 1
+        elif t.startswith("-Wl,-Map="):
+            parts = t.split(",")
+            cmd.append(",".join(f"-Map={out_map}" if p.startswith("-Map=") else p for p in parts))
+        else:
+            cmd.append(t)
+        i += 1
+    with open(out_elf[:-4] + ".link.cmd", "w", encoding="utf-8") as fh:
+        fh.write(shlex.join(cmd) + "\n")
+    subprocess.run(cmd, cwd=src_dir, check=True)
+
+
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--link":
+        link_like()
+        return
     log, template, src_dir, new_source, output = sys.argv[1:6]
     extra = sys.argv[6:]
     found = []

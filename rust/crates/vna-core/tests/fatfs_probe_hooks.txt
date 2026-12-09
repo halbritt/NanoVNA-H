@@ -1,0 +1,13 @@
+# Exported vna-fatfs hook symbols linked into LTO staticlib size probes via
+# vna-core (crates/vna-fatfs/src/bindings.rs and hook.rs). Both t06_size and
+# t08c_size exclude only these symbols, reject any defined global symbol of the
+# probe object that is neither a probe entry nor listed here (catching unmangled
+# exports regardless of name), and reject any unlisted vna_fatfs local symbol or
+# section.
+disk_initialize
+disk_status
+disk_read
+disk_write
+disk_ioctl
+get_fattime
+_RNv[A-Za-z0-9_]+_9vna_fatfs4hookNt[A-Za-z0-9_]+8HookSlot10on_disk_rw

@@ -1,12 +1,15 @@
 //! `vna_core::math` against records computed by the C firmware
-//! (`math_dsp_oracle/vectors.py`). Author tests, not acceptance.
+//! (`math_dsp_oracle/vectors.py`, author tests) and the T02 `nanovna-fixture 1`
+//! FFT oracle vectors (`rust/fixtures/math/fft-{F072,F303}.vec`).
 
 #[path = "math_dsp_oracle/fft_f072.rs"]
 mod f072_fft;
+mod fixture_vec;
 #[path = "math_dsp_oracle/support.rs"]
 mod support;
 
 use f072_fft::fft_f072;
+use fixture_vec::{Fixture, check_value_rule, fixture_path, within_bound};
 use std::collections::BTreeMap;
 use support::{Stream, fnv, records, same};
 use vna_core::math::*;
@@ -190,4 +193,156 @@ fn f072_transform_misplaces_inputs() {
     fft(&mut at_twelve, Direction::Forward);
     assert_eq!(defective, at_twelve);
     assert_ne!(defective, at_ten);
+}
+
+/// Validates `math.fft` per-row rule invariants (`verify.py::fft_rule_problem`).
+fn fft_rule_problem(
+    target: &str,
+    rules: &[&str],
+    wants_bits: &[u32],
+    exacts: &[f64],
+    tols: &[f64],
+) -> Result<(), String> {
+    let allowed: &[&str] = match target {
+        "F072" => &["exact", "nan_any"],
+        "F303" => &["exact", "nan_any", "bound"],
+        _ => return Err(format!("target {target} has no fft rules")),
+    };
+    for i in 0..wants_bits.len() {
+        let (rule, want, exact, tol) =
+            (rules[i], f32::from_bits(wants_bits[i]), exacts[i], tols[i]);
+        if !allowed.contains(&rule) {
+            return Err(format!(
+                "out[{i}]: rule {rule:?} is not used for math.fft on {target}"
+            ));
+        }
+        if !exact.is_finite() || !tol.is_finite() || tol < 0.0 {
+            return Err(format!("out[{i}]: exact and tol must be finite, tol >= 0"));
+        }
+        if (rule == "nan_any") != want.is_nan() {
+            return Err(format!(
+                "out[{i}]: rule {rule:?} does not fit expected value {:#010x}",
+                wants_bits[i]
+            ));
+        }
+        if rule == "bound" {
+            if tol <= 0.0 || !within_bound(want, exact, tol)? {
+                return Err(format!("out[{i}]: expected value fails its own bound"));
+            }
+        } else if target == "F303" && (exact != 0.0 || tol != 0.0) {
+            return Err(format!(
+                "out[{i}]: rule {rule:?} on F303 must have exact=tol=0"
+            ));
+        }
+    }
+    if target == "F303" && rules.contains(&"bound") && rules.iter().any(|&r| r != "bound") {
+        return Err("math.fft F303 cannot mix bound and non-bound rules in one row".to_owned());
+    }
+    Ok(())
+}
+
+/// Checks `vna_core::math::fft::<N>` against one `nanovna-fixture 1` `math.fft`
+/// file (`VERIFICATION.md` §3.8) and returns the row count read from the file.
+fn check_fft_oracle_fixture<const N: usize>(filename: &str, target: &str) -> usize {
+    let path = fixture_path(&format!("math/{filename}"));
+    let fx = Fixture::load(&path).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(fx.subject, "math.fft", "{}: wrong subject", path.display());
+    assert_eq!(fx.target, target, "{}: wrong target", path.display());
+
+    let width = 2 * N;
+    let col_class = fx.column("class", "str").unwrap();
+    let col_dir = fx.column("dir", "u32").unwrap();
+    let col_in = fx.column("in", &format!("f32[{width}]")).unwrap();
+    let col_rule = fx.column("rule", &format!("str[{width}]")).unwrap();
+    let col_exact = fx.column("exact", &format!("f64[{width}]")).unwrap();
+    let col_tol = fx.column("tol", &format!("f64[{width}]")).unwrap();
+    let col_out = fx.column("out", &format!("f32[{width}]")).unwrap();
+
+    for row in fx.rows() {
+        let row_idx = row.index();
+        let class = row.str(col_class).unwrap();
+        let dir_raw = row.u32(col_dir).unwrap();
+        let dir = match dir_raw {
+            0 => Direction::Forward,
+            1 => Direction::Inverse,
+            other => panic!("{target} row {row_idx} ({class}): invalid dir {other}"),
+        };
+        let input_bits = row.f32_bits_vec(col_in).unwrap();
+        let rules = row.strs(col_rule).unwrap();
+        let exacts = row.f64_vec(col_exact).unwrap();
+        let tols = row.f64_vec(col_tol).unwrap();
+        let wants_bits = row.f32_bits_vec(col_out).unwrap();
+
+        fft_rule_problem(target, &rules, &wants_bits, &exacts, &tols)
+            .unwrap_or_else(|e| panic!("{target} ({filename}) row {row_idx} ({class}): {e}"));
+
+        let mut data = [[0.0f32; 2]; N];
+        for (slot, bits) in data.as_flattened_mut().iter_mut().zip(input_bits) {
+            *slot = f32::from_bits(bits);
+        }
+        fft(&mut data, dir);
+
+        for (i, &got) in data.as_flattened().iter().enumerate() {
+            if let Err(msg) =
+                check_value_rule(rules[i], wants_bits[i], got.to_bits(), exacts[i], tols[i])
+            {
+                let part = if i % 2 == 0 { "re" } else { "im" };
+                panic!(
+                    "{target} ({filename}) row {row_idx} class={class} dir={dir_raw} out[{i}] (bin {} {part}): {msg}",
+                    i / 2
+                );
+            }
+        }
+    }
+    fx.len()
+}
+
+#[test]
+fn fft_f072_matches_oracle_fixture() {
+    let rows = check_fft_oracle_fixture::<256>("fft-F072.vec", "F072");
+    assert!(rows > 0);
+}
+
+#[test]
+fn fft_f303_matches_oracle_fixture() {
+    let rows = check_fft_oracle_fixture::<512>("fft-F303.vec", "F303");
+    assert!(rows > 0);
+}
+
+#[test]
+fn fft_oracle_rule_problem_refuses_mixed_f303_rules() {
+    let one = 1.0f32.to_bits();
+    let qnan = 0x7fc0_0001u32;
+    assert!(fft_rule_problem(
+        "F303",
+        &["bound", "exact"],
+        &[one, one],
+        &[1.0, 0.0],
+        &[1e-6, 0.0]
+    )
+    .is_err());
+    assert!(fft_rule_problem(
+        "F303",
+        &["bound", "nan_any"],
+        &[one, qnan],
+        &[1.0, 0.0],
+        &[1e-6, 0.0]
+    )
+    .is_err());
+    assert!(fft_rule_problem(
+        "F303",
+        &["bound", "bound"],
+        &[one, one],
+        &[1.0, 1.0],
+        &[1e-6, 1e-6]
+    )
+    .is_ok());
+    assert!(fft_rule_problem(
+        "F303",
+        &["exact", "nan_any"],
+        &[one, qnan],
+        &[0.0, 0.0],
+        &[0.0, 0.0]
+    )
+    .is_ok());
 }

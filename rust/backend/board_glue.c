@@ -7,10 +7,11 @@
 #include <stdatomic.h>
 
 static void vna_require_unlocked(void);
+void vna_uart_baud(uint32_t baud);
 extern void vna_rust_main(void) __attribute__((noreturn));
 extern void vna_spi_init(void);
 _Static_assert(sizeof(config_t) == 116 && _Alignof(config_t) == 4, "Rust config image ABI");
-_Static_assert(offsetof(config_t, _vna_mode) == 20 && offsetof(config_t, _vbat_offset) == 24, "retained config readers");
+_Static_assert(offsetof(config_t, _vna_mode) == 20 && offsetof(config_t, _vbat_offset) == 24 && offsetof(config_t, _serial_speed) == 96, "retained config readers");
 _Static_assert(sizeof(systime_t) == 4 && CH_CFG_ST_FREQUENCY == 100000, "TIM2 10 us clock");
 
 /* I2S DMA writes 96 halfwords per half. Both halves are word-aligned. */
@@ -86,23 +87,34 @@ int main(void) {
 #endif
   i2c_start();
   vna_spi_init();
+  adc_init();
   extStart();
   ext_channel_enable(1, EXT_CH_MODE_RISING_EDGE | EXT_MODE_GPIOA);
   ext_channel_enable(2, EXT_CH_MODE_RISING_EDGE | EXT_MODE_GPIOA);
   ext_channel_enable(3, EXT_CH_MODE_RISING_EDGE | EXT_MODE_GPIOA);
-  adc_init();
+  vna_rust_main();
+}
+
+void vna_start_touch_timer(void) {
   startTimer(TIM3, 10);
+}
+
+void vna_start_console(void) {
   sduObjectInit(&SDU1);
   sduStart(&SDU1, &serusbcfg);
-  sdStart(&SD1, NULL);
+  uint32_t baud = config._serial_speed;
+  uint32_t divisor = baud ? SD1.clock / baud : 0;
+  vna_uart_baud(divisor >= 16 && divisor <= UINT16_MAX ? baud : SERIAL_DEFAULT_BITRATE);
   usbDisconnectBus(&USBD1);
   chThdSleepMilliseconds(100);
   observed_usb = usbcfg;
   observed_usb.event_cb = vna_usb_event;
   usbStart(&USBD1, &observed_usb);
   usbConnectBus(&USBD1);
+}
+
+void vna_start_audio(void) {
   initI2S((void *)audio_dma, sizeof(audio_dma) / sizeof(int16_t));
-  vna_rust_main();
 }
 
 /* The instrument calls this once its codec setup and I2S startup have finished. */
@@ -113,7 +125,7 @@ bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }
 /* ChibiOS restarts its timeout when obtaining the next byte or USB buffer.
    Drain what is available immediately, then wait for one byte using only the
    remaining budget. Queue reset or timeout can return an accepted prefix. */
-static size_t queue_once(bool uart, bool send, uint8_t *buf, size_t len, systime_t wait) {
+static inline __attribute__((always_inline)) size_t queue_once(bool uart, bool send, uint8_t *buf, size_t len, systime_t wait) {
   if (uart) {
     if (send) return oqWriteTimeout(&SD1.oqueue, buf, len, wait);
     return iqReadTimeout(&SD1.iqueue, buf, len, wait);
@@ -121,7 +133,7 @@ static size_t queue_once(bool uart, bool send, uint8_t *buf, size_t len, systime
   if (send) return obqWriteTimeout(&SDU1.obqueue, buf, len, wait);
   return ibqReadTimeout(&SDU1.ibqueue, buf, len, wait);
 }
-static size_t queue_transfer(bool uart, bool send,
+static inline __attribute__((always_inline)) size_t queue_transfer(bool uart, bool send,
                              uint8_t *buf, size_t len, systime_t timeout) {
   size_t done = 0;
   size_t request = len;
@@ -154,9 +166,17 @@ size_t vna_stream_read(bool uart, uint8_t *dst, size_t len, uint32_t ticks) {
 }
 size_t vna_stream_write(bool uart, const uint8_t *src, size_t len, uint32_t ticks) {
   vna_require_unlocked();
-  if (!uart && !vna_cdc_connected()) return 0;
-  /* The send path passes the buffer only to const-qualified queue writes. */
-  return queue_transfer(uart, true, (uint8_t *)src, len, ticks);
+  /* Select the concrete queue before a full buffer can put the thread to
+     sleep. Both outputs use the same timeout and partial-transfer policy. */
+  if (uart) return queue_transfer(true, true, (uint8_t *)src, len, ticks);
+  if (!vna_cdc_connected()) return 0;
+  return queue_transfer(false, true, (uint8_t *)src, len, ticks);
+}
+/* The selected USART shell sends the entire LCD record with a blocking
+   queue write, as streamWrite(SD1) does in the C instrument. */
+size_t vna_uart_display_write(const uint8_t *src, size_t len) {
+  vna_require_unlocked();
+  return oqWriteTimeout(&SD1.oqueue, src, len, TIME_INFINITE);
 }
 uint32_t vna_uart_clock(void) { return SD1.clock; }
 void vna_uart_baud(uint32_t baud) {
@@ -225,6 +245,10 @@ void vna_gpio_mode(uint8_t id, uint8_t mode) {
   if (mode >= 4) port->BSRR = 1U << (pin + (mode == 4 ? 16 : 0));
   palSetPadMode(port, pin, modes[mode]);
 }
+void vna_drive_scan_led(bool high) {
+  if (high) palSetPad(GPIOC, GPIOC_LED);
+  else palClearPad(GPIOC, GPIOC_LED);
+}
 void vna_gpio_set(uint8_t id, bool high) {
   GPIO_TypeDef *port = id >= 16 ? GPIOB : GPIOA;
   port->BSRR = 1U << ((id & 15) + (high ? 0 : 16));
@@ -248,8 +272,25 @@ void vna_dac(uint8_t channel, uint16_t code) {
 /* Provide one external definition for hardware.h's C11 inline accessors at -Os. */
 extern uint32_t get_backup_data32(uint16_t id);
 extern void set_backup_data32(uint16_t id, uint32_t word);
+uint64_t vna_rtc_read_bcd(void) {
+  uint32_t time = rtc_get_tr_bcd();  // TR latches the matching date until DR is read.
+  uint32_t date = rtc_get_dr_bcd();
+  return ((uint64_t)time << 32) | date;
+}
+bool vna_rtc_write_bcd(uint32_t date, uint32_t time) {
+  RTC->ISR |= RTC_ISR_INIT;
+  uint32_t count = 4U * 65536U;
+  while (--count && !(RTC->ISR & RTC_ISR_INITF)) {}
+  if (count) {
+    RTC->TR = time;
+    RTC->DR = date;
+  }
+  RTC->ISR &= ~RTC_ISR_INIT;
+  return count != 0;
+}
 uint32_t vna_rtc_backup(uint8_t index) { return get_backup_data32(index); }
 void vna_rtc_save(uint8_t index, uint32_t value) { set_backup_data32(index, value); }
+bool vna_rtc_on_crystal(void) { return (RCC->BDCR & RCC_BDCR_RTCSEL) == STM32_RTCSEL_LSE; }
 bool vna_rtc_output(void) { return rtc_clock_output_enabled() != 0; }
 void vna_rtc_set_output(bool on) {
   if (vna_rtc_output() != on) rtc_clock_output_toggle();
@@ -271,7 +312,13 @@ bool vna_flash_program(uint32_t address, const uint16_t *data, size_t count) {
   }
   bool ok = true;
   for (size_t i = 0; i < count && ok; ++i) {
+#if defined(STM32F072xB)
+    /* A torn commit can already read zero. RM0091 section 3.2.2 allows
+       programming zero again so the halfword survives the next power cut. */
+    if (data[i] != 0 && dst[i] == data[i]) continue;
+#else
     if (dst[i] == data[i]) continue;
+#endif
     while (FLASH->SR & FLASH_SR_BSY) {}
     FLASH->SR = errors | FLASH_SR_EOP;
     FLASH->CR |= FLASH_CR_PG;
@@ -334,6 +381,31 @@ void vna_thread_sleep(uint32_t ticks) {
   vna_require_unlocked();
   if (ticks == TIME_INFINITE) { chThdSleep(ticks - 1U); ticks = 1; }
   if (ticks) chThdSleep(ticks);
+}
+/* Static zero initialization gives chVTObjectInit's unarmed state. */
+static virtual_timer_t audio_deadline = {.func = NULL};
+static void vna_audio_timeout(void *arg) { (void)arg; }
+
+void vna_wait_for_interrupt(void) {
+  vna_require_unlocked();
+  chSysLock();
+  if (!chVTIsArmedI(&audio_deadline))
+    chVTSetI(&audio_deadline, MS2ST(1), vna_audio_timeout, NULL);
+  /* A pending, enabled IRQ wakes WFI while PRIMASK defers its handler.
+     On M0 the kernel lock already holds PRIMASK. On M4 it holds BASEPRI:
+     take PRIMASK before releasing that lock so TIM2 and DMA can wake WFI. */
+#ifdef NANOVNA_F303
+  __disable_irq();
+  chSysUnlock();
+#endif
+  __DSB();
+  __WFI();
+#ifdef NANOVNA_F303
+  __enable_irq();
+#else
+  chSysUnlock();
+#endif
+  __ISB();
 }
 /* Ordinary ChibiOS APIs may unconditionally re-enable interrupts on F072.
    Check before entering any such API from the Rust boundary. */

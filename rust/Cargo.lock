@@ -71,6 +71,7 @@ version = "0.1.0"
 dependencies = [
  "cortex-m",
  "critical-section",
+ "vna-app",
  "vna-core",
  "vna-drivers",
  "vna-fatfs",
@@ -83,6 +84,7 @@ version = "0.1.0"
 dependencies = [
  "cortex-m",
  "critical-section",
+ "vna-app",
  "vna-core",
  "vna-drivers",
  "vna-fatfs",
@@ -170,6 +172,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "77439c1b53d2303b20d9459b1ade71a83c716e3f9c34f3228c00e6f185d6c002"
 
 [[package]]
+name = "vna-app"
+version = "0.1.0"
+dependencies = [
+ "critical-section",
+ "vna-core",
+ "vna-drivers",
+ "vna-fatfs",
+ "vna-hal",
+]
+
+[[package]]
 name = "vna-core"
 version = "0.1.0"
 dependencies = [
@@ -177,6 +190,7 @@ dependencies = [
  "vna-drivers",
  "vna-fatfs",
  "vna-hal",
+ "vna-sd",
 ]
 
 [[package]]

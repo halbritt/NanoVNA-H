@@ -233,6 +233,7 @@ fn draw_page<const POINTS: usize, H: Host<POINTS>>(host: &mut H, page: u16) {
 /// `browser_open_file`, vna_browser.c:140: delete the file, or load it, show
 /// what the loader reports and, for a picture, go to the next or the
 /// previous one with the lever or a touch.
+#[inline(never)]
 fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i32) {
     let ui = host.ui();
     let files = ui.file_count as i32;
@@ -252,7 +253,7 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
     loop {
         host.ui_claim(sweep_mode::UI_BUSY);
         let delete = host.ui().file_flags & flag::DELETE != 0;
-        let mut name = [0; FILE_NAME_BYTES];
+        let mut name = [0; super::ENTRY_NAME_BYTES];
         let outcome = host.browser_file(kind, selected as u16, delete, &mut name);
         if matches!(outcome, BrowserFile::MountFailed) {
             // Failed mount: C releases SD while measurement I/O is still held
@@ -289,6 +290,21 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
         if !pictures {
             return;
         }
+        let Some(next) = next_picture(host, selected, files) else {
+            return;
+        };
+        selected = next;
+    }
+}
+
+// Read the touch and lever state between files, after the current picture closes.
+#[inline(never)]
+fn next_picture<const POINTS: usize, H: Host<POINTS>>(
+    host: &mut H,
+    mut selected: i32,
+    files: i32,
+) -> Option<i32> {
+    input::until_input(host, |host| {
         loop {
             let status = input::btn_check(host);
             let mut pressed = -1;
@@ -318,9 +334,9 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
             // after commenting out `chThdSleepMilliseconds(100)` ("Device hang
             // after ~2min in this place, not switch thread back",
             // vna_browser.c:187). Lead decision (`compat-viewer-wait`): keep
-            // `Host::wait` here; hardware gate requires BMP and TIFF viewer
-            // idle >= 10 minutes with and without console traffic (fallback: a
-            // dedicated `Host` CPU-delay method used only at this call).
+            // `Host::wait` of 100 ms here; hardware gate requires BMP and TIFF
+            // viewer idle for at least 10 minutes, with and without console
+            // traffic.
             host.wait(100 * TICKS_PER_MS);
             let old = selected;
             match pressed {
@@ -336,14 +352,14 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
                         selected = 0;
                     }
                 }
-                2 => return,
+                2 => return None,
                 _ => {}
             }
             if old != selected {
-                break;
+                return Some(selected);
             }
         }
-    }
+    })
 }
 
 /// `browser_key_press`, vna_browser.c:268.
@@ -551,6 +567,17 @@ pub(crate) fn save_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, name
         mode_normal(host);
         host.draw_all();
     }
+    write_and_finish_save(host, named, kind, needs_frame);
+}
+
+// Keep the file name and the completion notice out of the pre-capture plot redraw.
+#[inline(never)]
+fn write_and_finish_save<const POINTS: usize, H: Host<POINTS>>(
+    host: &mut H,
+    named: bool,
+    kind: u8,
+    needs_frame: bool,
+) {
     let mut name = [0; FILE_NAME_BYTES];
     let saved = host.save_file(kind, named, &mut name);
     host.ui_release_sd();
@@ -558,6 +585,12 @@ pub(crate) fn save_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, name
         host.app().end_measurement_io();
     }
     resume_sweep(host);
+    saved_notice(host, saved, &name);
+}
+
+// The message-box drawing state is needed only after FatFs closes the file.
+#[inline(never)]
+fn saved_notice<const POINTS: usize, H: Host<POINTS>>(host: &mut H, saved: FileSaved, name: &[u8]) {
     let message: &[u8] = match saved {
         FileSaved::Name(length) => name.get(..length as usize).unwrap_or(&[]),
         FileSaved::WriteFailed => b"  Fail write  ",

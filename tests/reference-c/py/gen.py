@@ -34,6 +34,7 @@ sys.path[:0] = [HERE, os.path.join(ROOT, "arm")]
 
 import fixture as fx      # noqa: E402
 import gen_cal            # noqa: E402
+import gen_fft            # noqa: E402
 import models             # noqa: E402
 import refmath            # noqa: E402
 import verify             # noqa: E402
@@ -52,6 +53,7 @@ ORACLES = {
     "arm-gcc": "the production ARM compiler and flags (arm/layout.c compiled like main.c); governs struct layout",
     "exact": "exact rational arithmetic (py/refmath.py); governs F303 float subjects through the bounds in VERIFICATION.md",
     "arm-image+order": "the expected values follow the F072 compiled order (lead ruling b154e823); the target image is recorded beside them",
+    "test-c+order": "test-only ARM F072 C build of pinned vna_math.c with rev_nibble corrected, executed under Unicorn; cross-checked against its compiled-order model and exact rational radix-2 DFT",
     "device": "bytes and console replies read from a real device; provenance in tests/reference-c/evidence",
 }
 
@@ -1068,9 +1070,11 @@ def main():
     ap.add_argument("--repo", required=True)
     ap.add_argument("--generator-tree", required=True)
     ap.add_argument("--command", required=True)
+    ap.add_argument("--fft-full-out", help="optional directory to write the full 838-row math.fft fixtures")
     args = ap.parse_args()
 
     ctx = Ctx(args.build)
+    info = read_build_info(args.build)
     fixtures = []
     for t in TARGETS:
         fixtures += [gen_constants(ctx, t), gen_layout(ctx, t)]
@@ -1081,6 +1085,10 @@ def main():
     for t in TARGETS:
         fixtures.append(gen_sincos(ctx, t))
     fixtures += gen_cal.generate(ctx, ROOT, seed_for, fail)
+    fft_vecs, fft_prov, fft_full_sets = gen_fft.generate(
+        ctx, info, seed_for, fail, full_out_dir=args.fft_full_out
+    )
+    fixtures += fft_vecs
 
     os.makedirs(args.out, exist_ok=True)
     dev_vecs, dev_bins, prov = gen_device(ctx, args.out)
@@ -1092,7 +1100,6 @@ def main():
             entry["crosscheck"] = ctx.crosscheck[entry["path"]]
     files.sort(key=lambda e: e["path"])
 
-    info = read_build_info(args.build)
     images = {}
     for t in TARGETS:
         with open(os.path.join(args.build, f"arm-{t}", IMAGE[t] + ".bin"), "rb") as fh:
@@ -1121,7 +1128,30 @@ def main():
                                    "u*(|v| + p) + tiny, each sum u*(|v| + p), each integer conversion its actual "
                                    "error; tol = bound + |exact - binary64(exact)|, rounded up",
                            "tiny": "2^-150", "unbounded": "a possible overflow, or a denominator whose bound "
-                                                          "reaches its value: rule exact or nan_any"}},
+                                                          "reaches its value: rule exact or nan_any"},
+                   "fft": {"form": "running error bound over the radix-2 DIT butterfly tree (refmath.DyErr/Err) with "
+                                   "exact SIN_TABLE binary32 twiddles: each real output bounds max of written order and "
+                                   "F072 reassociated order (covering H.elf unfused and H4.elf fused); tol = e + "
+                                   "|exact - binary64(exact)|, rounded up",
+                           "tiny": "2^-150", "unbounded": "non-finite input or intermediate reaching binary32 overflow: "
+                                                          "rule exact or nan_any"}},
+        "test_builds": {"fft_F072": fft_prov},
+        "full_sets": {"math.fft": fft_full_sets},
+        "rust_citation": {
+            "simulation_notice": "Simulation results under Unicorn (H.elf, H4.elf, and test-only H-fft.elf) are not hardware observations.",
+            "math.fft": {
+                "F072": {
+                    "fixture": "math/fft-F072.vec",
+                    "format": fx.FORMAT,
+                    "per_value_rule": "rule exact (bit-exact against corrected-table compiled F072 order in out; exact and tol informational); rule nan_any for NaN outputs; informational image column omitted from committed subset (full 290-row set with image reproducible via tests/reference-c/run.sh fft-full)",
+                },
+                "F303": {
+                    "fixture": "math/fft-F303.vec",
+                    "format": fx.FORMAT,
+                    "per_value_rule": "rule bound (finite and |out[k] - exact[k]| <= tol[k]); rule nan_any for NaN outputs; rule exact on non-NaN non-finite outputs (full 546-row set reproducible via tests/reference-c/run.sh fft-full)",
+                },
+            },
+        },
         "evidence": {"device/F072": prov, "device/F072/console-data": console_prov},
         "files": files,
     }

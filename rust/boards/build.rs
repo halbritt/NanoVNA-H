@@ -123,10 +123,34 @@ fn main() {
             "org = 0x20000000, len = 0x3ff0"
         },
     );
-    if h4 {
+    let record_origin = if h4 {
         assert!(linker.contains("0x0801C800"));
         linker = linker.replace("0x0801C800", "0x08023800");
-    }
+        0x0802_3800
+    } else if env::var_os("CARGO_FEATURE_A24_STORAGE").is_some() {
+        const FLASH_BASE: u32 = 0x0800_0000;
+        const RECORD_ORIGIN: u32 = 0x0801_a000;
+        let old_code = "org = 0x08000000, len = 96k";
+        let old_records = "org = 0x08018000, len = 32k";
+        assert!(linker.contains(old_code) && linker.contains(old_records));
+        linker = linker.replace(
+            old_code,
+            &format!(
+                "org = {FLASH_BASE:#010x}, len = {}",
+                RECORD_ORIGIN - FLASH_BASE
+            ),
+        );
+        linker = linker.replace(
+            old_records,
+            &format!("org = {RECORD_ORIGIN:#010x}, len = 24k"),
+        );
+        // The campaign budget leaves room below the first 2 KiB erase page of A24.
+        linker.push_str("\nASSERT(LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(flash0) + 103782, \"H firmware exceeds the A24 flash budget\")\n");
+        RECORD_ORIGIN
+    } else {
+        0x0801_8000
+    };
+    println!("cargo::rustc-env=VNA_RECORD_ORIGIN={record_origin:x}");
     // LLD otherwise emits the reserved stacks as loadable RAM, yielding a
     // binary extending from flash all the way to SRAM when objcopy runs.
     let chibi_ld = chibios.join("os/common/startup/ARMCMx/compilers/GCC/ld");
@@ -160,7 +184,11 @@ fn main() {
     arg("_vectors");
     arg("-u");
     arg("spi_buffer");
-    arg("--defsym=__process_stack_size__=0x700");
+    arg(if h4 {
+        "--defsym=__process_stack_size__=0x900"
+    } else {
+        "--defsym=__process_stack_size__=0x700"
+    });
     arg("--defsym=__main_stack_size__=0x280");
     arg(&format!(
         "-L{}",

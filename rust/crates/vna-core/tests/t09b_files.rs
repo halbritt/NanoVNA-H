@@ -9,9 +9,9 @@ use vna_core::files::{
     image::{self, Panel, Screen},
     script, shell, touchstone,
 };
-use vna_drivers::sd::DiskResult;
 use vna_fatfs::DiskBackend;
 use vna_hal::workspace::HWorkspace;
+use vna_sd::sd::DiskResult;
 
 struct Fat12Disk {
     bytes: Vec<u8>,
@@ -565,14 +565,33 @@ fn calibration_save_load_and_media_changes_match_c() {
 
         let mut stale = file.clone();
         *stale.last_mut().unwrap() ^= 128;
-        let mut wrong_points = file.clone();
-        wrong_points[34..36].copy_from_slice(&(points + 1).to_le_bytes());
+        let cal_with_points = |cal_points: u16| {
+            let mut image = file.clone();
+            image[34..36].copy_from_slice(&cal_points.to_le_bytes());
+            let mut rec = Record {
+                points,
+                image,
+                installed: false,
+            };
+            calibration::Record::export(&mut rec).to_vec()
+        };
+        let cal_0 = cal_with_points(0);
+        let cal_1 = cal_with_points(1);
+        let cal_2 = cal_with_points(2);
+        let cal_21 = cal_with_points(21);
+        let cal_max = cal_with_points(points);
+        let cal_over = cal_with_points(points + 1);
         let mut wrong_magic = file.clone();
         wrong_magic[0] ^= 16;
         for (data, limit, mutation, expected) in [
             (&file[..], None, None, &b""[..]),
             (&stale, None, None, b"Bad CRC! Loaded"),
-            (&wrong_points, None, None, b"Format err"),
+            (&cal_0, None, None, b"Format err"),
+            (&cal_1, None, None, b"Format err"),
+            (&cal_2, None, None, b"Format err"),
+            (&cal_21, None, None, &b""[..]),
+            (&cal_max, None, None, &b""[..]),
+            (&cal_over, None, None, b"Format err"),
             (&wrong_magic, None, None, b"Format err"),
             (&file[..file.len() - 1], None, None, b"Format err"),
             (&file, Some(0), None, b"Read err"),

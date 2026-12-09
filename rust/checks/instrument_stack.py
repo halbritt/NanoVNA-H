@@ -1,0 +1,700 @@
+"""Measure a linked NanoVNA instrument pass on its thread stack in Unicorn."""
+
+import argparse
+from collections import deque
+import struct
+from pathlib import Path
+
+from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+from unicorn import arm_const as reg
+
+from boot import FLASH, RTC, TIMER, elapse_sleep, run
+from boundary import I2c
+from instrument_modal import ModalConsole
+from instrument_display import DisplayRecords
+from spi_model import SdCard, SpiDma
+from stack import disk_image
+
+
+def listing_media():
+    media = disk_image()
+    # Clusters 2 and 3 each end a one-sector file in this FAT12 image.
+    for fat_sector in (1, 10):
+        offset = fat_sector * 512 + 3
+        media[offset : offset + 3] = b"\xff\xff\xff"
+    entries = (
+        (b"BETA    S1P", 2, 7),
+        (b"SKIP    TXT", 0, 0),
+        (b"ALPHA   S1P", 3, 311),
+    )
+    for slot, (name, cluster, size) in enumerate(entries):
+        struct.pack_into(
+            "<11sB14xHI", media, 19 * 512 + 32 * slot, name, 0x20, cluster, size
+        )
+    return media
+
+
+def fill_output_queue(uc, symbols, serial=False):
+    """Fill the linked CDC output queue on a separate fixture stack."""
+    saved = uc.context_save()
+    scratch = 0x21002000
+    uc.mem_map(scratch, 8192)
+    registers = (
+        reg.UC_ARM_REG_R0,
+        reg.UC_ARM_REG_R1,
+        reg.UC_ARM_REG_R2,
+        reg.UC_ARM_REG_R3,
+    )
+
+    def call(address, *args):
+        uc.context_restore(saved)
+        uc.reg_write(reg.UC_ARM_REG_PSP, scratch + 8192)
+        for register, value in zip(registers, args):
+            uc.reg_write(register, value)
+        uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+        uc.emu_start(address | 1, FLASH, count=150000)
+        assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+        return uc.reg_read(reg.UC_ARM_REG_R0)
+
+    try:
+        driver = symbols["USBD1"]
+        uc.mem_write(driver, b"\x04")  # USB_ACTIVE, as in checks/transport.py.
+        callback = int.from_bytes(uc.mem_read(symbols["observed_usb"], 4), "little")
+        call(callback, driver, 2)  # USB_EVENT_CONFIGURED
+        accepted = call(symbols["vna_stream_write"], int(serial), scratch, 1024, 0)
+        assert 0 < accepted < 1024
+        assert call(symbols["vna_stream_write"], int(serial), scratch, 1, 0) == 0
+    finally:
+        uc.context_restore(saved)
+        uc.mem_unmap(scratch, 8192)
+
+
+def check_audio_wait_entry(uc, symbols, h4):
+    saved = uc.context_save()
+    halts = []
+
+    def stop(machine, pc, size, arg):
+        halts.append(pc)
+        machine.emu_stop()
+
+    halt = symbols["chSysHalt"]
+    hook = uc.hook_add(UC_HOOK_CODE, stop, begin=halt, end=halt)
+    try:
+        masks = [(reg.UC_ARM_REG_PRIMASK, 1), (reg.UC_ARM_REG_XPSR, (1 << 24) | 16)]
+        if h4:
+            masks.append((reg.UC_ARM_REG_BASEPRI, 0x40))
+        for register, value in masks:
+            uc.context_restore(saved)
+            uc.reg_write(register, value)
+            uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+            uc.emu_start(symbols["vna_wait_for_interrupt"] | 1, FLASH, count=120)
+            assert halts == [halt], (register, value)
+            halts.clear()
+    finally:
+        uc.hook_del(hook)
+        uc.context_restore(saved)
+
+
+def measure_audio_wait_frames(uc, symbols, h4):
+    # Run the linked code twice. Preserve the original kernel queue for the
+    # subsequent instrument run; the second call reuses the first alarm.
+    saved = uc.context_save()
+    ram = 0x20000000
+    memory = bytes(uc.mem_read(ram, 0xa000 if h4 else 0x4000))
+    timer = bytes(uc.mem_read(TIMER, 0x50))
+    start = symbols["vna_wait_for_interrupt"]
+    end = min(addr for addr in symbols.values() if addr > start)
+    wfi = start + bytes(uc.mem_read(start, end - start)).index(b"\x30\xbf")
+    top = uc.reg_read(reg.UC_ARM_REG_PSP)
+    low = top
+    arms = 0
+
+    def trace(machine, pc, size, arg):
+        nonlocal low, arms
+        low = min(low, machine.reg_read(reg.UC_ARM_REG_PSP))
+        if pc == symbols["chVTDoSetI"]:
+            arms += 1
+        if pc == wfi:
+            assert machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 1
+            machine.reg_write(reg.UC_ARM_REG_PC, pc + 2 | 1)
+
+    hook = uc.hook_add(UC_HOOK_CODE, trace)
+    depths = []
+    try:
+        for _ in range(2):
+            low = top
+            uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+            uc.emu_start(start | 1, FLASH, count=2000)
+            assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+            assert uc.reg_read(reg.UC_ARM_REG_PRIMASK) == 0
+            depths.append(top - low)
+        assert arms == 1 and depths[0] >= depths[1] > 0
+    finally:
+        uc.hook_del(hook)
+        uc.mem_write(ram, memory)
+        uc.mem_write(TIMER, timer)
+        uc.context_restore(saved)
+    print(f"Audio wait PSP increment: first {depths[0]} B, armed {depths[1]} B")
+
+
+def experiment(
+    path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
+):
+    uc, symbols = run(path, h4, stop_at_instrument=True)
+    modal = ModalConsole(h4, scenario) if scenario in ("script-busy", "save-wait", "script-display", "script-display-uart") else None
+    saved_baud = None
+    if scenario == "version" or (modal and modal.serial):
+        # Seal the actual default config with a non-default rate and cold boot
+        # again. The Rust constructor has to restore this record before sdStart.
+        saved_baud = 57600
+        config = bytearray(uc.mem_read(symbols["config"], 116))
+        struct.pack_into("<I", config, 0, 0x434F4E56)
+        struct.pack_into("<I", config, 96, saved_baud)
+        if scenario == "version":
+            config[20] |= 1 << 6  # VNA_MODE_BACKUP
+            config[29] = 18  # Flash brightness, distinct from the RTC value.
+        if modal and modal.serial:
+            config[20] |= 4  # Config.mode, VNA_MODE_CONNECTION
+        checksum = 0
+        for (word,) in struct.iter_unpack("<I", config[:-4]):
+            checksum = (((checksum << 1) | (checksum >> 31)) + word) & 0xffffffff
+        struct.pack_into("<I", config, 112, checksum)
+        uc, symbols = run(path, h4, stop_at_instrument=True, saved_config=bytes(config))
+        assert int.from_bytes(uc.mem_read(symbols["config"] + 96, 4), "little") == saved_baud
+        if scenario == "version":
+            # The constructor restored flash. The instrument must apply backup
+            # registers before handing control to the retained console startup.
+            assert uc.mem_read(symbols["config"] + 29, 1)[0] == 18
+            mode = struct.unpack_from("<H", config, 20)[0]
+            uc.mem_write(RTC + 0x50, struct.pack("<5I", 37 << 25, 0, 0, 0, mode))
+
+    check_audio_wait_entry(uc, symbols, h4)
+    if scenario == "version":
+        measure_audio_wait_frames(uc, symbols, h4)
+
+    def word(address):
+        return int.from_bytes(uc.mem_read(address, 4), "little")
+
+    if h4:
+        # Unicorn maps the startup's CPACR write into MMIO. Enable the same
+        # coprocessors in its CPU model before the first hard-float instruction.
+        cpacr = word(0xE000ED88)
+        assert cpacr & (0xF << 20) == 0xF << 20
+        uc.reg_write(reg.UC_ARM_REG_C1_C0_2, cpacr)
+        uc.reg_write(reg.UC_ARM_REG_FPEXC, 1 << 30)
+
+    def write(address, value):
+        uc.mem_write(address, struct.pack("<I", value & 0xFFFFFFFF))
+
+    def regs():
+        return [
+            uc.reg_read(r)
+            for r in (reg.UC_ARM_REG_R0, reg.UC_ARM_REG_R1, reg.UC_ARM_REG_R2)
+        ]
+
+    def finish(result):
+        uc.reg_write(reg.UC_ARM_REG_R0, result)
+        uc.reg_write(reg.UC_ARM_REG_PC, uc.reg_read(reg.UC_ARM_REG_LR))
+
+    ptop = symbols["__process_stack_end__"]
+    pbase = symbols["__process_stack_base__"]
+    mtop = symbols["__main_stack_end__"]
+    mbase = symbols["__main_stack_base__"]
+    reserve = ptop - pbase
+    if diagnostic:
+        # Same instructions with an isolated emulator-only PSP for paths exceeding the reservation.
+        region = 0x21000000
+        uc.mem_map(region, 8192)
+        uc.mem_write(region, b"\xa5" * 8192)
+        pbase, ptop = region, region + 8192
+        uc.reg_write(reg.UC_ARM_REG_PSP, ptop)
+    lows = [ptop, mtop]
+    exception_low = ptop
+    location = [0, 0]
+    scheduling = None
+    irq = False
+    wakeups = 0
+    pushed = False
+    button_pass = None
+    button_reads = 0
+    display_cells = 0
+    usb_input = bytearray()
+    rtc_writes = []
+    rtc_init_polls = 0
+    if scenario == "version":
+        usb_input.extend(b"time b 0x230229 0x123456\rtime\rtime b 0x23fa7f 0xaa6aff\rtime\rtime d 11\rversion\r")
+
+        def rtc_write(machine, access, address, size, value, unused):
+            assert size == 4
+            rtc_writes.append((address, value))
+        def rtc_busy(machine, access, address, size, value, unused):
+            nonlocal rtc_init_polls
+            if len(rtc_writes) == 4:
+                # Hold INITF low on the third command, after the two successful writes.
+                flags, = struct.unpack("<I", machine.mem_read(address, 4))
+                machine.mem_write(address, struct.pack("<I", flags & ~(1 << 6)))
+                rtc_init_polls += 1
+
+        uc.hook_add(UC_HOOK_MEM_WRITE, rtc_write, begin=RTC, end=RTC + 7)
+        uc.hook_add(UC_HOOK_MEM_READ, rtc_busy, begin=RTC + 0x0c, end=RTC + 0x0c)
+    output = bytearray()
+    queue_waits = []
+    filling_queue = False
+    unknown = b"no_such_cmd"
+    command_sent = False
+    frame_bytes = (480 * 320 if h4 else 320 * 240) * 2
+    session_generation = symbols.get("usb_generation")
+    if session_generation:
+        write(session_generation, 1)
+    card = SdCard(modal.media() if modal else listing_media() if scenario == "sd-list" else disk_image())
+    startup = []
+    boot_colors = set()
+
+    def exchange(chip, data, receiving):
+        nonlocal display_cells
+        if chip == "display":
+            if len(data) >= 512 and not receiving:
+                display_cells += 1
+            if not startup and not receiving and len(data) >= 32:
+                boot_colors.update(c for c in (b"\x07\xff", b"\xff\xff") if c in data)
+            return bytes(len(data))
+        return card.exchange(chip, data, receiving)
+
+    spi = SpiDma(uc, exchange)
+    records = DisplayRecords(uc, symbols, spi) if modal and modal.display else None
+    spi.submissions = deque(maxlen=256)
+    bus = I2c(uc, 0, addresses=(0x18, 0x60))
+
+    def stack_write(machine, access, addr, size, value, arg):
+        nonlocal scheduling
+        index = 1 if irq else 0
+        top = mtop if irq else ptop
+        if addr < lows[index] and addr < top:
+            lows[index] = addr
+            location[index] = machine.reg_read(reg.UC_ARM_REG_PC)
+        if (irq and addr < mbase) or (not irq and addr < pbase):
+            scheduling = "overflow"
+            machine.emu_stop()
+
+    # In Unicorn 2.1.4 a write hook in a Thumb-2 IT block can perturb ITSTATE.
+    # On H4 read the stack paint after the run, as the board does at a halt.
+    if not h4:
+        uc.hook_add(
+            UC_HOOK_MEM_WRITE,
+            stack_write,
+            begin=mbase,
+            end=symbols["__process_stack_end__"] - 1,
+        )
+        if diagnostic:
+            uc.hook_add(UC_HOOK_MEM_WRITE, stack_write, begin=pbase, end=ptop - 1)
+
+    adc_bases = (0x50000000, 0x50000100) if h4 else (0x40012400,)
+    adc_control = {base + 8 for base in adc_bases}
+    adc_data = {base + 0x40 for base in adc_bases}
+
+    def mmio(machine, access, addr, size, value, arg):
+        if addr == TIMER + 0x24:
+            write(addr, word(addr) + 1)
+        elif addr in adc_control:  # End regular conversions, calibration and stop.
+            write(addr, word(addr) & ~((1 << 31) | (1 << 4) | (1 << 2)))
+        elif addr in adc_data:  # Finite nonzero VBAT/VREF and no physical touch.
+            write(addr, 1600)
+
+    write(0x1FFFF7BA, 1600)
+    for address in {TIMER + 0x24} | adc_control | adc_data:
+        uc.hook_add(UC_HOOK_MEM_READ, mmio, begin=address, end=address)
+    write(0x40013008, 2)
+    # A regular tone with finite reference power is sufficient to exercise both DSP lanes.
+    block = [(8000, 4000), (0, 0), (-8000, -4000), (0, 0)] * 24
+    uc.mem_write(
+        symbols["audio_dma"], b"".join(struct.pack("<hh", *pair) for pair in block)
+    )
+    names = [
+        "sd_lld_setbaudrate",
+        "sduStart",
+        "usbStart",
+        "initI2S",
+        "vna_cdc_connected",
+        "vna_stream_read",
+        "vna_stream_write",
+        "chThdSleep",
+        "vna_stack_guards",
+        "vna_gpio_get",
+        "chSysHalt",
+    ]
+    ports = {symbols[n]: n for n in names}
+    if scenario == "version":
+        ports[symbols["vna_start_console"]] = "console start"
+    if modal:
+        modal.observe_dialog(uc, symbols)
+        ports[symbols["oqWriteTimeout" if modal.serial else "obqWriteTimeout"]] = "output queue"
+        if modal.display:
+            ports[symbols["vna_uart_display_write"]] = "UART display"
+        ports[symbols["_port_switch"] + (8 if h4 else 12)] = "saved switch"
+    if scenario == "queue-full" or modal:
+        ports[symbols["chThdEnqueueTimeoutS"]] = "queue wait"
+    start = symbols["vna_wait_for_interrupt"]
+    end = min(addr for addr in symbols.values() if addr > start)
+    code = bytes(uc.mem_read(start, end - start))
+    wfi = start + code.index(b"\x30\xbf")
+    # DSB immediately before WFI; CPSIE i after it releases the pending IRQ.
+    assert bytes(uc.mem_read(wfi - 4, 4)) == b"\xbf\xf3\x4f\x8f"
+    resumed = start + code.index(b"\x62\xb6", wfi - start + 2) + 2
+    ports[wfi - 4] = "handoff window"
+    ports[wfi] = "WFI"
+    ports[resumed] = "unmasked"
+    ports[symbols["chVTDoSetI"]] = "arm timer"
+    ports[symbols["vna_audio_timeout"]] = "deadline callback"
+
+    seen_bauds = []
+    arms = timeouts = waits = 0
+    armed = False
+    pending_irq = None
+
+    def boundary(machine, pc, size, arg):
+        nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
+        nonlocal button_pass
+        name = ports[pc]
+        if name == "output queue":
+            modal.queue = machine.reg_read(reg.UC_ARM_REG_R0)
+            return
+        if filling_queue and name in (
+            "vna_cdc_connected",
+            "vna_stream_write",
+            "queue wait",
+        ):
+            return
+        if name == "console start":
+            brightness = uc.mem_read(symbols["config"] + 29, 1)[0]
+            assert brightness == 37, f"RTC brightness at console start: {brightness}"
+            startup.append(name)
+        elif name == "sd_lld_setbaudrate":
+            if saved_baud is not None:
+                assert machine.reg_read(reg.UC_ARM_REG_R1) == saved_baud
+                seen_bauds.append(saved_baud)
+        elif name in ("sduStart", "usbStart", "initI2S"):
+            if name == "sduStart":
+                assert len(boot_colors) == 2, "USB started before both boot text colors"
+            startup.append(name)
+        elif name == "chThdSleep":
+            ticks = machine.reg_read(reg.UC_ARM_REG_R0)
+            if startup and startup[-1] != "initI2S" and ticks in (10000, 20000):
+                startup.append(ticks)
+            if modal:
+                modal.on_delay(ticks, usb_input)
+            elapse_sleep(machine)
+        elif name == "vna_cdc_connected":
+            finish(1)
+        elif name == "vna_stream_read":
+            _, dest, count = regs()
+            count = min(len(usb_input), count)
+            if count:
+                uc.mem_write(dest, bytes(usb_input[:count]))
+                del usb_input[:count]
+            finish(count)
+        elif name in ("vna_stream_write", "UART display"):
+            if name == "UART display":
+                source, count, _ = regs()
+                assert modal.serial
+            else:
+                uart, source, count = regs()
+                assert bool(uart) == bool(modal and modal.serial)
+            if records:
+                data = bytes(machine.mem_read(source, count))
+                if modal.transfer_record(data, records):
+                    return
+                finish(count)
+                return
+            if modal and modal.injected:
+                modal.observe_write(bytes(machine.mem_read(source, count)))
+                return  # Execute the linked USB writer.
+            assert count <= 4096 and len(output) + count <= frame_bytes + 4096
+            if (
+                scenario == "queue-full"
+                and not queue_waits
+                and output.endswith(unknown + b"\r\n")
+            ):
+                # Let the first formatted reply write use the real full queue.
+                prefix = bytes(machine.mem_read(source, count))
+                assert prefix and (unknown + b"?\r\n").startswith(prefix)
+                return
+            output.extend(uc.mem_read(source, count))
+            finish(count)
+        elif name == "saved switch":
+            if modal.sleep:
+                depth = ptop - machine.reg_read(reg.UC_ARM_REG_PSP)
+                modal.switch_depth = max(modal.switch_depth, depth)
+                scheduling = "wake writer"
+                machine.emu_stop()
+        elif name == "queue wait":
+            if modal:
+                modal.on_enqueue(machine)
+                return
+            ticks = machine.reg_read(reg.UC_ARM_REG_R1)
+            if ticks:
+                assert wakeups and command_sent and 0 < ticks <= 10000
+                queue_waits.append((ticks, ptop - machine.reg_read(reg.UC_ARM_REG_PSP)))
+                write(TIMER + 0x24, word(TIMER + 0x24) + ticks)
+                finish(0xFFFFFFFF)  # Model the bounded ChibiOS wait expiring.
+        elif name == "arm timer":
+            _, delay, callback = regs()
+            if callback & ~1 == symbols["vna_audio_timeout"]:
+                assert not armed and delay == 100
+                armed = True
+                arms += 1
+        elif name == "deadline callback":
+            assert irq and armed
+            armed = False
+            timeouts += 1
+        elif name == "handoff window":
+            assert armed and pending_irq is None
+            assert machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 1
+            assert not h4 or machine.reg_read(reg.UC_ARM_REG_BASEPRI) == 0
+            assert word(TIMER + 0x0c) & 2
+            deadline = word(TIMER + 0x34)
+            remaining = (deadline - word(TIMER + 0x24)) & 0xffffffff
+            if waits == 0:
+                assert 0 < remaining <= 100
+            if waits == 0 or remaining <= 25 or remaining > 0x7fffffff:
+                # Deliver no audio. TIM2 becomes pending before WFI, including
+                # the first call which has no other wake source.
+                if remaining <= 100:
+                    write(TIMER + 0x24, deadline)
+                write(TIMER + 0x10, word(TIMER + 0x10) | 2)
+                pending_irq = "deadline"
+            else:
+                pending_irq = "audio"
+        elif name == "WFI":
+            assert pending_irq and machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 1
+            waits += 1
+            # A pending enabled IRQ completes WFI under PRIMASK. Execute the
+            # firmware's real unlock before delivering its handler.
+            machine.reg_write(reg.UC_ARM_REG_PC, pc + 2 | 1)
+        elif name == "unmasked":
+            if pending_irq:
+                assert machine.reg_read(reg.UC_ARM_REG_PRIMASK) == 0
+                assert not h4 or machine.reg_read(reg.UC_ARM_REG_BASEPRI) == 0
+                scheduling, pending_irq = pending_irq, None
+                machine.emu_stop()
+        elif name == "vna_gpio_get":
+            if pushed and machine.reg_read(reg.UC_ARM_REG_R0) == 2:
+                button_reads += 1
+        elif name == "vna_stack_guards":
+            if modal:
+                scheduling = modal.next_pass(usb_input)
+                if scheduling:
+                    machine.emu_stop()
+                return
+            passes = word(symbols["BOOT_HEARTBEAT"])
+            # A query can yield at the first completed point. Accumulate the
+            # required audio blocks before the button interrupts a later pass.
+            minimum = 1 if scenario in ("capture", "sd-list") else 100
+            if pushed and passes > button_pass and wakeups > minimum:
+                scheduling = "done"
+            elif passes >= 1 and not pushed and wakeups > minimum:
+                button_pass = passes
+                scheduling = "button"
+            if scheduling:
+                machine.emu_stop()
+        else:
+            raise AssertionError(f"kernel halt at {pc:#x}, PSP {ptop - lows[0]}")
+
+    for address in ports:
+        uc.hook_add(UC_HOOK_CODE, boundary, begin=address, end=address)
+
+    def interrupt(name, argument, number):
+        nonlocal irq, exception_low
+        psp = uc.reg_read(reg.UC_ARM_REG_PSP)
+        # Model architectural eight-word exception entry and required eight-byte alignment.
+        frame = 104 if h4 and uc.reg_read(reg.UC_ARM_REG_CONTROL) & 4 else 32
+        exception_low = min(exception_low, (psp & ~7) - frame)
+        context = uc.context_save()
+        irq = True
+        uc.reg_write(reg.UC_ARM_REG_CONTROL, 0)
+        uc.reg_write(reg.UC_ARM_REG_XPSR, (1 << 24) | (16 + number))
+        uc.reg_write(reg.UC_ARM_REG_MSP, mtop)
+        uc.reg_write(reg.UC_ARM_REG_R0, argument)
+        uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+        uc.emu_start(symbols[name] | 1, FLASH, count=150000)
+        assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+        uc.context_restore(context)
+        irq = False
+
+    for _ in range(6000):
+        scheduling = None
+        pc = uc.reg_read(reg.UC_ARM_REG_PC)
+        uc.emu_start(pc | 1, FLASH, count=95000000 if modal else (24000000 if h4 else 8000000))
+        if scheduling == "prime":
+            filling_queue = True
+            try:
+                fill_output_queue(uc, symbols, modal.serial)
+            finally:
+                filling_queue = False
+            modal.primed = True
+            continue
+        if scheduling == "wake writer":
+            irq = modal.serial
+            try:
+                modal.wake_writer(uc, symbols)
+            finally:
+                irq = False
+            continue
+        if scheduling == "overflow":
+            break
+        if scheduling == "done":
+            break
+        if scheduling == "deadline":
+            interrupt("chSysTimerHandlerI", 0, 28 if h4 else 15)
+            assert not armed
+            write(TIMER + 0x10, word(TIMER + 0x10) & ~2)
+        elif scheduling == "audio":
+            wakeups += 1
+            half = wakeups & 1
+            write(0x40020048, 192 if half else 96)
+            write(TIMER + 0x24, word(TIMER + 0x24) + 25)
+            interrupt("i2s_lld_serve_rx_interrupt", 2 if half else 4, 14 if h4 else 11)
+            if not modal and scenario != "version" and not command_sent:
+                # The WFI was reached inside the instrument's audio acquisition wait.
+                if scenario == "queue-full":
+                    filling_queue = True
+                    try:
+                        fill_output_queue(uc, symbols)
+                    finally:
+                        filling_queue = False
+                command = {
+                    "capture": b"capture",
+                    "sd-list": b"sd_list *.s1p\rsd_list *.bmp",
+                    "queue-full": unknown,
+                }[scenario]
+                usb_input.extend(command + b"\rversion\r")
+                command_sent = True
+        elif scheduling == "button":
+            pushed = True
+            write(0x48000010, 1 << 2)
+            interrupt("handle_button_interrupt", 2, 8 if h4 else 6)
+        else:
+            pc = uc.reg_read(reg.UC_ARM_REG_PC)
+            near = max((v, k) for k, v in symbols.items() if FLASH <= v <= pc)
+            raise AssertionError(
+                f"instruction cap at {near[1]}+{pc - near[0]:#x}; audio={wakeups}, cells={display_cells}, USB={output[:120]!r}"
+            )
+    else:
+        raise AssertionError("interrupt budget expired")
+    assert timeouts and arms in (timeouts, timeouts + 1) and arms < waits
+    print(f"Audio wait: {waits} waits, {arms} one-shots, {timeouts} timer IRQs")
+    if saved_baud is not None:
+        assert seen_bauds == [saved_baud], seen_bauds
+        state = uc.context_save()
+        uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+        uc.emu_start(symbols["vna_uart_clock"] | 1, FLASH, count=32)
+        assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+        clock_hz = uc.reg_read(reg.UC_ARM_REG_R0)
+        uc.context_restore(state)
+        assert word(0x4001380c) == clock_hz // saved_baud
+    expected_startup = ["sduStart", 10000, "usbStart", 20000, "initI2S"]
+    if scenario == "version":
+        expected_startup.insert(0, "console start")
+    assert startup == expected_startup, startup
+    if h4:
+        for index, (base, top) in enumerate(((pbase, ptop), (mbase, mtop))):
+            paint = 0xA5 if diagnostic and index == 0 else 0x55
+            memory = bytes(uc.mem_read(base, top - base))
+            assert memory[:4] == bytes([paint]) * 4, "stack guard overwritten"
+            lows[index] = base + len(memory) - len(memory.lstrip(bytes([paint])))
+    p_loc = " (stack paint)" if h4 else f" at {location[0]:#x}"
+    m_loc = " (stack paint)" if h4 else f" at {location[1]:#x}"
+    print(
+        f"{Path(path).name} {scenario} {'diagnostic PSP' if diagnostic else 'normal PSP'}: {scheduling}; PSP write {ptop - lows[0]} B{p_loc}, observed exception depth {ptop - exception_low} B, reserved {reserve} B; MSP write {mtop - lows[1]} B{m_loc}; audio {wakeups}, display transfers {display_cells}, button reads {button_reads}, USB {output[:120]!r}"
+    )
+    # Interrupts use a basic frame on M0 and can use the extended FP frame on
+    # M4. Hardware rounds the interrupted PSP down to an eight-byte boundary.
+    frame = 104 if h4 else 32
+    deepest_entry = ptop - ((lows[0] & ~7) - frame)
+    observed_entry = ptop - exception_low  # Already includes the exception frame.
+    required = max(deepest_entry, observed_entry)
+    assert required <= 1744, (
+        f"{scenario}: {required} B exceeds the 1744 B PSP limit "
+        f"(stack low-water plus aligned exception {deepest_entry}, observed exception {observed_entry})"
+    )
+    print(f"PSP with exception: {required}/1744 B")
+    if modal:
+        assert scheduling == "done" and bus.sent and not usb_input
+        irq = modal.serial
+        try:
+            modal.verify(uc, symbols, card)
+        finally:
+            irq = False
+        if records:
+            fills, bulks, total = records.verify()
+            print(f"LCD SPI matched {fills} fills and {bulks} bulk records ({total} wire bytes)")
+        return
+    assert (
+        scheduling == "done"
+        and wakeups > (1 if scenario in ("capture", "sd-list") else 100)
+        and display_cells
+        and button_reads
+        and b"1.2.50" in output
+    )
+    assert bus.sent and not usb_input
+    assert word(symbols["BOOT_HEARTBEAT"]) >= 2
+    if scenario == "version":
+        assert rtc_writes == [
+            (RTC, 0x123456), (RTC + 4, 0x230229), (RTC, 0xaa6aff), (RTC + 4, 0x23fa7f),
+        ], rtc_writes
+        assert rtc_init_polls >= 4 * 65536 - 1, rtc_init_polls
+        assert b"ch> time d 11\r\nerr: rtc write failed\r\nch> version" in output, output
+        assert b"2023/02/29 12:34:56\r\n" in output, output
+        assert b"2023/1A/3F 2A:6A:7F\r\n" in output, output
+    if scenario == "capture":
+        reply = b"err: unavailable\r\n" if capture_unavailable else bytes(frame_bytes)
+        assert b"capture\r\n" + reply + b"ch> version\r\n1.2.50\r\nch> " in output
+        print(
+            "CDC capture: unavailable"
+            if capture_unavailable
+            else f"CDC capture: {frame_bytes} pixel bytes"
+        )
+    elif scenario == "sd-list":
+        expected = (
+            b"\r\nNanoVNA Shell\r\nch> sd_list *.s1p\r\n"
+            b"BETA.S1P 7\r\nALPHA.S1P 311\r\nch> sd_list *.bmp\r\n"
+            b"ch> version\r\n1.2.50\r\nch> "
+        )
+        assert output == expected, output
+        assert card.reads and not card.writes
+        print(f"CDC sd_list: {len(output)} exact bytes, {card.reads} sector reads")
+    elif scenario == "queue-full":
+        assert (
+            len(queue_waits) == 1
+            and unknown + b"\r\nversion\r\n1.2.50\r\nch> " in output
+        )
+        ticks, depth = queue_waits[0]
+        print(
+            f"Full CDC queue: timed kernel wait {ticks} ticks at PSP depth {depth} B; version reply recovered"
+        )
+
+
+if __name__ == "__main__":
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("elf", type=Path)
+    args.add_argument("--diagnostic-psp", action="store_true")
+    args.add_argument("--h4", action="store_true", help="use the STM32F303 board model")
+    args.add_argument(
+        "--scenario",
+        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait", "script-display", "script-display-uart"),
+        default="version",
+    )
+    args.add_argument(
+        "--capture-unavailable",
+        action="store_true",
+        help="require the pre-LCD-binding capture rejection instead of pixel data",
+    )
+    v = args.parse_args()
+    if v.capture_unavailable and v.scenario != "capture":
+        args.error("--capture-unavailable requires --scenario capture")
+    experiment(
+        v.elf,
+        v.diagnostic_psp,
+        h4=v.h4,
+        scenario=v.scenario,
+        capture_unavailable=v.capture_unavailable,
+    )

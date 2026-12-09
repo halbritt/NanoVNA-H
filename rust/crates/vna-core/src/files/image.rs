@@ -115,28 +115,6 @@ impl Panel {
 
 type ImageFlow = fn(&mut dyn OpenFile, &Panel, &mut Scratch, &mut dyn Screen) -> Result<(), Error>;
 
-struct Codec {
-    save: ImageFlow,
-    load: ImageFlow,
-}
-
-const BMP: Codec = Codec {
-    save: save_bmp,
-    load: load_bmp,
-};
-const TIFF: Codec = Codec {
-    save: save_tiff,
-    load: load_tiff,
-};
-
-fn codec(kind: Kind) -> Result<&'static Codec, Error> {
-    match kind {
-        Kind::Bmp => Ok(&BMP),
-        Kind::Tiff => Ok(&TIFF),
-        _ => Err(Error::Format),
-    }
-}
-
 pub fn save(
     fs: &mut dyn FileSystem,
     name: &[u8],
@@ -145,7 +123,11 @@ pub fn save(
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
-    let writer = codec(kind)?.save;
+    let writer: ImageFlow = match kind {
+        Kind::Bmp => save_bmp,
+        Kind::Tiff => save_tiff,
+        _ => return Err(Error::Format),
+    };
     create(fs, name, &mut |fs| writer(fs, panel, scratch, screen))
 }
 
@@ -212,6 +194,7 @@ fn save_tiff(
     Ok(())
 }
 
+#[inline(never)]
 pub fn load(
     fs: &mut dyn OpenFile,
     name: &[u8],
@@ -220,12 +203,16 @@ pub fn load(
     scratch: &mut Scratch,
     screen: &mut dyn Screen,
 ) -> Result<(), Error> {
-    let reader = codec(kind)?.load;
-    reader(fs, panel, scratch, screen)?;
+    match kind {
+        Kind::Bmp => load_bmp(fs, panel, scratch, screen)?,
+        Kind::Tiff => load_tiff(fs, panel, scratch, screen)?,
+        _ => return Err(Error::Format),
+    }
     screen.label(name);
     Ok(())
 }
 
+#[inline(never)]
 fn load_bmp(
     fs: &mut dyn OpenFile,
     panel: &Panel,
@@ -253,6 +240,7 @@ fn load_bmp(
     Ok(())
 }
 
+#[inline(never)]
 fn load_tiff(
     fs: &mut dyn OpenFile,
     panel: &Panel,

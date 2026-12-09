@@ -2,12 +2,14 @@
 # T02 C reference oracle: build the C baseline into the host and ARM oracles
 # and generate the fixtures in rust/fixtures.
 #
-#   run.sh regen     build, generate, replace rust/fixtures
-#   run.sh check     two clean builds and generations; both must be
-#                    byte-identical to each other and to rust/fixtures;
-#                    then the negative controls
-#   run.sh controls  build once and run the negative controls only
-#   run.sh build     build once (for debugging)
+#   run.sh regen           build, generate, replace rust/fixtures
+#   run.sh check           two clean builds and generations; both must be
+#                          byte-identical to each other and match rust/fixtures
+#                          plus recorded full-set FFT digests; then controls
+#   run.sh fft-full [DIR]  build once and write the full 838-row FFT vectors
+#                          (291 F072 + 547 F303) to DIR, checking MANIFEST digests
+#   run.sh controls        build once and run the negative controls only
+#   run.sh build           build once (for debugging)
 #
 # Environment (all optional):
 #   REFC_BUILD_DIR  build root  (default ~/.cache/build/nanovna-rust-port/reference-c/<worktree>)
@@ -106,6 +108,28 @@ build_arm() {   # build_arm <src> <chibios> <F072|F303> <outdir>
     "$here/arm/layout.c" "$out/layout.o" "-I$here/host"
 }
 
+build_arm_fft() { # build_arm_fft <src> <arm_log> <arm_outdir> <outdir>
+  local src=$1 log=$2 arm_dir=$3 out=$4
+  rm -rf "$out"
+  mkdir -p "$out"
+  py - "$src/vna_math.c" "$out/vna_math.c" <<'PY'
+import sys
+with open(sys.argv[1], encoding="utf-8") as fh:
+    text = fh.read()
+old = "{0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE, 0x1, 0x9, 0x3, 0xB, 0x5, 0xD, 0x7, 0xF}"
+new = "{0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE, 0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF}"
+if text.count(old) != 1:
+    sys.exit("build_arm_fft: expected rev_nibble defect table once in vna_math.c")
+with open(sys.argv[2], "w", encoding="utf-8", newline="\n") as fh:
+    fh.write(text.replace(old, new, 1))
+PY
+  PATH="$arm_bin:$PATH" py "$here/py/armcc_like.py" "$log" vna_math.c "$src" \
+    "$out/vna_math.c" "$out/vna_math.o" "-I$src"
+  PATH="$arm_bin:$PATH" py "$here/py/armcc_like.py" --link "$log" "$src" \
+    "$arm_dir/obj/vna_math.o" "$out/vna_math.o" "$out/H-fft.elf" "$out/H-fft.map"
+  "$arm_bin/arm-none-eabi-objcopy" -O binary "$out/H-fft.elf" "$out/H-fft.bin"
+}
+
 build_host() {  # build_host <src> <F072|F303> <outdir>
   local src=$1 target=$2 out=$3 defs board
   if [ "$target" = F072 ]; then
@@ -135,6 +159,7 @@ build() {       # build <dir>: a clean build of everything gen.py needs
     build_arm "$b/src" "$b/chibios" "$t" "$b/arm-$t"
     build_host "$b/src" "$t" "$b/host-$t"
   done
+  build_arm_fft "$b/src" "$b/arm-F072.log" "$b/arm-F072" "$b/fft-F072"
   {
     echo "c_baseline=$C_BASELINE"
     echo "c_version=$C_VERSION"
@@ -145,6 +170,8 @@ build() {       # build <dir>: a clean build of everything gen.py needs
     echo "host_cflags=${host_cflags[*]}"
     echo "python=$("$venv/bin/python" -V 2>&1)"
     echo "requirements_sha256=$(sha256sum "$here/requirements.txt" | cut -d' ' -f1)"
+    echo "fft_vna_math_sha256=$(sha256sum "$b/fft-F072/vna_math.c" | cut -d' ' -f1)"
+    echo "fft_bin_sha256=$(sha256sum "$b/fft-F072/H-fft.bin" | cut -d' ' -f1)"
   } > "$b/build-info.txt"
 }
 
@@ -158,11 +185,45 @@ generator_tree() {
   rm -f "$idx"
 }
 
-generate() {    # generate <build dir> <out dir>
-  local b=$1 out=$2
+generate() {    # generate <build dir> <out dir> [full fft dir]
+  local b=$1 out=$2 full=${3:-}
   rm -rf "$out"
+  local extra=()
+  if [ -n "$full" ]; then
+    rm -rf "$full"
+    extra=(--fft-full-out "$full")
+  fi
   py "$here/py/gen.py" --build "$b" --out "$out" --repo "$repo" \
-    --generator-tree "$(generator_tree)" --command "tests/reference-c/run.sh regen"
+    --generator-tree "$(generator_tree)" --command "tests/reference-c/run.sh regen" \
+    "${extra[@]}"
+}
+
+check_fft_commit_budget() {
+  local fix=$1
+  local sz
+  sz=$(( $(wc -c < "$fix/math/fft-F072.vec") + $(wc -c < "$fix/math/fft-F303.vec") ))
+  [ "$sz" -le 4000000 ] || die "committed FFT vectors exceed 4000000 bytes: $sz"
+}
+
+check_fft_full_digests() {
+  local full=$1
+  py - "$repo/rust/fixtures/MANIFEST.json" "$full" <<'PY'
+import hashlib, json, os, sys
+manifest_path, full_dir = sys.argv[1], sys.argv[2]
+with open(manifest_path, encoding="utf-8") as fh:
+    manifest = json.load(fh)
+entries = manifest.get("full_sets", {}).get("math.fft", {})
+if not entries:
+    sys.exit("MANIFEST.json missing full_sets['math.fft']")
+for target in ("F072", "F303"):
+    want = entries[target]["sha256"]
+    rel = entries[target]["path"]
+    path = os.path.join(full_dir, rel)
+    with open(path, "rb") as fh:
+        got = hashlib.sha256(fh.read()).hexdigest()
+    if got != want:
+        sys.exit(f"full {rel} sha256 {got} != MANIFEST {want}")
+PY
 }
 
 mode=${1:-}
@@ -175,26 +236,42 @@ case "$mode" in
   regen)
     check_tools; setup_venv
     build "$build_root/regen"
-    generate "$build_root/regen" "$build_root/regen/fixtures"
+    generate "$build_root/regen" "$build_root/regen/fixtures" "$build_root/regen/full-fft"
+    check_fft_commit_budget "$build_root/regen/fixtures"
     rm -rf "$repo/rust/fixtures"
     mkdir -p "$repo/rust"
     cp -r "$build_root/regen/fixtures" "$repo/rust/fixtures"
+    check_fft_full_digests "$build_root/regen/full-fft"
     py "$here/py/verify.py" --fixtures "$repo/rust/fixtures" --self-check
-    echo "regenerated $repo/rust/fixtures"
+    echo "regenerated $repo/rust/fixtures (full FFT vectors also in $build_root/regen/full-fft)"
+    ;;
+  fft-full)
+    out=${2:-$build_root/fft-full/out}
+    case "$out" in /tmp/*) die "fft-full directory must not be under /tmp: $out" ;; esac
+    check_tools; setup_venv
+    build "$build_root/fft-full"
+    generate "$build_root/fft-full" "$build_root/fft-full/fixtures" "$out"
+    check_fft_full_digests "$out"
+    sha256sum "$out/math/fft-F072.vec" "$out/math/fft-F303.vec"
+    echo "fft-full: wrote full 838-row FFT vectors to $out (MANIFEST digests verified)"
     ;;
   check)
     check_tools; setup_venv
     for run in 1 2; do
       build "$build_root/check-$run"
-      generate "$build_root/check-$run" "$build_root/check-$run/fixtures"
+      generate "$build_root/check-$run" "$build_root/check-$run/fixtures" "$build_root/check-$run/full-fft"
     done
     diff -r "$build_root/check-1/fixtures" "$build_root/check-2/fixtures" > /dev/null \
       || die "two generations differ (diff -r $build_root/check-1/fixtures $build_root/check-2/fixtures)"
+    diff -r "$build_root/check-1/full-fft" "$build_root/check-2/full-fft" > /dev/null \
+      || die "two full FFT generations differ (diff -r $build_root/check-1/full-fft $build_root/check-2/full-fft)"
     diff -r "$build_root/check-1/fixtures" "$repo/rust/fixtures" > /dev/null \
       || die "rust/fixtures is stale or edited: run tests/reference-c/run.sh regen (diff -r $build_root/check-1/fixtures $repo/rust/fixtures)"
+    check_fft_commit_budget "$repo/rust/fixtures"
+    check_fft_full_digests "$build_root/check-1/full-fft"
     py "$here/py/verify.py" --fixtures "$repo/rust/fixtures" --self-check
     py "$here/py/controls.py" --build "$build_root/check-1" --fixtures "$repo/rust/fixtures"
-    echo "check: two clean generations are byte-identical and equal rust/fixtures; controls passed"
+    echo "check: two clean generations (subsets + full 838-row FFT) are byte-identical and match rust/fixtures + MANIFEST digests; controls passed"
     ;;
   controls)
     check_tools; setup_venv

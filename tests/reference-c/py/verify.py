@@ -48,6 +48,7 @@ OUTPUTS = {
     "dsp.accumulate": ("acc",),
     "dsp.gamma": ("gamma",),
     "math.sincos": ("sin", "cos"),
+    "math.fft": ("out",),
     "cal.eterm": ("ed", "es", "er", "et", "ex", "status_out"),
     "cal.interpolate": ("ed", "es", "er", "et", "ex"),
     "cal.apply": ("s11a", "s21a"),
@@ -62,6 +63,8 @@ CAL_PAIRS = {
     "cal.apply": ("s11a", "s21a"),
 }
 _CAL_RULES = {"F072": ("exact", "nan_any"), "F303": ("exact", "nan_any", "bound")}
+_FFT_RULES = {"F072": ("exact", "nan_any"), "F303": ("exact", "nan_any", "bound")}
+FFT_SIZES = {"F072": 256, "F303": 512}
 
 
 def _f32(tok):
@@ -149,6 +152,11 @@ def judge(header, columns, fixture_rows, candidate_rows):
             if problem:
                 fails.append((i, f"malformed fixture row: {problem}"))
                 continue
+        if subject == "math.fft":
+            problem = fft_rule_problem(header.get("target"), f)
+            if problem:
+                fails.append((i, f"malformed fixture row: {problem}"))
+                continue
         for name, _typ in columns:
             if name not in outs and f[name] != c[name]:
                 fails.append((i, f"input column {name} changed"))
@@ -159,6 +167,8 @@ def judge(header, columns, fixture_rows, candidate_rows):
             fails += [(i, tag + m) for m in _judge_sincos(f, c)]
         elif subject in CAL_PAIRS:
             fails += [(i, m) for m in _judge_cal(subject, f, c)]
+        elif subject == "math.fft":
+            fails += [(i, m) for m in _judge_fft(f, c)]
         else:
             for name in outs:
                 want, got = f[name], c[name]
@@ -175,32 +185,36 @@ def judge(header, columns, fixture_rows, candidate_rows):
     return fails
 
 
+def _judge_value_rule(rule, name, want, got, exact_tok, tol_tok):
+    if rule == "exact":
+        if want != got:
+            # Say whether the value would meet the derived bound: an F072
+            # result inside the bound but off the F072 compiled order
+            # violates the order ruling, not the numerical bound.
+            note = ""
+            if exact_tok is not None and tol_tok is not None and _f64_value(tol_tok) > 0.0:
+                ok, _why = _within(got, exact_tok, tol_tok)
+                note = " (inside the derived bound)" if ok else " (outside the derived bound)"
+            return f"rule exact: {name} {got} != {want}{note}"
+        return None
+    if rule == "nan_any":
+        return None if _same_bits_nan_any(want, got) else f"rule nan_any: {name} {got} != {want}"
+    if rule == "zero":
+        return None if _f32(got) == 0 else f"rule zero: {name} {got} != +0.0"
+    if rule == "bound":
+        ok, why = _within(got, exact_tok, tol_tok)
+        return None if ok else f"rule bound: {name} {why}"
+    return f"unknown rule {rule}"
+
+
 def _judge_rule(rule, names, f, c, exact, tols):
     out = []
     for k, name in enumerate(names):
-        want, got = f[name], c[name]
-        if rule == "exact":
-            if want != got:
-                # Say whether the value would meet the derived bound: an F072
-                # result inside the bound but off the F072 compiled order
-                # violates the order ruling, not the numerical bound.
-                note = ""
-                if exact is not None and tols is not None and _f64_value(tols[k]) > 0.0:
-                    ok, _why = _within(got, exact[k], tols[k])
-                    note = " (inside the derived bound)" if ok else " (outside the derived bound)"
-                out.append(f"rule exact: {name} {got} != {want}{note}")
-        elif rule == "nan_any":
-            if not _same_bits_nan_any(want, got):
-                out.append(f"rule nan_any: {name} {got} != {want}")
-        elif rule == "zero":
-            if _f32(got) != 0:
-                out.append(f"rule zero: {name} {got} != +0.0")
-        elif rule == "bound":
-            ok, why = _within(got, exact[k], tols[k])
-            if not ok:
-                out.append(f"rule bound: {name} {why}")
-        else:
-            out.append(f"unknown rule {rule}")
+        ex_tok = exact[k] if exact is not None else None
+        tl_tok = tols[k] if tols is not None else None
+        msg = _judge_value_rule(rule, name, f[name], c[name], ex_tok, tl_tok)
+        if msg is not None:
+            out.append(msg)
     return out
 
 
@@ -224,10 +238,47 @@ def _judge_cal(subject, f, c):
     pairs = CAL_PAIRS[subject]
     out = []
     for i, ((label, want), (_l, got)) in enumerate(zip(_cal_values(pairs, f), _cal_values(pairs, c))):
-        out += _judge_rule(f["rule"][i], (label,), {label: want}, {label: got}, [f["exact"][i]], [f["tol"][i]])
+        msg = _judge_value_rule(f["rule"][i], label, want, got, f["exact"][i], f["tol"][i])
+        if msg is not None:
+            out.append(msg)
     if "status_out" in f and f["status_out"] != c["status_out"]:
         out.append(f"status_out {c['status_out']} != {f['status_out']}")
     return out
+
+
+def _judge_fft(f, c):
+    out = []
+    rules, exs, tols, wants, gots = f["rule"], f["exact"], f["tol"], f["out"], c["out"]
+    for i in range(len(wants)):
+        msg = _judge_value_rule(rules[i], f"out[{i}]", wants[i], gots[i], exs[i], tols[i])
+        if msg is not None:
+            out.append(msg)
+    return out
+
+
+def _rule_list_problem(subject, target, f, pairs, allowed):
+    n = len(pairs)
+    for col in ("rule", "exact", "tol"):
+        if not isinstance(f.get(col), list) or len(f[col]) != n:
+            return f"{subject} needs {n} values in column {col}"
+    rules, exacts, tols = f["rule"], f["exact"], f["tol"]
+    for i, (label, want) in enumerate(pairs):
+        rule, ex, tol = rules[i], _f64_value(exacts[i]), _f64_value(tols[i])
+        if rule not in allowed:
+            return f"{label}: rule {rule} is not used for {subject} on {target}"
+        if not (math.isfinite(ex) and math.isfinite(tol)) or tol < 0:
+            return f"{label}: exact and tol must be finite, tol >= 0"
+        if (rule == "nan_any") != _is_nan32(_f32(want)):
+            return f"{label}: rule {rule} does not fit the expected value {want}"
+        if rule == "bound":
+            if tol <= 0.0:
+                return f"{label}: rule bound needs tol > 0"
+            ok, why = _within(want, exacts[i], tols[i])
+            if not ok:
+                return f"{label}: the expected value is outside its own bound ({why})"
+        elif target == "F303" and (ex != 0.0 or tol != 0.0):
+            return f"{label}: rule {rule} on F303 has exact and tol 0"
+    return None
 
 
 def cal_rule_problem(subject, target, f):
@@ -243,26 +294,30 @@ def cal_rule_problem(subject, target, f):
     allowed = _CAL_RULES.get(target)
     if allowed is None:
         return f"target {target} has no calibration rules"
-    n = 2 * len(pairs)
-    for col in ("rule", "exact", "tol"):
-        if not isinstance(f.get(col), list) or len(f[col]) != n:
-            return f"{subject} needs {n} values in column {col}"
-    for i, (label, want) in enumerate(_cal_values(pairs, f)):
-        rule, ex, tol = f["rule"][i], _f64_value(f["exact"][i]), _f64_value(f["tol"][i])
-        if rule not in allowed:
-            return f"{label}: rule {rule} is not used for {subject} on {target}"
-        if not (math.isfinite(ex) and math.isfinite(tol)) or tol < 0:
-            return f"{label}: exact and tol must be finite, tol >= 0"
-        if (rule == "nan_any") != _is_nan32(_f32(want)):
-            return f"{label}: rule {rule} does not fit the expected value {want}"
-        if rule == "bound":
-            if tol <= 0.0:
-                return f"{label}: rule bound needs tol > 0"
-            ok, why = _within(want, f["exact"][i], f["tol"][i])
-            if not ok:
-                return f"{label}: the expected value is outside its own bound ({why})"
-        elif target == "F303" and (ex != 0.0 or tol != 0.0):
-            return f"{label}: rule {rule} on F303 has exact and tol 0"
+    vals = _cal_values(pairs, f)
+    return _rule_list_problem(subject, target, f, vals, allowed)
+
+
+def fft_rule_problem(target, f):
+    """Return why a math.fft fixture row's rules do not fit its target and
+    expected values, or None."""
+    size_n = FFT_SIZES.get(target)
+    allowed = _FFT_RULES.get(target)
+    if size_n is None or allowed is None:
+        return f"target {target} has no fft rules"
+    if f.get("dir") not in ("0", "1"):
+        return f"math.fft dir must be 0 or 1, got {f.get('dir')!r}"
+    n = 2 * size_n
+    if not isinstance(f.get("in"), list) or len(f["in"]) != n:
+        return f"math.fft needs {n} values in column in"
+    if not isinstance(f.get("out"), list) or len(f["out"]) != n:
+        return f"math.fft needs {n} values in column out"
+    vals = [(f"out[{i}]", tok) for i, tok in enumerate(f["out"])]
+    problem = _rule_list_problem("math.fft", target, f, vals, allowed)
+    if problem:
+        return problem
+    if target == "F303" and "bound" in f["rule"] and any(r != "bound" for r in f["rule"]):
+        return "math.fft F303 cannot mix bound and non-bound rules in one row"
     return None
 
 
@@ -349,6 +404,11 @@ def self_check(root):
                     break
             if header["subject"] in CAL_PAIRS:
                 problem = cal_rule_problem(header["subject"], header["target"], vals)
+                if problem:
+                    problems.append(f"{rel}: row {i}: {problem}")
+                    break
+            if header["subject"] == "math.fft":
+                problem = fft_rule_problem(header["target"], vals)
                 if problem:
                     problems.append(f"{rel}: row {i}: {problem}")
                     break

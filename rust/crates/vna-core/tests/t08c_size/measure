@@ -18,6 +18,7 @@ arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-rust-port
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$cache/t08c-size}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-3}
+fatfs_hook_sym=$(awk '!/^[[:space:]]*(#|$)/ { out = (out ? out "|" : "") $1 } END { print "(" out ")" }' ../fatfs_probe_hooks.txt)
 
 probe() { # board target [feature]
     cargo build --locked --release --target "$2" ${3:+--features "$3"} >&2
@@ -25,6 +26,24 @@ probe() { # board target [feature]
     work=$(mktemp -d "$CARGO_TARGET_DIR/probe.XXXXXXXX")
     object=$("$arm_bin/arm-none-eabi-ar" t "$archive" | grep '^t08c_size')
     (cd "$work" && "$arm_bin/arm-none-eabi-ar" x "$archive" "$object")
+    if "$arm_bin/arm-none-eabi-nm" --defined-only -g "$work/$object" | awk -v allow="^${fatfs_hook_sym}$" '
+        $NF !~ /^t08c_/ && $NF !~ allow { print > "/dev/stderr"; bad = 1 }
+        END { exit bad }'; then
+        :
+    else
+        echo "$1: the probe links an unexpected defined global symbol (unlisted export)" >&2
+        rm -r "$work"
+        exit 1
+    fi
+    if "$arm_bin/arm-none-eabi-nm" "$work/$object" | awk -v allow="^${fatfs_hook_sym}$" '
+        $NF ~ /vna_fatfs/ && $NF !~ allow { print > "/dev/stderr"; bad = 1 }
+        END { exit bad }'; then
+        :
+    else
+        echo "$1: the probe links an unexpected vna_fatfs symbol" >&2
+        rm -r "$work"
+        exit 1
+    fi
     "$arm_bin/arm-none-eabi-size" -A "$work/$object" > "$CARGO_TARGET_DIR/$1.sizes"
     if [ -n "${symbols:-}" ]; then
         awk -v board="$1" '$1 ~ /^\.(text|rodata|data|bss)/ { printf "%s %5d %s\n", board, $2, $1 }' \

@@ -265,8 +265,7 @@ pub fn message_box<const POINTS: usize, H: Host<POINTS>>(
     let left = (H::BOARD.lcd_width as i32 - MESSAGE_BOX_WIDTH) / 2;
     let top = H::BOARD.lcd_height as i32 / 2 - 40;
     if let Some(header) = header {
-        let b = Button::new(color::MENU, border::FLAT);
-        button(host, left, top, MESSAGE_BOX_WIDTH, 60, &b);
+        draw_message_frame(host, left, top);
         host.lcd_text((left + 10) as i16, (top + 5) as i16, header);
         host.app().request_to_redraw(redraw::AREA);
     }
@@ -283,25 +282,31 @@ pub fn message_box<const POINTS: usize, H: Host<POINTS>>(
         host.app().request_to_redraw(redraw::AREA);
     }
     if delay_ms != 0 {
-        // This dialog completes on its timer, even if a remote touch is pending.
+        // The console accepts any delay. Saturate at the largest tick interval.
         host.app().clear_sweep_mode(sweep_mode::REMOTE_MODAL);
-    }
-    // The console gives any delay (`msg`, main.c:3135). One that the tick
-    // counter cannot hold waits as long as the counter can.
-    let wait_ms = if delay_ms == 0 {
-        50
+        host.wait(delay_ms.min(u32::MAX / TICKS_PER_MS) * TICKS_PER_MS);
     } else {
-        delay_ms.min(u32::MAX / TICKS_PER_MS)
-    };
-    loop {
-        host.wait(wait_ms * TICKS_PER_MS);
-        if delay_ms != 0
-            || input::btn_check(host) == event::CLICK
-            || input::touch_check(host) == touch::PRESSED
-        {
-            return;
-        }
+        wait_for_dialog_input(host);
     }
+}
+
+// The border has its own button descriptor. Release it before printing the
+// title, whose display mirror can block on a full transport queue.
+#[inline(never)]
+fn draw_message_frame<const POINTS: usize, H: Host<POINTS>>(host: &mut H, left: i32, top: i32) {
+    let border = Button::new(color::MENU, border::FLAT);
+    button(host, left, top, MESSAGE_BOX_WIDTH, 60, &border);
+}
+
+// Keep input-wait bookkeeping off the LCD drawing and mirror writer stacks.
+#[inline(never)]
+fn wait_for_dialog_input<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
+    input::until_input(host, |host| loop {
+        host.wait(50 * TICKS_PER_MS);
+        if input::btn_check(host) == event::CLICK || input::touch_check(host) == touch::PRESSED {
+            break;
+        }
+    });
 }
 
 /// `get_lines_count`, ui.c:2923.

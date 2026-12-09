@@ -206,10 +206,10 @@ impl Instrument<POINTS> for Board {
     fn scanning(&mut self, active: bool) {
         unsafe { sweep_led(active) }
     }
-    fn draw_progress(&mut self, from: u16, width: u16) {
+    fn draw_progress(&mut self, _: &mut AppState<POINTS>, from: u16, width: u16) {
         unsafe { lcd_progress(from, width) }
     }
-    fn erase_progress(&mut self, width: u16) {
+    fn erase_progress(&mut self, _: &mut AppState<POINTS>, width: u16) {
         unsafe { lcd_progress_erase(width) }
     }
     fn poll_console(&mut self, app: &mut App) -> bool {

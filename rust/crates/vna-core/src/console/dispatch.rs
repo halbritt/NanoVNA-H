@@ -114,6 +114,7 @@ impl Activity {
     pub const REMOTE_MODAL: Self = Self(crate::app::sweep_mode::REMOTE_MODAL);
     pub const MEASUREMENT_IO: Self = Self(1);
     pub const CONSOLE_COMMAND_ACTIVE: Self = Self(2);
+    pub const INPUT_WAIT: Self = Self(4);
 
     pub fn from_sweep_mode(mode: u8, measurement_io: bool, command_active: bool) -> Self {
         let ui = Self::UI | Self::WORKSPACE_BUSY | Self::REMOTE_MODAL;
@@ -159,12 +160,39 @@ impl CommandSpec {
         (self.handler)(context, self.command, args)
     }
 
-    pub fn admission(&self, activity: Activity) -> Admission {
+    pub(super) fn nested_admission(&self, activity: Activity) -> Admission {
+        match self.admission(activity) {
+            Admission::SweepUi { break_sweep }
+                if matches!(self.command, Command::Touch | Command::Release) =>
+            {
+                Admission::Direct { break_sweep }
+            }
+            Admission::Direct { break_sweep }
+                if !matches!(self.command, Command::Touch | Command::Release) =>
+            {
+                if super::blocked(activity) || activity.intersects(Activity::INPUT_WAIT) {
+                    Admission::Busy
+                } else {
+                    Admission::SweepUi {
+                        break_sweep: break_sweep && self.flags & WAIT != 0,
+                    }
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub(super) fn retains_wait(&self, activity: Activity) -> bool {
         let f = self.flags;
         let bypass = f & UI != 0
             && activity.intersects(Activity::UI)
             && (!activity.intersects(Activity::WORKSPACE_BUSY) || f & UI_ANYTIME != 0);
-        let wait = f & WAIT != 0 && !bypass;
+        f & WAIT != 0 && !bypass
+    }
+
+    pub fn admission(&self, activity: Activity) -> Admission {
+        let f = self.flags;
+        let wait = self.retains_wait(activity);
         let break_sweep = f & BREAK != 0;
         if activity.intersects(Activity::MEASUREMENT_IO)
             || (wait

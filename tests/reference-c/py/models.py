@@ -828,3 +828,123 @@ def apply_ch1_h4(s11a, s21m, es, et, ex, enhanced):
     esr = _fms(es[0], d0, fma32_ieee(es[1], d1, 1.0))
     w = fma32_ieee(es[1], d0, mul32(d1, es[0]))
     return fma32_ieee(re, esr, mul32(im, w)), fma32_ieee(w, add32(tb, -ta), mul32(im, esr))
+
+
+# -- vna_math.c: fft(array, dir) --------------------------------------------
+
+REV_NIBBLE_DEFECTIVE = (0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE, 0x1, 0x9, 0x3, 0xB, 0x5, 0xD, 0x7, 0xF)
+REV_NIBBLE_FIXED = (0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE, 0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF)
+
+
+def reverse_bits_table(x, n, table=REV_NIBBLE_FIXED):
+    """vna_math.c:210-216 reverse_bits using nibble table."""
+    y = (table[x & 0xF] << 8) | (table[(x >> 4) & 0xF] << 4) | table[(x >> 8) & 0xF]
+    return y >> (12 - n)
+
+
+def reverse_bits_rbit(x, n):
+    """vna_math.c:196-200 Cortex-M4 RBIT bit reversal."""
+    r = 0
+    for _ in range(n):
+        r = (r << 1) | (x & 1)
+        x >>= 1
+    return r
+
+
+_F32_STRUCT = struct.Struct("<f")
+_U32_STRUCT = struct.Struct("<I")
+_LIBM_FMAF = None
+
+
+def _get_fmaf():
+    global _LIBM_FMAF
+    if _LIBM_FMAF is None:
+        import ctypes
+        libm = ctypes.CDLL("libm.so.6")
+        libm.fmaf.restype = ctypes.c_float
+        libm.fmaf.argtypes = (ctypes.c_float, ctypes.c_float, ctypes.c_float)
+        _LIBM_FMAF = libm.fmaf
+    return _LIBM_FMAF
+
+
+def _f32_fast(x):
+    if math.isfinite(x):
+        try:
+            return _F32_STRUCT.unpack(_F32_STRUCT.pack(x))[0]
+        except OverflowError:
+            return math.copysign(math.inf, x)
+    return x
+
+
+def _bits_fast(x):
+    try:
+        return _U32_STRUCT.unpack(_F32_STRUCT.pack(x))[0]
+    except OverflowError:
+        return 0xFF800000 if x < 0 else 0x7F800000
+
+
+def _val_fast(b):
+    return _F32_STRUCT.unpack(_U32_STRUCT.pack(b & M32))[0]
+
+
+def fft_model(in_bits, dir_val, sin_table, size_n=256, rev_fn=None, order="f072", no_dir_flip=False):
+    """Independent binary32 model of fft(array, dir) in vna_math.c:228-263.
+
+    order='f072': exact H.elf/H-fft.elf soft-float sequence (0x080127c0):
+      p1=lr*c, p2=li*s, p3=lr*s, p4=li*c, tpim=p3+p4,
+      l_re=(p2+kr)-p1, k_re=(p1+kr)-p2, l_im=ki-tpim, k_im=ki+tpim.
+    order='written': written C expression order without contraction.
+    order='f303': H4.elf fused order (0x08011f5c).
+    """
+    fft_n = size_n.bit_length() - 1
+    if rev_fn is None:
+        rev_fn = (lambda x, n: reverse_bits_table(x, n, REV_NIBBLE_FIXED)) if size_n == 256 else reverse_bits_rbit
+    arr = [[_val_fast(in_bits[2 * i]), _val_fast(in_bits[2 * i + 1])] for i in range(size_n)]
+    for i in range(size_n):
+        j = rev_fn(i, fft_n)
+        if j > i:
+            arr[i], arr[j] = arr[j], arr[i]
+    fmaf = _get_fmaf() if order == "f303" else None
+    f = _f32_fast
+    size, tablestep = 1, 256
+    while size < size_n:
+        for i in range(size):
+            tidx = i * tablestep
+            sidx, sector = tidx & 127, tidx >> 7
+            sv, cv = sin_table[sidx], sin_table[128 - sidx]
+            s = cv if (sector & 1) else sv
+            c = -sv if (sector & 1) else cv
+            if not no_dir_flip and not dir_val:
+                s = -s
+            k = i
+            while k < size_n:
+                l = k + size
+                lr, li = arr[l]
+                kr, ki = arr[k]
+                if order == "f303":
+                    l_re = fmaf(-lr, c, fmaf(li, s, kr))
+                    k_re = fmaf(-li, s, fmaf(lr, c, kr))
+                    tpim = fmaf(lr, s, f(li * c))
+                    l_im = f(ki - tpim)
+                    k_im = f(ki + tpim)
+                else:
+                    p1, p2 = f(lr * c), f(li * s)
+                    p3, p4 = f(lr * s), f(li * c)
+                    tpim = f(p3 + p4)
+                    if order == "f072":
+                        l_re = f(f(p2 + kr) - p1)
+                        k_re = f(f(p1 + kr) - p2)
+                    elif order == "written":
+                        tpre = f(p1 - p2)
+                        l_re = f(kr - tpre)
+                        k_re = f(kr + tpre)
+                    else:
+                        raise ValueError(order)
+                    l_im = f(ki - tpim)
+                    k_im = f(ki + tpim)
+                arr[l][0], arr[k][0] = l_re, k_re
+                arr[l][1], arr[k][1] = l_im, k_im
+                k = l + size
+        tablestep >>= 1
+        size <<= 1
+    return [_bits_fast(b) for pair in arr for b in pair]

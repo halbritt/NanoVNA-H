@@ -11,6 +11,9 @@ use crate::sys::FatFsVariant;
 
 const PATH_CAP: usize = 96;
 
+/// Space for the NUL-terminated pattern during a scoped directory scan.
+pub type DirectoryPattern = [u8; PATH_CAP];
+
 const fn align_slack_worst<T>(base_align: usize) -> usize {
     core::mem::align_of::<T>().saturating_sub(base_align)
 }
@@ -258,11 +261,23 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
         objects: &'m mut [u8; HALF],
         disk: &mut dyn DiskBackend,
     ) -> Result<Self, FatError> {
+        Self::try_mount_objects(objects, disk).map_err(|(error, _)| error)
+    }
+
+    /// Return the unmounted workspace to the caller on failure. No FatFs
+    /// object points into it once this method returns an error.
+    pub fn try_mount_objects<const HALF: usize>(
+        objects: &'m mut [u8; HALF],
+        disk: &mut dyn DiskBackend,
+    ) -> Result<Self, (FatError, &'m mut [u8; HALF])> {
         const {
             assert!(worst_case_workspace_bytes::<V>() <= HALF);
         }
 
-        let mount_guard = V::hook_slot().try_acquire_mount()?;
+        let mount_guard = match V::hook_slot().try_acquire_mount() {
+            Ok(guard) => guard,
+            Err(error) => return Err((error, objects)),
+        };
         let base = objects.as_mut_ptr();
         let fs_off = base.align_offset(core::mem::align_of::<V::FatFs>());
         // SAFETY: The compile-time bound guarantees `fs_ptr` is aligned and inside `objects`.
@@ -295,7 +310,10 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
             // SAFETY: `fs_ptr` points to zeroed aligned `FATFS` owned for the lifetime `'m`.
             unsafe { V::f_mount(volume.fs_ptr, root.as_ptr(), 1) }
         };
-        FatError::from_fresult(rc)?;
+        if let Err(error) = FatError::from_fresult(rc) {
+            drop(volume);
+            return Err((error, objects));
+        }
         Ok(volume)
     }
 
@@ -305,6 +323,26 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
         } else {
             Err(FatError::MountInvalidated)
         }
+    }
+
+    // The path is needed only during f_open. Return its 96 bytes to the thread
+    // stack before the file callback reads a script, runs a sweep, or draws.
+    #[inline(never)]
+    fn open_file(
+        &mut self,
+        disk: &mut dyn DiskBackend,
+        path: &[u8],
+        mode: OpenMode,
+    ) -> Result<(), FatError> {
+        self.ensure_mounted()?;
+        let mut c_path = [0 as c_char; PATH_CAP];
+        encode_c_path(path, &mut c_path)?;
+        let rc = {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: `fil_ptr` is aligned and exclusively borrowed; `c_path` is NUL-terminated.
+            unsafe { V::f_open(self.fil_ptr, c_path.as_ptr(), mode.0) }
+        };
+        FatError::from_fresult(rc)
     }
 
     /// Open `path` with `mode`, invoke `op` once with the live [`File`], and always close it
@@ -344,15 +382,7 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
             }
         }
 
-        self.ensure_mounted()?;
-        let mut c_path = [0 as c_char; PATH_CAP];
-        encode_c_path(path, &mut c_path)?;
-        let rc = {
-            let _hook = V::hook_slot().enter(disk);
-            // SAFETY: `fil_ptr` is aligned and exclusively borrowed; `c_path` is NUL-terminated.
-            unsafe { V::f_open(self.fil_ptr, c_path.as_ptr(), mode.0) }
-        };
-        FatError::from_fresult(rc)?;
+        self.open_file(disk, path, mode)?;
         let fil_ptr = self.fil_ptr;
         let mut guard = CloseGuard {
             volume: self,
@@ -519,6 +549,57 @@ impl<'m, V: FatFsVariant> Volume<'m, V> {
         Ok(nclst)
     }
 
+    /// Stream root entries in FatFs order, using the caller's pattern buffer
+    /// until the directory closes. A false visit ends the scan.
+    pub fn walk_root(
+        &mut self,
+        disk: &mut dyn DiskBackend,
+        pattern: Option<&[u8]>,
+        buffer: &mut DirectoryPattern,
+        info: &mut V::Info,
+        visit: &mut dyn FnMut(&V::Info) -> bool,
+    ) -> Result<(), FatError> {
+        self.scan_root(disk, pattern, buffer, info, visit)?
+    }
+
+    /// Open errors are separate from errors reading or closing an open directory.
+    /// The embedded browser keeps the entries already read on the latter errors.
+    pub fn scan_root(
+        &mut self,
+        disk: &mut dyn DiskBackend,
+        pattern: Option<&[u8]>,
+        buffer: &mut DirectoryPattern,
+        info: &mut V::Info,
+        visit: &mut dyn FnMut(&V::Info) -> bool,
+    ) -> Result<Result<(), FatError>, FatError> {
+        self.ensure_mounted()?;
+        // SAFETY: c_char and u8 are one-byte, alignment-one types with all
+        // bit patterns valid. The scan borrows the buffer exclusively.
+        let pat_buf = unsafe { &mut *core::ptr::from_mut(buffer).cast::<[c_char; PATH_CAP]>() };
+        if let Some(pattern) = pattern {
+            encode_c_path(pattern, pat_buf)?;
+        }
+        let mut dir = Dir::<V, _> {
+            raw: V::zeroed_dir(),
+            pat_buf,
+            open: false,
+            _vol: PhantomData,
+        };
+        {
+            let _hook = V::hook_slot().enter(disk);
+            // SAFETY: the directory is aligned and writable and the root path is NUL-terminated.
+            FatError::from_fresult(unsafe { V::f_opendir(&mut dir.raw, c"".as_ptr()) })?;
+        }
+        dir.open = true;
+        let scan = loop {
+            match dir.next_entry(disk, info, pattern.is_some()) {
+                Ok(true) if visit(info) => continue,
+                end => break end.map(|_| ()),
+            }
+        };
+        Ok(scan.and(dir.close_inner(disk)))
+    }
+
     fn detach_now(&mut self) {
         if self.mount_guard.is_some() {
             let root = [0 as c_char];
@@ -611,14 +692,14 @@ impl<V: FatFsVariant> File<'_, '_, V> {
 }
 
 /// Open directory stream bound to a mounted volume.
-pub struct Dir<'v, 'm, V: FatFsVariant> {
+pub struct Dir<'v, 'm, V: FatFsVariant, P = [c_char; PATH_CAP]> {
     raw: V::Dir,
-    pat_buf: [c_char; PATH_CAP],
+    pat_buf: P,
     open: bool,
     _vol: PhantomData<&'v mut Volume<'m, V>>,
 }
 
-impl<V: FatFsVariant> Dir<'_, '_, V> {
+impl<V: FatFsVariant, P: AsRef<[c_char]>> Dir<'_, '_, V, P> {
     pub fn read_next(
         &mut self,
         disk: &mut dyn DiskBackend,
@@ -644,7 +725,7 @@ impl<V: FatFsVariant> Dir<'_, '_, V> {
     ) -> Result<bool, FatError> {
         let mut fno = V::zeroed_filinfo();
         let next = if matching {
-            V::set_dir_pat(&mut self.raw, self.pat_buf.as_ptr());
+            V::set_dir_pat(&mut self.raw, self.pat_buf.as_ref().as_ptr());
             V::f_findnext
         } else {
             V::f_readdir
@@ -665,6 +746,10 @@ impl<V: FatFsVariant> Dir<'_, '_, V> {
     }
 
     pub fn close(mut self, disk: &mut dyn DiskBackend) -> Result<(), FatError> {
+        self.close_inner(disk)
+    }
+
+    fn close_inner(&mut self, disk: &mut dyn DiskBackend) -> Result<(), FatError> {
         self.open = false;
         let rc = {
             let _hook = V::hook_slot().enter(disk);
@@ -675,7 +760,7 @@ impl<V: FatFsVariant> Dir<'_, '_, V> {
     }
 }
 
-impl<V: FatFsVariant> Drop for Dir<'_, '_, V> {
+impl<V: FatFsVariant, P> Drop for Dir<'_, '_, V, P> {
     fn drop(&mut self) {
         if self.open {
             self.open = false;

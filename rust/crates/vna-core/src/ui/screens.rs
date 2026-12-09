@@ -103,28 +103,30 @@ pub fn touch_draw_test<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
         (board.lcd_height - board.font_height as u16) as i16,
         b"TOUCH TEST: DRAG PANEL, PRESS BUTTON TO FINISH",
     );
-    while input::btn_check(host) & event::CLICK == 0 {
-        if input::touch_check(host) == touch::PRESSED {
-            let (mut x0, mut y0) = input::touch_position(host);
-            loop {
-                host.lcd_print(
-                    10,
-                    30,
-                    b"%3d %3d ",
-                    &[Arg::Signed(x0 as i32), Arg::Signed(y0 as i32)],
-                );
-                host.wait(50 * TICKS_PER_MS);
-                let (x1, y1) = input::touch_position(host);
-                host.lcd_line(x0, y0, x1, y1);
-                (x0, y0) = (x1, y1);
-                if input::touch_check(host) == touch::RELEASED {
-                    break;
+    input::until_input(host, |host| {
+        while input::btn_check(host) & event::CLICK == 0 {
+            if input::touch_check(host) == touch::PRESSED {
+                let (mut x0, mut y0) = input::touch_position(host);
+                loop {
+                    host.lcd_print(
+                        10,
+                        30,
+                        b"%3d %3d ",
+                        &[Arg::Signed(x0 as i32), Arg::Signed(y0 as i32)],
+                    );
+                    host.wait(50 * TICKS_PER_MS);
+                    let (x1, y1) = input::touch_position(host);
+                    host.lcd_line(x0, y0, x1, y1);
+                    (x0, y0) = (x1, y1);
+                    if input::touch_check(host) == touch::RELEASED {
+                        break;
+                    }
                 }
             }
+            // C spins here.
+            host.wait(IDLE_WAIT);
         }
-        // C spins here.
-        host.wait(IDLE_WAIT);
-    }
+    });
 }
 
 /// `ui_show_version`, ui.c:683: the lines of `info_about`, the TCXO
@@ -160,49 +162,52 @@ pub fn show_version<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     let crystal = host.app().config.crystal_frequency;
     host.lcd_print(x, y as i16, b"TCXO = %qHz", &[Arg::Unsigned(crystal)]);
     y += line_height * 2;
-    let mut pass: u8 = 0;
-    loop {
-        if input::touch_check(host) == touch::PRESSED || input::btn_check(host) & event::CLICK != 0
-        {
-            return;
-        }
-        host.wait(40 * TICKS_PER_MS);
-        let update = pass & 7 == 0;
-        pass = pass.wrapping_add(1);
-        if !update {
-            continue;
-        }
-        let (date, time) = host.rtc_binary();
-        let source = if host.rtc_on_crystal() { b'E' } else { b'I' };
-        // Year, month and day, then hour, minute and second: the three low
-        // bytes of each word, the highest first. The source is the last.
-        let mut args = [Arg::Char(source); 7];
-        let mut word = date << 8;
-        for (index, arg) in args.iter_mut().take(6).enumerate() {
-            if index == 3 {
-                word = time << 8;
+    input::until_input(host, |host| {
+        let mut pass: u8 = 0;
+        loop {
+            if input::touch_check(host) == touch::PRESSED
+                || input::btn_check(host) & event::CLICK != 0
+            {
+                return;
             }
-            *arg = Arg::Signed((word >> 24) as i32);
-            word <<= 8;
+            host.wait(40 * TICKS_PER_MS);
+            let update = pass & 7 == 0;
+            pass = pass.wrapping_add(1);
+            if !update {
+                continue;
+            }
+            let (date, time) = host.rtc_binary();
+            let source = if host.rtc_on_crystal() { b'E' } else { b'I' };
+            // Year, month and day, then hour, minute and second: the three low
+            // bytes of each word, the highest first. The source is the last.
+            let mut args = [Arg::Char(source); 7];
+            let mut word = date << 8;
+            for (index, arg) in args.iter_mut().take(6).enumerate() {
+                if index == 3 {
+                    word = time << 8;
+                }
+                *arg = Arg::Signed((word >> 24) as i32);
+                word <<= 8;
+            }
+            host.lcd_print(
+                x,
+                y as i16,
+                b"Time: 20%02d/%02d/%02d %02d:%02d:%02d (LS%c)",
+                &args,
+            );
+            // C widens the signed reading to 32 bits without a sign.
+            let battery = host.battery_millivolts() as u32;
+            host.lcd_print(
+                x,
+                (y + line_height) as i16,
+                b"Batt: %d.%03dV",
+                &[
+                    Arg::Signed((battery / 1000) as i32),
+                    Arg::Signed((battery % 1000) as i32),
+                ],
+            );
         }
-        host.lcd_print(
-            x,
-            y as i16,
-            b"Time: 20%02d/%02d/%02d %02d:%02d:%02d (LS%c)",
-            &args,
-        );
-        // C widens the signed reading to 32 bits without a sign.
-        let battery = host.battery_millivolts() as u32;
-        host.lcd_print(
-            x,
-            (y + line_height) as i16,
-            b"Batt: %d.%03dV",
-            &[
-                Arg::Signed((battery / 1000) as i32),
-                Arg::Signed((battery % 1000) as i32),
-            ],
-        );
-    }
+    });
 }
 
 /// `ui_enter_dfu`, ui.c:732: the menu item. The last text stays on the screen.

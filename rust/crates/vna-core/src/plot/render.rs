@@ -172,6 +172,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             < 128
     }
 
+    #[inline(never)]
     fn draw_grid(
         &self,
         cell: &mut [u8; CELL_BYTES],
@@ -246,6 +247,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         }
     }
 
+    #[inline(never)]
     fn draw_traces(
         &self,
         cell: &mut [u8; CELL_BYTES],
@@ -292,6 +294,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
 
     /// `cell_draw_grid_values`: the values of the grid lines of the current
     /// trace, at the right edge.
+    #[inline(never)]
     fn draw_grid_values(painter: &mut Painter<'_, P>, state: &AppState<N>, (x0, y0): (i32, i32)) {
         let Ok(t) = usize::try_from(state.props.current_trace) else {
             return;
@@ -322,6 +325,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
         painter.small = false;
     }
 
+    #[inline(never)]
     fn draw_marker_icons(
         &self,
         painter: &mut Painter<'_, P>,
@@ -476,6 +480,8 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     /// `cell_draw_marker_info`: the text block at the top of the plot. With a
     /// previous marker it lists the markers on the current trace, otherwise
     /// the traces at the active marker.
+    // Marker label temporaries end before the measurement overlay is formatted.
+    #[inline(never)]
     fn draw_marker_info(painter: &mut Painter<'_, P>, state: &AppState<N>, (x0, y0): (i32, i32)) {
         let props = &state.props;
         let (Ok(active), Ok(current)) = (
@@ -610,6 +616,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     }
 
     /// `cell_draw_all_refpos`: the reference position marks at the left edge.
+    #[inline(never)]
     fn draw_reference_marks(
         painter: &mut Painter<'_, P>,
         state: &AppState<N>,

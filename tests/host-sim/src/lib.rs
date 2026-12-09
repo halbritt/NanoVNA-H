@@ -6,6 +6,8 @@ pub mod adapters;
 pub mod ffi;
 pub mod limits;
 pub mod record;
+#[cfg(feature = "instrument")]
+pub mod runner;
 pub mod scenario;
 
 /// Run a bounded stepping loop up to `limits.max_loop_steps`, returning an
@@ -222,18 +224,21 @@ mod tests {
         assert_eq!(flash.erase_page(cfg_addr + 1), Err(SimFlashError::Unaligned));
 
         // Program halfwords; board rule: identical rewrite -> Ok, 0x0000 over data -> NotErased.
+        // R33b C / master 658fa92: flash_model counts programmed halfwords (f->programs += done).
         flash.program(cfg_addr, &[0x1234, 0x5678]).unwrap();
         assert_eq!(flash.view(cfg_addr, 4).unwrap(), &[0x34, 0x12, 0x78, 0x56]);
+        assert_eq!(flash.model().programs(), 2);
         assert_eq!(flash.program(cfg_addr, &[0x1234, 0x5678]), Ok(()));
+        assert_eq!(flash.model().programs(), 2);
         assert_eq!(flash.program(cfg_addr, &[0x0000]), Err(SimFlashError::NotErased));
         assert_eq!(flash.program(cfg_addr, &[0x9999]), Err(SimFlashError::NotErased));
 
         // F5: atomic pre-check — [erased, conflicting] must write NOTHING to the first halfword.
-        let addr_pair = cfg_addr + 2; // currently 0x5678 at +2, 0xFFFF at +4 -> test +4(0xFFFF) and +2!
-        let _ = addr_pair;
         flash.program(cfg_addr + 6, &[0xBEEF]).unwrap();
+        assert_eq!(flash.model().programs(), 3);
         assert_eq!(flash.program(cfg_addr + 4, &[0xAAAA, 0x1111]), Err(SimFlashError::NotErased));
         assert_eq!(flash.view(cfg_addr + 4, 2).unwrap(), &[0xFF, 0xFF]);
+        assert_eq!(flash.model().programs(), 3);
 
         flash.erase_page(cfg_addr).unwrap();
         assert_eq!(flash.view(cfg_addr, 4).unwrap(), &[0xFF; 4]);
@@ -364,6 +369,15 @@ mod tests {
             run_bounded_loop(tight, |_| false),
             Err(LimitExceeded::LoopSteps { count: 51, cap: 50 })
         );
+
+        // R33b M2: wall-clock cap aborts loops that poll Monotonic::now() without advancing virtual time.
+        let wall_clock = SimClock::default();
+        wall_clock.set_wall_timeout_ms(Some(5));
+        let wall_err = catch_sim_abort(|| loop {
+            let _ = wall_clock.now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        });
+        assert!(matches!(wall_err, Err(LimitExceeded::WallClock { cap_ms: 5, .. })));
     }
 
     #[test]
@@ -385,21 +399,49 @@ send \"caf\\xc3\\xa9\\r\"
 send \"data 0\\r\"
 run until console-wait limit 10s
 expect-magnitude data s=0.5 points=101 tol=1e-4
+expect-reply \"Config saved\\r\\n\"
+expect-flash record at=0x0801f800 size=116 magic=0x434f4e56
+expect-flash erased at=0x08018000 size=32768
 end
 ";
         let sc = parse_scenario(good).unwrap();
         assert_eq!(sc.name, "S0_m1");
         assert_eq!(sc.board, BoardKind::F072);
-        assert_eq!(sc.directives.len(), 8);
+        assert_eq!(sc.directives.len(), 11);
         // F9 + R33b nit: \xHH preserves raw bytes without UTF-8 double-encoding; raw non-ASCII is rejected (matching runner.c:305).
         assert_eq!(
             sc.directives[4],
             Directive::Send { line: 9, bytes: b"caf\xc3\xa9\r".to_vec() }
         );
+        assert_eq!(
+            sc.directives[8],
+            Directive::ExpectReply { line: 13, bytes: b"Config saved\r\n".to_vec() }
+        );
+        assert_eq!(
+            sc.directives[9],
+            Directive::ExpectFlashRecord { line: 14, at: 0x0801_f800, size: 116, magic: 0x434f_4e56 }
+        );
+        assert_eq!(
+            sc.directives[10],
+            Directive::ExpectFlashErased { line: 15, at: 0x0801_8000, size: 32768 }
+        );
         let raw_non_ascii = good.replace("\\xc3\\xa9", "é");
         assert!(parse_scenario(&raw_non_ascii).is_err());
+        let tab_send = good.replace("send \"info\\r\"", "send\t\"info\\r\"");
+        assert_eq!(parse_scenario(&tab_send).unwrap().directives[2], sc.directives[2]);
         assert!(parse_scenario("scenario missing_header\nend\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\n").is_err());
         assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 5us\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nsend \"a\"b\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nsend \"\"\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nframe f\nframe f\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-magnitude data s=0.5 s=0.5 points=1 tol=1e-4\nend\n").is_err());
+        // R53d MEDIUM-4: CRLF accepted, bare interior CR and leading '+' on integers rejected.
+        let crlf = good.replace('\n', "\r\n");
+        assert_eq!(parse_scenario(&crlf).unwrap().directives, sc.directives);
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 300ms\rframe unexpected\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for +300ms\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-magnitude data s=0.5 points=+1 tol=1e-4\nend\n").is_err());
+        assert!(parse_scenario("nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-flash erased at=0x08018000 size=+32768\nend\n").is_err());
     }
 }

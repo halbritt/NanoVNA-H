@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+"""Link the F072 instrument for Unicorn with its original addresses and RAM checks."""
+import os
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parents[1]
+scratch = Path(os.environ['VNA_H_ANALYSIS_DIR']).resolve()
+args = sys.argv[1:]
+# Keep this linker confined to the gate's temporary target directory.
+out = Path(args[args.index('-o') + 1]).resolve()
+if not out.is_relative_to(scratch):
+    sys.exit('analysis-only output must be inside the temporary emulator target')
+script_arg, = [arg for arg in args if arg.startswith('-T') and arg.endswith('/board.ld')]
+script = Path(script_arg[2:]).read_text()
+changes = {
+    'flash0  : org = 0x08000000, len = 96k': 'flash0  : org = 0x08000000, len = 128k',
+    'ORIGIN(flash0) + LENGTH(flash0) == ORIGIN(flash7)': 'ORIGIN(flash0) + 96k == ORIGIN(flash7)',
+    'LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(flash7)': 'LOADADDR(.data) + SIZEOF(.data) <= ORIGIN(flash0) + LENGTH(flash0)',
+}
+for before, after in changes.items():
+    if script.count(before) != 1:
+        sys.exit(f'F072 analysis linker cannot identify {before!r} in the board script')
+    script = script.replace(before, after)
+path = scratch / 'analysis-only.ld'
+path.write_text(script)
+args[args.index(script_arg)] = '-T' + str(path)
+linker = root / 'backend/retained-lld'
+os.execv(linker, [str(linker), *args])

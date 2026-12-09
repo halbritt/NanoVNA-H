@@ -164,9 +164,9 @@ pub struct TextStream<'a, 'b, 'c, D: DisplayTarget> {
     ctrl_state: u8,
 }
 
-impl<D: DisplayTarget> TextSink for TextStream<'_, '_, '_, D> {
+impl<D: DisplayTarget> TextStream<'_, '_, '_, D> {
     #[inline(never)]
-    fn push_byte(&mut self, ch: u8) {
+    fn prepare_byte(&mut self, ch: u8) -> Option<Rect> {
         let state = self.ctrl_state;
         if state != 0 {
             self.ctrl_state = 0;
@@ -184,10 +184,31 @@ impl<D: DisplayTarget> TextSink for TextStream<'_, '_, '_, D> {
             // Wrap modulo 65,536 matching C `int` -> `uint16_t` truncation at `lcd_blitBitmap`.
             self.y = self.y.wrapping_add(str_height);
         } else {
-            let adv = self.gfx.draw_char(self.ctx, ch, self.x, self.y);
-            // Wrap modulo 65,536 matching C `int` -> `uint16_t` truncation at `lcd_blitBitmap`.
-            self.x = self.x.wrapping_add(adv);
+            let (w, h, bytes) = self.gfx.prepare_glyph(
+                self.ctx.scratch, self.gfx.active_font, ch, 1,
+            );
+            let x = self.x;
+            self.x = self.x.wrapping_add(w);
+            if bytes != 0 {
+                return Some(Rect { x, y: self.y, w, h });
+            }
         }
+        None
+    }
+
+    #[inline(always)]
+    fn emit_byte(&mut self, ch: u8) {
+        if let Some(r) = self.prepare_byte(ch) {
+            let bytes = usize::from(r.w) * usize::from(r.h) * 2;
+            self.ctx.target.bulk(r.x, r.y, r.w, r.h, &self.ctx.scratch[..bytes]);
+        }
+    }
+}
+
+impl<D: DisplayTarget> TextSink for TextStream<'_, '_, '_, D> {
+    #[inline(always)]
+    fn push_byte(&mut self, ch: u8) {
+        self.emit_byte(ch);
     }
 }
 
@@ -197,6 +218,46 @@ impl<D: DisplayTarget> crate::fmt::Sink for TextStream<'_, '_, '_, D> {
         self.push_bytes(bytes);
         Ok(())
     }
+}
+
+// A printf field may be longer than this slice. The formatter is pure, so
+// replaying a prefix allows an arbitrarily long field to reach the LCD while
+// the formatter and the physical transfer use the stack at different times.
+struct PrintChunk<'a> {
+    buf: &'a mut [u8],
+    skip: usize,
+    used: usize,
+    more: bool,
+}
+
+impl crate::fmt::Sink for PrintChunk<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), crate::fmt::Error> {
+        let skip = self.skip.min(bytes.len());
+        self.skip -= skip;
+        let remaining = &bytes[skip..];
+        let n = remaining.len().min(self.buf.len() - self.used);
+        self.buf[self.used..self.used + n].copy_from_slice(&remaining[..n]);
+        self.used += n;
+        if n == remaining.len() {
+            Ok(())
+        } else {
+            self.more = true;
+            Err(crate::fmt::Error::Sink)
+        }
+    }
+}
+
+#[inline(never)]
+fn format_chunk(
+    buf: &mut [u8],
+    skip: usize,
+    pattern: &[u8],
+    args: &[Arg<'_>],
+    decimal: Decimal,
+) -> (usize, Option<usize>) {
+    let mut chunk = PrintChunk { buf, skip, used: 0, more: false };
+    let count = crate::fmt::format(&mut chunk, pattern, args, decimal).unwrap_or(0);
+    (chunk.used, if chunk.more { None } else { Some(count) })
 }
 
 /// High-level display graphics and text context matching `lcd.c` state.
@@ -299,9 +360,38 @@ impl<'b> Gfx<'b> {
         }
     }
 
-    /// Single glyph helper backing `draw_char`, `draw_char_with`, and `draw_char_size`.
-    /// `scale == 0` selects unscaled `1bpp` mode; `scale >= 1` scales `glyph.width`.
+    /// Expand the glyph before starting either the LCD or its USB mirror.
+    /// These calls can block and do not need the font decoder's stack.
     #[inline(never)]
+    fn prepare_glyph(
+        &self,
+        scratch: &mut [u8],
+        kind: FontKind,
+        ch: u8,
+        scale: u8,
+    ) -> (u16, u16, usize) {
+        let font = self.fonts.get(kind);
+        let Some(rows) = font.glyph_rows(ch) else {
+            return (0, 0, 0);
+        };
+        let Some((width, _)) = font.glyph_metrics(rows) else {
+            return (0, 0, 0);
+        };
+        let scale = u16::from(scale.max(1));
+        let (w, h) = (u16::from(width), u16::from(font.height));
+        let bytes = expand_bitmap_scaled_bytes(
+            w,
+            h,
+            scale,
+            rows,
+            self.colors.foreground,
+            self.colors.background,
+            scratch,
+        );
+        (w * scale, h * scale, bytes)
+    }
+
+    #[inline(always)]
     fn draw_glyph_scaled<D: DisplayTarget>(
         &self,
         ctx: &mut DrawCtx<'_, D>,
@@ -311,17 +401,11 @@ impl<'b> Gfx<'b> {
         y: u16,
         scale: u8,
     ) -> u16 {
-        let font = self.fonts.get(kind);
-        let Some(rows) = font.glyph_rows(ch) else {
-            return 0;
-        };
-        let Some((width, _)) = font.glyph_metrics(rows) else {
-            return 0;
-        };
-        let w = u16::from(width);
-        let eff_scale = u16::from(scale.max(1));
-        self.blit_bitmap_scale(ctx, x, y, w, u16::from(font.height), eff_scale, rows);
-        w.saturating_mul(eff_scale)
+        let (w, h, bytes) = self.prepare_glyph(ctx.scratch, kind, ch, scale);
+        if bytes != 0 {
+            ctx.target.bulk(x, y, w, h, &ctx.scratch[..bytes]);
+        }
+        w
     }
 
     /// Draw one character using the given font variant (`lcd_drawchar` / `lcd_draw_smallchar`).
@@ -426,9 +510,18 @@ impl<'b> Gfx<'b> {
         pattern: &[u8],
         args: &[Arg<'_>],
     ) -> usize {
-        let dec = self.decimal;
-        let mut s = self.text_stream(ctx, x, y);
-        crate::fmt::format(&mut s, pattern, args, dec).unwrap_or(0)
+        let decimal = self.decimal;
+        let mut text = self.text_stream(ctx, x, y);
+        let mut buf = [0; 32];
+        let mut drawn = 0;
+        loop {
+            let (bytes, done) = format_chunk(&mut buf, drawn, pattern, args, decimal);
+            text.push_bytes(&buf[..bytes]);
+            if let Some(count) = done {
+                return count;
+            }
+            drawn += bytes;
+        }
     }
 
     /// Vertical non-closure printf call matching `lcd_printfV` (`lcd.c:871-888`).

@@ -80,9 +80,9 @@ The Python driver runs from a venv whose packages are pinned with hashes
 Build output goes under `~/.cache/build/nanovna-rust-port/reference-c/`, and
 `run.sh` refuses a build directory under `/tmp`.
 
-Results for this revision: `run.sh check` exits 0 in about 2 minutes on the
-shared build host. It writes 28 fixture files (2,963,260 bytes, 7,679 rows),
-and 172 of 172 controls behave as designed.
+Results for this revision: `run.sh check` exits 0 on the shared build host. It
+writes 30 fixture files (6,623,094 bytes, 7,751 rows), and 197 of 197 controls
+behave as designed.
 
 ## 2. Oracles and what each build proves
 
@@ -153,6 +153,8 @@ was found at the baseline, and what was done about each:
 | Calibration terms | `cal/eterm-{T}.vec` | F072 image; F303: exact reference, with decisions and unbounded values from the F072 image (section 3.7) | Python model of each image; source formulas; F303 image within the bound | F072 exact; F303 bound per value |
 | Calibration interpolation | `cal/interpolate-{T}.vec` | as above | as above | as above |
 | Calibration correction | `cal/apply-{T}.vec` | as above | as above | as above |
+| FFT F072 | `math/fft-F072.vec` | test-only F072 build (`rev_nibble` corrected) | F072 compiled-order model; exact DFT within bound; shipped H (`H.elf`) tested under Unicorn by `controls_fft.py` and recorded as `image` in full-set output | exact; nan_any for NaN |
+| FFT F303 | `math/fft-F303.vec` | exact DFT + derived bound (`refmath.fft_err`) | H4 image (`out`) and unfused model both within bound | bound; exact/nan_any on nonfinite |
 
 ## 3. Numerical acceptance policy
 
@@ -688,6 +690,83 @@ rejects a slot whose `_cal_sweep_points` is outside the range in which C's
 result as for a bad `_sweep_points`. The storage owner implements it with a
 test and a COMPAT row; the calibration fixtures do not test recall.
 
+### 3.8 FFT (`math.fft`, ruling compat-fft)
+
+**Subject.** `fft(array, dir)` (`vna_math.c:228`), unscaled radix-2 DIT FFT over
+256 complex binary32 elements on F072 and 512 on F303 (`nanovna.h:335,337`;
+`dir = 0` forward, `dir = 1` inverse). Twiddles come from `sin_table_512` by
+sector. Callers apply windowing and `1/FFT_SIZE` scaling (`main.c:511`); those
+callers are out of scope for this pin. Simulation under Unicorn is not a
+hardware observation.
+
+**Test-only F072 C build.** Because `rev_nibble` at `vna_math.c:211` holds
+`0x3, 0xB, 0x5, 0xD` at indices `0xA`–`0xD` instead of `0x5, 0xD, 0x3, 0xB`,
+the shipped `H.elf` misplaces 87 of 256 inputs (`image` in the full-set file).
+`run.sh` copies `src/vna_math.c` under `~/.cache/.../fft-F072/`, patches only
+those four table entries, compiles it with the exact `F072` flags for
+`vna_math.c`, and links `H-fft.elf` against the baseline object files; `H.bin`
+and the C tree remain untouched. `<fft>` in `H-fft.elf` has identical
+instruction bytes to `H.elf` (`0x080127c0`, differing only in the 4-byte
+`rev_nibble` table).
+
+**F072 compiled order and bit-exactness.** Disassembly of `H.elf` (`fft` at
+`0x080127c0`) shows GCC `-ffast-math` reassociates the real-part butterfly into
+`l_re = (p2 + k_re) - p1` and `k_re = (p1 + k_re) - p2`, where
+`p1 = l_re * c`, `p2 = l_im * s`, `p3 = l_re * s`, `p4 = l_im * c`, and
+`tpim = p3 + p4` (`l_im = k_im - tpim`, `k_im = k_im + tpim`).
+`models.fft_model(..., order="f072")` reproduces `H-fft.elf` on all 291 full
+rows (`same_nan_any` for NaN payloads), and with `REV_NIBBLE_DEFECTIVE`
+reproduces shipped `H.elf` on all 291 full rows (differing from `H-fft.elf` on
+113 full rows and 24 of 36 committed subset rows; `controls_fft.py` runs
+shipped `H.elf` under Unicorn directly against the 36-row subset).
+
+**Exact DFT and derived bound.** `refmath.fft_err` (`DyErr` exact dyadic
+equivalent of `refmath.Err`) evaluates the radix-2 butterfly tree in exact
+rational arithmetic using the exact values of the binary32 `sin_table_512`
+entries (`Err.exact`), taking per-butterfly `max(written_e, reassociated_e)` on
+real outputs so the bound holds simultaneously for written order, F072 unfused
+reassociated order, and F303 `vfma.f32` fused order (`H4.elf`). Across all 838
+full-set rows (`146,432` bounded values on F072 and `555,008` on F303),
+observed error never exceeds `0.1792` of `tol` (`max_tol` `5.62818e+29` on F072
+and `6.30229e+29` on F303 from `2^118` `large` inputs; `0.118828` and
+`0.174476` on the committed 36-row subsets). Finite-overflow (`[2^120, 0]*N` in
+`large`) and non-finite (`nonfinite`) rows raise `Unbounded("may overflow")` /
+`Unbounded("not finite")` (`refmath.py:182,430` / `:170,379`) and take `nan_any`
+for NaN outputs and `exact` for Inf and finite-unbounded outputs. On `F072` the
+generator requires `H-fft.elf = models.fft_model(..., order="f072")` on every
+row; on `F303` it requires `H4.elf = models.fft_model(..., order="written")` on
+every unbounded row.
+Coverage gap of the bound: finite inputs above the `2^118` bounded regime
+whose non-trivial twiddle intermediates cross `F32_OVERFLOW` (`abs(v) + p >=
+F32_OVERFLOW`) without exact cancellation can differ between `H4.elf` fused
+`vfma.f32` and unfused evaluation, so neither `bound` nor cross-order `exact`
+covers that overflow transition outside exact-twiddle cases like `[2^120, 0]*N`.
+
+**Committed subset and reproducible full set.** To keep repository fixtures
+compact (`3,659,834` bytes total across both FFT files: `1,220,618` bytes in
+`fft-F072.vec` and `2,439,216` bytes in `fft-F303.vec`), each committed file
+carries a deterministic 36-row subset selected from the same seeded sequence
+(`gen_fft.py` `_subset_indices`: `impulse` / `impulse_abcd` `dir=0` input
+indices `[0,1,2,15,10,11,12,13,173,N-37]`, `impulse_inv` `dir=1` class
+positions `[0,2]` (`inputs [10,173]`), `constant` `[0,1,2]`, `bin_tone`
+`[0,2,3,5]`, `random` `[0,1,3,4]`, all `4` `large`, all `3` `subnormal`, all `4`
+`nonfinite`, and `roundtrip_fwd[0]` / `roundtrip_inv[0]`). On `F072`, the
+informational `image` column (shipped defective `H.elf`) is omitted from the
+committed subset while `out`, `rule`, `exact`, and `tol` remain. The full
+838-row set (`291` rows / `11,479,072` bytes on `F072`, SHA-256
+`af9b1c9a33bdbf544abab05da0f766ef579588d2221897e0cb16e1926df77405`; `547` rows
+/ `36,980,361` bytes on `F303`, SHA-256
+`e8310e58f027b3b7ac00ea15192f09a8a890159c49a1ae21e278524bb9d3056e`) is
+reproduced with `tests/reference-c/run.sh fft-full`, and `run.sh check`
+regenerates and byte-compares both the committed subset and the full set
+against these `MANIFEST.json` digests.
+
+**Citation.** `math/fft-F072.vec` (`nanovna-fixture 1`, 36 committed rows,
+`rule exact` / `nan_any` for `F072`) and `math/fft-F303.vec` (36 committed rows,
+`rule bound` / `nan_any` / `exact` for `F303`). Both cover `impulse` /
+`impulse_abcd`, `impulse_inv`, `constant`, `bin_tone`, `random`, `large`,
+`subnormal`, `nonfinite`, and `roundtrip_fwd`/`roundtrip_inv`.
+
 ## 4. Fixtures and provenance
 
 **Format.** `nanovna-fixture 1`, defined in `tests/reference-c/py/fixture.py`:
@@ -1059,12 +1138,9 @@ The full assessment is in the T02 notice to the lead.
   is derivable, after checking T04's reassociation report for `vna_cbrtf`
   independently. F303 gets a derived bound. The `vna_expf` NaN edges take the
   contract oracle (the F072 image), as COMPAT's conversion entry requires.
-- **F072 FFT** (lead ruling compat-fft): `rev_nibble` at `vna_math.c:211`
-  holds 3,B,5,D at indices 0xA–0xD where 5,D,3,B belongs, so the shipped H
-  transform misplaces inputs. The F072 image is not the oracle. Acceptance
-  will come from C built with the corrected table (a test-only build) and an
-  independent exact DFT, with a bound derived for the radix-2 binary32
-  transform. The F303 FFT (RBIT) is judged against the same exact DFT.
+- **FFT callers (`main.c:511`):** `fft()` itself is covered on both boards in
+  `math/fft-{F072,F303}.vec` (section 3.8); windowing and `1/FFT_SIZE` scaling
+  in `main.c:511` remain a later step.
 - **Calibration flow:** `cal_collect` (`main.c:2078`), which averages the
   measured standards into the table, and `sweep()` with
   `SWEEP_USE_INTERPOLATION` (`main.c:1310`). The fixtures cover `cal_done`,

@@ -46,6 +46,10 @@ def experiment(path):
     measuring = None
     lows = {}
     nested = False
+    wait_start = syms["vna_wait_for_interrupt"]
+    wait_end = min(a for a in syms.values() if a > wait_start)
+    wfi = wait_start + bytes(uc.mem_read(wait_start, wait_end - wait_start)).index(b"\x30\xbf")
+    timeout_observed = []
     direct_disk_hooks = True
     card = SdCard(media, init_busy_replies=1)
     sleeping = None
@@ -65,6 +69,11 @@ def experiment(path):
         if measuring:
             sp = uc.reg_read(reg.UC_ARM_REG_SP)
             lows[measuring] = min(lows.get(measuring, sp), sp)
+        if measuring == "vna_wait_for_interrupt" and pc == wfi:
+            assert uc.reg_read(reg.UC_ARM_REG_PRIMASK) == 1
+            uc.reg_write(reg.UC_ARM_REG_PC, pc + 2 | 1)  # earlier interrupt ends WFI
+        if measuring == "Vector7C" and pc == syms["vna_audio_timeout"]:
+            timeout_observed.append(pc)
         if nested and pc == syms["_port_irq_epilogue"]:
             # A higher-priority handler interrupted handler mode. Supply the
             # corresponding hardware EXC_RETURN to the real ChibiOS epilogue.
@@ -236,11 +245,14 @@ def experiment(path):
         print(f"MSP {vector} {depth} B")
     deepest_base = max(bases.values())
     # Model preemption at the deepest observed instruction of any level-3 handler. Hardware stacks 8 words, plus up to one pad word.
+    call("vna_wait_for_interrupt")
+    assert rd(TIMER + 0x0c) & 2
     nested = True
     nested_top = (mtop - deepest_base - 32) & ~7
     wr(TIMER + 0x10, 2)
-    wr(TIMER + 0x24, rd(TIMER + 0x24) + 200)
+    wr(TIMER + 0x24, rd(TIMER + 0x34))  # programmed one-shot compare
     call("Vector7C", msp=nested_top, irq=15)
+    assert timeout_observed == [syms["vna_audio_timeout"]]
     # USART1 RXNE on F072. Read status in the real retained IRQ handler.
     usart = 0x40013800
     wr(usart + 0x1C, 1 << 5)

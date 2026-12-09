@@ -28,6 +28,9 @@ pub const MAX_TRACE_BYTES: usize = 32 * 1024 * 1024;
 pub const WFI_BOUND_US: u64 = 1_000;
 /// Audio DMA half-buffer period: 48 frames at 192 kHz = 250 us (25 ticks).
 pub const AUDIO_BLOCK_US: u64 = 250;
+/// Outer wall-clock cap for one scenario run (ms); catches loops that poll
+/// `Monotonic::now()` without advancing virtual time (R33b M2 note).
+pub const DEFAULT_WALL_TIMEOUT_MS: u64 = 60_000;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SimLimits {
@@ -57,6 +60,7 @@ pub enum LimitExceeded {
     VirtualTicks { ticks: u64, cap: u64 },
     ConsoleBytes { bytes: usize, attempted: usize, cap: usize },
     TraceBytes { kind: &'static str, bytes: usize, cap: usize },
+    WallClock { elapsed_ms: u64, cap_ms: u64 },
     ModelError { model: &'static str, detail: String },
 }
 
@@ -104,6 +108,9 @@ impl fmt::Display for LimitExceeded {
             }
             Self::TraceBytes { kind, bytes, cap } => {
                 write!(f, "{kind} trace limit exceeded: {bytes} bytes reached cap {cap} bytes")
+            }
+            Self::WallClock { elapsed_ms, cap_ms } => {
+                write!(f, "wall-clock limit exceeded: {elapsed_ms} ms > {cap_ms} ms")
             }
             Self::ModelError { model, detail } => {
                 write!(f, "{model} model error: {detail}")

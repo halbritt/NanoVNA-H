@@ -446,11 +446,11 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         }
     }
 
-    fn draw_progress(&mut self, from: u16, width: u16) {
+    fn draw_progress(&mut self, _: &mut AppState<POINTS>, from: u16, width: u16) {
         write!(self.trace, " r{},0,{width},1", ORIGIN + from).unwrap();
     }
 
-    fn erase_progress(&mut self, width: u16) {
+    fn erase_progress(&mut self, _: &mut AppState<POINTS>, width: u16) {
         write!(self.trace, " b{GRID_COLOR} r{ORIGIN},0,{width},1").unwrap();
     }
 
@@ -665,8 +665,8 @@ fn targeted() -> Vec<Op> {
     // 4. The direct commands `s21offset` and `edelay` during a sweep: they have
     // no CMD_WAIT_MUTEX (main.c:3225-3226). A sweep keeps the offset that it
     // began with (main.c:1297) and reads a delay when it stores a point
-    // (main.c:1346 and 1352). Each changes with the last block of the 21st
-    // acquisition, the first channel of point 10 of 21.
+    // (main.c:1349 for S11, main.c:1354 for S21). Each changes with the last
+    // block of the 21st acquisition, the first channel of point 10 of 21.
     ops.push(("s21", 6.0_f32.to_bits(), 0, 0));
     ops.push(("edelay", 0, 2.5e-10_f32.to_bits(), 0));
     ops.push(("edelay", 1, (-1.0e-9_f32).to_bits(), 0));

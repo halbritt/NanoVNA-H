@@ -70,7 +70,7 @@ def elapse_sleep(uc):
     uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
 
 
-def run(path, h4):
+def run(path, h4, *, stop_at_instrument=False, saved_config=None):
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4 if h4 else UC_CPU_ARM_CORTEX_M0)
     for base, size in (
@@ -87,6 +87,8 @@ def run(path, h4):
     uc.mem_write(RAM, b"\xa5" * (0xA000 if h4 else 0x4000))
     syms = symbols(path)
     load_image(uc, path)
+    if saved_config is not None:
+        uc.mem_write(0x0803F800 if h4 else 0x0801F800, saved_config)
 
     def rd(a):
         return int.from_bytes(uc.mem_read(a, 4), "little")
@@ -137,11 +139,11 @@ def run(path, h4):
         "rtc_init",
         "vna_spi_init",
         "adc_init",
-        "sduStart",
-        "usbStart",
-        "initI2S",
         "vna_rust_main",
     )
+    if not stop_at_instrument:
+        # The instrument fixture checks these later, with its peripheral models active.
+        expected += ("sduStart", "usbStart", "initI2S")
     markers = {syms[n]: n for n in expected}
     sleeps = []
     stopped = []
@@ -151,11 +153,15 @@ def run(path, h4):
             seen.add(markers[a])
             if markers[a] == "initI2S":
                 assert rd(0x40005410) != (0x00AA2841 if h4 else 0x00AA171E)
+            if stop_at_instrument and markers[a] == "vna_rust_main":
+                stopped.append(a)
+                uc.emu_stop()
+                return
         if a == syms["chThdSleep"]:
             assert uc.reg_read(UC_ARM_REG_PRIMASK) == 0
             delta = uc.reg_read(UC_ARM_REG_R0)
             sleeps.append(delta)
-            if "vna_rust_main" in seen:
+            if "initI2S" in seen and "vna_rust_main" in seen:
                 assert delta == 100  # one paused instrument pass, 1 ms on TIM2
                 stopped.append(a)
                 uc.emu_stop()
@@ -185,12 +191,16 @@ def run(path, h4):
     )
     assert rd(magic) == 0xA5A5A5A5
     # Main switches I2C1 from its initialization timing after I2S is ready.
-    assert rd(0x40005410) == (0x00AA2841 if h4 else 0x00AA171E), hex(rd(0x40005410))
+    if not stop_at_instrument:
+        assert rd(0x40005410) == (0x00AA2841 if h4 else 0x00AA171E), hex(rd(0x40005410))
     assert bool(rd(0x40007400) & (1 << 16)) == h4
     assert (rd(RCC + 4), rd(RCC + 0x2C), rd(RCC + 0x30)) == (
         (0x071D040A, 0x2110, 0x30) if h4 else (0x0728000A, 0, 0x10)
     )
     assert rd(syms["BOOT_HEARTBEAT"]) == 0
+    if stop_at_instrument:
+        uc.hook_del(boot_hook)
+        return uc, syms
     elapse_sleep(uc)
     step(uc.reg_read(UC_ARM_REG_PC) | 1)
     assert rd(syms["BOOT_HEARTBEAT"]) == 1, (at(pc()), stopped, sleeps)

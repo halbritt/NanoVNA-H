@@ -58,6 +58,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     }
 
     /// `draw_frequencies`: the line below the plot.
+    #[inline(never)]
     pub(super) fn draw_frequencies<S: Screen>(&mut self, state: &AppState<N>, screen: &mut S) {
         let palette = &state.config.palette;
         self.pen = palette[color::FOREGROUND];
@@ -100,6 +101,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
     }
 
     /// `draw_cal_status`: the column of letters at the left.
+    #[inline(never)]
     pub(super) fn draw_cal_status<E: Screen + System>(&mut self, state: &AppState<N>, env: &mut E) {
         let palette = &state.config.palette;
         let background = palette[color::BACKGROUND];
@@ -169,6 +171,7 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
 
     /// `draw_battery_status`: an 8-pixel-wide battery icon with one row per
     /// 100 mV from 3.4 to 4.1 V.
+    #[inline(never)]
     pub(super) fn draw_battery<E: Screen + System>(&mut self, state: &AppState<N>, env: &mut E) {
         let millivolts = env.battery_millivolts();
         if millivolts <= 0 {

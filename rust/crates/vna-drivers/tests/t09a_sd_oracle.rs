@@ -334,13 +334,13 @@ fn run_c_oracle(bin: &PathBuf, script: &str) -> Vec<String> {
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn oracle");
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(script.as_bytes())
-        .expect("write script");
-    let out = child.wait_with_output().expect("wait oracle");
+    let mut stdin = child.stdin.take().expect("take stdin");
+    let out = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(script.as_bytes()).expect("write script"));
+        let out = child.wait_with_output().expect("wait oracle");
+        writer.join().expect("join writer");
+        out
+    });
     assert!(out.status.success());
     String::from_utf8(out.stdout)
         .unwrap()

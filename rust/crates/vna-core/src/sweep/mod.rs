@@ -62,6 +62,11 @@ pub trait Instrument<const POINTS: usize> {
     /// `operation_requested != 0`, ui.c:66: the lever, the touch panel or a
     /// console command asks the sweep to stop. The test consumes nothing.
     fn operation_requested(&mut self) -> bool;
+    /// A query waiting for a complete point does not repeat or discard that point.
+    fn yield_after_point(&self) -> bool {
+        false
+    }
+
     /// `si5351_set_frequency(hz, power)`, si5351.c:532: the settle delay.
     fn set_frequency(&mut self, hz: u32, power: u8) -> u32;
     /// `si5351_get_harmonic_lvl`, si5351.c:505.
@@ -73,18 +78,14 @@ pub trait Instrument<const POINTS: usize> {
     /// display background (main.c:1300), whether a line is drawn or not.
     fn scanning(&mut self, active: bool);
     /// `lcd_fill(OFFSETX + CELLOFFSETX + from, OFFSETY, width, 1)`, main.c:1366.
-    fn draw_progress(&mut self, from: u16, width: u16);
+    fn draw_progress(&mut self, _: &mut AppState<POINTS>, from: u16, width: u16);
     /// Select `LCD_GRID_COLOR` as the background, then
     /// `lcd_fill(OFFSETX + CELLOFFSETX, OFFSETY, width, 1)`, main.c:1371.
-    fn erase_progress(&mut self, width: u16);
-    /// The console service point: read the input without blocking, echo, and
-    /// dispatch a complete line as `VNAShell_executeLine` does (main.c:3471).
-    /// A command that C runs in the console thread (one without
-    /// `CMD_WAIT_MUTEX`, main.c:3497) runs inside this call, so a caller must
-    /// read again whatever it took from the state before. A command that C
-    /// hands to the sweep thread is stored for
-    /// [`Frontend::run_console_commands`]. While a command is stored the call
-    /// reads nothing.
+    fn erase_progress(&mut self, _: &mut AppState<POINTS>, width: u16);
+    /// Read and echo input at a sweep service point. The instrument adapter
+    /// handles admitted touch and release here. Other recognized commands
+    /// wait for the outer dispatcher or receive the current owner's busy reply.
+    /// Implementations can also expose a concurrent console (the C oracle).
     ///
     /// Returns true while a command is stored.
     fn poll_console(&mut self, app: &mut AppState<POINTS>) -> bool;
@@ -355,14 +356,17 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
             let bar =
                 u32::from(app.sweep_point()) * u32::from(P::PLOT_WIDTH) / u32::from(points - 1);
             if bar > bar_start {
-                port.draw_progress(bar_start as u16, (bar - bar_start) as u16);
+                port.draw_progress(app, bar_start as u16, (bar - bar_start) as u16);
                 bar_start = bar;
             }
         }
         app.set_sweep_point(app.sweep_point().wrapping_add(1));
+        if break_on_operation && port.yield_after_point() {
+            break;
+        }
     }
     if bar_start != 0 {
-        port.erase_progress(bar_start as u16);
+        port.erase_progress(app, bar_start as u16);
     }
     port.scanning(false);
     if app.sweep_point() != app.props.sweep_points {
@@ -515,7 +519,8 @@ pub trait Frontend<const POINTS: usize>: Instrument<POINTS> {
 /// interrupt.
 ///
 /// A single sweep is `sweep_mode::ONCE`: it runs while the sweep is paused and
-/// the bit is cleared after one call. A completed sweep is smoothed with the
+/// a query that yields at a complete point retains the bit for the next pass.
+/// A completed sweep is smoothed with the
 /// smooth factor and, when the time domain is selected, transformed, before the
 /// plot is redrawn (main.c:314–326).
 pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
@@ -524,10 +529,15 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
 ) {
     let mask = app.sweep_mask();
     if app.sweep_mode() & (sweep_mode::ENABLE | sweep_mode::ONCE) != 0 {
-        if sweep(app, port, true, mask) {
+        let complete = sweep(app, port, true, mask);
+        if complete {
             app.set_capture_flags(app.capture_flags() | capture::PENDING_DISPLAY);
         }
-        app.clear_sweep_mode(sweep_mode::ONCE);
+        // A shell query temporarily yields a complete point even in a single
+        // sweep. Preserve the remaining points until the next loop pass.
+        if complete || !port.yield_after_point() {
+            app.clear_sweep_mode(sweep_mode::ONCE);
+        }
     } else if !(port.poll_console(app) || port.operation_requested()) {
         wait(app, port);
     }

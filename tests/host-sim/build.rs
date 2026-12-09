@@ -6,20 +6,29 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn resolve_model(sim_models: &Path, extra: Option<&Path>, file: &str) -> PathBuf {
-    let primary = sim_models.join(file);
-    if primary.is_file() {
-        return primary;
-    }
-    if let Some(dir) = extra {
-        let fallback = dir.join(file);
-        if fallback.is_file() {
-            return fallback;
+    // `si5351_decode.*` is owned by T11 in `SIM_MODELS_CANONICAL_DIR`; all other
+    // shared C models come from `SIM_MODELS_DIR` first (pinned revision or explicit
+    // `--use-tree`) so a stale file in the working tree never shadows the pin.
+    if file.starts_with("si5351_decode.") {
+        let primary = sim_models.join(file);
+        if primary.is_file() {
+            return primary;
         }
     }
+    if let Some(dir) = extra {
+        let pinned = dir.join(file);
+        if pinned.is_file() {
+            return pinned;
+        }
+    }
+    let fallback = sim_models.join(file);
+    if fallback.is_file() {
+        return fallback;
+    }
     panic!(
-        "missing shared C model {file}: checked {} and SIM_MODELS_DIR ({:?})",
-        primary.display(),
-        extra
+        "missing shared C model {file}: checked SIM_MODELS_DIR ({:?}) and {}",
+        extra,
+        fallback.display()
     );
 }
 

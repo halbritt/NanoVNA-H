@@ -186,6 +186,7 @@ fn lever_edelay<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u8) 
 }
 
 /// `ui_normal_lever`, ui.c:3969.
+#[inline(never)]
 pub fn lever<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u8) {
     if status & event::CLICK != 0 {
         menu::mode_menu(host);
@@ -201,6 +202,8 @@ pub fn lever<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u8) {
 
 /// `touch_pickup_marker`, ui.c:3900: take the marker nearest to the touch,
 /// on any enabled trace, and drag it along that trace until the release.
+// Keep the marker drag loop out of the file and screenshot activation paths.
+#[inline(never)]
 fn touch_pickup_marker<const POINTS: usize, H: Host<POINTS>>(host: &mut H, x: i16, y: i16) -> bool {
     // C subtracts `OFFSETX` in `int` (ui.c:3901, 3938). `distance_to_index`
     // takes the result as `int16_t`; `search_nearest_index` takes it as `int`.
@@ -245,25 +248,27 @@ fn touch_pickup_marker<const POINTS: usize, H: Host<POINTS>>(host: &mut H, x: i1
     props.mode &= !props_mode::TD_MARKER_TRACK;
     select_lever_mode(host, LM_MARKER);
     host.app().set_active_trace(trace);
-    loop {
-        let (x, y) = input::touch_position(host);
-        let trace = host.app().props.current_trace;
-        let index = host.search_nearest_index(x as i32 - offset, y as i32, trace);
-        let (app, plot) = host.app_plot();
-        let marker = app.props.active_marker;
-        let slot = app.props.markers.get(marker as usize);
-        if index >= 0 && slot.is_none_or(|m| m.index as i32 != index) {
-            app.set_marker_index(plot, marker, index);
-            host.redraw_marker(marker);
-            // C spins while the marker moves.
-            host.wait(IDLE_WAIT);
-        } else {
-            host.wait(50 * TICKS_PER_MS);
+    input::until_input(host, |host| {
+        loop {
+            let (x, y) = input::touch_position(host);
+            let trace = host.app().props.current_trace;
+            let index = host.search_nearest_index(x as i32 - offset, y as i32, trace);
+            let (app, plot) = host.app_plot();
+            let marker = app.props.active_marker;
+            let slot = app.props.markers.get(marker as usize);
+            if index >= 0 && slot.is_none_or(|m| m.index as i32 != index) {
+                app.set_marker_index(plot, marker, index);
+                host.redraw_marker(marker);
+                // C spins while the marker moves.
+                host.wait(IDLE_WAIT);
+            } else {
+                host.wait(50 * TICKS_PER_MS);
+            }
+            if input::touch_check(host) == touch::RELEASED {
+                return true;
+            }
         }
-        if input::touch_check(host) == touch::RELEASED {
-            return true;
-        }
-    }
+    })
 }
 
 /// `touch_made_screenshot`, ui.c:4008: a touch on the frequency line between
@@ -281,7 +286,7 @@ fn touch_made_screenshot<const POINTS: usize, H: Host<POINTS>>(
         return false;
     }
     input::touch_wait_release(host);
-    callbacks::call(host, cb::SDCARD_CB, browser::format::BMP, None);
+    callbacks::activate(host, cb::SDCARD_CB, browser::format::BMP);
     true
 }
 
@@ -333,6 +338,7 @@ fn touch_lever_mode_select<const POINTS: usize, H: Host<POINTS>>(
 }
 
 /// `ui_normal_touch`, ui.c:4018.
+#[inline(never)]
 pub fn touch<const POINTS: usize, H: Host<POINTS>>(host: &mut H, x: i16, y: i16) {
     if touch_pickup_marker(host, x, y)
         || touch_made_screenshot(host, x, y)

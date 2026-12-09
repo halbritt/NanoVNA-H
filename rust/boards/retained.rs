@@ -21,13 +21,29 @@ pub enum Error {
     Peripheral,
     NotErased,
 }
-pub fn capabilities() -> &'static vna_hal::board::Capabilities {
+pub const fn capabilities() -> &'static vna_hal::board::Capabilities {
     if cfg!(board_h4) {
         &vna_hal::board::H4
     } else {
         &vna_hal::board::H
     }
 }
+// FlashPort bounds writes using the HAL profile; the instrument selects records through vna-core.
+const _: () = {
+    let Ok(origin) = u32::from_str_radix(env!("VNA_RECORD_ORIGIN"), 16) else {
+        panic!("invalid linker record origin");
+    };
+    let records = if cfg!(board_h4) {
+        vna_core::storage::H4.storage_start()
+    } else {
+        vna_core::storage::H.storage_start()
+    };
+    assert!(
+        origin == capabilities().storage.start && origin == records,
+        "linker, flash writer and record layout must agree on the first storage address"
+    );
+};
+
 pub struct Board {
     pub spi: spi::Spi,
     pub i2c: peripherals::I2cPort,
@@ -72,7 +88,10 @@ impl Board {
 }
 
 unsafe extern "C" {
+    fn vna_start_console();
+    fn vna_start_audio();
     fn vna_ticks() -> u32;
+    fn vna_start_touch_timer();
     fn vna_thread_sleep(ticks: u32);
     fn vna_stack_guards() -> bool;
     fn vna_audio_copy(flags: u32, dst: *mut u32) -> bool;
@@ -83,8 +102,10 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 static mut spi_buffer: HWorkspace = HWorkspace::new();
 
+#[cfg(not(feature = "instrument"))]
 #[repr(C, align(4))]
 struct ConfigImage([u8; 116]);
+#[cfg(not(feature = "instrument"))]
 const fn initial_config() -> ConfigImage {
     let mut b = [0; 116];
     b[20] = 0x10;
@@ -94,6 +115,7 @@ const fn initial_config() -> ConfigImage {
 }
 // Retained code reads mode and battery offset. The C build checks size, alignment
 // and both offsets. Configuration is replaced in a critical section at application integration.
+#[cfg(not(feature = "instrument"))]
 #[unsafe(no_mangle)]
 static mut config: ConfigImage = initial_config();
 
@@ -172,5 +194,6 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
 #[path = "retained/stack_probe.rs"]
 mod stack_probe;
 
-#[path = "retained/plain.rs"]
+#[cfg_attr(not(feature = "instrument"), path = "retained/plain.rs")]
+#[cfg_attr(feature = "instrument", path = "nanovna-h/instrument.rs")]
 mod plain;

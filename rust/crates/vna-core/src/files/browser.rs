@@ -25,7 +25,7 @@ pub fn page(
     fs.mount()?;
     let mut count = 0;
     let end = first.saturating_add(capacity);
-    fs.walk_dir(None, &mut |entry| {
+    fs.walk_browser_dir(&mut |entry| {
         if matches(entry, kind) {
             if count >= first && count < end {
                 receive(count - first, entry);
@@ -46,7 +46,7 @@ pub fn select(
     fs.mount()?;
     let mut left = index;
     let mut found = false;
-    fs.walk_dir(None, &mut |entry| {
+    fs.walk_browser_dir(&mut |entry| {
         if matches(entry, kind) {
             if left == 0 {
                 *selected = *entry;

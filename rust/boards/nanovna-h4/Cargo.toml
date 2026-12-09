@@ -13,10 +13,12 @@ test = false
 bench = false
 
 [features]
+instrument = ["dep:vna-app"]
 size-probe = []
 stack-probe = ["size-probe"]
 
 [dependencies]
+vna-app = { path = "../../crates/vna-app", optional = true }
 vna-core.workspace = true
 vna-hal.workspace = true
 vna-drivers.workspace = true

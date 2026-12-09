@@ -146,7 +146,7 @@ unsafe extern "C" {
         kind: u8,
         index: u16,
         delete: bool,
-        name: &mut [u8; FILE_NAME_BYTES],
+        name: &mut [u8; vna_core::ui::ENTRY_NAME_BYTES],
         loaded: &mut FileLoaded,
     ) -> u8;
     fn files_save(
@@ -458,7 +458,7 @@ impl Host<POINTS> for Image {
         kind: u8,
         index: u16,
         delete: bool,
-        name: &mut [u8; FILE_NAME_BYTES],
+        name: &mut [u8; vna_core::ui::ENTRY_NAME_BYTES],
     ) -> BrowserFile {
         let mut loaded = FileLoaded {
             error: None,

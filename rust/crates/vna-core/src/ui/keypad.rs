@@ -503,8 +503,12 @@ fn click<const POINTS: usize, H: Host<POINTS>>(host: &mut H, id: i32) {
         num_click(host, glyph)
     };
     if result == Click::Done {
-        let keypad_mode = host.ui().keypad_mode;
-        callback(host, keypad_mode, None);
+        if entry.callback == cb::FILENAME {
+            browser::save_file(host, true, entry.data);
+        } else {
+            let keypad_mode = host.ui().keypad_mode;
+            callback(host, keypad_mode, None);
+        }
     }
     if result != Click::Continue {
         mode_normal(host);
@@ -776,12 +780,8 @@ pub(crate) fn callback<const POINTS: usize, H: Host<POINTS>>(
             };
             b.value = host.rtc_trim().to_bits();
         }
-        _ => {
-            // `input_filename`, ui.c:3499: the keypad text names the file.
-            if button.is_none() {
-                browser::save_file(host, true, data);
-            }
-        }
+        // Filename editing has no menu-button value. The completed text keypad saves the file.
+        _ => {}
     }
 }
 
