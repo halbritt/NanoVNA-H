@@ -152,12 +152,15 @@ impl<Bd: Board, P: Platform, const N: usize> Plot<Bd, P, N> {
             return;
         }
         // Only a live trace: C trusts `current_trace` not to name a stored slot.
+        // Split from the live ones, the stored slot takes a plain copy: a move
+        // within `index` links `memmove` on H and builds a stack copy on H4.
+        let (live, stored) = self.index.split_at_mut(TRACES);
         let current = usize::try_from(state.props.current_trace)
             .ok()
-            .filter(|&t| t < TRACES);
-        if let Some(&points) = current.and_then(|t| self.index.get(t)) {
+            .and_then(|t| live.get(t));
+        if let (Some(points), Some(slot)) = (current, stored.first_mut()) {
             self.stored_points = state.props.sweep_points;
-            self.index[TRACES] = points;
+            slot.copy_from_slice(points);
             self.stored = true;
         }
     }
