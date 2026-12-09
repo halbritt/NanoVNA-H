@@ -10,8 +10,8 @@ use vna_core::gfx::{
     BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CTRL_BG_COLOR, CTRL_FG_COLOR,
     CellPos, CellSurface, ColorId, ColorState, DEFAULT_PALETTE, DisplayTarget, DrawCtx, FONT_5X7,
     FONT_6X10, FONT_7X11B, FontKind, FontSet, Gfx, MarkerSet, Pixel, REFERENCE_BITMAP,
-    REFERENCE_HEIGHT, REFERENCE_WIDTH, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink,
-    VectorSegment, button_icon,
+    REFERENCE_HEIGHT, REFERENCE_WIDTH, Rect, Screen, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W,
+    TextSink, VectorSegment, button_icon,
 };
 use vna_core::gfx::generated::{
     MARKER_BITMAP_SET1, MARKER_BITMAP_SET2, NUMFONT16X22, X5X7_BITS, X6X10_BITS, X7X11B_BITS,
@@ -1113,4 +1113,50 @@ fn draw_line_100k_random_and_far_endpoints_match_cb6427c_and_negative_control_fa
             "negative control (legacy coord end check) unexpectedly matched cb6427c ({target})"
         );
     }
+}
+
+#[test]
+fn screen_stream_cells_returns_bool_for_complete_vs_stopped_pass() {
+    struct MockScreen {
+        max_cells: usize,
+        faulted: bool,
+    }
+
+    impl Screen for MockScreen {
+        fn stream_cells(
+            &mut self,
+            next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>,
+        ) -> bool {
+            let mut buf = [0u8; CELL_BYTES];
+            let mut sent = 0usize;
+            while next(&mut buf).is_some() {
+                if self.faulted || sent >= self.max_cells {
+                    return false;
+                }
+                sent += 1;
+            }
+            !self.faulted
+        }
+
+        fn fill(&mut self, _rect: Rect, _color: Pixel) {}
+        fn small_text(&mut self, _x: u16, _y: u16, _text: &[u8], _color: Pixel, _bg: Pixel) {}
+        fn bitmap(&mut self, _rect: Rect, _bits: &[u8], _color: Pixel, _bg: Pixel) {}
+    }
+
+    let mut remaining = 2usize;
+    let mut ok_screen = MockScreen { max_cells: 4, faulted: false };
+    assert!(ok_screen.stream_cells(&mut |_| {
+        remaining = remaining.checked_sub(1)?;
+        Some(Rect { x: 0, y: 0, w: 32, h: 32 })
+    }));
+
+    let mut remaining = 2usize;
+    let mut stopped = MockScreen { max_cells: 1, faulted: false };
+    assert!(!stopped.stream_cells(&mut |_| {
+        remaining = remaining.checked_sub(1)?;
+        Some(Rect { x: 0, y: 0, w: 32, h: 32 })
+    }));
+
+    let mut faulted = MockScreen { max_cells: 4, faulted: true };
+    assert!(!faulted.stream_cells(&mut |_| Some(Rect { x: 0, y: 0, w: 32, h: 32 })));
 }

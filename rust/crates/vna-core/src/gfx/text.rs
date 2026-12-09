@@ -87,7 +87,11 @@ pub struct Rect {
 
 /// Plot-facing synchronous display seam (`T08b` / `T08d` / UI).
 pub trait Screen {
-    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>);
+    /// Stream dirty cells until `next` returns `None`.
+    ///
+    /// Returns `true` iff every cell yielded by `next` was transmitted and no
+    /// bus fault occurred during the pass (including after the final cell).
+    fn stream_cells(&mut self, next: &mut dyn FnMut(&mut [u8; CELL_BYTES]) -> Option<Rect>) -> bool;
     fn fill(&mut self, rect: Rect, color: Pixel);
     fn small_text(&mut self, x: u16, y: u16, text: &[u8], color: Pixel, background: Pixel);
     fn bitmap(&mut self, rect: Rect, bits: &[u8], color: Pixel, background: Pixel);

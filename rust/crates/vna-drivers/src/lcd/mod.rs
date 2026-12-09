@@ -562,8 +562,10 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
             return Ok(());
         };
         let mut tx = spi.select(SpiMode::DisplayWrite);
+        let mut faulted = false;
         loop {
             if tx.faulted() {
+                faulted = true;
                 break;
             }
             let byte_len = usize::from(rect.w) * usize::from(rect.h) * 2;
@@ -573,11 +575,19 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
             };
             if byte_len != 0 {
                 write_window_cmd(&mut tx, rect.x, rect.y, rect.w, rect.h, RAMWR);
+                if tx.faulted() {
+                    faulted = true;
+                    break;
+                }
             }
             let mut next = None;
             tx.start_write(payload, &mut || {
                 next = next_cell(spare);
             });
+            if tx.faulted() {
+                faulted = true;
+                break;
+            }
             match next {
                 Some(next_rect) => {
                     rect = next_rect;
@@ -587,7 +597,7 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
             }
         }
         drop(tx);
-        if spi.take_fault() {
+        if spi.take_fault() || faulted {
             Err(Error::SpiFault)
         } else {
             Ok(())

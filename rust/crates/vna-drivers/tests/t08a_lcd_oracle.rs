@@ -45,6 +45,9 @@ struct DisplayModel {
     modes: Vec<SpiMode>,
     in_flight: bool,
     fault_latched: bool,
+    tx_only_fault: bool,
+    fault_after_start_write: Option<usize>,
+    fault_after_cmd: Option<u8>,
 }
 
 impl DisplayModel {
@@ -73,6 +76,9 @@ impl DisplayModel {
             modes: Vec::new(),
             in_flight: false,
             fault_latched: false,
+            tx_only_fault: false,
+            fault_after_start_write: None,
+            fault_after_cmd: None,
         }
     }
 
@@ -83,6 +89,10 @@ impl DisplayModel {
             self.cmd = byte;
             self.param_idx = 0;
             self.half_pending = None;
+            if self.fault_after_cmd == Some(byte) {
+                self.fault_after_cmd = None;
+                self.fault_latched = true;
+            }
             if byte == 0x04 {
                 self.rx_queue = self.rddid.to_be_bytes().to_vec();
             } else if byte == 0x2E {
@@ -221,7 +231,8 @@ struct MockTx<'a> {
 
 impl SpiTransaction for MockTx<'_> {
     fn faulted(&self) -> bool {
-        self.model.borrow().fault_latched
+        let m = self.model.borrow();
+        m.fault_latched || m.tx_only_fault
     }
 
     fn set_display_data(&mut self, data: bool) {
@@ -290,6 +301,15 @@ impl SpiTransaction for MockTx<'_> {
         } else {
             self.write(data);
             render();
+        }
+        let mut m = self.model.borrow_mut();
+        if let Some(remaining) = m.fault_after_start_write {
+            if remaining == 0 {
+                m.fault_after_start_write = None;
+                m.fault_latched = true;
+            } else {
+                m.fault_after_start_write = Some(remaining - 1);
+            }
         }
     }
 }
@@ -1031,6 +1051,72 @@ fn sleep_inversion_brightness_and_error_guards() {
     assert_eq!(calls, 1, "cell 0 pre-render ran; loop stopped on tx.faulted() before sending");
     assert_eq!(model.borrow().trace.len(), trace_before, "faulted stream_cells skips wire traffic");
     assert!(!spi.take_fault(), "fault latch must be cleared after stream_cells");
+
+    // Mid-pass fault during cell 0 DMA stops before sending cell 1 or rendering cell 2.
+    {
+        let mut dma_spi = MockSpi {
+            model: &model,
+            defer_start_write: true,
+        };
+        model.borrow_mut().fault_after_start_write = Some(0);
+        let trace_before = model.borrow().trace.len();
+        let mut calls = 0usize;
+        let err = lcd.stream_cells(&mut dma_spi, &mut ws, |_| {
+            calls += 1;
+            if calls <= 3 {
+                Some(CellRect { x: 0, y: 0, w: 4, h: 4 })
+            } else {
+                None
+            }
+        });
+        assert_eq!(err, Err(Error::SpiFault));
+        assert_eq!(calls, 2, "cell 0 sent + cell 1 rendered in flight; stopped before cell 1 tx");
+        let ramwr_count = model.borrow().trace[trace_before..]
+            .iter()
+            .filter(|t| t.dc == 0 && t.byte == 0x2C)
+            .count();
+        assert_eq!(ramwr_count, 1, "only cell 0 entered RAMWR before mid-pass fault stop");
+        assert!(!dma_spi.take_fault());
+    }
+
+    // Fault on/after the LAST cell (when next_cell already returned None) still returns SpiFault.
+    for tx_only in [false, true] {
+        let mut dma_spi = MockSpi {
+            model: &model,
+            defer_start_write: true,
+        };
+        let mut calls = 0usize;
+        let err = lcd.stream_cells(&mut dma_spi, &mut ws, |_| {
+            calls += 1;
+            match calls {
+                1 => Some(CellRect { x: 0, y: 0, w: 4, h: 4 }),
+                2 => Some(CellRect { x: 4, y: 0, w: 4, h: 4 }),
+                _ => {
+                    if tx_only {
+                        model.borrow_mut().tx_only_fault = true;
+                    } else {
+                        model.borrow_mut().fault_after_start_write = Some(0);
+                    }
+                    None
+                }
+            }
+        });
+        assert_eq!(err, Err(Error::SpiFault), "last-cell fault (tx_only={tx_only}) must fail");
+        assert_eq!(calls, 3);
+        model.borrow_mut().tx_only_fault = false;
+        assert!(!dma_spi.take_fault());
+    }
+
+    // Fault raised inside write_window_cmd (RAMWR) stops before start_write renders next cell.
+    model.borrow_mut().fault_after_cmd = Some(0x2C);
+    let mut calls = 0usize;
+    let err = lcd.stream_cells(&mut spi, &mut ws, |_| {
+        calls += 1;
+        Some(CellRect { x: 0, y: 0, w: 4, h: 4 })
+    });
+    assert_eq!(err, Err(Error::SpiFault));
+    assert_eq!(calls, 1, "fault during RAMWR window cmd stops before start_write pre-render");
+    assert!(!spi.take_fault());
 }
 
 #[test]
