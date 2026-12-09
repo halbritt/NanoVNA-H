@@ -55,6 +55,16 @@
 //! The values are those of the C records: a recall gives back the 4,252 B
 //! that the save was given. The CRC is CRC-32 (IEEE 802.3, reflected, as
 //! zlib).
+//!
+//! There is no migration from the C layout or back to it. This code reads no
+//! C record: on a device with C data the first start finds no slot and no
+//! configuration. It erases C data only in the pages that it writes. The
+//! first save writes the metadata page 0x0801F000 and leaves 0x0801F800 with
+//! the C configuration; the second save erases that page. A slot save erases
+//! its two pages. A C record in pages that no save has erased stays valid for
+//! the C firmware, so a return to the C firmware can read old C records.
+//! Clear erases all slot pages and the other metadata page: after it the C
+//! firmware finds no valid record from 0x0801A000 on.
 
 use vna_hal::Flash;
 

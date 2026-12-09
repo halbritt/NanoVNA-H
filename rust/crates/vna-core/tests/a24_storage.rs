@@ -626,13 +626,18 @@ fn cut_points(flash: &Cells, op: &Op, all: bool) -> Vec<u64> {
 /// five C records from 0x08018000 + n * 0x1800 and the C configuration page
 /// at 0x0801F800.
 fn c_content(rng: &mut Rng) -> Vec<u8> {
-    let mut region = vec![0xff; 0x8000];
+    c_area(rng).split_off(0x8000 - REGION)
+}
+
+/// The 32 KiB that the C firmware keeps its records in, from 0x08018000.
+fn c_area(rng: &mut Rng) -> Vec<u8> {
+    let mut area = vec![0xff; 0x8000];
     for slot in 0..5 {
         let at = slot * 0x1800;
-        region[at..at + RECORD].copy_from_slice(&record(rng));
+        area[at..at + RECORD].copy_from_slice(&record(rng));
     }
-    region[0x7800..0x7800 + CONFIG].copy_from_slice(&config(rng));
-    region.split_off(0x8000 - REGION)
+    area[0x7800..0x7800 + CONFIG].copy_from_slice(&config(rng));
+    area
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -973,6 +978,48 @@ fn control_a_commit_word_that_stays_weak_is_reported() {
     // spare page is erased while the current page can still fade.
     let error = fading_commit_word(Fault::CommitNotFirm, Equal::Written).unwrap_err();
     assert!(error.contains("is lost"), "{error}");
+}
+
+/// Review R24c: what the C firmware reads after a return to it. This layout
+/// reads no C record, and it erases C data only in the pages that it writes.
+/// A C record in other pages stays valid for the C firmware: the first save
+/// leaves the C configuration, and only a clear removes all of them. C slot 0
+/// and the first page of C slot 1 are below 0x0801A000, where the firmware
+/// image is; no storage operation changes them.
+#[test]
+fn c_records_stay_valid_until_their_pages_are_erased() {
+    let mut rng = Rng(0xa24_000e);
+    let area = c_area(&mut rng);
+    let head = area.len() - REGION;
+    let mut flash = Cells::new(area[head..].to_vec(), 5);
+    // What is valid for the C firmware: its five slots, then its configuration.
+    let c_valid = |flash: &Cells| {
+        let mut area = area.clone();
+        area[head..].copy_from_slice(&flash.data);
+        let valid = |at: usize, length: usize, magic: u32| {
+            seal(area[at..at + length].to_vec(), magic) == area[at..at + length]
+        };
+        let mut found: Vec<bool> = (0..5)
+            .map(|slot| valid(slot * 0x1800, RECORD, PROPERTIES_MAGIC))
+            .collect();
+        found.push(valid(0x7800, CONFIG, CONFIG_MAGIC));
+        found
+    };
+    assert_eq!(c_valid(&flash), [true; 6]);
+    assert!(observe(&flash).nothing());
+    // The first save writes the metadata page 0x0801F000, where C slot 4
+    // ends. The C configuration at 0x0801F800 stays.
+    run(&mut flash, &Op::Config(config(&mut rng))).unwrap();
+    assert_eq!(c_valid(&flash), [true, true, true, true, false, true]);
+    // The second save takes the page of the C configuration.
+    run(&mut flash, &Op::Config(config(&mut rng))).unwrap();
+    assert_eq!(c_valid(&flash), [true, true, true, true, false, false]);
+    // A save of slot 1 erases 0x0801B000 and 0x0801B800: the start of C slot 2.
+    run(&mut flash, &Op::Slot(1, record(&mut rng))).unwrap();
+    assert_eq!(c_valid(&flash), [true, true, false, true, false, false]);
+    // A clear erases every slot page and the other metadata page.
+    run(&mut flash, &Op::Clear).unwrap();
+    assert_eq!(c_valid(&flash), [true, false, false, false, false, false]);
 }
 
 #[test]
