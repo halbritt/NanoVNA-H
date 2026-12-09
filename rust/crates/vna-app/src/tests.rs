@@ -826,7 +826,8 @@ fn repeated_version_queries_yield_after_a_complete_point_and_resume() {
                     io.output.borrow_mut().clear();
                     io.input.borrow_mut().extend(b"version\r");
                     step(app, port);
-                    assert!(io.output.borrow().ends_with(b"version\r\n1.2.50\r\nch> "));
+                    let expected = std::format!("version\r\n{}\r\nch> ", crate::VERSION);
+                    assert!(io.output.borrow().ends_with(expected.as_bytes()));
                     assert_eq!(app.sweep_point(), point + 1);
                     assert_eq!(
                         io.codec_selections.borrow().len(),
@@ -1040,7 +1041,8 @@ fn capture_returns_every_lcd_pixel_and_the_following_prompt() {
                 let (width, height) = B::CAPS.lcd_size;
                 assert_eq!(pixels.len(), usize::from(width) * usize::from(height) * 2);
                 assert!(pixels.iter().all(|&byte| byte == 0xff));
-                assert!(shell(app, port, io, b"version").ends_with(b"1.2.50\r\nch> "));
+                let expected = std::format!("{}\r\nch> ", crate::VERSION);
+                assert!(shell(app, port, io, b"version").ends_with(expected.as_bytes()));
             },
         );
     }
@@ -1073,6 +1075,57 @@ fn transform_resets_the_lever_only_when_the_domain_changes() {
     }
     check::<H, N>();
     check::<plot::H4, { storage::H4_POINTS }>();
+}
+
+#[test]
+fn version_metadata_matches_console_info_and_config_version_screen() {
+    use vna_core::ui::{Host, screens};
+
+    // Deliberate expectation update from baseline 1.2.50 per C 4837afc:
+    // vna-app defaults to 1.2.50-h1 unless VERSION sets a non-empty override.
+    let expected_version = option_env!("VERSION")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("1.2.50-h1");
+    assert_eq!(crate::VERSION, expected_version);
+
+    fn check<B: Profile<P>, const P: usize>(profile: &str, expected_version: &str) {
+        with_board::<B, P>(
+            |_, _| {},
+            |app, port, io| {
+                let version_reply = shell(app, port, io, b"version");
+                let expected_reply = std::format!("version\r\n{expected_version}\r\nch> ");
+                assert_eq!(version_reply, expected_reply.as_bytes());
+
+                let info_reply = shell(app, port, io, b"info");
+                let expected_version_line = std::format!("Version: {expected_version} [{profile}]");
+                let info_body = info_reply
+                    .strip_prefix(b"info\r\n")
+                    .unwrap()
+                    .strip_suffix(b"ch> ")
+                    .unwrap();
+                let info_lines: std::vec::Vec<_> = info_body
+                    .split(|&c| c == b'\n')
+                    .filter_map(|s| s.strip_suffix(b"\r"))
+                    .collect();
+                assert_eq!(info_lines.get(4), Some(&expected_version_line.as_bytes()));
+
+                app.set_sweep_mode(sweep_mode::UI_MODE);
+                let writes_before = io.display_writes.get();
+                io.input.borrow_mut().extend(b"touch 140 60\rrelease\r");
+                let mut device = Device::new(app, port);
+                assert_eq!(device.info_line(4), Some(expected_version_line.as_bytes()));
+                screens::show_version(&mut device);
+                assert!(io.display_writes.get() > writes_before);
+            },
+        );
+    }
+
+    check::<plot::H4, { storage::H4_POINTS }>(
+        "p:401, IF:12k, ADC:384k, Lcd:480x320",
+        expected_version,
+    );
+    check::<H, N>("p:101, IF:12k, ADC:192k, Lcd:320x240", expected_version);
 }
 
 #[test]

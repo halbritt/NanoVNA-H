@@ -33,6 +33,7 @@ mod tests;
 mod user_interface;
 pub use sweep_port::Port;
 
+pub(crate) const VERSION: &str = env!("VNA_VERSION"); // Single build-time source per C 4837afc.
 macro_rules! info_text {
     ($board:literal, $profile:literal, $arch:literal, $platform:literal) => {
         concat!(
@@ -42,7 +43,7 @@ macro_rules! info_text {
             "2019-2026 Copyright NanoVNA.com\r\n",
             "based on  @DiSlord @edy555 ... source\r\n",
             "Licensed under GPL.\r\n",
-            "Version: 1.2.50 [",
+            "Version: ", env!("VNA_VERSION"), " [",
             $profile,
             "]\r\n",
             "Build Time: ",
