@@ -109,7 +109,7 @@ fn fatfs_adapter_preserves_scoped_close_and_workspace_reuse() {
         .unwrap();
         assert_eq!(listed, [b"FILE.BIN"]);
         let mut stream = Vec::new();
-        shell::read(fs, b"FILE.BIN", scratch, &mut |bytes| {
+        shell::read(fs, b"FILE.BIN", shell::ReadMode::Legacy, scratch, &mut |bytes| {
             stream.extend_from_slice(bytes);
             Ok(())
         })

@@ -13,6 +13,9 @@ use vna_fatfs::DiskBackend;
 use vna_hal::workspace::HWorkspace;
 use vna_sd::sd::DiskResult;
 
+#[path = "t09b_files/sd_read.rs"]
+mod sd_read;
+
 struct Fat12Disk {
     bytes: Vec<u8>,
     fail_sync: bool,
@@ -90,7 +93,7 @@ fn fatfs_adapter_preserves_scoped_close_and_workspace_reuse() {
         .unwrap();
         assert_eq!(listed, [b"FILE.BIN"]);
         let mut stream = Vec::new();
-        shell::read(fs, b"FILE.BIN", scratch, &mut |bytes| {
+        shell::read(fs, b"FILE.BIN", shell::ReadMode::Legacy, scratch, &mut |bytes| {
             stream.extend_from_slice(bytes);
             Ok(())
         })
@@ -124,6 +127,8 @@ fn event(log: &mut Vec<u8>, tag: u8, len: u32) {
 #[derive(Default)]
 struct Mock {
     file: Vec<u8>,
+    advertised_size: Option<FileSize>,
+    short_read_at: Option<usize>,
     log: Vec<u8>,
     entries: Vec<Entry>,
     pos: usize,
@@ -151,6 +156,7 @@ impl OpenFile for Mock {
             end = end.min(limit);
         }
         let count = buf.len().min(end.saturating_sub(self.pos));
+        let count = count.saturating_sub(usize::from(self.short_read_at == Some(self.pos)));
         buf[..count].copy_from_slice(&self.file[self.pos..self.pos + count]);
         self.pos += count;
         Ok(count)
@@ -204,7 +210,7 @@ impl FileSystem for Mock {
         }
         self.pos = 0;
         self.rewound = false;
-        let len = self.file.len() as FileSize;
+        let len = self.advertised_size.unwrap_or(self.file.len() as FileSize);
         let io = operation(self, len);
         event(&mut self.log, b'C', 0);
         let close = self.close_error.map_or(Ok(()), Err);
@@ -1255,6 +1261,7 @@ fn console_listing_read_delete_and_failures_match_c() {
                 _ => shell::read(
                     &mut fs,
                     b"TEST",
+                    shell::ReadMode::Legacy,
                     &mut [0; files::SCRATCH_BYTES],
                     &mut |chunk| {
                         bytes.push(chunk.to_vec());
@@ -1265,10 +1272,40 @@ fn console_listing_read_delete_and_failures_match_c() {
             match result {
                 Err(Error::Fs(FsError::NoCard)) => text.push(b"err: no card\r\n".to_vec()),
                 Err(Error::Fs(FsError::NoFile)) => text.push(b"err: no file\r\n".to_vec()),
-                Err(Error::Fs(FsError::Io)) if matches!(mode, "sd_close_fail" | "sd_removed") => {}
                 outcome => assert_eq!(outcome, Ok(())),
             }
-            assert_eq!(fs.log, trace.fatfs, "{chip} {mode}");
+            if matches!(mode, "sd_read" | "sd_close_fail" | "sd_removed") {
+                // cb6427c requested 512 bytes through EOF. 7f646b9 requests exactly
+                // the remaining payload and stops touching the card at the first fault.
+                let mut historical = Vec::new();
+                let mut current = Vec::new();
+                for log in [&mut historical, &mut current] {
+                    event(log, b'M', 1);
+                    event(log, b'O', 1);
+                    event(log, b'R', 512);
+                }
+                event(&mut historical, b'R', 512);
+                event(&mut current, b'R', 388);
+                if mode != "sd_removed" {
+                    event(&mut historical, b'R', 512);
+                }
+                for log in [&mut historical, &mut current] {
+                    event(log, b'C', 0);
+                    if mode == "sd_close_fail" {
+                        event(log, b'M', 0);
+                    }
+                }
+                assert_eq!(trace.fatfs, historical, "{chip} {mode} cb6427c");
+                assert_eq!(fs.log, current, "{chip} {mode} 7f646b9");
+                if mode != "sd_read" {
+                    assert_eq!(bytes.pop().unwrap(), b"err: read\r\n");
+                    if mode == "sd_removed" {
+                        assert_eq!(bytes.pop().unwrap(), vec![0; 388]);
+                    }
+                }
+            } else {
+                assert_eq!(fs.log, trace.fatfs, "{chip} {mode}");
+            }
             assert_eq!(
                 bytes,
                 trace.values(b'H').collect::<Vec<_>>(),
@@ -1321,6 +1358,7 @@ fn read_only_device_backups_match_the_c_loader() {
         shell::read(
             &mut fs,
             b"HELLO.TXT",
+            shell::ReadMode::Legacy,
             &mut [0; files::SCRATCH_BYTES],
             &mut |chunk| {
                 bytes.push(chunk.to_vec());
@@ -1329,7 +1367,15 @@ fn read_only_device_backups_match_the_c_loader() {
         )
         .unwrap();
         assert_eq!(bytes, c.values(b'H').collect::<Vec<_>>());
-        assert_eq!(fs.log, c.fatfs);
+        // The later reader accepts the same bytes without the baseline's EOF read.
+        let mut expected = Vec::new();
+        event(&mut expected, b'M', 1);
+        event(&mut expected, b'O', 1);
+        for block in fs.file.chunks(512) {
+            event(&mut expected, b'R', block.len() as u32);
+        }
+        event(&mut expected, b'C', 0);
+        assert_eq!(fs.log, expected);
     }
 }
 

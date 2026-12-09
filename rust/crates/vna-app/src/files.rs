@@ -70,23 +70,19 @@ impl<H: Hal<N>, const N: usize> SdFiles for Device<'_, '_, H, N> {
             }
         })
     }
-    fn read(&mut self, name: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), SdError> {
+    fn read(
+        &mut self,
+        name: &[u8],
+        mode: files::shell::ReadMode,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), SdError> {
         self.port.with_files(|fs, buf| {
-            let mut started = false;
-            let mut stopped = false;
-            let result = files::shell::read(fs, name, buf, &mut |bytes| {
-                started = true;
-                if emit(bytes) {
-                    Ok(())
-                } else {
-                    stopped = true;
-                    Err(files::Error::Write)
-                }
+            let result = files::shell::read(fs, name, mode, buf, &mut |bytes| {
+                emit(bytes).then_some(()).ok_or(files::Error::Write)
             });
             match result {
-                Ok(()) => Ok(()),
-                Err(files::Error::Write) if stopped => Ok(()),
-                Err(files::Error::Fs(error)) if !started => Err(sd_error(error)),
+                Ok(()) | Err(files::Error::Write) => Ok(()),
+                Err(files::Error::Fs(error)) => Err(sd_error(error)),
                 Err(_) => Err(SdError::Io),
             }
         })

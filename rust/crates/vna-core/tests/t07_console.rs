@@ -513,7 +513,13 @@ impl SdFiles for Fixture<'_> {
         }
         Ok(())
     }
-    fn read(&mut self, name: &[u8], emit: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), SdError> {
+    fn read(
+        &mut self,
+        name: &[u8],
+        mode: vna_core::files::shell::ReadMode,
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<(), SdError> {
+        assert_eq!(mode, vna_core::files::shell::ReadMode::Legacy, "cb6427c fixture");
         if let Some(effects) = &mut self.effects {
             return effects.read_file(name, emit);
         }
@@ -1092,6 +1098,12 @@ fn command_replies_match_c() {
             fixture.capture.dimensions = board.lcd_size;
             let (result, actual) = run_command_with_fixture(&mut fixture, board, line);
             compared += 1;
+            if line == b"sd_read" {
+                assert_eq!(expected, b"usage: sd_read {filename}\r\n", "{target} cb6427c");
+                assert!(result.is_ok());
+                assert_eq!(actual, b"usage: sd_read {filename} [checked]\r\n", "{target} 7f646b9");
+                continue;
+            }
             if !report_transcript(target, line, expected, &actual, result) {
                 failures += 1;
             }
