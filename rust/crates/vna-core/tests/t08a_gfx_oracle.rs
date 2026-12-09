@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::gfx::{
     BUTTON_ICONS, BoundedText, CELL_BYTES, CELL_HEIGHT, CELL_WIDTH, CellPos, CellSurface, ColorId,
-    ColorState, Decimal, DisplayTarget, DrawCtx, FONT_5X7, FONT_6X10, FONT_7X11B, FontKind,
-    FontSet, Gfx, MarkerSet, Pixel, PrintfArg, REFERENCE_BITMAP, REFERENCE_HEIGHT, REFERENCE_WIDTH,
-    TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink, VectorSegment, button_icon,
+    ColorState, DEFAULT_PALETTE, Decimal, DisplayTarget, DrawCtx, FONT_5X7, FONT_6X10, FONT_7X11B,
+    FontKind, FontSet, Gfx, MarkerSet, Pixel, PrintfArg, REFERENCE_BITMAP, REFERENCE_HEIGHT,
+    REFERENCE_WIDTH, TOUCH_BITMAP, TOUCH_MARK_H, TOUCH_MARK_W, TextSink, VectorSegment,
+    button_icon,
 };
 use vna_core::gfx::generated::{
     MARKER_BITMAP_SET1, MARKER_BITMAP_SET2, NUMFONT16X22, X5X7_BITS, X6X10_BITS, X7X11B_BITS,
@@ -493,6 +494,17 @@ struct COracleOutput {
     cell: Vec<u8>,
 }
 
+fn extract_c_block<'a>(source: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
+    let start = source
+        .find(start_marker)
+        .unwrap_or_else(|| panic!("missing C start marker: {start_marker:?}"));
+    let rest = &source[start..];
+    let end = rest
+        .find(end_marker)
+        .unwrap_or_else(|| panic!("missing C end marker: {end_marker:?}"));
+    &rest[..end]
+}
+
 fn run_c_gfx_oracle(target: &str) -> COracleOutput {
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -513,15 +525,16 @@ fn run_c_gfx_oracle(target: &str) -> COracleOutput {
     )
     .unwrap();
 
-    // Extract verbatim cell_* functions (lines 230..=375) from plot.c into a separate TU.
-    let plot_lines: Vec<String> = fs::read_to_string(repo.join("plot.c"))
-        .unwrap()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
+    // Extract verbatim cell_* functions from plot.c by marker into a separate TU.
+    let plot_src = fs::read_to_string(repo.join("plot.c")).unwrap();
+    let plot_slice = extract_c_block(
+        &plot_src,
+        "#ifdef __VNA_FAST_RENDER__",
+        "\n//**************************************************************************************\n// Cell mark map functions",
+    );
     let plot_cells = format!(
         "#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\n#include \"icons_menu.c\"\n#include \"icons_marker.c\"\nstatic pixel_t *cell_buffer;\n{}\nvoid run_plot_cell_oracle(pixel_t *cell) {{\n  cell_buffer = cell;\n  lcd_set_colors(LCD_TRACE_3_COLOR, LCD_BG_COLOR);\n  cell_drawline(-4, -2, 20, 14, foreground_color);\n  cell_drawline(35, 2, 12, 34, foreground_color);\n  cell_drawline(31, 1, -2, 2, foreground_color);\n  cell_drawline(-40, 6, 70, 5, foreground_color);\n  cell_drawline(64, -1, 0, 3, foreground_color);\n  cell_drawline(-100, 15, 120, 17, foreground_color);\n  cell_blit_bitmap(2, 2, REFERENCE_WIDTH, REFERENCE_HEIGHT, reference_bitmap);\n  cell_blit_bitmap_shadow(6, 10, ICON_WIDTH, ICON_HEIGHT, ICON_GET_DATA(1));\n  cell_set_font(FONT_NORMAL);\n  cell_printf(1, 20, \"C:%d\", 7);\n#if _USE_FONT_ != _USE_SMALL_FONT_\n  cell_set_font(FONT_SMALL);\n  cell_printf(18, 2, \"S!\");\n  cell_set_font(FONT_NORMAL);\n#endif\n}}\n",
-        plot_lines[229..375].join("\n")
+        plot_slice
     );
     let plot_cells_c = scratch.0.join("plot_cells_host.c");
     fs::write(&plot_cells_c, plot_cells).unwrap();
@@ -897,6 +910,11 @@ fn generated_tables_match_c_and_color_macros_match() {
     assert_eq!(Pixel::from_hex(0x00ff00), Pixel::from_rgb(0, 255, 0));
     assert_eq!(Pixel::from_hex(0x0000ff), Pixel::from_rgb(0, 0, 255));
     assert_eq!(Pixel::from_hex(0xf8fc00).to_hex(), 0xf8fc00);
+    assert_eq!(Pixel::from_hex(0x0000f8).to_hex(), 0x0000f8);
+    assert_eq!(Pixel::from_hex(0xf8fcf8).to_hex(), 0xf8fcf8);
+    let cs = ColorState::default();
+    assert_eq!(cs.palette_color(31), Pixel(DEFAULT_PALETTE[31]));
+    assert_eq!(cs.palette_color(32), Pixel::BLACK);
 }
 
 #[test]
@@ -1279,12 +1297,12 @@ fn draw_line_100k_random_and_far_endpoints_match_cb6427c_and_negative_control_fa
         String::from_utf8_lossy(&untar.stderr)
     );
 
-    let plot_lines: Vec<String> = fs::read_to_string(scratch.0.join("plot.c"))
-        .unwrap()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
-    let plot_slice = plot_lines[235..268].join("\n");
+    let plot_src = fs::read_to_string(scratch.0.join("plot.c")).unwrap();
+    let plot_slice = extract_c_block(
+        &plot_src,
+        "static inline void cell_drawline(",
+        "\n// Universal but slow",
+    );
     assert!(plot_slice.contains("static inline void cell_drawline("));
     assert!(plot_slice.contains("x0 + y0 == y1 + x1"));
 
@@ -1448,8 +1466,8 @@ extern const uint8_t x7x11b_bits[];
 void c_cell_text_plain(pixel_t *buf, int small, int16_t x, int16_t y, const uint8_t *s, uint8_t len) {{
   cell_buffer = buf;
   cell_set_font(small ? FONT_SMALL : FONT_NORMAL);
-  int fh = small ? sFONT_GET_HEIGHT : FONT_GET_HEIGHT;
-  if ((uint32_t)(y + fh) < (uint32_t)(CELLHEIGHT + fh) && x < CELLWIDTH) {{
+  // Match plot.c:364 (`cell_printf`), which uses FONT_GET_HEIGHT for both fonts.
+  if ((uint32_t)(y + FONT_GET_HEIGHT) < (uint32_t)(CELLHEIGHT + FONT_GET_HEIGHT) && x < CELLWIDTH) {{
     cellPrintStream ps = {{NULL, x, y}};
     for (uint8_t i = 0; i < len; i++) cellPut(&ps, s[i]);
   }}
@@ -1494,6 +1512,8 @@ typedef struct {{
 }} op_case_t;
 
 int main(void) {{
+  // Use a non-black shadow color so shadow pixels remain visible against a zero-cleared cell.
+  config._lcd_palette[LCD_TXT_SHADOW_COLOR] = 0x5678;
   pixel_t cell[CELLWIDTH * CELLHEIGHT];
   cell_buffer = cell;
   op_case_t c;
@@ -1505,8 +1525,8 @@ int main(void) {{
       cell_blit_bitmap_shadow(c.x, c.y, c.w, c.h, c.data);
     }} else if (c.op == 2) {{
       cell_set_font(c.small ? FONT_SMALL : FONT_NORMAL);
-      int fh = c.small ? sFONT_GET_HEIGHT : FONT_GET_HEIGHT;
-      if ((uint32_t)(c.y + fh) < (uint32_t)(CELLHEIGHT + fh) && c.x < CELLWIDTH) {{
+      // Match plot.c:364 (`cell_printf`), which uses FONT_GET_HEIGHT for both fonts.
+      if ((uint32_t)(c.y + FONT_GET_HEIGHT) < (uint32_t)(CELLHEIGHT + FONT_GET_HEIGHT) && c.x < CELLWIDTH) {{
         cellPrintStream ps = {{NULL, c.x, c.y}};
         for (uint8_t i = 0; i < c.len; i++) cellPut(&ps, c.data[i]);
       }}
@@ -1595,15 +1615,15 @@ fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
         .unwrap();
     assert!(untar.status.success());
 
-    let plot_lines: Vec<String> = fs::read_to_string(scratch.0.join("plot.c"))
-        .unwrap()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
+    let plot_src = fs::read_to_string(scratch.0.join("plot.c")).unwrap();
     let raw_slice = format!(
         "{}\n{}",
-        plot_lines[270..284].join("\n"),
-        plot_lines[286..375].join("\n"),
+        extract_c_block(&plot_src, "// Universal but slow", "\n#endif\n\n#ifdef _USE_SHADOW_TEXT_"),
+        extract_c_block(
+            &plot_src,
+            "#ifdef _USE_SHADOW_TEXT_\nstatic void cell_blit_bitmap_shadow(",
+            "\n//**************************************************************************************\n// Cell mark map functions",
+        ),
     );
     // Give plot.c:275 its exact 32-bit pointer meaning (`bmp - (uint32_t)(y * stride)`) on 64-bit hosts.
     assert!(raw_slice.contains("if (y < 0) {bmp-= y*((w+7)>>3); y = 0;}"));
@@ -1616,9 +1636,16 @@ fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
     let cases = generate_cell_op_cases(7_500);
     let mut cell_buf = [0u8; CELL_BYTES];
     let mut cell = CellSurface::new(&mut cell_buf).unwrap();
-    let shadow_px = ColorState::default().palette_color(ColorId::TxtShadow as u8);
-    cell.set_colors(Pixel(0x1234), shadow_px);
+    // Match C `config._lcd_palette[LCD_TXT_SHADOW_COLOR] = 0x5678` so shadow pixels differ from 0x0000.
+    cell.set_colors(Pixel(0x1234), Pixel(0x5678));
 
+    // Assert shadow color actually draws visible shadow pixels for both blit_bitmap_shadow and draw_text_shadow.
+    cell.clear(Pixel::BLACK);
+    cell.set_font(&FontSet::H.normal);
+    cell.draw_text_shadow(CellPos::new(32, 4), b"A");
+    assert_eq!(cell.as_bytes(), &[0u8; CELL_BYTES], "draw_text_shadow at x==32 must not draw even shadow at x==31");
+
+    let mut non_black_shadow_observed = false;
     for (target, fonts) in [("F072", &FontSet::H), ("F303", &FontSet::H4)] {
         let c_hashes = run_cb6427c_cell_ops_oracle(&scratch.0, target, &plot_slice, &cases);
         for (idx, (c, &c_hash)) in cases.iter().zip(&c_hashes).enumerate() {
@@ -1630,6 +1657,9 @@ fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
                 1 => cell.blit_bitmap_shadow(i32::from(c.x), i32::from(c.y), u32::from(c.w), u32::from(c.h), &c.data[..usize::from(c.len)]),
                 2 => {
                     cell.draw_text_shadow(CellPos::new(c.x, c.y), &c.data[..usize::from(c.len)]);
+                    if cell.as_bytes().chunks_exact(2).any(|px| px == Pixel(0x5678).to_wire_bytes()) {
+                        non_black_shadow_observed = true;
+                    }
                 }
                 _ => {
                     cell.draw_text(CellPos::new(c.x, c.y), &c.data[..usize::from(c.len)]);
@@ -1643,4 +1673,5 @@ fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
             );
         }
     }
+    assert!(non_black_shadow_observed, "shadow color 0x5678 must be rendered and compared in 30k oracle");
 }
