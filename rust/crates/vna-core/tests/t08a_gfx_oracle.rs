@@ -277,7 +277,7 @@ const ORACLE_C_TOP: &str = r#"
 #undef BOARD_NAME
 #define BOARD_NAME "NanoVNA-H 4"
 #endif
-#include "nanovna.h"
+#include "nanovna.h" /* c-source-guard: allow (inline C test header compiled against checks/c-baseline) */
 #include "host_spi.h"
 
 SPI_TypeDef host_spi1;
@@ -402,12 +402,20 @@ static inline msg_t streamPut(void *ip, uint8_t b) {
   return ((base_t *)ip)->vmt->put(ip, b);
 }
 
+#define CHPRINTF_USE_FLOAT TRUE
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "chprintf.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font5x7.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font6x10.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font7x11b.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/numfont16x22.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "icons_menu.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "icons_marker.c"
 #include "lcd_host.c"
 
@@ -415,6 +423,9 @@ void run_plot_cell_oracle(pixel_t *cell);
 "#;
 
 const ORACLE_C_MAIN: &str = r#"
+static uint32_t g_dot_len = 0;
+static uint32_t g_comma_len = 0;
+
 static void run_primitives(int flip) {
   lcd_set_flip(flip);
   lcd_set_colors(LCD_FG_COLOR, LCD_BG_COLOR);
@@ -450,6 +461,11 @@ static void run_primitives(int flip) {
   // R32 L2: C int->uint16_t coordinate wrapping modulo 65,536 on x advance and '\n' y advance.
   lcd_printf(65536 - FONT_GET_WIDTH('A'), 10, "AZ");
   lcd_printf(12, 65530, "\nY");
+  // R32b item 3: float row under default Dot and under Comma separator with emitted byte counts.
+  g_dot_len = (uint32_t)lcd_printf(8, 210, "%.1f", 1.5);
+  config._vna_mode |= (1u << VNA_MODE_SEPARATOR);
+  g_comma_len = (uint32_t)lcd_printf(8, 224, "%.1f", 1.5);
+  config._vna_mode &= ~(1u << VNA_MODE_SEPARATOR);
   lcd_printfV(1, 1, "T:%08d", 12345);
 
   // Lines (all octants, swapped x1<x0, single point) and vector_draw
@@ -490,6 +506,8 @@ int main(void) {
   fwrite(g_gram, sizeof(uint16_t), LCD_WIDTH * LCD_HEIGHT, stdout);
   emit_u32(sizeof(cell));
   fwrite(cell, 1, sizeof(cell), stdout);
+  emit_u32(g_dot_len);
+  emit_u32(g_comma_len);
   return 0;
 }
 "#;
@@ -498,6 +516,20 @@ struct COracleOutput {
     trace: Vec<TraceByte>,
     gram: Vec<u16>,
     cell: Vec<u8>,
+    dot_len: usize,
+    comma_len: usize,
+}
+
+/// The directory of the pinned C baseline. The helper verifies it on every call.
+fn c_baseline() -> PathBuf {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Command::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
 }
 
 fn extract_c_block<'a>(source: &'a str, start_marker: &str, end_marker: &str) -> &'a str {
@@ -513,8 +545,7 @@ fn extract_c_block<'a>(source: &'a str, start_marker: &str, end_marker: &str) ->
 
 fn run_c_gfx_oracle(target: &str) -> COracleOutput {
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../../..");
+    let baseline = c_baseline();
     let test_bin = std::env::current_exe().unwrap();
     let out_dir = test_bin.parent().unwrap();
     let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -524,22 +555,44 @@ fn run_c_gfx_oracle(target: &str) -> COracleOutput {
     let scratch = Scratch(scratch_path);
 
     fs::write(scratch.0.join("host_spi.h"), HOST_SPI_H).unwrap();
-    let lcd_c = fs::read_to_string(repo.join("lcd.c")).unwrap();
-    fs::write(
-        scratch.0.join("lcd_host.c"),
-        lcd_c.replace("#include \"spi.h\"", "#include \"host_spi.h\""),
-    )
-    .unwrap();
+    let lcd_host = fs::read_to_string(baseline.join("lcd.c"))
+        .unwrap()
+        .replace("#include \"spi.h\"", "#include \"host_spi.h\"");
+    fs::write(scratch.0.join("lcd_host.c"), lcd_host).unwrap();
 
-    // Extract verbatim cell_* functions from plot.c by marker into a separate TU.
-    let plot_src = fs::read_to_string(repo.join("plot.c")).unwrap();
+    // Extract verbatim cell_* functions from baseline plot.c by marker into a separate TU.
+    let plot_src = fs::read_to_string(baseline.join("plot.c")).unwrap();
     let plot_slice = extract_c_block(
         &plot_src,
         "#ifdef __VNA_FAST_RENDER__",
         "\n//**************************************************************************************\n// Cell mark map functions",
     );
     let plot_cells = format!(
-        "#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\n#include \"icons_menu.c\"\n#include \"icons_marker.c\"\nstatic pixel_t *cell_buffer;\n{}\nvoid run_plot_cell_oracle(pixel_t *cell) {{\n  cell_buffer = cell;\n  lcd_set_colors(LCD_TRACE_3_COLOR, LCD_BG_COLOR);\n  cell_drawline(-4, -2, 20, 14, foreground_color);\n  cell_drawline(35, 2, 12, 34, foreground_color);\n  cell_drawline(31, 1, -2, 2, foreground_color);\n  cell_drawline(-40, 6, 70, 5, foreground_color);\n  cell_drawline(64, -1, 0, 3, foreground_color);\n  cell_drawline(-100, 15, 120, 17, foreground_color);\n  cell_blit_bitmap(2, 2, REFERENCE_WIDTH, REFERENCE_HEIGHT, reference_bitmap);\n  cell_blit_bitmap_shadow(6, 10, ICON_WIDTH, ICON_HEIGHT, ICON_GET_DATA(1));\n  cell_set_font(FONT_NORMAL);\n  cell_printf(1, 20, \"C:%d\", 7);\n#if _USE_FONT_ != _USE_SMALL_FONT_\n  cell_set_font(FONT_SMALL);\n  cell_printf(18, 2, \"S!\");\n  cell_set_font(FONT_NORMAL);\n#endif\n}}\n",
+        concat!(
+            "/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */\n",
+            "#include <stdlib.h>\n#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\n#include \"icons_menu.c\"\n#include \"icons_marker.c\"\n",
+            "static pixel_t *cell_buffer;\n{}\n",
+            "void run_plot_cell_oracle(pixel_t *cell) {{\n",
+            "  cell_buffer = cell;\n",
+            "  lcd_set_colors(LCD_TRACE_3_COLOR, LCD_BG_COLOR);\n",
+            "  cell_drawline(-4, -2, 20, 14, foreground_color);\n",
+            "  cell_drawline(35, 2, 12, 34, foreground_color);\n",
+            "  cell_drawline(31, 1, -2, 2, foreground_color);\n",
+            "  cell_drawline(-40, 6, 70, 5, foreground_color);\n",
+            "  cell_drawline(64, -1, 0, 3, foreground_color);\n",
+            "  cell_drawline(-100, 15, 120, 17, foreground_color);\n",
+            "  cell_blit_bitmap(2, 2, REFERENCE_WIDTH, REFERENCE_HEIGHT, reference_bitmap);\n",
+            "  cell_blit_bitmap_shadow(6, 10, ICON_WIDTH, ICON_HEIGHT, ICON_GET_DATA(1));\n",
+            "  cell_set_font(FONT_NORMAL);\n",
+            "  cell_printf(1, 20, \"C:%d\", 7);\n",
+            "  if (cell_printf(1, -FONT_GET_HEIGHT - 1, \"A\") != 0 || cell_printf(1, CELLHEIGHT, \"A\") != 0) abort();\n",
+            "#if _USE_FONT_ != _USE_SMALL_FONT_\n",
+            "  cell_set_font(FONT_SMALL);\n",
+            "  cell_printf(18, 2, \"S!\");\n",
+            "  cell_set_font(FONT_NORMAL);\n",
+            "#endif\n",
+            "}}\n"
+        ),
         plot_slice
     );
     let plot_cells_c = scratch.0.join("plot_cells_host.c");
@@ -550,7 +603,7 @@ fn run_c_gfx_oracle(target: &str) -> COracleOutput {
     let exe = scratch.0.join("oracle");
 
     let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    cc.current_dir(&repo)
+    cc.current_dir(&baseline)
         .args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast", "-I"])
         .arg(&scratch.0)
         .args(["-Itests/host/stubs", "-I."])
@@ -604,13 +657,17 @@ fn run_c_gfx_oracle(target: &str) -> COracleOutput {
     }
 
     let cell_len = take_u32(&mut bytes) as usize;
-    let (cell_slice, rest) = bytes.split_at(cell_len);
+    let (cell_slice, mut rest) = bytes.split_at(cell_len);
+    let dot_len = take_u32(&mut rest) as usize;
+    let comma_len = take_u32(&mut rest) as usize;
     assert!(rest.is_empty());
 
     COracleOutput {
         trace,
         gram,
         cell: cell_slice.to_vec(),
+        dot_len,
+        comma_len,
     }
 }
 
@@ -619,11 +676,13 @@ fn run_rust_primitives(
     fonts: &'static FontSet,
     board_name: &[u8],
     marker_set: MarkerSet,
-) -> (Vec<TraceByte>, Vec<u16>, Vec<u8>) {
+) -> (Vec<TraceByte>, Vec<u16>, Vec<u8>, usize, usize) {
     let mut target = FramebufferTarget::new(caps.lcd_size.0, caps.lcd_size.1, false);
     let mut gfx = Gfx::new(ColorState::default(), fonts);
     let mut ws = H4Workspace::new();
     let scratch = ws.display();
+    let mut dot_len = 0usize;
+    let mut comma_len = 0usize;
 
     {
         let mut ctx = DrawCtx {
@@ -688,6 +747,11 @@ fn run_rust_primitives(
             let wrap_x = 0u16.wrapping_sub(u16::from(fonts.normal.glyph(b'A').unwrap().width));
             gfx.draw_printf(&mut ctx, wrap_x, 10, b"AZ", &[]);
             gfx.draw_printf(&mut ctx, 12, 65530, b"\nY", &[]);
+            // R32b item 3: float formatting under default Dot and after set_decimal(Decimal::Comma).
+            dot_len = gfx.draw_printf(&mut ctx, 8, 210, b"%.1f", &[Arg::Float(1.5)]);
+            gfx.set_decimal(Decimal::Comma);
+            comma_len = gfx.draw_printf(&mut ctx, 8, 224, b"%.1f", &[Arg::Float(1.5)]);
+            gfx.set_decimal(Decimal::Dot);
             gfx.draw_printf_vertical(&mut ctx, 1, 1, b"T:%08d", &[Arg::Signed(12345)]);
 
             gfx.colors.set_foreground_id(ColorId::Trace1);
@@ -729,14 +793,18 @@ fn run_rust_primitives(
         cell.draw_text_shadow(CellPos::new(18, 2), b"S!");
     }
 
-    (target.trace, target.gram, cell_buf.to_vec())
+    (target.trace, target.gram, cell_buf.to_vec(), dot_len, comma_len)
 }
 
 #[test]
 fn h_gfx_primitives_and_cells_match_c_oracle() {
     let c = run_c_gfx_oracle("F072");
-    let (r_trace, r_gram, r_cell) =
+    let (r_trace, r_gram, r_cell, r_dot_len, r_comma_len) =
         run_rust_primitives(&board::H, &FontSet::H, b"NanoVNA-H", MarkerSet::H);
+    assert_eq!(r_dot_len, c.dot_len, "H Dot float draw_printf count mismatch");
+    assert_eq!(r_comma_len, c.comma_len, "H Comma float draw_printf count mismatch");
+    assert_eq!(r_dot_len, 3);
+    assert_eq!(r_comma_len, 3);
     assert_eq!(r_trace.len(), c.trace.len(), "H SPI trace length mismatch");
     assert_eq!(r_trace, c.trace, "H SPI byte trace mismatch");
     assert_eq!(r_gram, c.gram, "H framebuffer mismatch");
@@ -746,8 +814,12 @@ fn h_gfx_primitives_and_cells_match_c_oracle() {
 #[test]
 fn h4_gfx_primitives_and_cells_match_c_oracle() {
     let c = run_c_gfx_oracle("F303");
-    let (r_trace, r_gram, r_cell) =
+    let (r_trace, r_gram, r_cell, r_dot_len, r_comma_len) =
         run_rust_primitives(&board::H4, &FontSet::H4, b"NanoVNA-H 4", MarkerSet::H4);
+    assert_eq!(r_dot_len, c.dot_len, "H4 Dot float draw_printf count mismatch");
+    assert_eq!(r_comma_len, c.comma_len, "H4 Comma float draw_printf count mismatch");
+    assert_eq!(r_dot_len, 3);
+    assert_eq!(r_comma_len, 3);
     assert_eq!(r_trace.len(), c.trace.len(), "H4 SPI trace length mismatch");
     assert_eq!(r_trace, c.trace, "H4 SPI byte trace mismatch");
     assert_eq!(r_gram, c.gram, "H4 framebuffer mismatch");
@@ -758,7 +830,7 @@ fn h4_gfx_primitives_and_cells_match_c_oracle() {
 fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
     let c = run_c_gfx_oracle("F072");
     // Real negative control: mismatched board configuration must diverge from F072 C oracle.
-    let (wrong_trace, wrong_gram, wrong_cell) =
+    let (wrong_trace, wrong_gram, wrong_cell, _, _) =
         run_rust_primitives(&board::H, &FontSet::H4, b"NanoVNA-H", MarkerSet::H4);
     assert_ne!(wrong_trace, c.trace, "wrong fonts/markers must change SPI trace");
     assert_ne!(wrong_gram, c.gram, "wrong fonts/markers must change framebuffer");
@@ -819,11 +891,38 @@ fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
     }
     assert_eq!(err_target.trace, ok_target.trace);
 
-    let mut sink = BoundedText::<4>::new();
+    let mut sink = BoundedText::<5>::new();
     sink.push_bytes(b"ABCDEF");
-    assert_eq!(sink.as_bytes(), b"ABCD");
+    assert_eq!(sink.as_bytes(), b"ABCDE");
     assert_eq!(sink.total_written(), 6);
     assert!(sink.is_truncated());
+
+    // R32b item 3: exercise BoundedText's crate::fmt::Sink impl directly through fmt::format.
+    let mut fmt_sink = BoundedText::<5>::new();
+    let fmt_res = vna_core::fmt::format(
+        &mut fmt_sink,
+        b"%d:%.1f",
+        &[Arg::Signed(-7), Arg::Float(1.5)],
+        Decimal::Comma,
+    );
+    assert_eq!(fmt_res, Ok(6));
+    assert_eq!(fmt_sink.as_bytes(), b"-7:1,");
+    assert_eq!(fmt_sink.total_written(), 6);
+    assert!(fmt_sink.is_truncated());
+
+    // R32b item 3: Gfx::set_decimal switches formatting between Dot and Comma.
+    gfx.set_colors(ColorId::Fg as u8, ColorId::Bg as u8);
+    let mut dot_target = FramebufferTarget::new(320, 240, false);
+    let mut comma_target = FramebufferTarget::new(320, 240, false);
+    {
+        let mut dot_ctx = DrawCtx { target: &mut dot_target, scratch: &mut scratch };
+        assert_eq!(gfx.draw_printf(&mut dot_ctx, 0, 0, b"%.1f", &[Arg::Float(1.5)]), 3);
+        gfx.set_decimal(Decimal::Comma);
+        let mut comma_ctx = DrawCtx { target: &mut comma_target, scratch: &mut scratch };
+        assert_eq!(gfx.draw_printf(&mut comma_ctx, 0, 0, b"%.1f", &[Arg::Float(1.5)]), 3);
+        gfx.set_decimal(Decimal::Dot);
+    }
+    assert_ne!(dot_target.trace, comma_target.trace, "Gfx::set_decimal(Comma) must change float trace");
 
     // Verify CellSurface::draw_char and draw_char_shadow match draw_text / draw_text_shadow.
     let mut b1 = [0u8; CELL_BYTES];
@@ -874,14 +973,22 @@ fn negative_control_detects_mismatched_fonts_and_control_prefix_boundary() {
     assert_eq!(n_dec, 3);
     assert_eq!(c1.as_bytes(), c2.as_bytes());
     assert_eq!(c2.draw_printf(CellPos::new(1, 2), b"a%d", &[]), 0, "fmt::Error must return 0");
+    // R32b item 3: cell printf y guard (both top and bottom, matching plot.c:364) returns 0 and draws nothing.
+    c2.clear(Pixel::BLACK);
+    let y_top = -(c2.font.height as i16) - 1;
+    assert_eq!(c2.draw_printf(CellPos::new(1, y_top), b"A", &[]), 0);
+    assert_eq!(c2.draw_printf(CellPos::new(1, CELL_HEIGHT as i16), b"A", &[]), 0);
+    assert_eq!(c2.draw_printf_shadow(CellPos::new(1, y_top), b"A", &[]), 0);
+    assert_eq!(c2.draw_printf_shadow(CellPos::new(1, CELL_HEIGHT as i16), b"A", &[]), 0);
+    assert_eq!(c2.as_bytes(), &[0u8; CELL_BYTES], "y-guarded cell printf must not mutate cell");
     assert_eq!(c2.draw_printf_shadow(CellPos::new(32, 0), b"A", &[]), 0);
 }
 
 #[test]
 fn generated_tables_match_c_and_color_macros_match() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let rust_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let check = Command::new("python3")
-        .arg(repo.join("rust/tools/gen-fonts.py"))
+        .arg(rust_dir.join("tools/gen-fonts.py"))
         .arg("--check")
         .output()
         .unwrap();
@@ -1161,28 +1268,39 @@ fn generate_far_and_random_lines(count: usize) -> Vec<(i16, i16, i16, i16)> {
 }
 
 fn run_cb6427c_line_oracle(
-    archive_dir: &Path,
+    baseline: &Path,
+    scratch_dir: &Path,
     target: &str,
     plot_slice: &str,
     lines: &[(i16, i16, i16, i16)],
 ) -> (usize, usize, Vec<u64>) {
-    let target_dir = archive_dir.join(format!("work-{target}"));
+    let target_dir = scratch_dir.join(format!("work-{target}"));
     fs::create_dir_all(&target_dir).unwrap();
     fs::write(target_dir.join("host_spi.h"), HOST_SPI_H).unwrap();
     let plot_cells = format!(
-        "#include <stdint.h>\n#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\nstatic pixel_t *cell_buffer;\n{plot_slice}\nvoid c_draw_line_case(pixel_t *cell, int x0, int y0, int x1, int y1, pixel_t c) {{\n  cell_buffer = cell;\n  cell_drawline(x0, y0, x1, y1, c);\n}}\n"
+        concat!(
+            "/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */\n",
+            "#include <stdint.h>\n#include <string.h>\n#include \"ch.h\"\n#include \"hal.h\"\n#include \"chprintf.h\"\n#include \"nanovna.h\"\n#include \"host_spi.h\"\n",
+            "static pixel_t *cell_buffer;\n{}\n",
+            "void c_draw_line_case(pixel_t *cell, int x0, int y0, int x1, int y1, pixel_t c) {{\n",
+            "  cell_buffer = cell;\n",
+            "  cell_drawline(x0, y0, x1, y1, c);\n",
+            "}}\n"
+        ),
+        plot_slice
     );
     let plot_cells_c = target_dir.join("plot_cells_cb6427c.c");
     fs::write(&plot_cells_c, plot_cells).unwrap();
 
     let driver_c = target_dir.join("line_oracle.c");
     let driver_src = r#"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include "ch.h"
 #include "hal.h"
-#include "nanovna.h"
+#include "nanovna.h" /* c-source-guard: allow (inline C test header compiled against checks/c-baseline) */
 
 void c_draw_line_case(pixel_t *cell, int x0, int y0, int x1, int y1, pixel_t c);
 
@@ -1216,7 +1334,7 @@ int main(void) {
     let exe = target_dir.join("line_oracle");
 
     let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    cc.current_dir(archive_dir)
+    cc.current_dir(baseline)
         .args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast", "-I"])
         .arg(&target_dir)
         .args(["-Itests/host/stubs", "-I."])
@@ -1268,8 +1386,7 @@ int main(void) {
 
 #[test]
 fn draw_line_100k_random_and_far_endpoints_match_cb6427c_and_negative_control_fails() {
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../../..");
+    let baseline = c_baseline();
     let test_bin = std::env::current_exe().unwrap();
     let scratch_path = test_bin
         .parent()
@@ -1279,27 +1396,7 @@ fn draw_line_100k_random_and_far_endpoints_match_cb6427c_and_negative_control_fa
     fs::create_dir_all(&scratch_path).unwrap();
     let scratch = Scratch(scratch_path);
 
-    let archive_out = Command::new("git")
-        .current_dir(&repo)
-        .args(["archive", "--format=tar", "cb6427c"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let untar = Command::new("tar")
-        .arg("-xf")
-        .arg("-")
-        .arg("-C")
-        .arg(&scratch.0)
-        .stdin(archive_out.stdout.unwrap())
-        .output()
-        .unwrap();
-    assert!(
-        untar.status.success(),
-        "git archive cb6427c failed: {}",
-        String::from_utf8_lossy(&untar.stderr)
-    );
-
-    let plot_src = fs::read_to_string(scratch.0.join("plot.c")).unwrap();
+    let plot_src = fs::read_to_string(baseline.join("plot.c")).unwrap();
     let plot_slice = extract_c_block(
         &plot_src,
         "static inline void cell_drawline(",
@@ -1313,7 +1410,7 @@ fn draw_line_100k_random_and_far_endpoints_match_cb6427c_and_negative_control_fa
     let mut cell = CellSurface::new(&mut cell_buf).unwrap();
 
     for target in ["F072", "F303"] {
-        let (cw, ch, c_hashes) = run_cb6427c_line_oracle(&scratch.0, target, &plot_slice, &lines);
+        let (cw, ch, c_hashes) = run_cb6427c_line_oracle(&baseline, &scratch.0, target, &plot_slice, &lines);
         assert_eq!((cw, ch), (CELL_WIDTH, CELL_HEIGHT), "cell size mismatch for {target}");
 
         let mut legacy_mismatches = 0usize;
@@ -1435,23 +1532,25 @@ fn generate_cell_op_cases(per_op: usize) -> Vec<CellOpCase> {
 }
 
 fn run_cb6427c_cell_ops_oracle(
-    archive_dir: &Path,
+    baseline: &Path,
+    scratch_dir: &Path,
     target: &str,
     plot_slice: &str,
     cases: &[CellOpCase],
 ) -> Vec<u64> {
-    let target_dir = archive_dir.join(format!("cell-ops-{target}"));
+    let target_dir = scratch_dir.join(format!("cell-ops-{target}"));
     fs::create_dir_all(&target_dir).unwrap();
     fs::write(target_dir.join("host_spi.h"), HOST_SPI_H).unwrap();
 
     let preamble = r#"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include "ch.h"
 #include "hal.h"
 #include "chprintf.h"
-#include "nanovna.h"
+#include "nanovna.h" /* c-source-guard: allow (inline C test header compiled against checks/c-baseline) */
 #include "host_spi.h"
 "#;
 
@@ -1485,8 +1584,11 @@ static pixel_t *cell_buffer;
 static inline msg_t streamPut(void *ip, uint8_t b) {{ (void)ip; (void)b; return 0; }}
 int chvprintf_lcd(BaseSequentialStream *chp, const char *fmt, va_list ap) {{ (void)chp; (void)fmt; (void)ap; return 0; }}
 void c_cell_text_plain(pixel_t *buf, int small, int16_t x, int16_t y, const uint8_t *s, uint8_t len);
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font5x7.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font6x10.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font7x11b.c"
 {plot_slice}
 
@@ -1548,7 +1650,7 @@ int main(void) {{
     fs::write(&src_c, main_tu).unwrap();
     fs::write(&plain_c, plain_tu).unwrap();
     let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    cc.current_dir(archive_dir)
+    cc.current_dir(baseline)
         .args(["-std=c11", "-O2", "-I"])
         .arg(&target_dir)
         .args(["-Itests/host/stubs", "-I."])
@@ -1592,8 +1694,7 @@ int main(void) {{
 
 #[test]
 fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../../..");
+    let baseline = c_baseline();
     let scratch_path = std::env::current_exe()
         .unwrap()
         .parent()
@@ -1603,21 +1704,7 @@ fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
     fs::create_dir_all(&scratch_path).unwrap();
     let scratch = Scratch(scratch_path);
 
-    let archive_out = Command::new("git")
-        .current_dir(&repo)
-        .args(["archive", "--format=tar", "cb6427c"])
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let untar = Command::new("tar")
-        .args(["-xf", "-", "-C"])
-        .arg(&scratch.0)
-        .stdin(archive_out.stdout.unwrap())
-        .output()
-        .unwrap();
-    assert!(untar.status.success());
-
-    let plot_src = fs::read_to_string(scratch.0.join("plot.c")).unwrap();
+    let plot_src = fs::read_to_string(baseline.join("plot.c")).unwrap();
     let raw_slice = format!(
         "{}\n{}",
         extract_c_block(&plot_src, "// Universal but slow", "\n#endif\n\n#ifdef _USE_SHADOW_TEXT_"),
@@ -1649,7 +1736,7 @@ fn cell_blit_shadow_and_text_30k_random_match_cb6427c() {
 
     let mut non_black_shadow_observed = false;
     for (target, fonts) in [("F072", &FontSet::H), ("F303", &FontSet::H4)] {
-        let c_hashes = run_cb6427c_cell_ops_oracle(&scratch.0, target, &plot_slice, &cases);
+        let c_hashes = run_cb6427c_cell_ops_oracle(&baseline, &scratch.0, target, &plot_slice, &cases);
         for (idx, (c, &c_hash)) in cases.iter().zip(&c_hashes).enumerate() {
             cell.clear(Pixel::BLACK);
             let font = if c.small != 0 { &fonts.small } else { &fonts.normal };

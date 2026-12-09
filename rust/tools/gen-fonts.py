@@ -79,7 +79,13 @@ int main(void) {
 """
 
 
-def run_c_emitter(repo: Path, target: str, include_fonts: bool) -> dict[str, bytes]:
+def c_baseline_dir(rust_dir: Path) -> Path:
+    helper = rust_dir / "checks" / "c-baseline"
+    out = subprocess.run([str(helper)], check=True, capture_output=True, text=True).stdout.strip()
+    return Path(out)
+
+
+def run_c_emitter(baseline_dir: Path, target: str, include_fonts: bool) -> dict[str, bytes]:
     cache_base = Path(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")))
     scratch_parent = cache_base / "build" / "nanovna-rust-port"
     scratch_parent.mkdir(parents=True, exist_ok=True)
@@ -95,9 +101,9 @@ def run_c_emitter(repo: Path, target: str, include_fonts: bool) -> dict[str, byt
             cc,
             "-std=c11",
             "-O2",
-            "-Itests/host/stubs",
-            "-I.",
-            f"-INANOVNA_STM32_{target}",
+            f"-I{baseline_dir}/tests/host/stubs",
+            f"-I{baseline_dir}",
+            f"-I{baseline_dir}/NANOVNA_STM32_{target}",
         ]
         if target == "F303":
             cmd.append("-DNANOVNA_F303")
@@ -105,8 +111,8 @@ def run_c_emitter(repo: Path, target: str, include_fonts: bool) -> dict[str, byt
             cmd.append("-DINCLUDE_FONTS")
         cmd.extend([str(src_file), "-o", str(exe_file)])
 
-        subprocess.run(cmd, cwd=repo, check=True)
-        out = subprocess.run([str(exe_file)], cwd=repo, check=True, capture_output=True).stdout
+        subprocess.run(cmd, cwd=baseline_dir, check=True)
+        out = subprocess.run([str(exe_file)], cwd=baseline_dir, check=True, capture_output=True).stdout
 
     blobs: dict[str, bytes] = {}
     pos = 0
@@ -149,9 +155,14 @@ def format_palette(data: bytes) -> str:
     return "\n".join(lines)
 
 
-def generate_rust(repo: Path) -> str:
-    h_blobs = run_c_emitter(repo, "F072", include_fonts=True)
-    h4_blobs = run_c_emitter(repo, "F303", include_fonts=False)
+def font_doc(baseline_dir: Path, label: str, rel: str) -> str:
+    assert (baseline_dir / rel).exists(), f"missing baseline font source: {baseline_dir / rel}"
+    return f"{label} (`{rel}`)."
+
+
+def generate_rust(baseline_dir: Path) -> str:
+    h_blobs = run_c_emitter(baseline_dir, "F072", include_fonts=True)
+    h4_blobs = run_c_emitter(baseline_dir, "F303", include_fonts=False)
 
     for shared in ("touch_bitmap", "button_icons", "reference_bitmap"):
         if h_blobs[shared] != h4_blobs[shared]:
@@ -169,21 +180,21 @@ def generate_rust(repo: Path) -> str:
         "pub const FONT_5X7_WIDTH: u8 = 5;",
         "pub const FONT_5X7_HEIGHT: u8 = 7;",
         "pub const FONT_5X7_STR_HEIGHT: u8 = 8;",
-        format_u8_array("X5X7_BITS", h_blobs["x5x7_bits"], "5x7 font bitmap data (`fonts/Font5x7.c`)."),
+        format_u8_array("X5X7_BITS", h_blobs["x5x7_bits"], font_doc(baseline_dir, "5x7 font bitmap data", "fonts/Font5x7.c")),
         "",
         "pub const FONT_6X10_WIDTH: u8 = 6;",
         "pub const FONT_6X10_HEIGHT: u8 = 10;",
         "pub const FONT_6X10_STR_HEIGHT: u8 = 11;",
-        format_u8_array("X6X10_BITS", h_blobs["x6x10_bits"], "6x10 font bitmap data (`fonts/Font6x10.c`)."),
+        format_u8_array("X6X10_BITS", h_blobs["x6x10_bits"], font_doc(baseline_dir, "6x10 font bitmap data", "fonts/Font6x10.c")),
         "",
         "pub const FONT_7X11B_WIDTH: u8 = 7;",
         "pub const FONT_7X11B_HEIGHT: u8 = 11;",
         "pub const FONT_7X11B_STR_HEIGHT: u8 = 11;",
-        format_u8_array("X7X11B_BITS", h_blobs["x7x11b_bits"], "7x11 bold font bitmap data (`fonts/Font7x11b.c`)."),
+        format_u8_array("X7X11B_BITS", h_blobs["x7x11b_bits"], font_doc(baseline_dir, "7x11 bold font bitmap data", "fonts/Font7x11b.c")),
         "",
         "pub const NUM_FONT_WIDTH: u16 = 16;",
         "pub const NUM_FONT_HEIGHT: u16 = 22;",
-        format_u8_array("NUMFONT16X22", h_blobs["numfont16x22"], "16x22 numeric keypad font (`fonts/numfont16x22.c`)."),
+        format_u8_array("NUMFONT16X22", h_blobs["numfont16x22"], font_doc(baseline_dir, "16x22 numeric keypad font", "fonts/numfont16x22.c")),
         "",
         f"pub const TOUCH_MARK_W: u16 = {u32_val(h_blobs, 'touch_mark_w')};",
         f"pub const TOUCH_MARK_H: u16 = {u32_val(h_blobs, 'touch_mark_h')};",
@@ -231,9 +242,9 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="Verify generated.rs matches C sources")
     args = parser.parse_args()
 
-    repo = Path(__file__).resolve().parents[2]
-    out_path = repo / "rust" / "crates" / "vna-core" / "src" / "gfx" / "generated.rs"
-    content = generate_rust(repo)
+    rust_dir = Path(__file__).resolve().parents[1]
+    out_path = rust_dir / "crates" / "vna-core" / "src" / "gfx" / "generated.rs"
+    content = generate_rust(c_baseline_dir(rust_dir))
 
     if args.check:
         if not out_path.exists():

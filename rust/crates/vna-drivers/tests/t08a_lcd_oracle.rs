@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -502,6 +502,7 @@ const ORACLE_C: &str = r#"
 #include <string.h>
 #include "ch.h"
 #include "hal.h"
+/* c-source-guard: allow (inline C test header compiled against checks/c-baseline) */
 #include "nanovna.h"
 #include "host_spi.h"
 
@@ -729,10 +730,15 @@ static inline msg_t streamPut(void *ip, uint8_t b) {
   return ((base_t *)ip)->vmt->put(ip, b);
 }
 
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "chprintf.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font5x7.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font6x10.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/Font7x11b.c"
+/* c-source-guard: allow (inline C test harness compiled against checks/c-baseline) */
 #include "fonts/numfont16x22.c"
 #include "lcd_host.c"
 
@@ -853,14 +859,25 @@ int main(int argc, char **argv) {
 }
 "#;
 
+/// The directory of the pinned C baseline. The helper verifies it on every call.
+fn c_baseline() -> PathBuf {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Command::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
+}
+
 fn run_c_oracle(target: &str, rddid: u32) -> (Vec<TraceByte>, Vec<u16>, Vec<u16>) {
     run_c_oracle_with_mode(target, rddid, "lcd")
 }
 
 fn run_c_oracle_with_mode(target: &str, rddid: u32, mode: &str) -> (Vec<TraceByte>, Vec<u16>, Vec<u16>) {
     static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../../..");
+    let baseline = c_baseline();
     let test_bin = std::env::current_exe().unwrap();
     let out_dir = test_bin.parent().unwrap();
     let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
@@ -870,15 +887,16 @@ fn run_c_oracle_with_mode(target: &str, rddid: u32, mode: &str) -> (Vec<TraceByt
     let scratch = Scratch(scratch_path);
 
     fs::write(scratch.0.join("host_spi.h"), HOST_SPI_H).unwrap();
-    let lcd_c = fs::read_to_string(repo.join("lcd.c")).unwrap();
-    let lcd_host = lcd_c.replace("#include \"spi.h\"", "#include \"host_spi.h\"");
+    let lcd_host = fs::read_to_string(baseline.join("lcd.c"))
+        .unwrap()
+        .replace("#include \"spi.h\"", "#include \"host_spi.h\"");
     fs::write(scratch.0.join("lcd_host.c"), lcd_host).unwrap();
     let oracle_c = scratch.0.join("oracle.c");
     fs::write(&oracle_c, ORACLE_C).unwrap();
     let exe = scratch.0.join("oracle");
 
     let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    cc.current_dir(&repo)
+    cc.current_dir(&baseline)
         .args(["-std=c11", "-O2", "-Wno-int-to-pointer-cast", "-I"])
         .arg(&scratch.0)
         .args(["-Itests/host/stubs", "-I."])
