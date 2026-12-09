@@ -58,14 +58,16 @@ fixtures from each. It fails unless all of the following hold:
 
 Each build does the following:
 
-- Copies the baseline from the directory that `rust/checks/c-baseline`
-  prints: the pinned, read-only copy of the commit that
-  `rust/checks/c-baseline.pin` names. The copy is needed because `make`
-  writes beside the sources. `run.sh` stops if the pin names a commit other
-  than `cb6427c`, the commit its image facts were recorded for. The C sources
-  never come from a working tree or a private archive (baseline ruling).
-  ChibiOS comes from the copy's ChibiOS.7z, checked against its pinned
-  sha256, until the helper offers ChibiOS sources.
+- Reads the C sources from the directory that `rust/checks/c-baseline`
+  prints, the pinned, read-only copy of the commit that
+  `rust/checks/c-baseline.pin` names. ChibiOS comes from the directory that
+  `rust/checks/c-baseline chibios` prints, the files of the copy's
+  ChibiOS.7z, which the helper checks against the listing hash in the pin.
+  The build directory only links to them: the firmware makefile writes
+  under `BUILDDIR`, and the host build writes under its own output
+  directory. `run.sh` stops if the pin names a commit other than `cb6427c`,
+  the commit its image facts were recorded for. The C sources never come
+  from a working tree or a private archive (baseline ruling).
 - Builds both production images with GNU Arm Embedded 8-2018-q4-major and
   `SOURCE_DATE_EPOCH=1796754994`, because the images embed
   `__DATE__`/`__TIME__`.
@@ -503,7 +505,8 @@ measurement must show:
   commit;
 - the command (`tests/reference-c/run.sh regen`);
 - the tools: GNU Arm 8.2.1 20181213 r267074, host `cc`, Python, the
-  requirements hash, the ChibiOS.7z hash and `SOURCE_DATE_EPOCH`;
+  requirements hash, the ChibiOS listing hash from the pin and
+  `SOURCE_DATE_EPOCH`;
 - the image hashes and their make command;
 - the bounds;
 - the device-evidence provenance;

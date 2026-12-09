@@ -22,7 +22,6 @@ set -euo pipefail
 C_BASELINE=cb6427c9c20002ebe26efd55808e50daee837bce
 C_VERSION=1.2.50-37-gcb6427c            # VERSION string of the baseline images
 SOURCE_DATE_EPOCH=1796754994            # committer time of C_BASELINE (images embed __DATE__/__TIME__)
-CHIBIOS_7Z_SHA256=11eb00d15bc69f29e3f17f1053dc4bb5801ab031656f3e614a07e3d2d0dc21cb
 IMAGE_SHA256_F072=87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca   # H.bin  (docs/rust-port/BASELINE.md)
 IMAGE_SHA256_F303=27f04d97de38d83ed37bd26868fda08506741401e0ba5407b1a5f63777c3d1af   # H4.bin (docs/rust-port/BASELINE.md)
 ARM_GCC_VERSION='arm-none-eabi-gcc (GNU Tools for Arm Embedded Processors 8-2018-q4-major) 8.2.1 20181213 (release) [gcc-8-branch revision 267074]'
@@ -47,10 +46,12 @@ die() { echo "run.sh: $*" >&2; exit 1; }
 
 case "$build_root" in /tmp/*) die "build directory must not be under /tmp: $build_root" ;; esac
 
-# The C firmware sources come from the pinned copy that rust/checks/c-baseline
-# prints, never from the working tree or from a private archive.
+# The C firmware sources and ChibiOS come from the pinned, read-only copies
+# that rust/checks/c-baseline prints, never from the working tree or from a
+# private archive.
 c_baseline_helper=$repo/rust/checks/c-baseline
 pin_commit=$(awk '$1 == "commit" { print $2 }' "$repo/rust/checks/c-baseline.pin")
+chibios_listing=$(awk '$1 == "chibios" { print $2 }' "$repo/rust/checks/c-baseline.pin")
 [ "$pin_commit" = "$C_BASELINE" ] \
   || die "rust/checks/c-baseline.pin names ${pin_commit:-no commit}, but the facts in run.sh (VERSION string, SOURCE_DATE_EPOCH, image hashes) are for $C_BASELINE: re-baseline tests/reference-c"
 
@@ -75,27 +76,24 @@ setup_venv() {
 
 py() { "$venv/bin/python" -I -B "$@"; }
 
-# Materialize the C baseline tree with ChibiOS extracted: a writable copy of
-# the pinned copy, because make writes beside the sources.  ChibiOS is an
-# empty submodule directory there; its sources come from the pinned copy's
-# ChibiOS.7z until the helper offers them.
+# Link the build directory to the pinned copies: <dir>/src to the C baseline
+# tree and <dir>/chibios to its ChibiOS sources.  Nothing is copied or
+# unpacked here; the firmware makefile writes only under BUILDDIR, and the
+# host build writes only under its output directory.
 materialize() {
-  local src=$1 base
+  local b=$1 base chibios
   base=$("$c_baseline_helper") || die "rust/checks/c-baseline failed"
+  chibios=$("$c_baseline_helper" chibios) || die "rust/checks/c-baseline chibios failed"
   [ -f "$base/vna_math.c" ] || die "rust/checks/c-baseline printed $base, which holds no vna_math.c"
-  mkdir -p "$src"
-  cp -R "$base/." "$src/"
-  chmod -R u+w "$src"
-  echo "$CHIBIOS_7Z_SHA256  $src/ChibiOS.7z" | sha256sum --check --quiet - \
-    || die "ChibiOS.7z does not match its pinned hash"
-  rmdir "$src/ChibiOS" 2>/dev/null || true
-  py "$here/py/extract7z.py" "$src/ChibiOS.7z" "$src"
+  [ -d "$chibios/os" ] || die "rust/checks/c-baseline chibios printed $chibios, which holds no os/"
+  ln -s "$base" "$b/src"
+  ln -s "$chibios" "$b/chibios"
 }
 
-build_arm() {   # build_arm <src> <F072|F303> <outdir>
-  local src=$1 target=$2 out=$3 name
+build_arm() {   # build_arm <src> <chibios> <F072|F303> <outdir>
+  local src=$1 chibios=$2 target=$3 out=$4 name
   [ "$target" = F072 ] && name=H || name=H4
-  PATH="$arm_bin:$PATH" make -C "$src" -j"$jobs" TARGET="$target" VERSION="$C_VERSION" \
+  PATH="$arm_bin:$PATH" make -C "$src" -j"$jobs" TARGET="$target" VERSION="$C_VERSION" CHIBIOS="$chibios" \
     BUILDDIR="$out" USE_VERBOSE_COMPILE=yes > "$out.log" 2>&1 || { tail -n 30 "$out.log"; die "ARM build $target failed"; }
   local want
   [ "$target" = F072 ] && want=$IMAGE_SHA256_F072 || want=$IMAGE_SHA256_F303
@@ -131,16 +129,16 @@ build() {       # build <dir>: a clean build of everything gen.py needs
   local b=$1
   rm -rf "$b"
   mkdir -p "$b"
-  materialize "$b/src"
+  materialize "$b"
   for t in F072 F303; do
-    build_arm "$b/src" "$t" "$b/arm-$t"
+    build_arm "$b/src" "$b/chibios" "$t" "$b/arm-$t"
     build_host "$b/src" "$t" "$b/host-$t"
   done
   {
     echo "c_baseline=$C_BASELINE"
     echo "c_version=$C_VERSION"
     echo "source_date_epoch=$SOURCE_DATE_EPOCH"
-    echo "chibios_7z_sha256=$CHIBIOS_7Z_SHA256"
+    echo "chibios_listing_sha256=$chibios_listing"
     echo "arm_gcc=$ARM_GCC_VERSION"
     echo "host_cc=$("$host_cc" --version | head -n 1)"
     echo "host_cflags=${host_cflags[*]}"

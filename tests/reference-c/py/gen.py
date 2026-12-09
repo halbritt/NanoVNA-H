@@ -1,7 +1,8 @@
 """T02 fixture generator: run the C reference oracles, write rust/fixtures.
 
 Called by run.sh with a build directory that holds
-  src/                        the C baseline tree (a copy of rust/checks/c-baseline + ChibiOS)
+  src/, chibios/              links to the pinned C baseline tree and its ChibiOS sources
+                              (rust/checks/c-baseline, and c-baseline chibios)
   arm-F072/H.elf, H.bin       production images (H.bin hash-checked by run.sh)
   arm-F303/H4.elf, H4.bin
   arm-<T>/layout.o            arm/layout.c compiled like main.c
@@ -1013,7 +1014,7 @@ def main():
             "find_commit": f"git log --format=%H --find-object={args.generator_tree} -- tests/reference-c",
         },
         "tools": {k: info[k] for k in ("arm_gcc", "host_cc", "host_cflags", "python", "requirements_sha256",
-                                       "chibios_7z_sha256", "source_date_epoch")},
+                                       "chibios_listing_sha256", "source_date_epoch")},
         "images": images,
         "oracles": ORACLES,
         "bounds": {"u": "2^-24",

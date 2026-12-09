@@ -1,7 +1,6 @@
 # Python packages of the reference oracle driver (gen.py, verify.py, controls).
 # Exact pins; requirements.txt adds the hashes (uv pip compile --generate-hashes).
 unicorn==2.1.4
-py7zr==1.1.4
 brotli==1.2.1
 inflate64==1.0.4
 multivolumefile==0.2.3
