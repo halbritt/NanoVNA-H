@@ -31,7 +31,7 @@ def build(board, target, directory, *, overflow=False, env=None):
             for line in child['message'].splitlines():
                 # Linker invocation notes start with a quoted executable. Match actual
                 # diagnostics, including errors emitted by a wrapper around rust-lld.
-                match = re.match(r'^\s*(?:[^:\s]+: )?(?:fatal )?error: (.+)$', line)
+                match = re.match(r'^\s*(?:[^:]+: )?(?:fatal )?error: (.+)$', line)
                 if match:
                     link_errors.append(match[1])
             if child['level'] == 'error':
