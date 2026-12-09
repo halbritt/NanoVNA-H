@@ -70,6 +70,36 @@ FRAME_NAME_RE = re.compile(r"^[a-z0-9_]{1,63}$")
 MAX_WAIT_LIMIT_TICKS = 60_000_000
 FLASH_KEYS = ("flash_erases", "flash_programs", "flash_errors")
 
+_RGB_R_HI = bytes(b & 0xF8 for b in range(256))
+_RGB_B_LO = bytes((b << 3) & 0xF8 for b in range(256))
+_RGB_G_HI = bytes((b & 0x07) << 5 for b in range(256))
+_RGB_G_LO = bytes((b >> 3) & 0x1C for b in range(256))
+_PPM_G_HI_MASK = bytes(b & 0xE3 for b in range(256))
+_PPM_G_LO_MASK = bytes(b & 0x1C for b in range(256))
+
+
+def _board_frame_dims(board: str) -> tuple[int, int]:
+    return (480, 320) if board == "F303" else (320, 240)
+
+
+def _rgb565_matches_ppm(rgb565: bytes, ppm: bytes, width: int, height: int) -> bool:
+    """Bit-exact verification that a P6 PPM matches its big-endian RGB565 frame."""
+    header = f"P6\n{width} {height}\n255\n".encode("ascii")
+    if len(rgb565) != width * height * 2 or len(ppm) != len(header) + width * height * 3:
+        return False
+    if not ppm.startswith(header):
+        return False
+    body = ppm[len(header) :]
+    hi = rgb565[0::2]
+    lo = rgb565[1::2]
+    pg = body[1::3]
+    return (
+        body[0::3] == hi.translate(_RGB_R_HI)
+        and body[2::3] == lo.translate(_RGB_B_LO)
+        and pg.translate(_PPM_G_HI_MASK) == hi.translate(_RGB_G_HI)
+        and pg.translate(_PPM_G_LO_MASK) == lo.translate(_RGB_G_LO)
+    )
+
 
 def _parse_strict_float(
     raw: str | bytes,
@@ -341,11 +371,14 @@ def compare_framebuffers(
     c_dir: Path,
     r_dir: Path,
     expected_frames: list[str] | None,
+    board: str,
     errors: list[str],
     summary: dict,
 ) -> None:
     c_frames = sorted(p.name for p in c_dir.glob("*.rgb565"))
     r_frames = sorted(p.name for p in r_dir.glob("*.rgb565"))
+    c_ppms = sorted(p.name for p in c_dir.glob("*.ppm"))
+    r_ppms = sorted(p.name for p in r_dir.glob("*.ppm"))
     want_frames = sorted(f"{n}.rgb565" for n in expected_frames) if expected_frames is not None else None
     if not c_frames:
         if want_frames is None or len(want_frames) > 0:
@@ -355,8 +388,14 @@ def compare_framebuffers(
         errors.append(f"framebuffer set differs: C={c_frames} Rust={r_frames}")
     elif want_frames is not None and c_frames != want_frames:
         errors.append(f"framebuffer set does not match scenario frames: got {c_frames} want {want_frames}")
+    want_ppms = sorted(f"{f[:-7]}.ppm" for f in (want_frames if want_frames is not None else c_frames))
+    if c_ppms != want_ppms or r_ppms != want_ppms:
+        errors.append(f"framebuffer ppm set does not match frames: C={c_ppms} Rust={r_ppms} want={want_ppms}")
+    width, height = _board_frame_dims(board)
+    want_bytes = width * height * 2
     frame_info = {}
     for fname in c_frames:
+        stem = fname[:-7]
         cp = c_dir / fname
         rp = r_dir / fname
         if not rp.is_file():
@@ -366,10 +405,24 @@ def compare_framebuffers(
         if len(cb) != len(rb):
             errors.append(f"frame {fname}: size differs (C={len(cb)} Rust={len(rb)})")
             continue
+        if len(cb) != want_bytes:
+            errors.append(f"frame {fname}: invalid rgb565 size for {board} (got {len(cb)} want {want_bytes})")
+            continue
+        cp_ppm = c_dir / f"{stem}.ppm"
+        rp_ppm = r_dir / f"{stem}.ppm"
+        if cp_ppm.is_file() and rp_ppm.is_file():
+            c_ppm = cp_ppm.read_bytes()
+            r_ppm = rp_ppm.read_bytes()
+            c_ppm_ok = _rgb565_matches_ppm(cb, c_ppm, width, height)
+            r_ppm_ok = c_ppm_ok if (cb == rb and c_ppm == r_ppm) else _rgb565_matches_ppm(rb, r_ppm, width, height)
+            if not c_ppm_ok or not r_ppm_ok:
+                errors.append(
+                    f"frame {stem}: {stem}.ppm disagrees with {stem}.rgb565 "
+                    f"(C_ok={c_ppm_ok} Rust_ok={r_ppm_ok})"
+                )
         if cb == rb:
             frame_info[fname] = {"status": "exact", "bytes": len(cb)}
             continue
-        width = 480 if len(cb) == 480 * 320 * 2 else 320
         diff_px = 0
         first = None
         for i in range(0, len(cb), 2):
@@ -1309,6 +1362,8 @@ def compare_i2c_trace(c_dir: Path, r_dir: Path, errors: list[str], summary: dict
         return
     cl = strip_tick_lines(cp, "C", errors)
     rl = strip_tick_lines(rp, "Rust", errors)
+    if not cl or not rl:
+        errors.append(f"i2c.trace has zero events (C={len(cl)} Rust={len(rl)})")
     if len(cl) != len(rl):
         errors.append(f"i2c.trace event count differs: C={len(cl)} Rust={len(rl)}")
     for idx, (a, b) in enumerate(zip(cl, rl)):
@@ -1318,29 +1373,31 @@ def compare_i2c_trace(c_dir: Path, r_dir: Path, errors: list[str], summary: dict
     summary["i2c"] = {"c_events": len(cl), "rust_events": len(rl)}
 
 
-def compare_lcd_trace(r_dir: Path, errors: list[str], summary: dict) -> None:
-    rp = r_dir / "lcd.trace"
-    if not rp.is_file():
-        errors.append("missing lcd.trace in candidate record")
-        return
-    ramwr = 0
-    madctls = []
-    for line in strip_tick_lines(rp, "Rust", errors):
-        toks = line.split()
-        if not toks:
+def compare_lcd_trace(c_dir: Path, r_dir: Path, errors: list[str], summary: dict) -> None:
+    lcd_summary: dict = {}
+    for label, lp in (("C", c_dir / "lcd.trace"), ("Rust", r_dir / "lcd.trace")):
+        if not lp.is_file():
+            errors.append(f"{label}: missing lcd.trace")
             continue
-        if toks[0] == "2C":
-            ramwr += 1
-        elif toks[0] == "36":
-            madctls.append(toks[1] if len(toks) >= 2 else "<missing>")
-    if ramwr == 0:
-        errors.append("lcd.trace has zero RAMWR (2C) commands")
-    if not madctls:
-        errors.append("lcd.trace has zero MADCTL (36) commands")
-    bad_madctl = [m for m in madctls if m.upper() != "28"]
-    if bad_madctl:
-        errors.append(f"lcd.trace has unexpected MADCTL value(s): {bad_madctl}")
-    summary["lcd_trace"] = {"ramwr_commands": ramwr, "madctl_writes": madctls}
+        ramwr = 0
+        madctls = []
+        for line in strip_tick_lines(lp, label, errors):
+            toks = line.split()
+            if not toks:
+                continue
+            if toks[0] == "2C":
+                ramwr += 1
+            elif toks[0] == "36":
+                madctls.append(toks[1] if len(toks) >= 2 else "<missing>")
+        if ramwr == 0:
+            errors.append(f"{label}: lcd.trace has zero RAMWR (2C) commands")
+        if not madctls:
+            errors.append(f"{label}: lcd.trace has zero MADCTL (36) commands")
+        bad_madctl = [m for m in madctls if m.upper() != "28"]
+        if bad_madctl:
+            errors.append(f"{label}: lcd.trace has unexpected MADCTL value(s): {bad_madctl}")
+        lcd_summary[label.lower()] = {"ramwr_commands": ramwr, "madctl_writes": madctls}
+    summary["lcd_trace"] = lcd_summary
 
 
 def compare_flash(
@@ -1368,9 +1425,11 @@ def compare_flash(
         else:
             cb = cf.read_bytes()
             rb = rf.read_bytes()
-            if cb != rb:
+            if not cb or not rb:
+                errors.append(f"flash.bin is empty (C={len(cb)}B Rust={len(rb)}B)")
+            elif cb != rb:
                 errors.append(f"flash.bin differs (C={len(cb)}B Rust={len(rb)}B)")
-            summary["flash_bin"] = {"status": "exact" if cb == rb else "mismatch", "bytes": len(cb)}
+            summary["flash_bin"] = {"status": "exact" if (cb and cb == rb) else "mismatch", "bytes": len(cb)}
     ct = c_dir / "flash.trace"
     rt = r_dir / "flash.trace"
     if ct.is_file() or rt.is_file():
@@ -1404,14 +1463,15 @@ def compare_records(
     scenario_spec = parse_scenario(scenario, errors)
     exp_flash = scenario_spec["flash_expects"] if scenario_spec["valid"] else None
     exp_frames = scenario_spec["frames"] if scenario_spec["valid"] else None
+    board = scenario_spec.get("board", "F072")
     c_flash_counts, r_flash_counts = compare_events_log(c_dir, r_dir, exp_flash, errors, summary)
-    compare_framebuffers(c_dir, r_dir, exp_frames, errors, summary)
+    compare_framebuffers(c_dir, r_dir, exp_frames, board, errors, summary)
     if (c_dir / "console.bin").is_file() and (r_dir / "console.bin").is_file():
         compare_console(c_dir, r_dir, tol_val, allow_build_time_diff, scenario_spec, errors, summary)
     else:
         errors.append("missing console.bin in C or Rust record")
     compare_i2c_trace(c_dir, r_dir, errors, summary)
-    compare_lcd_trace(r_dir, errors, summary)
+    compare_lcd_trace(c_dir, r_dir, errors, summary)
     compare_flash(c_dir, r_dir, c_flash_counts, r_flash_counts, errors, summary)
     return (len(errors) == 0), errors, summary
 
@@ -2098,7 +2158,7 @@ def build_self_check_cases(
     for d in (mlcd_ref, mlcd_cand):
         (d / "lcd.trace").unlink()
     _resign_sums(mlcd_ref)
-    check_neg("lcd-trace-missing-both", mlcd_cand, "missing lcd.trace in candidate record", ref_dir=mlcd_ref)
+    check_neg("lcd-trace-missing-both", mlcd_cand, "Rust: missing lcd.trace", ref_dir=mlcd_ref)
 
     mcon_ref = _make_copy(c_dir, work_dir / "ctrl-no-console-ref")
     mcon_cand = _make_copy(c_dir, work_dir / "ctrl-no-console-cand")
@@ -2601,6 +2661,50 @@ def build_self_check_cases(
     ms_obj.pop("spi_timing", None)
     (c_rstrip / "manifest.json").write_text(json.dumps(ms_obj, indent=2) + "\n", encoding="utf-8")
     check_neg("manifest-rust-stripped-markers", c_rstrip, "manifest.json schema mismatch (Rust): got None want 'nanovna-host-sim/1'")
+
+    # 27. R53d HIGH-1 ADMISSION CONTROLS: empty observables & PPM/RGB565 disagreement.
+    ei2c_ref = _make_copy(c_dir, work_dir / "ctrl-empty-i2c-ref")
+    ei2c_cand = _make_copy(c_dir, work_dir / "ctrl-empty-i2c-cand")
+    for d in (ei2c_ref, ei2c_cand):
+        (d / "i2c.trace").write_bytes(b"")
+    _resign_sums(ei2c_ref)
+    check_neg("i2c-trace-empty-both", ei2c_cand, "i2c.trace has zero events", ref_dir=ei2c_ref)
+
+    efrm_ref = _make_copy(c_dir, work_dir / "ctrl-empty-frame-ref")
+    efrm_cand = _make_copy(c_dir, work_dir / "ctrl-empty-frame-cand")
+    for d in (efrm_ref, efrm_cand):
+        (d / "boot.rgb565").write_bytes(b"")
+    _resign_sums(efrm_ref)
+    check_neg("frame-empty-rgb565-both", efrm_cand, "frame boot.rgb565: invalid rgb565 size for F072", ref_dir=efrm_ref)
+
+    ppmm_ref = _make_copy(c_dir, work_dir / "ctrl-ppm-mismatch-ref")
+    ppmm_cand = _make_copy(c_dir, work_dir / "ctrl-ppm-mismatch-cand")
+    raw_ppm = bytearray((c_dir / "boot.ppm").read_bytes())
+    raw_ppm[-1] ^= 0x80
+    for d in (ppmm_ref, ppmm_cand):
+        (d / "boot.ppm").write_bytes(bytes(raw_ppm))
+    _resign_sums(ppmm_ref)
+    check_neg("frame-ppm-disagrees-with-rgb565", ppmm_cand, "frame boot: boot.ppm disagrees with boot.rgb565", ref_dir=ppmm_ref)
+
+    noppm_ref = _make_copy(c_dir, work_dir / "ctrl-no-ppm-ref")
+    noppm_cand = _make_copy(c_dir, work_dir / "ctrl-no-ppm-cand")
+    for d in (noppm_ref, noppm_cand):
+        (d / "boot.ppm").unlink()
+    _resign_sums(noppm_ref)
+    check_neg("frame-missing-ppm-both", noppm_cand, "framebuffer ppm set does not match frames:", ref_dir=noppm_ref)
+
+    elcd_ref = _make_copy(c_dir, work_dir / "ctrl-empty-lcd-c-ref")
+    elcd_cand = _make_copy(c_dir, work_dir / "ctrl-empty-lcd-c-cand")
+    (elcd_ref / "lcd.trace").write_bytes(b"")
+    _resign_sums(elcd_ref)
+    check_neg("lcd-trace-empty-c", elcd_cand, "C: lcd.trace has zero RAMWR", ref_dir=elcd_ref)
+
+    eflash_ref = _make_copy(c_dir, work_dir / "ctrl-empty-flash-bin-ref")
+    eflash_cand = _make_copy(c_dir, work_dir / "ctrl-empty-flash-bin-cand")
+    for d in (eflash_ref, eflash_cand):
+        (d / "flash.bin").write_bytes(b"")
+    _resign_sums(eflash_ref)
+    check_neg("flash-bin-empty-both", eflash_cand, "flash.bin is empty", ref_dir=eflash_ref)
 
     return pos_cases, neg_cases
 

@@ -211,6 +211,27 @@ def main(argv: list[str]) -> int:
             "if not _is_c_oracle_manifest(data):",
             'if "spi_timing" in data or data.get("schema") == "nanovna-host-sim/1":',
         ),
+        # R53d HIGH-1 admission logic mutants:
+        (
+            "empty i2c.trace guard bypassed (R53d-1)",
+            "if not cl or not rl:",
+            "if False:",
+        ),
+        (
+            "empty/wrong-size rgb565 guard bypassed (R53d-1)",
+            "if len(cb) != want_bytes:",
+            "if False:",
+        ),
+        (
+            "ppm vs rgb565 consistency guard bypassed (R53d-1)",
+            "if not c_ppm_ok or not r_ppm_ok:",
+            "if False:",
+        ),
+        (
+            "C-side lcd.trace check skipped (R53d-1)",
+            'for label, lp in (("C", c_dir / "lcd.trace"), ("Rust", r_dir / "lcd.trace")):',
+            'for label, lp in (("Rust", r_dir / "lcd.trace"),):',
+        ),
     ]
     extra_killed = 0
     for label, pat, repl in extra_checks:
