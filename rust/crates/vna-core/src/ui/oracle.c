@@ -683,9 +683,12 @@ static void host_claim(int flag) { host_log("claim %d", flag); sweep_mode |= fla
 // has, and what the file half reports. File `i` of a format is `F000i.ext`.
 static int host_card, host_card_files, host_card_load, host_card_close, host_card_open, host_card_save;
 static unsigned host_dir_next, host_dir_reads;
-enum { HOST_DIR_READS = 100000 };
+enum { HOST_DIR_READS = 1000000 };
 
-static void host_release_sd(void) { host_log("release_sd"); sweep_mode &= ~SWEEP_UI_BUSY; }
+static void host_release_sd(void) {
+  host_log("release_sd %d", measurement_io_active);
+  sweep_mode &= ~SWEEP_UI_BUSY;
+}
 uint32_t rtc_get_FAT(void) { return 0x5d88a2c0; }
 FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE opt) {
   (void)fs; (void)path; (void)opt;

@@ -7,7 +7,9 @@
 
 use super::draw::{self, Button, FONT_STR_HEIGHT, border, color};
 use super::input::{self, event, touch};
-use super::{Arg, Board, FILE_NAME_BYTES, FileSaved, Host, TICKS_PER_MS, mode, mode_normal};
+use super::{
+    Arg, Board, BrowserFile, FILE_NAME_BYTES, FileSaved, Host, TICKS_PER_MS, mode, mode_normal,
+};
 use crate::app::{redraw, sweep_mode};
 
 /// The file formats, ui.c:94-106. The menu items and the keypad modes carry
@@ -150,10 +152,16 @@ fn draw_buttons<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
 
 /// One file of the page, from the directory walk (vna_browser.c:241). C
 /// sets the background once the directory is open (vna_browser.c:230); the
-/// walk gives the first file after that.
+/// walk gives the first file after that. Records the page's drawn slot count
+/// so the erase loop preserves every button painted here.
 fn draw_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, place: u16, name: &[u8]) {
     if place == 0 {
         host.lcd_background(color::MENU);
+    }
+    let drawn = (place as u32 + 1).min(u8::MAX as u32) as u8;
+    let ui = host.ui();
+    if drawn > ui.page_drawn {
+        ui.page_drawn = drawn;
     }
     draw_button(host, key::FILE + place as i32, Some(name));
 }
@@ -165,7 +173,10 @@ fn draw_page<const POINTS: usize, H: Host<POINTS>>(host: &mut H, page: u16) {
     host.ui_claim(sweep_mode::UI_BUSY);
     let ui = host.ui();
     let (kind, known) = (ui.keypad_mode, ui.file_count != 0);
-    // C: `uint16_t start_file = (page - 1) * FILES_PER_PAGE`.
+    ui.page_drawn = 0;
+    // C: `uint16_t start_file = (page - 1) * FILES_PER_PAGE`. `page` stays in
+    // `1..=page_count(board, u16::MAX)` (max 3,277 on H / 2,185 on H4), so
+    // `(page - 1) * per_page` is at most 65,520 <= `u16::MAX`.
     let first = ((page as i32 - 1) * per_page) as u16;
     let Some(count) = host.browser_page(kind, first, known, draw_file::<POINTS, H>) else {
         host.ui_release_sd();
@@ -173,20 +184,22 @@ fn draw_page<const POINTS: usize, H: Host<POINTS>>(host: &mut H, page: u16) {
         mode_normal(host);
         return;
     };
-    if count <= first {
+    let drawn = host.ui().page_drawn as i32;
+    if drawn == 0 {
         // No file of this page: the background of vna_browser.c:230.
         host.lcd_background(color::MENU);
     }
-    // The first walk counts the files.
+    // The first walk counts the files (capped at `u16::MAX` by the adapter,
+    // COMPAT `compat-browser-count-cap`).
     let ui = host.ui();
     if ui.file_count == 0 {
         ui.file_count = count;
     }
     let pages = page_count(board, ui.file_count);
-    // Erase the buttons without a file. With fewer files than the page
-    // begins at, C counts from below zero and reads outside `browser_btn`
-    // (vna_browser.c:253-256); the port erases the whole page.
-    let mut place = (count as i32 - first as i32).max(0);
+    // Erase the slots after the buttons actually drawn on this page. With
+    // `count < first`, `drawn` is 0 so the whole page is erased cleanly
+    // without C's negative `cnt - start_file` (vna_browser.c:253-259).
+    let mut place = drawn;
     while place < per_page {
         let [x, y, width, height, _] = button_position(board, key::FILE + place);
         host.lcd_fill(x as i16, y as i16, width as i16, height as i16);
@@ -215,8 +228,10 @@ fn draw_page<const POINTS: usize, H: Host<POINTS>>(host: &mut H, page: u16) {
 fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i32) {
     let ui = host.ui();
     let files = ui.file_count as i32;
-    // C: `(uint16_t)sel >= file_count`.
-    if selected as u16 >= files as u16 {
+    // Validate the full-width ordinal before narrowing to `u16`: on a stale
+    // last page at `first = 65,520`, slot 16 has ordinal 65,536, which must
+    // not wrap to 0 and touch `F0000` (vna_browser.c:103-110, 140-142).
+    if selected < 0 || selected >= files {
         return;
     }
     let kind = ui.keypad_mode;
@@ -230,14 +245,21 @@ fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i
         host.ui_claim(sweep_mode::UI_BUSY);
         let delete = host.ui().file_flags & flag::DELETE != 0;
         let mut name = [0; FILE_NAME_BYTES];
-        let loaded = host.browser_file(kind, selected as u16, delete, &mut name);
-        // After a mount that fails C releases the two in the other order
-        // (vna_browser.c:152-153); nothing runs between them.
+        let outcome = host.browser_file(kind, selected as u16, delete, &mut name);
+        if matches!(outcome, BrowserFile::MountFailed) {
+            // Failed mount: C releases SD while measurement I/O is still held
+            // (vna_browser.c:151-154).
+            host.ui_release_sd();
+            if importing {
+                host.app().end_measurement_io();
+            }
+            return;
+        }
         if importing {
             host.app().end_measurement_io();
         }
         host.ui_release_sd();
-        let Some(loaded) = loaded else {
+        let BrowserFile::Loaded(loaded) = outcome else {
             return;
         };
         // `FILE_OPT_CONTINUE`, ui.c:2143-2145: the pictures.

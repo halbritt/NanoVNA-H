@@ -26,8 +26,8 @@ use vna_core::cal;
 use vna_core::fmt::Decimal;
 use vna_core::storage::{Config, H_POINTS, H4_POINTS, Trace};
 use vna_core::ui::{
-    self, Arg, Board, FILE_NAME_BYTES, FileLoaded, FileSaved, Host, PinMode, TouchAxis, TouchLine,
-    Ui, browser, callbacks, draw, input, keypad, menu, screens,
+    self, Arg, Board, BrowserFile, FILE_NAME_BYTES, FileLoaded, FileSaved, Host, PinMode,
+    TouchAxis, TouchLine, Ui, browser, callbacks, draw, input, keypad, menu, screens,
 };
 
 /// Limits of one script on both sides. An input that the script never gives
@@ -102,6 +102,10 @@ enum Fault {
     /// The host already swaps the lever under a flipped display, which undoes
     /// the swap of the UI: the UI then acts as one that does not swap.
     LeverNotSwapped,
+    /// `browser_page` wraps `count as u16` instead of capping at `u16::MAX`,
+    /// testing that `browser::draw_page` keeps `page_drawn` through the erase
+    /// loop rather than erasing painted slots from the wrapped count.
+    BrowserCountWraps,
 }
 
 struct TestHost<const POINTS: usize, const H4: bool> {
@@ -144,7 +148,7 @@ struct TestHost<const POINTS: usize, const H4: bool> {
     /// The scripted SD card, as the oracle has it: whether it mounts, how
     /// many files of each format it has, and what the file half reports.
     card: bool,
-    card_files: u16,
+    card_files: u32,
     card_load: u8,
     card_close: bool,
     card_open: bool,
@@ -509,7 +513,7 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             "s21" => props.transmission_offset = float,
             "measure_r" => config.measurement_resistance = float,
             "card" => self.card = value != 0,
-            "card_files" => self.card_files = value as u16,
+            "card_files" => self.card_files = value as u32,
             "card_load" => self.card_load = value as u8,
             "card_close" => self.card_close = value != 0,
             "card_open" => self.card_open = value != 0,
@@ -1029,7 +1033,10 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
     }
 
     fn ui_release_sd(&mut self) {
-        self.record("release_sd".to_owned());
+        self.record(format!(
+            "release_sd {}",
+            self.app.measurement_io_active() as u8
+        ));
         self.app.clear_sweep_mode(sweep_mode::UI_BUSY);
     }
     fn draw_all(&mut self) {
@@ -1055,10 +1062,12 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         loop {
             self.dir_reads += 1;
             assert!(self.dir_reads <= DIR_READS, "runaway directory walk");
-            if count >= self.card_files as u32 {
+            if count >= self.card_files {
                 break;
             }
-            if count >= first as u32 && count < end {
+            // COMPAT `compat-browser-count-cap`: cap visible ordinals at
+            // `u16::MAX` (65,535), behaving as C does with 65,535 files.
+            if count >= first as u32 && count < end && count < u16::MAX as u32 {
                 file(
                     self,
                     (count - first as u32) as u16,
@@ -1070,7 +1079,11 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
                 break;
             }
         }
-        Some(count as u16)
+        if self.fault == Fault::BrowserCountWraps {
+            Some(count as u16)
+        } else {
+            Some(count.min(u16::MAX as u32) as u16)
+        }
     }
     fn browser_file(
         &mut self,
@@ -1078,31 +1091,31 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         index: u16,
         delete: bool,
         name: &mut [u8; FILE_NAME_BYTES],
-    ) -> Option<FileLoaded> {
+    ) -> BrowserFile {
         if !self.card {
-            return None;
+            return BrowserFile::MountFailed;
         }
         let extension = EXTENSIONS[kind as usize];
         self.record(format!("opendir {}", String::from_utf8_lossy(extension)));
         // One read for each file up to the wanted one, or for each file and
         // the end of the directory.
-        self.dir_reads += index.min(self.card_files) as u32 + 1;
-        if index >= self.card_files {
-            return None;
+        self.dir_reads += (index as u32).min(self.card_files) + 1;
+        if index as u32 >= self.card_files {
+            return BrowserFile::None;
         }
         let file = card_file(index as u32, extension);
         if delete {
             self.record(format!("unlink {}", hex(&file)));
             self.card_files -= 1;
-            return None;
+            return BrowserFile::None;
         }
         if kind == browser::format::BIN {
-            return None;
+            return BrowserFile::None;
         }
         self.record("colors 1 0".to_owned());
         self.record(format!("open {} r", hex(&file)));
         if self.card_open {
-            return None;
+            return BrowserFile::None;
         }
         self.record(format!("load {kind} {}", hex(&file)));
         let cal = kind == browser::format::CAL;
@@ -1117,7 +1130,7 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
             _ => None,
         };
         name[..file.len()].copy_from_slice(&file);
-        Some(FileLoaded {
+        BrowserFile::Loaded(FileLoaded {
             error,
             close_failed: self.card_close,
             name: file.len() as u8,
@@ -1167,7 +1180,7 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
 }
 
 /// The limit of directory reads in a script, as `HOST_DIR_READS` of the oracle.
-const DIR_READS: u32 = 100_000;
+const DIR_READS: u32 = 1_000_000;
 
 /// File `index` of a format on the scripted card, as `f_readdir` of the
 /// oracle names it.
@@ -3254,73 +3267,203 @@ fn inputs_without_a_defined_c_result() {
         assert_eq!(labels, 1, "h4 {H4}: {:?}", host.log);
 
         // `browser_draw_page` with fewer files than the current page starts at
-        // (`count < first`, vna_browser.c:253-259): C counts `cnt - start_file`
-        // from below zero and reads outside `browser_btn`. The port erases the
-        // whole page (all `files_per_page` file buttons) cleanly without panic.
+        // (`count < first`, vna_browser.c:253-259): for `first - count > 4` C
+        // reads outside `browser_btn`; for `1 <= first - count <= 4` C indexes
+        // bottom buttons (`LEFT..=DEL`) and issues extra fills before the
+        // footer. The port tracks `page_drawn` (= 0 here) and erases only the
+        // `files_per_page` file slots cleanly without panic.
         let per_page = browser::files_per_page(&board);
-        let mut host = new();
-        host.command("poke card 1");
-        host.command(&format!("poke card_files {}", per_page + 2));
-        browser::mode_browser(&mut host, browser::format::S1P);
-        // Turn to page 2 (`first == per_page`).
-        for line in [
-            "poke selection 1",
-            "buttons 2",
-            "process 1",
-            "buttons 0",
-            "process 1",
-        ] {
-            host.command(line);
-        }
-        // Shrink the card to 3 files (`3 < per_page`), enter delete mode and
-        // click file 0 on page 2 so `draw_page(2)` recounts with `count < first`.
-        host.command("poke card_files 3");
-        for line in [
-            "poke selection 3",
-            "buttons 2",
-            "process 1",
-            "buttons 0",
-            "process 1",
-        ] {
-            host.command(line);
-        }
-        host.log.clear();
-        for line in [
-            "poke selection 4",
-            "buttons 2",
-            "process 1",
-            "buttons 0",
-            "process 1",
-            "state",
-        ] {
-            host.command(line);
-        }
-        assert_eq!(host.ui.mode(), ui::mode::BROWSER, "h4 {H4}");
-        let state = host.log.last().unwrap();
-        assert_eq!(field(state, "fc"), "3", "h4 {H4}: {state}");
-        assert_eq!(field(state, "pg"), "2", "h4 {H4}: {state}");
-        for place in 0..per_page {
-            let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
-            let fill = format!("fill {x} {y} {w} {h}");
+        for shrunk in [3, per_page - 1] {
+            let mut host = new();
+            host.command("poke card 1");
+            host.command(&format!("poke card_files {}", per_page + 2));
+            browser::mode_browser(&mut host, browser::format::S1P);
+            // Turn to page 2 (`first == per_page`).
+            for line in [
+                "poke selection 1",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+            ] {
+                host.command(line);
+            }
+            // Shrink the card below `first`, enter delete mode and click slot 0
+            // on page 2 so `draw_page(2)` recounts with `count < first`.
+            host.command(&format!("poke card_files {shrunk}"));
+            for line in [
+                "poke selection 3",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+            ] {
+                host.command(line);
+            }
+            host.log.clear();
+            for line in [
+                "poke selection 4",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+                "state",
+            ] {
+                host.command(line);
+            }
+            assert_eq!(host.ui.mode(), ui::mode::BROWSER, "h4 {H4} shrunk {shrunk}");
+            let state = host.log.last().unwrap();
+            assert_eq!(
+                field(state, "fc"),
+                shrunk.to_string(),
+                "h4 {H4} shrunk {shrunk}: {state}"
+            );
+            assert_eq!(field(state, "pg"), "2", "h4 {H4} shrunk {shrunk}: {state}");
+            for place in 0..per_page {
+                let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                let fill = format!("fill {x} {y} {w} {h}");
+                assert!(
+                    host.log.contains(&fill),
+                    "h4 {H4} shrunk {shrunk}: missing erase {fill} for place {place}"
+                );
+            }
+            // Footer fill comes right after the `per_page` file-slot erases
+            // (no extra bottom-button fills before the footer at distance 1..=4).
+            let footer = format!("fill 0 {} {} 20", board.lcd_height - 20, board.lcd_width);
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            let fills_before_footer = host.log[..footer_at]
+                .iter()
+                .filter(|line| line.starts_with("fill "))
+                .count();
+            assert_eq!(
+                fills_before_footer, per_page as usize,
+                "h4 {H4} shrunk {shrunk}"
+            );
+            // Only the four bottom buttons and the `- 2 | 1 -` page indicator
+            // are drawn as text; no file name is drawn on the empty page.
+            let texts: Vec<&String> = host
+                .log
+                .iter()
+                .filter(|line| line.starts_with("text "))
+                .collect();
+            assert_eq!(texts.len(), 5, "h4 {H4} shrunk {shrunk}: {texts:?}");
+            let page_hex = hex(b"- {u:2} | {u:1} -");
             assert!(
-                host.log.contains(&fill),
-                "h4 {H4}: missing erase {fill} for place {place}"
+                texts.last().unwrap().ends_with(&page_hex),
+                "h4 {H4} shrunk {shrunk}: {:?}",
+                texts.last()
             );
         }
-        // Only the four bottom buttons and the `- 2 | 1 -` page indicator are
-        // drawn as text; no file name is drawn on the empty page.
-        let texts: Vec<&String> = host
-            .log
-            .iter()
-            .filter(|line| line.starts_with("text "))
-            .collect();
-        assert_eq!(texts.len(), 5, "h4 {H4}: {texts:?}");
-        let page_hex = hex(b"- {u:2} | {u:1} -");
-        assert!(
-            texts.last().unwrap().ends_with(&page_hex),
-            "h4 {H4}: {:?}",
-            texts.last()
-        );
+
+        // COMPAT `compat-browser-count-cap`: directories with 65,535, 65,536
+        // or 65,537 files. The adapter caps the count at 65,535 (`u16::MAX`),
+        // and `draw_page` keeps `page_drawn` through the erase loop so no
+        // painted slot is erased. At 65,536 C wraps `uint16_t file_count` to 0
+        // and prints `- 1 | 0 -`; Rust behaves as with 65,535 files throughout.
+        let last_page = (65_535 + per_page - 1) / per_page;
+        let last_files = 65_535 - (last_page - 1) * per_page;
+        assert_eq!(last_files, 15, "h4 {H4}");
+        let footer = format!("fill 0 {} {} 20", board.lcd_height - 20, board.lcd_width);
+        for total in [65_535u32, 65_536, 65_537] {
+            let mut host = new();
+            host.command("poke card 1");
+            host.command(&format!("poke card_files {total}"));
+            host.log.clear();
+            browser::mode_browser(&mut host, browser::format::S1P);
+            host.command("state");
+            let state = host.log.last().unwrap();
+            assert_eq!(field(state, "fc"), "65535", "h4 {H4} total {total}");
+            assert_eq!(field(state, "pg"), "1", "h4 {H4} total {total}");
+            // All `per_page` file buttons drawn, zero file slots erased.
+            let page1_hex = hex(format!("- {{u:1}} | {{u:{last_page}}} -").as_bytes());
+            assert!(
+                host.log.iter().any(|line| line.ends_with(&page1_hex)),
+                "h4 {H4} total {total}: missing page 1 header"
+            );
+            let last_file0 = hex(format!("F{:04}.s1p", per_page - 1).as_bytes());
+            assert!(
+                host.log.iter().any(|line| line.ends_with(&last_file0)),
+                "h4 {H4} total {total}: missing last file on page 1"
+            );
+            let first_slot = browser::button_position(&board, 4);
+            let slot0_fill = format!(
+                "fill {} {} {} {}",
+                first_slot[0], first_slot[1], first_slot[2], first_slot[3]
+            );
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            assert!(
+                !host.log[..footer_at].contains(&slot0_fill),
+                "h4 {H4} total {total}: painted slot 0 was erased"
+            );
+
+            // Wrap left to the last page (`first = 65,520`): 15 files painted
+            // (`F65520.s1p..F65534.s1p`) and slots `15..per_page` erased.
+            host.log.clear();
+            for line in [
+                "poke selection 0",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+                "state",
+            ] {
+                host.command(line);
+            }
+            let state = host.log.last().unwrap();
+            assert_eq!(field(state, "fc"), "65535", "h4 {H4} total {total} last");
+            assert_eq!(
+                field(state, "pg"),
+                last_page.to_string(),
+                "h4 {H4} total {total} last"
+            );
+            let last_page_hex =
+                hex(format!("- {{u:{last_page}}} | {{u:{last_page}}} -").as_bytes());
+            assert!(
+                host.log.iter().any(|line| line.ends_with(&last_page_hex)),
+                "h4 {H4} total {total}: missing last page header"
+            );
+            assert!(
+                host.log
+                    .iter()
+                    .any(|line| line.ends_with(&hex(b"F65534.s1p"))),
+                "h4 {H4} total {total}: missing F65534.s1p"
+            );
+            assert!(
+                !host
+                    .log
+                    .iter()
+                    .any(|line| line.ends_with(&hex(b"F65535.s1p"))),
+                "h4 {H4} total {total}: ordinal 65535 must not be shown"
+            );
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            for place in last_files..per_page {
+                let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                let fill = format!("fill {x} {y} {w} {h}");
+                assert!(
+                    host.log[..footer_at].contains(&fill),
+                    "h4 {H4} total {total}: missing erase {fill} for slot {place}"
+                );
+            }
+        }
+        // Even if an adapter returns a wrapped `u16` count after painting page
+        // 1 (65,536 -> 0, 65,537 -> 1), `draw_page` keeps `page_drawn` through
+        // the erase loop and erases zero painted slots.
+        for total in [65_536u32, 65_537] {
+            let mut host = TestHost::<POINTS, H4>::new(config, &tables, Fault::BrowserCountWraps);
+            host.command("poke card 1");
+            host.command(&format!("poke card_files {total}"));
+            host.log.clear();
+            browser::mode_browser(&mut host, browser::format::S1P);
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            for place in 0..per_page {
+                let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                let fill = format!("fill {x} {y} {w} {h}");
+                assert!(
+                    !host.log[..footer_at].contains(&fill),
+                    "h4 {H4} wrapped {total}: painted slot {place} was erased"
+                );
+            }
+        }
     }
     run::<H_POINTS, false>(&H_DEFAULT_CONFIG);
     run::<H4_POINTS, true>(&H4_DEFAULT_CONFIG);
@@ -3681,6 +3824,99 @@ fn browser_matches_c() {
                 &mut reached,
             );
         }
+
+        // Mount-failure vs open-failure release boundary (vna_browser.c:151-160):
+        // on a failed mount during an import C releases SD with `io=1` before
+        // clearing the measurement reservation; on a failed open (or non-import)
+        // C releases SD with `io=0`.
+        let mut mount_fail = open(0, 5);
+        mount_fail += "poke card 0\npoke selection 5\n";
+        lever(&mut mount_fail, 2);
+        mount_fail += "state\n";
+        bench.check(
+            &format!("{target} browser mount fail release order"),
+            &mount_fail,
+            &mut reached,
+        );
+        let mount_rec = bench.rust_record(&mount_fail, Fault::None);
+        assert!(
+            mount_rec.iter().any(|line| line == "release_sd 1"),
+            "{target}: failed mount must release SD with io=1"
+        );
+        let mut open_fail = open(0, 5);
+        open_fail += "poke card_open 1\npoke selection 5\n";
+        lever(&mut open_fail, 2);
+        open_fail += "state\n";
+        bench.check(
+            &format!("{target} browser open fail release order"),
+            &open_fail,
+            &mut reached,
+        );
+        let open_rec = bench.rust_record(&open_fail, Fault::None);
+        assert!(
+            !open_rec.iter().any(|line| line == "release_sd 1"),
+            "{target}: failed open must release SD with io=0"
+        );
+
+        // 65,535 files: full C vs Rust match on page 1, last page (first =
+        // 65,520, 15 files F65520..F65534), and opening F65534.s1p.
+        let mut max_files = open(0, 65_535);
+        max_files += "poke selection 0\n";
+        lever(&mut max_files, 2);
+        max_files += "state\npoke selection 18\n";
+        lever(&mut max_files, 2);
+        max_files += "state\n";
+        bench.check(
+            &format!("{target} browser 65535 files"),
+            &max_files,
+            &mut reached,
+        );
+
+        // Stale last page at 65,521 files (R51 high finding): wrap left to the
+        // final page at `first = 65,520`, delete its sole file `F65520.s1p`,
+        // re-enable DEL, and click empty slot 16 (ordinal 65,536). Rust checks
+        // full width before narrowing to `u16`, so `F0000.s1p` is never
+        // unlinked (C's `(uint16_t)sel` passes the guard and walks all 65,520
+        // entries without unlinking).
+        let mut stale = open(0, 65_521);
+        stale += "poke selection 0\n";
+        lever(&mut stale, 2);
+        stale += "poke selection 3\n";
+        lever(&mut stale, 2);
+        stale += "poke selection 4\n";
+        lever(&mut stale, 2);
+        stale += "state\npoke selection 3\n";
+        lever(&mut stale, 2);
+        stale += "poke selection 20\n";
+        lever(&mut stale, 2);
+        stale += "state\n";
+        let c_stale = bench.c_record(&stale);
+        let r_stale = bench.rust_record(&stale, Fault::None);
+        fn unlinks(rec: &[String]) -> Vec<&str> {
+            rec.iter()
+                .filter(|line| line.starts_with("unlink "))
+                .map(String::as_str)
+                .collect()
+        }
+        let expected_unlink = format!("unlink {}", hex(b"F65520.s1p"));
+        assert_eq!(
+            unlinks(&c_stale),
+            vec![expected_unlink.as_str()],
+            "{target} C"
+        );
+        assert_eq!(
+            unlinks(&r_stale),
+            vec![expected_unlink.as_str()],
+            "{target} Rust"
+        );
+        let (c_end, r_end) = (c_stale.last().unwrap(), r_stale.last().unwrap());
+        for key in ["mode", "fc", "pg", "ff", "sel"] {
+            assert_eq!(field(r_end, key), field(c_end, key), "{target} stale {key}");
+        }
+        assert_eq!(field(r_end, "fc"), "65520", "{target}");
+        let r_opendirs = r_stale.iter().filter(|l| l.starts_with("opendir ")).count();
+        let c_opendirs = c_stale.iter().filter(|l| l.starts_with("opendir ")).count();
+        assert_eq!((r_opendirs, c_opendirs), (5, 6), "{target} stale opendirs");
 
         // Negative controls: the picture viewer without its 100 ms service wait
         // (`vna_browser.c:188`), and `ui_browser_touch` without a 1 ms release

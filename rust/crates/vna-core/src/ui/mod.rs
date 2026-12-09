@@ -159,6 +159,21 @@ pub struct FileLoaded {
     pub name: u8,
 }
 
+/// What [`Host::browser_file`] reports of a browser file action
+/// (vna_browser.c:103-161).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrowserFile {
+    /// Mounting the card failed (`f_mount != FR_OK`, vna_browser.c:151). C
+    /// releases the SD claim before ending measurement I/O on this path.
+    MountFailed,
+    /// The card mounted, and no file was loaded (no directory, no such file,
+    /// deleted, format without a loader, or `f_open` failed). C ends
+    /// measurement I/O before releasing the SD claim on this path.
+    None,
+    /// A loader ran on the file; `name` holds the file name.
+    Loaded(FileLoaded),
+}
+
 /// What the UI needs outside its own state. One implementation per image.
 ///
 /// Each group names the module that owns the real interface. Where that module
@@ -378,12 +393,14 @@ pub trait Host<const POINTS: usize> {
     fn draw_all(&mut self);
     /// The directory walk of `browser_draw_page`, vna_browser.c:219-244
     /// (`files::browser::page`): mount the card and count the files of the
-    /// format `kind` ([`browser::format`]) in the order of the directory.
+    /// format `kind` ([`browser::format`]) in the order of the directory,
+    /// capped at `u16::MAX` (65,535; COMPAT `compat-browser-count-cap`).
     /// `file` gets each file from number `first` on, up to the files of one
-    /// page ([`browser::files_per_page`]): its place on the page from zero
-    /// and its name. The calls come in the order of the directory; they may
-    /// come after the walk. With `count_known` the walk may end with the
-    /// page. `None`: no card or no directory (C: "NO CARD").
+    /// page ([`browser::files_per_page`]) and strictly below ordinal 65,535:
+    /// its place on the page from zero and its name. The calls come in the
+    /// order of the directory; they may come after the walk. With
+    /// `count_known` the walk may end with the page. Return `Some(count.min(u16::MAX))`,
+    /// or `None` when there is no card or no directory (C: "NO CARD").
     fn browser_page(
         &mut self,
         kind: u8,
@@ -392,20 +409,23 @@ pub trait Host<const POINTS: usize> {
         file: fn(&mut Self, u16, &[u8]),
     ) -> Option<u16>;
     /// `browser_run_file_io` with its mount, vna_browser.c:105-138 and 151
-    /// (`files::browser::delete` and `load`): find file number `index` of the
-    /// format `kind`; with `delete` remove it; without, load it. `None`: no
-    /// card, no such file, a removed file, a format without a loader, or a
-    /// file that does not open. Else `name` has the name of the file. After
-    /// it has found the file and before it opens it, C sets the colours of
-    /// the display to the foreground on the background (vna_browser.c:117)
-    /// for the loaders that draw, and so does this method.
+    /// (`files::browser::delete` and `load`): mount the card, find file number
+    /// `index` of the format `kind`, and either remove it (`delete`) or load
+    /// it. Returns [`BrowserFile::MountFailed`] if `f_mount` fails (so the UI
+    /// preserves C's release order: SD claim before measurement I/O),
+    /// [`BrowserFile::None`] if the card mounted and no loader ran (no
+    /// directory, no such file, removed file, format without a loader, or
+    /// `f_open` failed), or [`BrowserFile::Loaded`] with `name` filled. After
+    /// it has found the file and before it opens it, C sets the colours of the
+    /// display to the foreground on the background (vna_browser.c:117) for the
+    /// loaders that draw, and so does this method.
     fn browser_file(
         &mut self,
         kind: u8,
         index: u16,
         delete: bool,
         name: &mut [u8; FILE_NAME_BYTES],
-    ) -> Option<FileLoaded>;
+    ) -> BrowserFile;
     /// The file part of `ui_save_file`, ui.c:2191-2222 (`files::create`):
     /// name the file from the keypad text ([`Ui::keypad_buffer`]) with
     /// `named` and from the clock without, prepare a Touchstone export,
@@ -453,6 +473,10 @@ pub struct Ui {
     /// `browser_mode`, vna_browser.c:23, and `save_retry_notice`, ui.c:2168:
     /// bits of `browser::flag`.
     pub(crate) file_flags: u8,
+    /// Number of file buttons painted by `browser::draw_file` on the current
+    /// `draw_page` pass; preserved through the erase loop. Fits in alignment
+    /// padding (0 B growth).
+    pub(crate) page_drawn: u8,
     /// `file_count`, vna_browser.c:20: the files of the format on the card,
     /// zero until the first page is drawn. `page_count` follows from it.
     pub(crate) file_count: u16,
@@ -485,6 +509,7 @@ impl Ui {
             keyboard_temp: false,
             kp_buf: [0; keypad::BUFFER],
             file_flags: 0,
+            page_drawn: 0,
             file_count: 0,
             page: 0,
         }
