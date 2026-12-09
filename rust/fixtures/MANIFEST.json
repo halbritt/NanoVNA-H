@@ -599,9 +599,9 @@
  "format": "nanovna-fixture 1",
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=bfb123d16aab9ec5a04d2f1454217fa7a15ed555 -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=53a6c91d868984506a33faadd1dd95c21f03e561 -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "bfb123d16aab9ec5a04d2f1454217fa7a15ed555"
+  "tree": "53a6c91d868984506a33faadd1dd95c21f03e561"
  },
  "images": {
   "F072": {

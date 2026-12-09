@@ -765,8 +765,10 @@ def cal_guarded_h4(x, y):
 
 def cal_es_h4(ed, opn, sht, unfused_guard=False):
     """H4.elf cal_done 0x08007f30-0x08007fa2: d = fma(a, a, b*b) decides and
-    divides.  unfused_guard: the decision of the F072 order instead (the
-    test-only H4 of COMPAT.md, "F303 reciprocal in calibration division")."""
+    divides.  unfused_guard: decide with the unfused d of the F072 order, as
+    COMPAT.md ("F303 reciprocal in calibration division") requires on H and on
+    test-only H4.  (Test-only H4 is H4 built with -ffp-contract=off: it divides
+    but does not fuse.)"""
     a, b = add32(opn[0], -sht[0]), add32(opn[1], -sht[1])
     d = fma32_ieee(a, a, mul32(b, b))
     if (cal_guarded_f072(opn, sht) if unfused_guard else cal_guard(d)):

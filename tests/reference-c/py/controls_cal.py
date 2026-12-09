@@ -408,10 +408,10 @@ def eterm_controls(c, cc, t):
         c.run(f"{label}: Es as written (Ed subtracted first, two divisions)", rel, False,
               cc.candidate(cc.eterm(es_written)))
         c.run(f"{label}: Es and Et divided instead of one reciprocal", rel, False, cc.candidate(vdiv))
-        c.run(f"{label}: test-only H4 order (fused, divided, unfused guards)", rel, False, cc.candidate(h4_test))
+        c.run(f"{label}: H4 order with unfused guards (fused, divided)", rel, False, cc.candidate(h4_test))
     else:
         variant_controls(c, cc, rel, label, "Es and Et divided instead of one reciprocal", vdiv)
-        variant_controls(c, cc, rel, label, "test-only H4 order (fused, divided, unfused guards)", h4_test)
+        variant_controls(c, cc, rel, label, "H4 order with unfused guards (fused, divided)", h4_test)
         fused = lambda v: v["class"].startswith("fused_")      # noqa: E731
         fused_rows = cc.counts(rel, lambda v, i, name, j: i == 0 and fused(v))
         if not fused_rows:

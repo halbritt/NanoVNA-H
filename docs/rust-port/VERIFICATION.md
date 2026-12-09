@@ -843,10 +843,11 @@ The negative controls include:
     payload must pass.
   - F072, must fail: **one ulp in one value**; Es, CH0 and the CH1 enhanced
     factor as written; division instead of the reciprocal; the fused
-    interpolation; k from the exact quotient; the test-only H4 order of the
-    terms and the H4 order of the corrections.
+    interpolation; k from the exact quotient; the H4 order of the terms
+    with unfused guards, and the H4 order of the corrections.
   - F303, must pass on every bound value: division instead of the
-    reciprocal, the test-only H4 order (fused, divided, unfused guards), the
+    reciprocal (as test-only H4, built with `-ffp-contract=off`, divides),
+    the H4 order of the terms with unfused guards (fused, divided), the
     fused interpolation, k from the exact quotient, the H4 order of the
     corrections, column `image`, and the binary32 nearest to the exact
     value. On the values without a bound each must pass where it equals the
