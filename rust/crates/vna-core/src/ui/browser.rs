@@ -233,6 +233,7 @@ fn draw_page<const POINTS: usize, H: Host<POINTS>>(host: &mut H, page: u16) {
 /// `browser_open_file`, vna_browser.c:140: delete the file, or load it, show
 /// what the loader reports and, for a picture, go to the next or the
 /// previous one with the lever or a touch.
+#[inline(never)]
 fn open_file<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mut selected: i32) {
     let ui = host.ui();
     let files = ui.file_count as i32;

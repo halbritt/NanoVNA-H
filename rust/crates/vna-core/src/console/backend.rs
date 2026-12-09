@@ -199,6 +199,40 @@ pub struct Region<'a> {
     pub pixels: &'a [u8],
 }
 
+/// Encoded header length (`6`-byte opcode/CRLF + four LE `i16` values) matching `remote_region_t` (`nanovna.h:400-411`).
+pub const REMOTE_HEADER_LEN: usize = 14;
+
+/// Encode a `UI-REMOTE` header (`"fill\r\n"` or `"bulk\r\n"` + `x, y, w, h` in LE `i16`).
+#[inline]
+pub const fn encode_remote_header(
+    opcode: [u8; 6],
+    x: u16,
+    y: u16,
+    w: u16,
+    h: u16,
+) -> [u8; REMOTE_HEADER_LEN] {
+    let xb = x.to_le_bytes();
+    let yb = y.to_le_bytes();
+    let wb = w.to_le_bytes();
+    let hb = h.to_le_bytes();
+    [
+        opcode[0], opcode[1], opcode[2], opcode[3], opcode[4], opcode[5],
+        xb[0], xb[1], yb[0], yb[1], wb[0], wb[1], hb[0], hb[1],
+    ]
+}
+
+impl Region<'_> {
+    pub fn header(&self) -> [u8; REMOTE_HEADER_LEN] {
+        encode_remote_header(
+            *if self.fill { b"fill\r\n" } else { b"bulk\r\n" },
+            self.x as u16,
+            self.y as u16,
+            self.width as u16,
+            self.height as u16,
+        )
+    }
+}
+
 pub trait DisplayRead {
     fn capture(&mut self) -> Result<&mut dyn ScreenRead, FrameError>;
 }

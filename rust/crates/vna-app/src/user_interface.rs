@@ -117,7 +117,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     }
     fn lcd_text(&mut self, x: i16, y: i16, bytes: &[u8]) {
         self.port
-            .draw_ui(&mut self.draw, self.state, x, y, UiDraw::Text(bytes));
+            .draw_text(&mut self.draw, self.state, x, y, bytes);
     }
     fn lcd_bitmap(&mut self, x: i16, y: i16, width: u8, height: u8, bits: &[u8]) {
         self.port.draw_ui(
@@ -159,13 +159,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         } else {
             fmt::Decimal::Dot
         };
-        self.port.draw_ui(
-            &mut self.draw,
-            self.state,
-            x,
-            y,
-            UiDraw::Print(pattern, args, decimal),
-        );
+        self.port.draw_print(&mut self.draw, self.state, x, y, pattern, args, decimal);
     }
     fn lcd_clear(&mut self) {
         let (w, h) = H::Board::CAPS.lcd_size;

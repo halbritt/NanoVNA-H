@@ -3,7 +3,7 @@ use vna_hal::{Cdc, Monotonic, Ticks, Uart};
 
 use crate::fmt::{self, Arg, Decimal, Sink};
 
-use super::backend::{Connection, Region};
+use super::backend::Connection;
 
 pub const PROMPT: &[u8] = b"ch> ";
 pub const NEWLINE: &[u8] = b"\r\n";
@@ -49,6 +49,20 @@ pub enum Error {
     Storage,
 }
 
+/// The selected display stream is available after the console greeting while USB is active.
+/// The instrument writes through its retained CDC or UART driver.
+pub trait DisplayOutput {
+    fn connected(&self) -> bool;
+    fn generation(&self) -> u32;
+    fn now(&self) -> Ticks;
+    fn transmit(&self, src: &[u8], timeout: Ticks) -> usize;
+    fn transmit_serial(&self, src: &[u8]) -> usize;
+
+    fn active(&self, generation: u32) -> bool {
+        self.connected() && self.generation() == generation
+    }
+}
+
 /// Retain the wire across service points so stalls survive command boundaries.
 pub struct Wire<'a> {
     usb: RefCell<&'a mut dyn Cdc>,
@@ -59,6 +73,27 @@ pub struct Wire<'a> {
     stalled: Cell<bool>,
     discarded: Cell<bool>,
     quiet: Cell<bool>,
+}
+
+impl DisplayOutput for Wire<'_> {
+    fn connected(&self) -> bool {
+        self.usb_connected()
+    }
+
+    fn generation(&self) -> u32 {
+        self.usb.borrow().generation()
+    }
+
+    fn now(&self) -> Ticks {
+        self.clock.now()
+    }
+
+    fn transmit(&self, src: &[u8], timeout: Ticks) -> usize {
+        self.usb.borrow_mut().write(src, timeout)
+    }
+    fn transmit_serial(&self, src: &[u8]) -> usize {
+        self.uart.borrow_mut().write(src, SERIAL_WRITE_TIMEOUT)
+    }
 }
 
 impl<'a> Wire<'a> {
@@ -130,8 +165,7 @@ impl<'a> Wire<'a> {
         self.discarded.get()
     }
 
-    pub(super) fn finish_region(&self, quiet: bool, discarded: bool) {
-        self.quiet.set(quiet);
+    pub(super) fn finish_region(&self, discarded: bool) {
         if discarded {
             self.discarded.set(true);
         }
@@ -153,30 +187,30 @@ impl<'a> Wire<'a> {
             .ok_or(Error::Serial)
     }
 
-    pub fn write(&self, mut src: &[u8]) -> Result<(), Error> {
+    pub fn write(&self, src: &[u8]) -> Result<(), Error> {
         if self.quiet.get() || self.discarded.get() {
             return Ok(());
         }
         if self.connection.get() == Connection::Serial {
-            while !src.is_empty() {
-                let sent = self.uart.borrow_mut().write(src, SERIAL_WRITE_TIMEOUT);
-                src = after_write(src, sent)?;
-            }
+            Self::write_serial(self, src)?;
         } else {
-            self.write_usb(src)?;
+            self.write_usb(self, src)?;
         }
         Ok(())
     }
 
-    #[inline(never)]
-    fn usb_session_active(&self, generation: u32) -> bool {
-        let usb = self.usb.borrow();
-        usb.connected() && usb.generation() == generation
+    pub(super) fn write_serial(out: &impl DisplayOutput, mut src: &[u8]) -> Result<(), Error> {
+        while !src.is_empty() {
+            let sent = out.transmit_serial(src);
+            src = after_write(src, sent)?;
+        }
+        Ok(())
     }
 
-    fn write_usb(&self, mut src: &[u8]) -> Result<(), Error> {
-        while !src.is_empty() {
-            if !self.usb_session_active(self.generation.get()) {
+    pub(super) fn write_usb(&self, out: &impl DisplayOutput, mut src: &[u8]) -> Result<(), Error> {
+        let generation = self.generation.get();
+        while !src.is_empty() && !self.discarded.get() {
+            if !out.active(generation) {
                 self.stalled.set(false);
                 self.discarded.set(true);
                 break;
@@ -185,17 +219,17 @@ impl<'a> Wire<'a> {
             // Accept the first available prefix as the probe when stalled.
             // A partial timed write may report progress and a timeout together.
             let probe = self.stalled.get();
-            let started = self.clock.now();
+            let started = out.now();
             let timeout = if probe {
                 Ticks::ZERO
             } else {
                 CONSOLE_WRITE_TIMEOUT
             };
-            let sent = self.usb.borrow_mut().write(src, timeout);
+            let sent = out.transmit(src, timeout);
             if sent > src.len() {
                 return Err(Error::InvalidTransfer);
             }
-            if !self.usb_session_active(self.generation.get()) {
+            if !out.active(generation) {
                 self.stalled.set(false);
                 self.discarded.set(true);
                 break;
@@ -203,7 +237,7 @@ impl<'a> Wire<'a> {
             if sent == 0
                 || (!probe
                     && sent < src.len()
-                    && self.clock.now().elapsed_since(started).0 >= timeout.0)
+                    && out.now().elapsed_since(started).0 >= timeout.0)
             {
                 self.stalled.set(true);
                 self.discarded.set(true);
@@ -303,20 +337,4 @@ impl Sink for FormatWriter<'_, '_> {
             }
         }
     }
-}
-
-pub(super) fn send_region(wire: &Wire<'_>, region: Region<'_>) -> Result<(), Error> {
-    let [a, b, c, d, end, lf] = *if region.fill {
-        b"fill\r\n"
-    } else {
-        b"bulk\r\n"
-    };
-    let [x0, x1] = region.x.to_le_bytes();
-    let [y0, y1] = region.y.to_le_bytes();
-    let [w0, w1] = region.width.to_le_bytes();
-    let [h0, h1] = region.height.to_le_bytes();
-    let header = [a, b, c, d, end, lf, x0, x1, y0, y1, w0, w1, h0, h1];
-    wire.write(&header)?;
-    wire.write(region.pixels)?;
-    wire.write(b"ch> \r\n")
 }

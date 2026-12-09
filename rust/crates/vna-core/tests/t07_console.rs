@@ -107,6 +107,7 @@ impl Uart for SerialPort {
 }
 
 struct Fixture<'io> {
+    connection: Connection,
     activity: Activity,
     breaks: u8,
     file_offset: usize,
@@ -131,6 +132,7 @@ impl Fixture<'_> {
             _ => Activity::default(),
         };
         Self {
+            connection: Connection::Usb,
             activity,
             breaks: 0,
             file_offset: 0,
@@ -340,7 +342,7 @@ impl SynthControl for Fixture<'_> {
 }
 impl System for Fixture<'_> {
     fn connection(&self) -> Connection {
-        Connection::Usb
+        self.connection
     }
     fn serial_speed(&self) -> u32 {
         self.baud.get()
@@ -1302,6 +1304,35 @@ fn remote_region_waits_for_the_usb_greeting() {
     assert_eq!(
         *host.output.borrow(),
         b"\r\nNanoVNA Shell\r\nch> fill\r\n\x01\0\x02\0\x01\0\x01\0\x12\x34ch> \r\n"
+    );
+}
+
+#[test]
+fn remote_region_uses_the_selected_uart_while_the_usb_bus_is_active() {
+    let clock = TestClock::default();
+    let host = UsbHost::new();
+    let mut usb = TimedCdc(&host, &clock);
+    let mut uart = SerialPort::default();
+    let console = console::Console::default();
+    let mut fixture = Fixture::new(0, false);
+    fixture.connection = Connection::Serial;
+    let region = || Region {
+        x: 3, y: 4, width: 2, height: 1, fill: false,
+        pixels: &[0x80, 0x01, 0xfe, 0xdc],
+    };
+    {
+        let wire = Wire::new(&mut usb, &mut uart, &clock, Connection::Serial);
+        assert!(console.send_region(&wire, region()).is_ok());
+        assert!(console.poll(&mut fixture, &wire, &H).is_ok());
+        host.connected.set(false);
+        assert!(console.send_region(&wire, region()).is_ok());
+        host.connected.set(true);
+        assert!(console.send_region(&wire, region()).is_ok());
+    }
+    assert!(host.output.borrow().is_empty());
+    assert_eq!(
+        uart.output,
+        b"\r\nNanoVNA Shell\r\nch> bulk\r\n\x03\0\x04\0\x02\0\x01\0\x80\x01\xfe\xdcch> \r\n"
     );
 }
 

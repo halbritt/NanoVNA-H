@@ -131,17 +131,40 @@ impl Console {
 
     /// Stream a remote frame after the console has greeted the current USB session.
     pub fn send_region(&self, wire: &Wire<'_>, region: Region<'_>) -> Result<(), Error> {
-        if self.connected.get() == Some(Connection::Usb)
-            && wire.connection() == Connection::Usb
-            && self.generation.get() == wire.session_generation()
-            && wire.connected()
-        {
-            // A display update can occur inside a command, including a quiet SD script.
-            let quiet = wire.set_quiet(false);
+        self.send_display_record(wire, wire, &region.header(), region.pixels)
+    }
+
+    /// A region can interrupt a quiet SD script or another reply. Its raw
+    /// record shares the console's USB stall state without changing echo mode.
+    #[inline(always)]
+    pub fn send_display_record(
+        &self,
+        wire: &Wire<'_>,
+        out: &impl wire::DisplayOutput,
+        header: &[u8; 14],
+        pixels: &[u8],
+    ) -> Result<(), Error> {
+        let connection = wire.connection();
+        if self.connected.get() != Some(connection) || !out.connected() {
+            return Ok(());
+        }
+        // C gates a display record on the physical USB state and sends it to
+        // the selected shell stream, including USART1 (main.c:3014-3022).
+        if connection == Connection::Serial {
+            Wire::write_serial(out, header)?;
+            Wire::write_serial(out, pixels)?;
+            return Wire::write_serial(out, b"ch> \r\n");
+        }
+        let generation = self.generation.get();
+        if out.generation() == generation {
             let discarded = wire.reply_discarded();
-            wire.begin_reply_for(self.generation.get());
-            let result = wire::send_region(wire, region);
-            wire.finish_region(quiet, discarded);
+            wire.begin_reply_for(generation);
+            let result = (|| {
+                wire.write_usb(out, header)?;
+                wire.write_usb(out, pixels)?;
+                wire.write_usb(out, b"ch> \r\n")
+            })();
+            wire.finish_region(discarded);
             result?;
         }
         Ok(())

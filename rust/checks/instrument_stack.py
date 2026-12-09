@@ -11,6 +11,7 @@ from unicorn import arm_const as reg
 from boot import FLASH, TIMER, elapse_sleep, run
 from boundary import I2c
 from instrument_modal import ModalConsole
+from instrument_display import DisplayRecords
 from spi_model import SdCard, SpiDma
 from stack import disk_image
 
@@ -33,7 +34,7 @@ def listing_media():
     return media
 
 
-def fill_cdc_queue(uc, symbols):
+def fill_output_queue(uc, symbols, serial=False):
     """Fill the linked CDC output queue on a separate fixture stack."""
     saved = uc.context_save()
     scratch = 0x21002000
@@ -60,9 +61,9 @@ def fill_cdc_queue(uc, symbols):
         uc.mem_write(driver, b"\x04")  # USB_ACTIVE, as in checks/transport.py.
         callback = int.from_bytes(uc.mem_read(symbols["observed_usb"], 4), "little")
         call(callback, driver, 2)  # USB_EVENT_CONFIGURED
-        accepted = call(symbols["vna_stream_write"], 0, scratch, 1024, 0)
+        accepted = call(symbols["vna_stream_write"], int(serial), scratch, 1024, 0)
         assert 0 < accepted < 1024
-        assert call(symbols["vna_stream_write"], 0, scratch, 1, 0) == 0
+        assert call(symbols["vna_stream_write"], int(serial), scratch, 1, 0) == 0
     finally:
         uc.context_restore(saved)
         uc.mem_unmap(scratch, 8192)
@@ -140,15 +141,17 @@ def experiment(
     path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
 ):
     uc, symbols = run(path, h4, stop_at_instrument=True)
-    modal = ModalConsole(h4, scenario) if scenario in ("script-busy", "save-wait") else None
+    modal = ModalConsole(h4, scenario) if scenario in ("script-busy", "save-wait", "script-display", "script-display-uart") else None
     saved_baud = None
-    if scenario == "version":
+    if scenario == "version" or (modal and modal.serial):
         # Seal the actual default config with a non-default rate and cold boot
         # again. The Rust constructor has to restore this record before sdStart.
         saved_baud = 57600
         config = bytearray(uc.mem_read(symbols["config"], 116))
         struct.pack_into("<I", config, 0, 0x434F4E56)
         struct.pack_into("<I", config, 96, saved_baud)
+        if modal and modal.serial:
+            config[20] |= 4  # Config.mode, VNA_MODE_CONNECTION
         checksum = 0
         for (word,) in struct.iter_unpack("<I", config[:-4]):
             checksum = (((checksum << 1) | (checksum >> 31)) + word) & 0xffffffff
@@ -231,6 +234,7 @@ def experiment(
         return card.exchange(chip, data, receiving)
 
     spi = SpiDma(uc, exchange)
+    records = DisplayRecords(uc, symbols, spi) if modal and modal.display else None
     spi.submissions = deque(maxlen=256)
     bus = I2c(uc, 0, addresses=(0x18, 0x60))
 
@@ -294,7 +298,9 @@ def experiment(
     ports = {symbols[n]: n for n in names}
     if modal:
         modal.observe_dialog(uc, symbols)
-        ports[symbols["obqWriteTimeout"]] = "output queue"
+        ports[symbols["oqWriteTimeout" if modal.serial else "obqWriteTimeout"]] = "output queue"
+        if modal.display:
+            ports[symbols["vna_uart_display_write"]] = "UART display"
         ports[symbols["_port_switch"] + (8 if h4 else 12)] = "saved switch"
     if scenario == "queue-full" or modal:
         ports[symbols["chThdEnqueueTimeoutS"]] = "queue wait"
@@ -353,13 +359,22 @@ def experiment(
                 uc.mem_write(dest, bytes(usb_input[:count]))
                 del usb_input[:count]
             finish(count)
-        elif name == "vna_stream_write":
+        elif name in ("vna_stream_write", "UART display"):
+            if name == "UART display":
+                source, count, _ = regs()
+                assert modal.serial
+            else:
+                uart, source, count = regs()
+                assert bool(uart) == bool(modal and modal.serial)
+            if records:
+                data = bytes(machine.mem_read(source, count))
+                if modal.transfer_record(data, records):
+                    return
+                finish(count)
+                return
             if modal and modal.injected:
-                _, source, count = regs()
                 modal.observe_write(bytes(machine.mem_read(source, count)))
                 return  # Execute the linked USB writer.
-            _, source, count = regs()
-            assert machine.reg_read(reg.UC_ARM_REG_R0) == 0
             assert count <= 4096 and len(output) + count <= frame_bytes + 4096
             if (
                 scenario == "queue-full"
@@ -479,13 +494,17 @@ def experiment(
         if scheduling == "prime":
             filling_queue = True
             try:
-                fill_cdc_queue(uc, symbols)
+                fill_output_queue(uc, symbols, modal.serial)
             finally:
                 filling_queue = False
             modal.primed = True
             continue
         if scheduling == "wake writer":
-            modal.wake_writer(uc, symbols)
+            irq = modal.serial
+            try:
+                modal.wake_writer(uc, symbols)
+            finally:
+                irq = False
             continue
         if scheduling == "overflow":
             break
@@ -506,7 +525,7 @@ def experiment(
                 if scenario == "queue-full":
                     filling_queue = True
                     try:
-                        fill_cdc_queue(uc, symbols)
+                        fill_output_queue(uc, symbols)
                     finally:
                         filling_queue = False
                 command = {
@@ -553,7 +572,14 @@ def experiment(
     )
     if modal:
         assert scheduling == "done" and bus.sent and not usb_input
-        modal.verify(uc, symbols, card)
+        irq = modal.serial
+        try:
+            modal.verify(uc, symbols, card)
+        finally:
+            irq = False
+        if records:
+            fills, bulks, total = records.verify()
+            print(f"LCD SPI matched {fills} fills and {bulks} bulk records ({total} wire bytes)")
         return
     assert (
         scheduling == "done"
@@ -599,7 +625,7 @@ if __name__ == "__main__":
     args.add_argument("--h4", action="store_true", help="use the STM32F303 board model")
     args.add_argument(
         "--scenario",
-        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait"),
+        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait", "script-display", "script-display-uart"),
         default="version",
     )
     args.add_argument(
