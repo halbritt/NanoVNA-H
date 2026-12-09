@@ -43,6 +43,26 @@ fn main() {
     println!("cargo:rerun-if-env-changed=SIM_MODELS_DIR");
     println!("cargo:rerun-if-env-changed=SIM_MODELS_CANONICAL_DIR");
     println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rustc-check-cfg=cfg(vna_app_audio_le_bytes)");
+    println!("cargo:rustc-check-cfg=cfg(vna_app_boot_hooks)");
+
+    if env::var_os("CARGO_FEATURE_INSTRUMENT").is_some() {
+        let candidates = [
+            manifest_dir.join("../crates/vna-app/src/lib.rs"),
+            manifest_dir.join("../../rust/crates/vna-app/src/lib.rs"),
+        ];
+        if let Some(lib_rs) = candidates.into_iter().find(|p| p.is_file()) {
+            println!("cargo:rerun-if-changed={}", lib_rs.display());
+            let src = std::fs::read_to_string(&lib_rs)
+                .unwrap_or_else(|e| panic!("read {}: {e}", lib_rs.display()));
+            if src.contains("&mut [[u8; 2]; 192]") {
+                println!("cargo:rustc-cfg=vna_app_audio_le_bytes");
+            }
+            if src.contains("fn start_console(") && src.contains("fn start(&mut self)") {
+                println!("cargo:rustc-cfg=vna_app_boot_hooks");
+            }
+        }
+    }
 
     let sources = [
         ("si5351_decode.c", "si5351_decode.h"),
