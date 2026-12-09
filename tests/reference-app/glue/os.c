@@ -60,6 +60,7 @@ static uint32_t audio_half;
 static uint64_t audio_blocks;
 static uint64_t spin;
 static uint64_t switches;
+static uint64_t switch_limit = UINT64_MAX;
 
 static void die(const char *what) {
   fflush(stdout);
@@ -228,6 +229,7 @@ int os_run(uint64_t until, int stop_at_console_wait) {
     if (stop_at_console_wait && console_waiting()) return OS_STOP_CONSOLE;
     int i = pick_ready();
     if (i >= 0) {
+      if (switches >= switch_limit) return OS_STOP_LIMIT;
       run_thread(i);
       continue;
     }
@@ -259,6 +261,8 @@ int os_run(uint64_t until, int stop_at_console_wait) {
         if (th[k].state == ST_WFI) th[k].state = ST_READY;
   }
 }
+
+void os_set_switch_limit(uint64_t n) { switch_limit = n; }
 
 void os_init(void) {
   if (sem_init(&sched_go, 0, 0) != 0) die("sem_init");

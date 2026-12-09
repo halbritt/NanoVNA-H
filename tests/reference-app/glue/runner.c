@@ -1,12 +1,16 @@
 /* Scenario runner of the whole-application host oracle (T12a).
  *
- *   refapp SCENARIO OUTDIR
+ *   refapp [--limit NAME=N]... SCENARIO OUTDIR
+ *   refapp [--limit NAME=N]... --limits
  *
  * Reads a scenario (format "nanovna-scenario 1", README), runs the firmware
  * against the bus models in virtual time and writes console.bin, the frames,
  * i2c.trace, lcd.trace and events.log into OUTDIR. Host flags; it reaches the
  * firmware only through bridge.h. Exit status: 0 pass, 1 a check failed,
- * 2 bad usage or scenario, 3 a model or scheduler error. */
+ * 2 bad usage or scenario, 3 a model or scheduler error, or a limit reached.
+ *
+ * Every buffer, record and run is bounded (README, "Limits"). --limit lowers
+ * one run limit, for tests of the limits; --limits prints them as JSON. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <math.h>
@@ -15,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 
 #include "../models/cdc_pipe.h"
 #include "../models/flash.h"
@@ -26,6 +31,33 @@
 #define TICKS_PER_SECOND 100000u /* CH_CFG_ST_FREQUENCY, chconf.h:51 */
 #define DEFAULT_LIMIT_TICKS (60u * TICKS_PER_SECOND)
 #define MADCTL_INIT 0x28 /* MV | BGR, the ILI9341 init sequence (lcd.c:447) */
+
+/* ---------------- limits (README, "Limits") ---------------- */
+#define MAX_SCENARIO_BYTES (1u << 20) /* a larger scenario file is refused (exit 2) */
+#define MAX_DIRECTIVES 4096u          /* directives after the header (exit 2) */
+#define MAX_TICKS (120ull * TICKS_PER_SECOND) /* the longest duration (exit 2); the default run limit */
+
+/* Run limits: reaching one ends the run with exit 3. Each value starts at its
+ * maximum; --limit can only lower it. */
+#define L_CONSOLE 0
+#define L_EVENTS 1
+#define L_I2C 2
+#define L_LCD 3
+#define L_SWITCHES 4
+#define L_TICKS 5
+static struct {
+  const char *name;
+  uint64_t max;
+  uint64_t value;
+} lim[] = {
+    {"console", SIM_MODEL_MAX_BYTES, SIM_MODEL_MAX_BYTES}, /* console bytes, each direction */
+    {"events", 8u << 20, 8u << 20},                        /* bytes of events.log */
+    {"i2c", SIM_MODEL_MAX_BYTES, SIM_MODEL_MAX_BYTES},     /* bytes of the I2C trace */
+    {"lcd", SIM_MODEL_MAX_BYTES, SIM_MODEL_MAX_BYTES},     /* bytes of the LCD trace */
+    {"switches", 5000000u, 5000000u},                      /* hand-offs to a firmware thread */
+    {"ticks", MAX_TICKS, MAX_TICKS},                       /* virtual time of the whole run */
+};
+#define NLIM (sizeof lim / sizeof lim[0])
 
 /* ---------------- models and bus state ---------------- */
 static cdc_pipe console;
@@ -50,14 +82,28 @@ static void put_file(const char *name, const void *data, size_t n) {
   }
 }
 
+static int failing;
+static uint64_t events_bytes;
+static void fail_run(int code, const char *fmt, ...);
+
+/* One line of events.log. The FAIL line and the summary after a failure are
+ * written even past the limit, so a failed run always says why. */
 static void event(const char *fmt, ...) {
+  char line[4096];
   va_list ap;
-  fprintf(events, "%llu ", (unsigned long long)os_ticks());
+  int k = snprintf(line, sizeof line, "%llu ", (unsigned long long)os_ticks());
   va_start(ap, fmt);
-  vfprintf(events, fmt, ap);
+  vsnprintf(line + k, sizeof line - (size_t)k - 1, fmt, ap); /* room for the newline */
   va_end(ap);
-  fputc('\n', events);
-  fflush(events);
+  size_t n = strlen(line);
+  line[n++] = '\n';
+  if (!failing && events_bytes + n > lim[L_EVENTS].value)
+    fail_run(3, "events.log reached its limit of %llu bytes", (unsigned long long)lim[L_EVENTS].value);
+  if (fwrite(line, 1, n, events) != n || fflush(events) != 0) {
+    fprintf(stderr, "refapp: cannot write events.log: %s\n", strerror(errno));
+    exit(3);
+  }
+  events_bytes += n;
 }
 
 static void write_traces(void) {
@@ -91,7 +137,6 @@ static void summary(void) {
         console.tx_len, console.rx_len);
 }
 
-static int failing;
 void os_on_failure(const char *what) {
   if (failing || !events) return;
   failing = 1;
@@ -117,16 +162,22 @@ static void fail_run(int code, const char *fmt, ...) {
 }
 
 /* ---------------- bus.h implementations ---------------- */
+/* A model latches its first error (a byte limit, or a request it does not
+ * model); the run ends at once with exit 3. */
 static void model_check(void) {
-  if (lcd.error) fail_run(3, "LCD model: %s", lcd.error);
+  if (console.error) fail_run(3, "model error: %s", console.error);
+  if (i2c.error) fail_run(3, "model error: %s", i2c.error);
+  if (lcd.error) fail_run(3, "model error: %s", lcd.error);
 }
 void bus_lcd_cs(uint32_t level) {
   pin_lcd_cs = (int)level;
   if (level) lcd_ili9341_deselect(&lcd);
+  model_check();
 }
 void bus_lcd_dc(uint32_t level) { pin_lcd_dc = (int)level; }
 void bus_lcd_reset(uint32_t level) {
   if (!level) lcd_ili9341_reset(&lcd);
+  model_check();
 }
 void bus_sd_cs(uint32_t level) { pin_sd_cs = (int)level; }
 uint8_t bus_spi_xfer(uint8_t mosi) {
@@ -138,9 +189,15 @@ uint8_t bus_spi_xfer(uint8_t mosi) {
   }
   return 0xFF; /* SD card slot empty, or nothing selected: MISO idles high */
 }
-void bus_i2c_write(uint8_t addr7, const uint8_t *w, size_t n) { i2c_bus_write(&i2c, os_ticks(), addr7, w, n); }
+void bus_i2c_write(uint8_t addr7, const uint8_t *w, size_t n) {
+  i2c_bus_write(&i2c, os_ticks(), addr7, w, n);
+  model_check();
+}
 int32_t bus_codec_input(void) { return i2c_bus_codec_input(&i2c); }
-void bus_console_write(const uint8_t *buf, size_t n) { cdc_pipe_device_write(&console, buf, n); }
+void bus_console_write(const uint8_t *buf, size_t n) {
+  cdc_pipe_device_write(&console, buf, n);
+  model_check();
+}
 size_t bus_console_take(uint8_t *buf, size_t n) { return cdc_pipe_device_read(&console, buf, n); }
 void bus_console_reset(void) { cdc_pipe_rx_reset(&console); }
 void bus_audio_fill(int16_t *dst, uint32_t frames, int32_t input, uint32_t f_rf_hz, uint32_t f_if_hz,
@@ -154,9 +211,9 @@ void bus_flash_map(uint32_t base, uint32_t size, uint32_t pagesize) {
   if (p != (void *)(uintptr_t)base) fail_run(3, "cannot map the flash at 0x%08x: %s", (unsigned)base, strerror(errno));
   flash_model_init(&flash, p, base, size, pagesize);
 }
-int32_t bus_flash_erase_page(uint32_t addr) { return flash_model_erase_page(&flash, os_ticks(), addr); }
+int32_t bus_flash_erase_page(uint32_t addr) { return flash_model_erase_page(&flash, addr); }
 int32_t bus_flash_program(uint32_t addr, const uint16_t *src, uint32_t count) {
-  return flash_model_program(&flash, os_ticks(), addr, src, count);
+  return flash_model_program(&flash, addr, src, count);
 }
 
 /* ---------------- scenario ---------------- */
@@ -193,7 +250,8 @@ static void bad(int line, const char *fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(m, sizeof m, fmt, ap);
   va_end(ap);
-  fprintf(stderr, "refapp: %s:%d: %s\n", scenario_path, line, m);
+  if (line > 0) fprintf(stderr, "refapp: %s:%d: %s\n", scenario_path, line, m);
+  else fprintf(stderr, "refapp: %s: %s\n", scenario_path, m);
   exit(2);
 }
 
@@ -271,20 +329,25 @@ static void tokenize(char *s, tokens *t, int line) {
 
 static int word(const tokens *t, int i, const char *w) { return i < t->n && !t->quoted[i] && !strcmp(t->tok[i], w); }
 
-/* A duration: digits and a unit (us, ms or s), a whole number of 10 us ticks. */
+/* A duration: digits and a unit (us, ms or s), a whole number of 10 us ticks,
+ * at most MAX_TICKS. Nothing wraps: a value too large for 64 bits is refused
+ * before and after the unit is applied. */
 static uint64_t duration(const char *s, int line) {
   char *end;
   errno = 0;
   if (*s < '0' || *s > '9') bad(line, "bad duration '%s'", s);
   unsigned long long v = strtoull(s, &end, 10);
-  if (errno) bad(line, "bad duration '%s'", s);
-  unsigned long long us;
-  if (!strcmp(end, "us")) us = v;
-  else if (!strcmp(end, "ms")) us = v * 1000ull;
-  else if (!strcmp(end, "s")) us = v * 1000000ull;
+  if (errno) bad(line, "bad duration '%s' (too large)", s);
+  unsigned long long unit;
+  if (!strcmp(end, "us")) unit = 1ull;
+  else if (!strcmp(end, "ms")) unit = 1000ull;
+  else if (!strcmp(end, "s")) unit = 1000000ull;
   else bad(line, "duration '%s' needs the unit us, ms or s", s);
+  if (v > UINT64_MAX / unit) bad(line, "bad duration '%s' (too large)", s);
+  unsigned long long us = v * unit;
   if (us % 10ull) bad(line, "duration '%s' is not a whole number of 10 us ticks", s);
   if (us / 10ull == 0) bad(line, "duration '%s' is zero", s);
+  if (us / 10ull > MAX_TICKS) bad(line, "duration '%s' is longer than %llu s", s, MAX_TICKS / TICKS_PER_SECOND);
   return us / 10ull;
 }
 
@@ -312,6 +375,9 @@ static void parse_scenario(const char *path) {
     fprintf(stderr, "refapp: cannot open %s\n", path);
     exit(2);
   }
+  struct stat st;
+  if (fstat(fileno(f), &st) != 0 || !S_ISREG(st.st_mode)) bad(0, "not a regular file");
+  if (st.st_size > (off_t)MAX_SCENARIO_BYTES) bad(0, "larger than %u bytes", MAX_SCENARIO_BYTES);
   char buf[1024];
   int line = 0, stage = 0, ended = 0;
   size_t cap = 0;
@@ -357,10 +423,14 @@ static void parse_scenario(const char *path) {
       stage = 4;
       continue;
     }
+    if (ndirs == MAX_DIRECTIVES) bad(line, "more than %u directives", MAX_DIRECTIVES);
     if (ndirs == cap) {
       cap = cap ? cap * 2 : 64;
       dirs = realloc(dirs, cap * sizeof *dirs);
-      if (!dirs) exit(3);
+      if (!dirs) {
+        fputs("refapp: out of memory\n", stderr);
+        exit(3);
+      }
     }
     directive *d = &dirs[ndirs];
     memset(d, 0, sizeof *d);
@@ -385,6 +455,10 @@ static void parse_scenario(const char *path) {
       d->nbytes = t.qlen[1];
       if (!d->nbytes) bad(line, "empty send");
       d->bytes = malloc(d->nbytes);
+      if (!d->bytes) {
+        fputs("refapp: out of memory\n", stderr);
+        exit(3);
+      }
       memcpy(d->bytes, t.tok[1], d->nbytes);
     } else if (word(&t, 0, "frame") && t.n == 2 && !t.quoted[1]) {
       d->kind = D_FRAME;
@@ -555,19 +629,37 @@ static int check_magnitudes(const double *v, long nvals, int stride, int offset,
 
 static int nchecks_failed;
 
+/* The tick a run directive may reach: now + ticks, but never past the tick
+ * limit. *cut is set when the limit cuts the request short. Nothing wraps:
+ * now never passes the limit, and the sum is formed only below it. */
+static uint64_t deadline(uint64_t ticks, int *cut) {
+  uint64_t now = os_ticks(), limit = lim[L_TICKS].value;
+  *cut = ticks > limit || now > limit - ticks;
+  return *cut ? limit : now + ticks;
+}
+
+static void stopped_by_limit(const directive *d, int r, int cut) {
+  if (r == OS_STOP_LIMIT)
+    fail_run(3, "%s: reached the switch limit of %llu", d->text, (unsigned long long)lim[L_SWITCHES].value);
+  if (r == OS_STOP_TIME && cut)
+    fail_run(3, "%s: reached the tick limit of %llu", d->text, (unsigned long long)lim[L_TICKS].value);
+}
+
 static void run_directives(void) {
   for (size_t i = 0; i < ndirs; i++) {
     directive *d = &dirs[i];
     char why[256];
     switch (d->kind) {
     case D_RUN_FOR: {
-      int r = os_run(os_ticks() + d->ticks, 0);
+      int cut, r = os_run(deadline(d->ticks, &cut), 0);
+      stopped_by_limit(d, r, cut);
       if (r != OS_STOP_TIME) fail_run(3, "%s: the scheduler stopped early (%d)", d->text, r);
       event("%s -> ok", d->text);
       break;
     }
     case D_RUN_UNTIL: {
-      int r = os_run(os_ticks() + d->ticks, 1);
+      int cut, r = os_run(deadline(d->ticks, &cut), 1);
+      stopped_by_limit(d, r, cut);
       if (r != OS_STOP_CONSOLE) fail_run(1, "%s: no console wait within the limit", d->text);
       if (last.line && !last.valid) {
         last.valid = 1;
@@ -578,6 +670,7 @@ static void run_directives(void) {
     }
     case D_SEND:
       cdc_pipe_host_send(&console, d->bytes, d->nbytes);
+      model_check();
       last.valid = 0;
       last.tx_before = console.tx_len;
       last.line = d->bytes;
@@ -693,13 +786,56 @@ static void run_directives(void) {
   }
 }
 
-int main(int argc, char **argv) {
-  if (argc != 3) {
-    fprintf(stderr, "usage: refapp SCENARIO OUTDIR\n");
-    return 2;
+static int usage(void) {
+  fprintf(stderr, "usage: refapp [--limit NAME=N]... SCENARIO OUTDIR\n"
+                  "       refapp [--limit NAME=N]... --limits\n");
+  return 2;
+}
+
+/* --limit NAME=N: a decimal N from 1 to the limit's maximum. */
+static int set_limit(const char *arg) {
+  const char *eq = strchr(arg, '=');
+  for (size_t i = 0; eq && i < NLIM; i++) {
+    if (strlen(lim[i].name) != (size_t)(eq - arg) || strncmp(arg, lim[i].name, (size_t)(eq - arg))) continue;
+    const char *v = eq + 1;
+    char *end;
+    errno = 0;
+    unsigned long long n = strtoull(v, &end, 10);
+    if (*v < '0' || *v > '9' || *end || errno || n < 1 || n > lim[i].max) {
+      fprintf(stderr, "refapp: --limit %s: N must be 1 to %llu\n", arg, (unsigned long long)lim[i].max);
+      return -1;
+    }
+    lim[i].value = n;
+    return 0;
   }
-  outdir = argv[2];
-  parse_scenario(argv[1]);
+  fprintf(stderr, "refapp: --limit %s: unknown limit\n", arg);
+  return -1;
+}
+
+static void print_limits(void) {
+  printf("{\"directives\": %u, \"duration_ticks\": %llu, \"scenario_bytes\": %u", MAX_DIRECTIVES,
+         (unsigned long long)MAX_TICKS, MAX_SCENARIO_BYTES);
+  for (size_t i = 0; i < NLIM; i++) printf(", \"%s\": %llu", lim[i].name, (unsigned long long)lim[i].value);
+  printf("}\n");
+}
+
+int main(int argc, char **argv) {
+  int a = 1, show = 0;
+  for (; a < argc && !strncmp(argv[a], "--", 2); a++) {
+    if (!strcmp(argv[a], "--limits")) show = 1;
+    else if (!strcmp(argv[a], "--limit") && a + 1 < argc) {
+      if (set_limit(argv[++a])) return 2;
+    } else
+      return usage();
+  }
+  if (show) {
+    if (a != argc) return usage();
+    print_limits();
+    return 0;
+  }
+  if (argc - a != 2) return usage();
+  outdir = argv[a + 1];
+  parse_scenario(argv[a]);
   char path[4096];
   snprintf(path, sizeof path, "%s/events.log", outdir);
   events = fopen(path, "wb");
@@ -710,7 +846,11 @@ int main(int argc, char **argv) {
   cdc_pipe_init(&console);
   i2c_bus_init(&i2c);
   lcd_ili9341_init(&lcd);
+  console.max_bytes = (size_t)lim[L_CONSOLE].value;
+  i2c.max_bytes = (size_t)lim[L_I2C].value;
+  lcd.max_bytes = (size_t)lim[L_LCD].value;
   lcd.madctl_expected = MADCTL_INIT;
+  os_set_switch_limit(lim[L_SWITCHES].value);
   event("nanovna-scenario 1");
   event("scenario %s", scenario_name);
   event("board F072");
@@ -718,6 +858,8 @@ int main(int argc, char **argv) {
   os_init();
   app_start();
   run_directives();
+  lcd_ili9341_deselect(&lcd); /* the last command's trace line */
+  model_check();
   summary();
   write_traces();
   fclose(events);

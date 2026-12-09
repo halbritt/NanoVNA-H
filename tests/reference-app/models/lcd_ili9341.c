@@ -15,21 +15,33 @@
 
 static void append(lcd_ili9341 *m, const char *fmt, ...) {
   char tmp[256];
+  if (m->error) return; /* the trace stops at the first failure */
   va_list ap;
   va_start(ap, fmt);
   int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
   va_end(ap);
-  if (n < 0 || (size_t)n >= sizeof tmp) { fputs("lcd_ili9341: trace line too long\n", stderr); abort(); }
-  if (m->len + (size_t)n + 1 > m->cap) {
-    size_t c = m->cap ? m->cap : 65536;
-    while (c < m->len + (size_t)n + 1) c *= 2;
+  if (n < 0 || (size_t)n >= sizeof tmp) {
+    m->error = "lcd_ili9341: trace line too long";
+    return;
+  }
+  size_t k = (size_t)n;
+  if (k + 1 > m->max_bytes || m->len > m->max_bytes - k - 1) {
+    m->error = "lcd_ili9341: trace reached max_bytes";
+    return;
+  }
+  if (m->len + k + 1 > m->cap) {
+    size_t c = m->cap ? m->cap : (m->max_bytes < 4096 ? m->max_bytes : 4096);
+    while (c < m->len + k + 1) c = c > m->max_bytes / 2 ? m->max_bytes : c * 2;
     char *t = realloc(m->text, c);
-    if (!t) { fputs("lcd_ili9341: out of memory\n", stderr); abort(); }
+    if (!t) {
+      m->error = "lcd_ili9341: out of memory";
+      return;
+    }
     m->text = t;
     m->cap = c;
   }
-  memcpy(m->text + m->len, tmp, (size_t)n + 1);
-  m->len += (size_t)n;
+  memcpy(m->text + m->len, tmp, k + 1);
+  m->len += k;
 }
 
 /* CRC-32 (IEEE 802.3, reflected, init and final xor 0xFFFFFFFF), bytewise. */
@@ -50,6 +62,7 @@ static void default_window(lcd_ili9341 *m) {
 void lcd_ili9341_init(lcd_ili9341 *m) {
   memset(m, 0, sizeof *m);
   m->madctl_expected = -1;
+  m->max_bytes = SIM_MODEL_MAX_BYTES;
   default_window(m);
 }
 
@@ -69,11 +82,14 @@ static void end_command(lcd_ili9341 *m) {
            (unsigned)m->row1, (unsigned)m->pixels, (unsigned)(m->crc ^ 0xFFFFFFFFu));
     return;
   }
+  size_t start = m->len;
+  const char *before = m->error;
   append(m, "%llu %02X", (unsigned long long)m->cmd_tick, (unsigned)m->cmd);
   uint32_t listed = m->nparam < LCD_ILI9341_MAX_LISTED_PARAMS ? m->nparam : LCD_ILI9341_MAX_LISTED_PARAMS;
   for (uint32_t i = 0; i < listed; i++) append(m, " %02X", (unsigned)m->params[i]);
   if (m->nparam > listed) append(m, " +%u", (unsigned)(m->nparam - listed));
   append(m, "\n");
+  if (m->error && !before && m->text) m->text[m->len = start] = 0; /* no partial last line */
 }
 
 static void advance(lcd_ili9341 *m) {
@@ -152,7 +168,7 @@ uint8_t lcd_ili9341_xfer(lcd_ili9341 *m, uint64_t tick, int dc, uint8_t mosi) {
   if (m->cmd == CMD_MADCTL && m->nparam == 1) {
     m->madctl = mosi;
     if (m->madctl_expected >= 0 && mosi != (uint8_t)m->madctl_expected && !m->error)
-      m->error = "MADCTL written with a value that slice 1 does not model";
+      m->error = "lcd_ili9341: MADCTL written with a value that slice 1 does not model";
   }
   return 0; /* RDDID and everything else read as zero */
 }

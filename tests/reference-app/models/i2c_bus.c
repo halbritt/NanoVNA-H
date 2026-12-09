@@ -6,28 +6,41 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void append(i2c_bus *b, const char *fmt, ...) {
+static void append(i2c_bus *m, const char *fmt, ...) {
   char tmp[256];
+  if (m->error) return; /* the trace stops at the first failure */
   va_list ap;
   va_start(ap, fmt);
   int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
   va_end(ap);
-  if (n < 0 || (size_t)n >= sizeof tmp) { fputs("i2c_bus: trace line too long\n", stderr); abort(); }
-  if (b->len + (size_t)n + 1 > b->cap) {
-    size_t c = b->cap ? b->cap : 65536;
-    while (c < b->len + (size_t)n + 1) c *= 2;
-    char *t = realloc(b->text, c);
-    if (!t) { fputs("i2c_bus: out of memory\n", stderr); abort(); }
-    b->text = t;
-    b->cap = c;
+  if (n < 0 || (size_t)n >= sizeof tmp) {
+    m->error = "i2c_bus: trace line too long";
+    return;
   }
-  memcpy(b->text + b->len, tmp, (size_t)n + 1);
-  b->len += (size_t)n;
+  size_t k = (size_t)n;
+  if (k + 1 > m->max_bytes || m->len > m->max_bytes - k - 1) {
+    m->error = "i2c_bus: trace reached max_bytes";
+    return;
+  }
+  if (m->len + k + 1 > m->cap) {
+    size_t c = m->cap ? m->cap : (m->max_bytes < 4096 ? m->max_bytes : 4096);
+    while (c < m->len + k + 1) c = c > m->max_bytes / 2 ? m->max_bytes : c * 2;
+    char *t = realloc(m->text, c);
+    if (!t) {
+      m->error = "i2c_bus: out of memory";
+      return;
+    }
+    m->text = t;
+    m->cap = c;
+  }
+  memcpy(m->text + m->len, tmp, k + 1);
+  m->len += k;
 }
 
 void i2c_bus_init(i2c_bus *b) {
   memset(b, 0, sizeof *b);
   b->codec_input = -1;
+  b->max_bytes = SIM_MODEL_MAX_BYTES;
 }
 
 void i2c_bus_free(i2c_bus *b) {
@@ -43,6 +56,8 @@ static int route_to_input(uint8_t r37) {
 }
 
 void i2c_bus_write(i2c_bus *b, uint64_t tick, uint8_t addr7, const uint8_t *w, size_t n) {
+  size_t start = b->len;
+  const char *before = b->error;
   b->writes++;
   append(b, "%llu W %02X", (unsigned long long)tick, (unsigned)addr7);
   for (size_t i = 0; i < n; i++) append(b, " %02X", (unsigned)w[i]);
@@ -60,6 +75,7 @@ void i2c_bus_write(i2c_bus *b, uint64_t tick, uint8_t addr7, const uint8_t *w, s
     }
   }
   append(b, "\n");
+  if (b->error && !before && b->text) b->text[b->len = start] = 0; /* no partial last line */
 }
 
 int i2c_bus_codec_input(const i2c_bus *b) { return b->codec_input; }

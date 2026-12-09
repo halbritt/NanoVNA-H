@@ -3,14 +3,16 @@
 #
 #   run.sh build                       static checks, then refapp at O0, O2 and san
 #   run.sh run VARIANT SCENARIO OUTDIR one scenario with one build (O0, O2 or san)
-#   run.sh check                       build; S1 at O2 twice, O0 and san; compare all
-#                                      outputs, compare with expected/; negative
+#   run.sh check                       build; model tests; S1 at O2 twice, O0 and
+#                                      san; compare all outputs, compare with
+#                                      expected/; negative controls; limit
 #                                      controls; ARM comparison of each patch
 #   run.sh arm                         only the ARM comparison of each patch
 #
 # Firmware C comes only from the pinned copy that rust/checks/c-baseline prints.
 # Build output goes to ~/.cache/build/nanovna-rust-port/reference-app/<worktree>
-# (REFAPP_BUILD names another directory; never under /tmp).
+# (REFAPP_BUILD names another directory; never under /tmp). Every built program
+# runs in a user scope with MemoryMax=6G and MemorySwapMax=0 (scoped, below).
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -132,7 +134,7 @@ abi_probe() {
   rm -rf "$out"; mkdir -p "$out"
   gcc "${FW_FLAGS[@]}" -O2 -I"$here/glue" "$here/glue/abi_probe.c" -o "$out/fw" 2> "$out/fw.log" || { cat "$out/fw.log" >&2; die "abi probe"; }
   gcc "${HOST_FLAGS[@]}" -I"$here/glue" "$here/glue/abi_probe.c" -o "$out/host" 2> "$out/host.log" || { cat "$out/host.log" >&2; die "abi probe"; }
-  "$out/fw" > "$out/fw.txt"; "$out/host" > "$out/host.txt"
+  scoped "$out/fw" > "$out/fw.txt" && scoped "$out/host" > "$out/host.txt" || die "ABI probe: the probes did not run"
   grep -v '^sanity' "$out/fw.txt" > "$out/fw.types"; grep -v '^sanity' "$out/host.txt" > "$out/host.types"
   cmp -s "$out/fw.types" "$out/host.types" || { diff "$out/fw.types" "$out/host.types" >&2; die "ABI probe: the types of bridge.h differ between the flag sets"; }
   # the probe must see the flags that differ, or it proves nothing
@@ -183,26 +185,51 @@ negative_deps() {
 }
 
 # ---- run ----
-run_one() { # run_one EXE SCENARIO OUTDIR VARIANT
-  local exe=$1 scn=$2 out=$3 v=$4 rc=0 scope=()
-  rm -rf "$out" "$out.stderr"; mkdir -p "$out"
-  if [ -z "${REFAPP_NO_SCOPE:-}" ] && systemd-run --user --scope -q true 2> /dev/null; then
-    scope=(systemd-run --user --scope -q -p MemoryMax=4G --)
-  fi
-  timeout -k 5 "$TIMEOUT" "${scope[@]}" env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC \
-    ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 \
-    UBSAN_OPTIONS=print_summary=1:report_error_type=1:print_stacktrace=0:halt_on_error=0 \
-    setarch "$(uname -m)" -R "$exe" "$scn" "$out" 2> "$out.stderr" || rc=$?
-  [ $rc -eq 124 ] && echo "refapp: wall-clock timeout of ${TIMEOUT}s" >> "$out.stderr"
-  (cd "$out" && find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name manifest.json -printf '%P\n' | sort \
-     | xargs -r -d '\n' sha256sum) > "$out.sums"
-  mv "$out.sums" "$out/SHA256SUMS"
-  write_manifest "$out" "$scn" "$v" "$rc"
+# scoped CMD...: run CMD in a transient user scope with the host rule's memory
+# bound (6 GiB, no swap). systemd enforces the wall-clock bound: at TIMEOUT
+# seconds it stops the scope (SIGTERM, SIGKILL 5 s later), and --collect
+# removes the unit however the scope ends, so nothing is left behind. The
+# outer timeout guards only systemd-run itself; the stop afterwards is a
+# second guard. The last unit name is in scope_unit.
+scope_n=0 scope_unit= last_run_unit=
+scoped() {
+  local rc=0
+  scope_n=$((scope_n + 1)); scope_unit=refapp-$BASHPID-$scope_n
+  timeout -k 5 $((TIMEOUT + 30)) systemd-run --user --scope -q --collect --unit="$scope_unit" \
+    -p MemoryMax=6G -p MemorySwapMax=0 -p "RuntimeMaxSec=$TIMEOUT" -p TimeoutStopSec=5 -- "$@" || rc=$?
+  systemctl --user stop "$scope_unit.scope" > /dev/null 2>&1 || true
   return $rc
 }
 
-write_manifest() { # write_manifest OUT SCENARIO VARIANT EXIT
-  local out=$1 scn=$2 v=$3 rc=$4 patches=() p
+# The scope must exist and carry the bounds, or nothing runs.
+scope_check() {
+  local got
+  got=$(scoped sh -c 'cg=$(cut -d: -f3 /proc/self/cgroup); cat "/sys/fs/cgroup$cg/memory.max" "/sys/fs/cgroup$cg/memory.swap.max"' \
+    | tr '\n' ' ') || die "cannot run in a user scope (systemd-run --user --scope)"
+  [ "$got" = "6442450944 0 " ] || die "the run scope has memory.max and memory.swap.max '$got', expected 6442450944 0"
+  say "run scope: memory.max 6442450944 (6G), memory.swap.max 0, RuntimeMaxSec $TIMEOUT, collected"
+}
+
+run_one() { # run_one EXE SCENARIO OUTDIR VARIANT [REFAPP OPTION...]
+  local exe=$1 scn=$2 out=$3 v=$4 rc=0; shift 4
+  rm -rf "$out" "$out.stderr"; mkdir -p "$out"
+  scoped env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC \
+    ASAN_OPTIONS=detect_leaks=0:abort_on_error=0 \
+    UBSAN_OPTIONS=print_summary=1:report_error_type=1:print_stacktrace=0:halt_on_error=0 \
+    setarch "$(uname -m)" -R "$exe" "$@" "$scn" "$out" 2> "$out.stderr" || rc=$?
+  last_run_unit=$scope_unit
+  case $rc in 124|137|143) echo "refapp: stopped at the wall-clock limit of ${TIMEOUT}s (exit $rc)" >> "$out.stderr" ;; esac
+  (cd "$out" && find . -maxdepth 1 -type f ! -name SHA256SUMS ! -name manifest.json -printf '%P\n' | sort \
+     | xargs -r -d '\n' sha256sum) > "$out.sums"
+  mv "$out.sums" "$out/SHA256SUMS"
+  local limits
+  limits=$(scoped env -i setarch "$(uname -m)" -R "$exe" "$@" --limits) || die "$exe --limits failed"
+  write_manifest "$out" "$scn" "$v" "$rc" "$limits"
+  return $rc
+}
+
+write_manifest() { # write_manifest OUT SCENARIO VARIANT EXIT LIMITS
+  local out=$1 scn=$2 v=$3 rc=$4 limits=$5 patches=() p
   mapfile -t patches < <(series)
   local plist="[" sep=""
   for p in "${patches[@]}"; do plist+="$sep{\"file\": \"patches/$(basename "$p")\", \"sha256\": \"$(sha256sum < "$p" | cut -d' ' -f1)\"}"; sep=", "; done
@@ -232,6 +259,8 @@ write_manifest() { # write_manifest OUT SCENARIO VARIANT EXIT
     "tick=10 us (CH_CFG_ST_FREQUENCY 100000)" \
     "device_at_tick_0=@json:{\"usb\": \"active from tick 0\", \"flash\": \"128 KiB at 0x08000000, erased to 0xFF: defaults load, CALSTAT_APPLY clear, data is raw\", \"rtc\": \"TR 0x00120000, DR 0x00265208 (2026-12-08 12:00:00), LSE\", \"battery_mv\": 4100, \"touch\": \"none\", \"buttons\": \"none\", \"backup_registers\": 0, \"sd_card\": \"absent (MISO 0xFF)\", \"dut\": \"tone model, scenario line dut\"}" \
     "exit_status=@json:$rc" \
+    "limits=@json:$limits" \
+    "run_scope=@json:{\"MemoryMax\": \"6G\", \"MemorySwapMax\": 0, \"RuntimeMaxSec\": $TIMEOUT, \"TimeoutStopSec\": 5, \"collect\": true}" \
     "outputs=SHA256SUMS (every file except SHA256SUMS and manifest.json)" \
     "bench_cross_check=BLOCKED: no NanoVNA bench is attached to this host; nothing here is compared with a device"
 }
@@ -241,6 +270,7 @@ cmd_run() {
   local v=$1 scn out
   scn=$(realpath "$2"); out=$(realpath -m "$3")
   [ -x "$B/$v/refapp" ] || die "no $v build: run.sh build"
+  scope_check > /dev/null
   local rc=0
   run_one "$B/$v/refapp" "$scn" "$out" "$v" || rc=$?
   say "run $v $(basename "$scn") -> $out (exit $rc)"
@@ -314,10 +344,22 @@ compare_sums() { # compare_sums A B LABEL
   return 1
 }
 
+# The models' own tests, with the sanitizers.
+model_tests() {
+  local o=$B/model-tests
+  rm -rf "$o"; mkdir -p "$o"
+  gcc "${HOST_FLAGS[@]}" "${SAN_FLAGS[@]}" -I"$here/models" -o "$o/test_limits" "$here/models/test_limits.c" \
+    "$here/models/cdc_pipe.c" "$here/models/i2c_bus.c" "$here/models/lcd_ili9341.c" -lm || die "model tests: build failed"
+  scoped env -i PATH=/usr/bin:/bin ASAN_OPTIONS=detect_leaks=1:abort_on_error=0 \
+    UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 "$o/test_limits" || die "model tests failed"
+}
+
 cmd_check() {
   cmd_build
   local r=$B/runs fail=0 scn=$here/scenarios/S1.scn
   rm -rf "$r"; mkdir -p "$r"
+  scope_check
+  model_tests
   for run in O2:a O2:b O0:a san:a; do
     local v=${run%%:*} k=${run##*:} rc=0
     run_one "$B/$v/refapp" "$scn" "$r/S1-$v-$k" "$v" || rc=$?
@@ -335,6 +377,7 @@ cmd_check() {
     say "FAIL: expected/S1.SHA256SUMS is missing"; fail=1
   fi
   scenario_controls "$r" || fail=1
+  limit_controls "$r" || fail=1
   controls "$r" || fail=1
   arm_compare || fail=1
   say "bench cross-check: BLOCKED (no NanoVNA bench on this host; nothing is compared with a device)"
@@ -360,16 +403,68 @@ scenario_controls() {
     "unselected-channel|1|${head}"$'run until console-wait\nsend "scan 1000000 10000000 11 3\\r"\nrun until console-wait\nexpect-magnitude scan s21=0.8 tol=1e-4\nend\n'
     "wrong-points|1|${head}"$'run until console-wait\nsend "data 0\\r"\nrun until console-wait\nexpect-magnitude data s=0.5 points=12 tol=1e-4\nend\n'
     "capture-not-sent|1|${head}"$'run until console-wait\nsend "version\\r"\nrun until console-wait\nexpect-capture\nend\n'
+    "duration-overflow|2|${head}"$'run for 92233720368548s\nend\n'
+    "duration-64-bit|2|${head}"$'run for 18446744073709551616us\nend\n'
+    "duration-too-long|2|${head}"$'run for 121s\nend\n'
+    "until-limit-too-long|2|${head}"$'run until console-wait limit 121s\nend\n'
+    "directives-at-limit|0|${head}$(printf 'run for 10us\n%.0s' $(seq 4095))"$'\nend\n'
+    "too-many-directives|2|${head}$(printf 'run for 10us\n%.0s' $(seq 4096))"$'\nend\n'
+    "too-large|2|${head}$(printf '#%01000d\n' $(seq 1050))"$'\nend\n'
   )
   mkdir -p "$r/neg"
   for c in "${cases[@]}"; do
     name=${c%%|*}; c=${c#*|}; want=${c%%|*}; body=${c#*|}
     printf '%s' "$body" > "$r/neg/$name.scn"
     rc=0
-    REFAPP_NO_SCOPE=1 run_one "$B/O2/refapp" "$r/neg/$name.scn" "$r/neg/$name" O2 > /dev/null 2>&1 || rc=$?
+    run_one "$B/O2/refapp" "$r/neg/$name.scn" "$r/neg/$name" O2 > /dev/null 2>&1 || rc=$?
     if [ "$rc" = "$want" ]; then :; else say "FAIL: scenario control $name exited $rc, expected $want"; fail=1; fi
   done
-  [ $fail -eq 0 ] && say "scenario controls: ${#cases[@]} malformed or failing scenarios refused with the expected status"
+  [ $fail -eq 0 ] && say "scenario controls: ${#cases[@]} scenarios end with the expected status (2 refused, 1 check failed, 0 at a limit)"
+  return $fail
+}
+
+# Each run limit must end a run with exit 3, a FAIL line that names it, the
+# summary and the outputs; the wall-clock bound must stop the scope and leave
+# no unit and no process. Lowered limits (refapp --limit) keep the runs short.
+limit_controls() {
+  local r=$1/limits fail=0 c name scn l want rc
+  local head=$'nanovna-scenario 1\nscenario limits\nboard F072\ndut tone refl=0.5 trans=0.8\n'
+  mkdir -p "$r"
+  printf '%s' "${head}"$'run for 1s\nend\n' > "$r/run-for.scn"
+  local cases=(
+    "ticks|run-for|ticks=50000|run for 1s: reached the tick limit of 50000"
+    "ticks-exact|S1|ticks=30000|run until console-wait: reached the tick limit of 30000"
+    "ticks-until|S1|ticks=136000|run until console-wait: reached the tick limit of 136000"
+    "switches|S1|switches=1000|reached the switch limit of 1000"
+    "console|S1|console=4096|model error: cdc_pipe: transcript reached max_bytes"
+    "i2c|S1|i2c=4096|model error: i2c_bus: trace reached max_bytes"
+    "lcd|S1|lcd=4096|model error: lcd_ili9341: trace reached max_bytes"
+    "events|S1|events=1024|events.log reached its limit of 1024 bytes"
+  )
+  for c in "${cases[@]}"; do
+    IFS='|' read -r name scn l want <<< "$c"
+    [ "$scn" = S1 ] && scn=$here/scenarios/S1.scn || scn=$r/$scn.scn
+    rc=0
+    run_one "$B/O2/refapp" "$scn" "$r/$name" O2 --limit "$l" > /dev/null 2>&1 || rc=$?
+    if [ $rc -ne 3 ] || ! grep -F -- "$want" "$r/$name/events.log" | grep -q '^[0-9]* FAIL ' \
+       || ! tail -1 "$r/$name/events.log" | grep -q '^[0-9]* summary ' || [ ! -f "$r/$name/console.bin" ]; then
+      say "FAIL: limit control $name (--limit $l) exited $rc; events.log: $(grep ' FAIL ' "$r/$name/events.log" | head -1)"; fail=1
+    fi
+  done
+  for l in ticks=0 ticks=12000001 switches=-1 switches=1x bogus=1; do
+    rc=0; scoped env -i setarch "$(uname -m)" -R "$B/O2/refapp" --limit "$l" "$here/scenarios/S1.scn" "$r/usage" > /dev/null 2>&1 || rc=$?
+    [ $rc -eq 2 ] || { say "FAIL: --limit $l exited $rc, expected 2"; fail=1; }
+  done
+  rc=0
+  local t0=$SECONDS
+  printf '%s' "${head}"$'run for 100s\nend\n' > "$r/timeout.scn"
+  TIMEOUT=2 run_one "$B/O2/refapp" "$r/timeout.scn" "$r/timeout" O2 > /dev/null 2>&1 || rc=$?
+  local took=$((SECONDS - t0)) left
+  left=$(systemctl --user list-units --all --plain --no-legend "$last_run_unit.scope" 2>/dev/null)
+  if [ $rc -ne 143 ] || [ $took -gt 15 ] || [ -n "$left" ] || pgrep -f -- "$r/timeout" > /dev/null; then
+    say "FAIL: wall-clock control: exit $rc after ${took}s (expected 143 at 2s); unit left: ${left:-none}"; fail=1
+  fi
+  [ $fail -eq 0 ] && say "limit controls: ${#cases[@]} run limits end with exit 3 and say why; 5 bad --limit values refused; the wall-clock bound stopped a run at ${took}s (exit $rc) and left no unit and no process"
   return $fail
 }
 

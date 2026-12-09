@@ -23,6 +23,15 @@
 
 #define I2C_BUS_CODEC_ADDR 0x18u
 
+/* Memory bound: every growing buffer stops at max_bytes (init sets
+ * SIM_MODEL_MAX_BYTES; a caller may change it after init). A write that would
+ * pass it is dropped and `error` latches; from then on every record write is
+ * dropped, so a record never has a hole. The caller must check `error` and
+ * fail its run. */
+#ifndef SIM_MODEL_MAX_BYTES
+#define SIM_MODEL_MAX_BYTES ((size_t)32 << 20)
+#endif
+
 typedef struct {
   char *text;          /* trace, one line per transaction */
   size_t len;
@@ -30,6 +39,8 @@ typedef struct {
   unsigned codec_page; /* codec page register (register 0 of every page) */
   int codec_input;     /* -1, 0 or 1, see above */
   unsigned long writes;
+  size_t max_bytes;    /* bound of the trace */
+  const char *error;   /* first failure, or NULL; the decode goes on */
 } i2c_bus;
 
 void i2c_bus_init(i2c_bus *b);

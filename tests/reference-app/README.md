@@ -16,7 +16,7 @@ Slice 1 follows the V6 memo (agent-3609, VERIFICATION.md section 7) and nothing 
 Run under the host rule (memory limit, at most 3 compile jobs; `run.sh` starts at most 3):
 
 ```
-systemd-run --user --scope -q -p MemoryMax=6G -- tests/reference-app/run.sh check
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- tests/reference-app/run.sh check
 tests/reference-app/run.sh build
 tests/reference-app/run.sh run O2 tests/reference-app/scenarios/S1.scn OUTDIR
 tests/reference-app/run.sh arm
@@ -26,12 +26,12 @@ tests/reference-app/run.sh arm
 |---|---|
 | `build` | Source farm from the pinned copy plus `patches/series`; macro rule, `bridge.h` rule, ABI probe, `CHPRINTF_USE_FLOAT`; builds `O0`, `O2` and `san`; dependency rule on every object; negative controls of the source rule |
 | `run VARIANT SCENARIO OUTDIR` | One scenario with one build; writes the outputs, `SHA256SUMS` and `manifest.json`; `OUTDIR.stderr` beside it |
-| `check` | `build`; S1 at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/S1.SHA256SUMS`; 12 scenario controls; the 2 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
+| `check` | `build`; the run scope check; the model tests (with the sanitizers); S1 at O2 twice, at O0 and at san; compares all outputs and both O2 manifests; UBSan triage; compares with `expected/S1.SHA256SUMS`; 19 scenario controls; the limit controls; the 2 firmware controls; `arm`; prints the bench cross-check as BLOCKED. Exit 0 only if all pass |
 | `arm` | The ARM object comparison of each patch entry |
 
 Build output: `~/.cache/build/nanovna-rust-port/reference-app/<worktree>/` (`REFAPP_BUILD`
 names another; `/tmp` and `/var/tmp` are refused). Nothing is written to the repository or to
-`rust/fixtures`. `check` takes about 30 s on proximal.
+`rust/fixtures`. `check` takes about 80 s on proximal.
 
 ## Layout
 
@@ -183,8 +183,45 @@ and priorities.
   or `__WFI()` with the system lock held, a wait without it, more than two threads, a finite
   queue timeout, 50 million system-time reads without a hook point (a spin), and every
   peripheral use that slice 1 does not model (SD1, SPI2, I2C reads, DFU, reset).
-- Each run has a wall-clock limit (`REFAPP_TIMEOUT`, 120 s) and runs with `setarch -R` in a
-  memory-limited scope.
+- Each run has the limits below, runs with `setarch -R`, and runs in the run scope.
+
+## Limits
+
+Nothing grows without a bound (review R26). A scenario over a limit is refused before the run
+(exit 2). A run that reaches a limit stops at once with exit 3: `events.log` gets a `FAIL` line
+that names the limit, then the summary, and every output is written as it stands.
+
+| Limit | Value (S1 uses) | Reached |
+|---|---|---|
+| Scenario file | 1 MiB | exit 2 |
+| Directives after the header | 4096 (32) | exit 2 |
+| One duration | 120 s, 12,000,000 ticks. The value is checked before and after the unit is applied, so nothing wraps | exit 2 |
+| `ticks`: virtual time of the whole run | 120 s (2.39 s). A `run` directive's deadline is clamped to the limit, never formed past it | exit 3 |
+| `switches`: hand-offs to a firmware thread | 5,000,000 (7,744) | exit 3 |
+| `console`: console bytes, each direction | 32 MiB (155,832 out, 87 in) | exit 3, `cdc_pipe` error |
+| `i2c`, `lcd`: trace bytes | 32 MiB each (147,254 and 59,596) | exit 3, model error |
+| `events`: bytes of `events.log` | 8 MiB (1,630). The `FAIL` line and the summary are written past it | exit 3 |
+| Wall clock, `REFAPP_TIMEOUT` | 120 s | systemd stops the scope; exit 143 |
+
+The tick limit also bounds the audio blocks (one per 25 ticks). Two cases have no
+deterministic limit: a thread that loops without a hook point and without reading the system
+time, and a model that is still growing when the wall clock ends the run. The wall clock bounds
+both. `refapp --limit NAME=N` lowers one run limit (1 to the value above); the limit controls
+use it. `refapp --limits` prints the limits as JSON, and the manifest records them (`limits`).
+
+The models latch their first error (`max_bytes` reached, or a request a model does not handle).
+From then on they drop every record write, so a trace never has a gap or a partial last line.
+The runner checks the models after each bus access. `models/test_limits.c` tests this for
+`cdc_pipe`, `i2c_bus` and `lcd_ili9341`. The flash model keeps counts and no trace.
+
+**Run scope.** `run.sh` runs every program it builds through `scoped`: refapp, the ABI probes
+and the model tests. `scoped` is `systemd-run --user --scope --collect` with `MemoryMax=6G`,
+`MemorySwapMax=0`, `RuntimeMaxSec=REFAPP_TIMEOUT` and `TimeoutStopSec=5`. At the wall-clock
+limit systemd stops the scope (SIGTERM, then SIGKILL 5 s later). `--collect` removes the unit
+however the scope ends. An outer `timeout` guards only `systemd-run` itself, and `run.sh` stops
+the unit again afterwards. Nothing runs without the scope. `check` reads `memory.max` and
+`memory.swap.max` inside a scope, and runs a 100 s scenario with a 2 s limit: it must end with
+exit 143 and leave no unit and no process. The manifest records the scope (`run_scope`).
 
 ## Device at tick 0
 
@@ -197,8 +234,9 @@ not advance. Battery 4100 mV. No touch, no button. Backup registers 0. No SD car
 ## Scenario format (`nanovna-scenario 1`)
 
 One directive per line; `#` outside a string starts a comment. Strings are in double quotes
-with `\r \n \t \\ \" \xHH`. Durations are integers with `us`, `ms` or `s` and must be a whole
-number of ticks.
+with `\r \n \t \\ \" \xHH`. Durations are integers with `us`, `ms` or `s`, must be a whole
+number of ticks, and are at most 120 s. A scenario file is at most 1 MiB, with at most 4096
+directives after the header (see "Limits").
 
 | Line | Meaning |
 |---|---|
@@ -213,12 +251,12 @@ number of ticks.
 | `expect-magnitude data s=X points=N tol=T` | The last send is a `data` command; exactly N rows of two decimals; every magnitude within T |
 | `end` | Required last line |
 
-Unknown or repeated header directives, anything after `end` and a missing `end` are refused
-before the run (exit 2). The reply to a send is anchored at both ends: after the echo of the
+Unknown or repeated header directives, anything after `end`, a missing `end` and a scenario
+over a limit are refused before the run (exit 2). The reply to a send is anchored at both ends: after the echo of the
 line and the echoed CR LF, up to the prompt `ch> ` that ends the console output at the next
 console-wait. It is never searched for inside binary data. An `expect-*` needs a console-wait
 after its send. A failed check is logged and the run exits 1 at the end; model and scheduler
-errors exit 3.
+errors and reached limits exit 3.
 
 ## Outputs
 
@@ -231,7 +269,7 @@ errors exit 3.
 | `lcd.trace` | Header line (tick unit, CRC-32/ISO-HDLC as `zlib.crc32`), then one line per command; RAMWR/RAMRD as window, pixel count, CRC |
 | `events.log` | Header, each directive with its tick and result, the summary line (scheduler, LCD, I2C, flash, console counts) |
 | `SHA256SUMS` | sha256 of every file except itself and `manifest.json` |
-| `manifest.json` | Sorted keys, final newline: baseline, scenario sha256, variant and flags, compiler, defines, float rules, sources, replaced code, patches, tick unit, device at tick 0, exit status, bench status. No absolute path, no time: two runs of one variant give the same bytes |
+| `manifest.json` | Sorted keys, final newline: baseline, scenario sha256, variant and flags, compiler, defines, float rules, sources, replaced code, patches, tick unit, device at tick 0, exit status, limits, run scope, bench status. No absolute path, no time: two runs of one variant give the same bytes |
 
 The LCD model fails the run on a MADCTL write other than 0x28, the value init writes
 (`lcd.c:447`), because slice 1 does not model the memory access order.
@@ -262,15 +300,36 @@ The LCD model fails the run on a MADCTL write other than 0x28, the value init wr
 - `x % 0` elsewhere: patch 0003 covers the zero-span grid only. Any other remainder or division
   by zero that a later scenario reaches traps on x86-64 and needs its own patch entry.
 - The DUT sees the frequency in firmware state (`si5351_get_frequency()`, `config._IF_freq`),
-  not one decoded from the Si5351 register writes; the I2C trace records those writes.
+  not one decoded from the Si5351 register writes (see "Known limits of the models").
 - Hardware behaviour of the panel, codec, synthesizer and USB beyond the models; I2C reads
   (none occur in the compiled code); RTC advance.
 - Anything outside slice 1: SD card, touch, buttons, the preemptive scheduler, F303.
 
-## Line counts (M1)
+## Known limits of the models
 
-`shim/` 434 (with `override/`), `models/` 610, `glue/` 1487 (`runner.c` 729, `app.c` 375,
-`os.c` 275, the rest 133), `run.sh` 407, `tools/checks.py` 291.
+T11 shares these models (see `tests/sim-models/` once they move there), so their gaps matter
+to both simulators. Each model accepts some requests that the hardware refuses (review R26,
+Low notes; not fixed in slice 1):
+
+- SPI (`glue/app.c`): the CR1 and CR2 control bits (SPE, BR, CPOL, CPHA, MSTR, DS, TXDMAEN)
+  are ignored, and BSY and OVR are never set.
+- `lcd_ili9341`: SLPOUT, DISPON and COLMOD are recorded but change nothing. Traffic with RESET
+  low is accepted. MADCTL need not be written. col0 > col1, row0 > row1 and an odd number of
+  RAMWR bytes are accepted.
+- `i2c_bus`: every address acknowledges. There is no start or stop condition.
+- Flash (`bus_flash_map`, `flash`): all 128 KiB are mapped read-write. Stray writes succeed,
+  and so do erases and programs of the code region (0x08000000 to 0x08017FFF).
+- `tone_dut`: there is no 16-bit clamp. A `refl` or `trans` above 3.2767 overflows the samples.
+- The DUT sees the frequency in firmware state, not the Si5351 register writes. A port that
+  updates its state but programs the Si5351 wrongly still passes `scan` and `data`. A
+  simulator built on these models must also compare `i2c.trace`.
+- `expect-capture` compares the capture reply with the model's own framebuffer. Only the
+  panel model's own tests check that framebuffer against the panel.
+
+## Line counts (R26 fix)
+
+`shim/` 434 (with `override/`), `models/` 655 and its test 129, `glue/` 1637 (`runner.c` 871,
+`app.c` 375, `os.c` 279, the rest 112), `run.sh` 502, `tools/checks.py` 291.
 
 ## Slice 2 proposals (not in this slice)
 

@@ -34,6 +34,15 @@
 #define LCD_ILI9341_HEIGHT 240
 #define LCD_ILI9341_MAX_LISTED_PARAMS 16
 
+/* Memory bound: every growing buffer stops at max_bytes (init sets
+ * SIM_MODEL_MAX_BYTES; a caller may change it after init). A write that would
+ * pass it is dropped and `error` latches; from then on every record write is
+ * dropped, so a record never has a hole. The caller must check `error` and
+ * fail its run. */
+#ifndef SIM_MODEL_MAX_BYTES
+#define SIM_MODEL_MAX_BYTES ((size_t)32 << 20)
+#endif
+
 typedef struct {
   uint16_t fb[LCD_ILI9341_HEIGHT][LCD_ILI9341_WIDTH];
   /* command state */
@@ -52,6 +61,7 @@ typedef struct {
   uint8_t madctl;
   int madctl_expected;             /* -1: any value */
   const char *error;               /* first model error, or NULL */
+  size_t max_bytes;                /* bound of the trace */
   /* trace */
   char *text;
   size_t len;
