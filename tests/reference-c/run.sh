@@ -36,9 +36,10 @@ venv=${REFC_VENV:-$HOME/.cache/nanovna-rust-port/reference-c/venv-$req_hash}
 jobs=${REFC_JOBS:-3}
 host_cc=cc
 # -ffp-contract=off comes after -ffast-math, which would set it to fast; -funsigned-char
-# matches ARM's unsigned plain char (oracle_core.c fails to compile without either).
+# matches ARM's unsigned plain char, and -fshort-enums the images' enum size
+# (Tag_ABI_enum_size: small).  oracle_core.c fails to compile without any of them.
 host_cflags=(-std=c11 -O2 -fno-inline-small-functions -ffast-math -fsingle-precision-constant
-             -ffp-contract=off -funsigned-char
+             -ffp-contract=off -funsigned-char -fshort-enums
              -fno-reorder-blocks -fwrapv -fno-strict-aliasing -fPIC -shared -Wl,-z,defs
              -Wall -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable)
 

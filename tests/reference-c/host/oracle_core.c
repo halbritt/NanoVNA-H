@@ -29,6 +29,13 @@ _Static_assert(sizeof(int) == 4 && sizeof(float) == 4 && sizeof(double) == 8, "I
 #if !defined(__CHAR_UNSIGNED__)
 #error "build the host oracle with -funsigned-char: plain char is unsigned on ARM"
 #endif
+/* Both images use the smallest type that holds an enum's values
+ * (Tag_ABI_enum_size: small); the host build must match (run.sh passes
+ * -fshort-enums), so that later subjects whose structs hold enums lay out as
+ * on ARM. */
+enum oracle_enum_size_probe { ORACLE_ENUM_SIZE_PROBE = 1 };
+_Static_assert(sizeof(enum oracle_enum_size_probe) == 1,
+               "build the host oracle with -fshort-enums: enums are short on ARM");
 /* No fused multiply-add on the host: no FMA instructions are enabled, and
  * run.sh passes -ffp-contract=off as well. */
 #if defined(__FMA__) || defined(__FP_FAST_FMAF) || defined(__FP_FAST_FMA)

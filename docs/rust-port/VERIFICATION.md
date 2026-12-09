@@ -93,9 +93,9 @@ Two builds of the same C run side by side.
 - Compiles the production `dsp.c`, `vna_math.c` and `data_storage.c` for
   x86-64, once per board configuration: F072 with `-DARM_MATH_CM0`, F303 with
   `-DARM_MATH_CM4 -DNANOVNA_F303` (`run.sh` `build_host`). Both use the
-  production optimisation and float flags, then `-ffp-contract=off` and
-  `-funsigned-char`. `oracle_core.c` refuses to compile without unsigned
-  `char` or with FMA enabled.
+  production optimisation and float flags, then `-ffp-contract=off`,
+  `-funsigned-char` and `-fshort-enums`. `oracle_core.c` refuses to compile
+  without unsigned `char` or short enums, or with FMA enabled.
 - F303 adds a model of `SMLAL` (`host/shim/dsp.h`).
 - This is the first host build of the F303 configuration. The existing
   `tests/host` suites cover F072 only: they compile selected files with
@@ -129,6 +129,7 @@ was found at the baseline, and what was done about each:
 | Compiler transforms (`-ffast-math`) | Both images compute the DSP step as `(float)offset * 0x36aec33e` (fl(1/192000)), not as a division: H.elf `generate_DSP_Table` 0x0800943c, H4.elf 0x08009488. R01 reports one division replaced by a reciprocal in `apply_CH0_error_term`. T04 reports reassociation in the F072 `fft` and `vna_cbrtf`. | F072 bit-exactness is claimed only where the image's operation sequence was read from its disassembly and an independent model reproduces it on every case. |
 | x87 excess precision | None: x86-64 SSE. `FLT_EVAL_METHOD == 0` is asserted at compile time (`oracle_core.c:24`). `gen.py` refuses an MXCSR with flush-to-zero, denormals-are-zero or non-nearest rounding. | — |
 | Plain `char` | Signed on x86-64, unsigned on ARM (`__CHAR_UNSIGNED__`; found in review R10). The covered sources use plain `char` only for ASCII strings and declarations. | The host is built with `-funsigned-char`, which later subjects (chprintf, console, Touchstone) need. |
+| Enum size | 4 bytes on x86-64; on ARM the smallest type that holds the values (both images: `Tag_ABI_enum_size: small`). No struct that the covered subjects read holds an enum (`config_t`, `properties_t`). | The host is built with `-fshort-enums`, so that later subjects whose structs hold enums lay out as on ARM. The fixtures are unchanged by it. |
 | libm | The covered subjects call no libm: `vna_sincosf` interpolates `sin_table_512`. | Later subjects that reach libm are governed by the image (newlib-nano). |
 | Undefined behaviour | The F072 per-block `int32` sums can overflow at full scale and wrap on ARM. `(int32_t)angle` in `vna_sincosf` saturates on ARM, while x86-64 returns `INT32_MIN`; the two images also differ from each other (H.elf calls libgcc, H4.elf uses `vcvt`, section 3.3). | The host is built with `-fwrapv`. Out-of-range angles are governed by the image, or on F303 outside the compared domain by the F072 rule (`oracle contract`), with the host exempt (class `ood`). |
 | Bit reversal | With `ARM_MATH_CM4` hidden, the host compiles `vna_math.c`'s table reversal, which is not RBIT (section 8). | The host `fft` is valid for neither target, and no fixture uses it. |
@@ -754,6 +755,13 @@ Rust-image half. T02 supplies the fixtures, the judge and the harness checks.
 
 It cannot prove real timing, arbitrary interleavings, ARM float results or
 hardware behaviour. F072 float stays with the ARM image.
+
+**What judges the slice's outputs** (agreed with T12a). Transcripts, frames
+and traces from the slice are host-C results. They govern what the host build
+computes the way the images do: integers, bytes and decisions. An F072 float
+value in them, such as a printed number or a coordinate derived from a float,
+stays judged against H.elf (sections 3.2 and 3.5), not against the host's
+float result.
 
 **Concurrency.** The spike's cooperative main/Thread1 hand-off runs the C
 application's two ChibiOS threads. It is internal to the C oracle. Nothing in

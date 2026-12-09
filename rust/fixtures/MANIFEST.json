@@ -418,9 +418,9 @@
  "format": "nanovna-fixture 1",
  "generator": {
   "command": "tests/reference-c/run.sh regen",
-  "find_commit": "git log --format=%H --find-object=f346cc4b2c6519f83c3e9dce80925d6c412b8daf -- tests/reference-c",
+  "find_commit": "git log --format=%H --find-object=2e46ba564fc6724b831ea4308a8993709ac15373 -- tests/reference-c",
   "path": "tests/reference-c",
-  "tree": "f346cc4b2c6519f83c3e9dce80925d6c412b8daf"
+  "tree": "2e46ba564fc6724b831ea4308a8993709ac15373"
  },
  "images": {
   "F072": {
@@ -446,7 +446,7 @@
   "arm_gcc": "arm-none-eabi-gcc (GNU Tools for Arm Embedded Processors 8-2018-q4-major) 8.2.1 20181213 (release) [gcc-8-branch revision 267074]",
   "chibios_listing_sha256": "40f382dabcd4b966300c004c6a7ce53b9ddfb858292e7f6031a65ad4862f923a",
   "host_cc": "cc (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
-  "host_cflags": "-std=c11 -O2 -fno-inline-small-functions -ffast-math -fsingle-precision-constant -ffp-contract=off -funsigned-char -fno-reorder-blocks -fwrapv -fno-strict-aliasing -fPIC -shared -Wl,-z,defs -Wall -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable",
+  "host_cflags": "-std=c11 -O2 -fno-inline-small-functions -ffast-math -fsingle-precision-constant -ffp-contract=off -funsigned-char -fshort-enums -fno-reorder-blocks -fwrapv -fno-strict-aliasing -fPIC -shared -Wl,-z,defs -Wall -Werror -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable",
   "python": "Python 3.14.4",
   "requirements_sha256": "52dbfa18cbd032677de46c3d130bcdd85e3fc1b458f0f515034d61cf03c3b591",
   "source_date_epoch": "1796754994"
