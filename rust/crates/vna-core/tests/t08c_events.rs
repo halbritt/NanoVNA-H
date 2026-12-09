@@ -2078,29 +2078,28 @@ fn screens_match_c() {
             let wait = rust.iter().position(|line| line == "sleep 1").unwrap();
             rust.remove(wait);
             assert_eq!(first_difference(&c, &rust), Some(wait), "{target}");
-            brightness_click_ends_the_steps(&bench, target, item.as_ref().unwrap());
+            brightness_click_ends_the_steps(&bench, target, item.as_ref().unwrap(), &mut reached);
         } else {
             assert!(!reached.contains("backlight"), "{target}");
         }
     }
 }
 
-/// The one place where the port leaves ui.c on purpose (lead, 2026-12-08):
-/// the step loop of the brightness item also ends on the click event of
-/// `btn_wait_release` when the stored lever state has the push, and the item
-/// then closes with the value last shown.
+/// The H4 brightness item uses `input::btn_wait_step` (lead, 2026-12-08;
+/// COMPAT `compat-lever-rule-long-tick`): its step loop ends at a click event
+/// with the push stored only when `dt >= 500 ms`, returning to the outer loop
+/// where a later step or click works normally.
 ///
-/// In C the loop ends only when `btn_wait_release` gives zero. That function
-/// gives the click event when the push differs from the stored lever state
-/// and stores nothing then (ui.c:298-301). With the push in the stored state,
-/// which a lever sample with the push and a direction both new leaves there,
-/// its result is the click event at every sample after the release of the
-/// push, so C repeats the pass until a reset.
-///
-/// The test runs C and the port up to the sample where they part, with a way
-/// out for C that the port does not need, and then the port alone. Every
-/// other path of the item is compared with C to its end.
-fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, usize)) {
+/// Every path that ends in C is compared with C to its end (including a
+/// way-out at sample 2 before 500 ms and a push while a direction is held).
+/// Paths that never end in C (push+direction released with no way-out, and a
+/// long push with the push stored) are checked in the port alone.
+fn brightness_click_ends_the_steps(
+    bench: &Bench,
+    target: &str,
+    item: &(String, usize),
+    reached: &mut BTreeSet<String>,
+) {
     let (menu, position) = item;
     // The click on the menu item opens the screen; its push is released
     // after 200 ms, and `inputs` come while the screen is open.
@@ -2111,13 +2110,6 @@ fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, 
         );
         lever(&mut script, 2);
         script
-    };
-    let both = |inputs: &str| {
-        let script = script(inputs);
-        (
-            bench.c_record(&script),
-            bench.rust_record(&script, Fault::None),
-        )
     };
     // The port alone: without a way out these scripts have no end in C.
     let port = |inputs: &str| bench.rust_record(&script(inputs), Fault::None);
@@ -2132,56 +2124,50 @@ fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, 
         assert!(last.contains(&format!(" br={value} ")), "{target}: {last}");
     };
 
-    // Push and down in one sample, both released 60 ms later. C enters the
-    // state without an end at the sample 210 ms after the lever sample; the
-    // port closes the item there. So that the C script ends, it gets a way
-    // out that the port does not need: at its second sample the push is down
-    // again with the other direction, which is a change without the push,
-    // and `btn_wait_release` gives zero. A click then ends the item in C.
+    // Push and down in one sample, released 60 ms later, then C's way out at
+    // sample 2 (~410 ms < 500 ms): push down again with the other direction
+    // gives zero in C and in the port, and a click closes the item. Equal to
+    // C to its end.
     let inputs = "at 300 buttons 3\nat 360 buttons 0\n";
     let way_out = "at 700 buttons 6\nat 760 buttons 0\nat 1100 buttons 2\nat 1200 buttons 0\n";
-    let (c, rust) = both(&format!("{inputs}{way_out}"));
-    // The two records part directly after the first sample of
-    // `btn_wait_release` that follows the step: the 200 ms wait of the step
-    // and the 10 ms wait of the sample. C shows the same value again there,
-    // which is one more pass of the step loop; the port shows nothing more.
-    let leave = first_difference(&c, &rust).expect("the port leaves C in this script");
-    assert_eq!(
-        [c[leave - 2].as_str(), c[leave - 1].as_str()],
-        ["sleep 200", "sleep 10"],
-        "{target}"
+    bench.check(
+        &format!("{target} brightness way out"),
+        &script(&format!("{inputs}{way_out}")),
+        reached,
     );
-    let step = leave - 3;
-    assert!(c[step].starts_with("backlight "), "{target}: {}", c[step]);
-    assert!(c[leave].starts_with("text "), "{target}: {}", c[leave]);
-    assert_eq!(c[leave + 1], c[step], "{target}");
-    assert!(
-        !rust[leave].starts_with("text "),
-        "{target}: {}",
-        rust[leave]
-    );
-    let rust = port(inputs);
-    assert_eq!(shown(&rust), 1, "{target}");
-    assert!(rust.contains(&c[step]), "{target}: the step to 45");
+
+    // Without a way out C never ends. The port repeats until the first sample
+    // with dt >= 500 ms (pass 3, ~620 ms), leaves the step loop back to the
+    // outer loop, and closes on the click at 1100 ms with the stepped value.
+    let rust = port(&format!("{inputs}at 1100 buttons 2\nat 1200 buttons 0\n"));
+    assert_eq!(shown(&rust), 3, "{target}: passes until dt >= 500 ms");
     closed(&rust, 45);
 
-    // Push and up stay down for more than 500 ms. The long-push event is no
-    // click and no step. At the release of the push C gives the click event
-    // for ever; the port closes the item. This script is not run in C,
-    // because it has no end there.
-    let rust = port("at 300 buttons 6\nat 1500 buttons 0\n");
-    assert!(shown(&rust) > 1, "{target}: passes while the push is down");
+    // Push and up stay down for more than 500 ms (long push with push stored).
+    // The long-push event does not end the step loop; the first click event
+    // after the release at 1500 ms does, and the click at 1900 ms closes it.
+    let rust = port("at 300 buttons 6\nat 1500 buttons 0\nat 1900 buttons 2\nat 2000 buttons 0\n");
+    assert_eq!(
+        shown(&rust),
+        5,
+        "{target}: passes while held and at release"
+    );
     closed(&rust, 55);
 
     // A push that comes while a direction is held leaves no push in the
     // stored state, and this path is as in C to its end: passes without a
     // step while the push is down, then the steps of the held direction go
     // on, and the item is open until the click at the end.
-    let (c, rust) = both(
+    let held_push = script(
         "at 300 buttons 1\nat 400 buttons 3\nat 600 buttons 1\nat 1500 buttons 0\n\
          at 1900 buttons 2\nat 2000 buttons 0\n",
     );
-    assert_eq!(first_difference(&c, &rust), None, "{target}");
+    bench.check(
+        &format!("{target} brightness push while held"),
+        &held_push,
+        reached,
+    );
+    let rust = bench.rust_record(&held_push, Fault::None);
     assert!(shown(&rust) > 4, "{target}: the steps go on after the push");
     let last = rust.last().unwrap();
     assert!(last.starts_with("state mode=0 "), "{target}: {last}");
@@ -2205,26 +2191,26 @@ fn field<'a>(state: &'a str, key: &str) -> &'a str {
     panic!("no field {key} in {state}");
 }
 
-/// The second place where the port leaves ui.c on purpose (lead, 2026-12-08;
-/// COMPAT `compat-lever-endless-loop`): every step loop over the lever ends
-/// at the release of the push when the stored lever state has the push
+/// The one place where the port leaves ui.c on purpose (lead, 2026-12-08;
+/// COMPAT `compat-lever-rule-long-tick`): every step loop over the lever ends
+/// at the first click event with the push stored when `dt >= 500 ms`
 /// (`input::btn_wait_step`).
 ///
 /// `btn_wait_release` gives the click event when the push differs from the
-/// stored lever state and stores nothing then (ui.c:299). No caller acts on
-/// that event, so with the push in the stored state every sample after the
-/// release gives it again and the loop has no end: the menu (ui.c:3102), the
-/// keypad (ui.c:3787), the marker lever (ui.c:3823), and the waits of the
-/// frequency lever (ui.c:3879) and of the delay lever (ui.c:3897). The stored
-/// state has the push after a lever sample with the push and a direction
-/// both new, where the handler does not take that as a click (the keypad),
-/// and after a direction that comes while the push of an earlier click is
-/// still down (every loop; the lever interrupt is on the rising edge only).
+/// stored lever state, and `DOWN_LONG` when the push is down at `dt >= 500 ms`,
+/// storing nothing in either case (ui.c:297-300). With the push in the stored
+/// state, C can return zero only while `dt < 500 ms` (push down again with a
+/// changed direction); once `dt >= 500 ms`, no caller acts on `CLICK` or
+/// `DOWN_LONG` and the loop never ends: the menu (ui.c:3091-3102), the keypad
+/// (ui.c:3778-3787), the marker lever (ui.c:3816-3823), and the waits of the
+/// frequency lever (ui.c:3865-3879) and of the delay lever (ui.c:3897).
 ///
-/// For each loop: C and the port up to the sample where they part, with a
-/// way out for C; the port alone, which ends with the state of the last
-/// step; and a push that leaves no push in the stored state, where the port
-/// is C to the end.
+/// For each loop: plain step, way-out before 500 ms, and push-while-held are
+/// compared with C to the end; port-only scripts check the release without a
+/// way-out and a long push (700 ms) with the push stored, pinning step fields,
+/// `lb` (stored lever contacts), and exact `sleep 10` counts. Menu boundary
+/// cases at 455 ms (C ends) and 465 ms (C never ends) are checked on both
+/// boards.
 #[test]
 fn step_loops_end_at_the_release_of_the_push() {
     use vna_core::app::{LM_EDELAY, LM_FREQ_0, LM_MARKER};
@@ -2233,6 +2219,7 @@ fn step_loops_end_at_the_release_of_the_push() {
     // push still down when the next line runs.
     let released = "buttons 2\nprocess 1\nbuttons 0\nprocess 1\n";
     let held = "buttons 2\nprocess 1\n";
+    let sleep10 = |record: &[String]| record.iter().filter(|line| *line == "sleep 10").count();
     // The plot with a lever mode. The click on a selection past the last
     // item closes the menu (ui.c:3084).
     let plot = |mode: u8| {
@@ -2242,14 +2229,17 @@ fn step_loops_end_at_the_release_of_the_push() {
         )
     };
     // Name, the lines up to the click, whether a click comes before the
-    // lever sample, the contacts of that sample without the push, and the
-    // fields of the state that the step sets.
-    let loops: [(&str, String, bool, u8, &[&str]); 6] = [
+    // lever sample, the contacts of that sample without the push, expected
+    // `sleep 10` counts for the short release (100 ms) and long push (700 ms)
+    // port-only scripts, and the fields of the state that the step sets.
+    let loops: [(&str, String, bool, u8, usize, usize, &[&str]); 6] = [
         (
             "menu",
             "mode_menu\npoke selection 1\n".to_owned(),
             true,
             1,
+            5,
+            43,
             &["mode", "level", "menu", "sel"],
         ),
         (
@@ -2257,6 +2247,8 @@ fn step_loops_end_at_the_release_of_the_push() {
             "keypad 0\n".to_owned(),
             false,
             1,
+            5,
+            43,
             &["mode", "km", "sel", "kp"],
         ),
         (
@@ -2264,23 +2256,44 @@ fn step_loops_end_at_the_release_of_the_push() {
             "keypad 0\npoke selection 2\n".to_owned(),
             true,
             4,
+            5,
+            43,
             &["mode", "km", "sel", "kp"],
         ),
-        ("marker lever", plot(LM_MARKER), true, 4, &["mode", "M0"]),
+        (
+            "marker lever",
+            plot(LM_MARKER),
+            true,
+            4,
+            51,
+            68,
+            &["mode", "M0"],
+        ),
         (
             "frequency lever",
             plot(LM_FREQ_0),
             true,
             4,
+            51,
+            68,
             &["mode", "f0", "f1"],
         ),
-        ("delay lever", plot(LM_EDELAY), true, 4, &["mode", "ed"]),
+        (
+            "delay lever",
+            plot(LM_EDELAY),
+            true,
+            4,
+            51,
+            68,
+            &["mode", "ed"],
+        ),
     ];
     for (target, _, _) in BOARDS {
         let bench = Bench::new(target);
         let mut reached = BTreeSet::new();
-        for (name, set_up, click, direction, fields) in &loops {
-            let name = format!("{target} {name}");
+        let mut menu_plain = None;
+        for (name, set_up, click, direction, short_waits, long_waits, fields) in &loops {
+            let label = format!("{target} {name}");
             let pushed = direction | 2;
             let other = (direction ^ 5) | 2;
             let (with_push, without_push) = if *click {
@@ -2289,55 +2302,92 @@ fn step_loops_end_at_the_release_of_the_push() {
                 (set_up.clone(), set_up.clone())
             };
 
-            // One step without the push: the state that the loop must leave.
-            let plain =
+            // Part 1: one step without the push: the state that the loop must leave.
+            let plain_script =
                 format!("{without_push}buttons {direction}\nat 100 buttons 0\nprocess 1\nstate\n");
-            bench.check(&format!("{name} step"), &plain, &mut reached);
-            let plain = bench.rust_record(&plain, Fault::None);
-
-            // The lever sample stores the push with the direction, and both
-            // are released 100 ms later. C gets a way out that the port does
-            // not need: 150 ms after the sample the push is down again with
-            // the other direction, which is a change without the push, and
-            // `btn_wait_release` gives zero.
-            let inputs = format!("{with_push}buttons {pushed}\nat 100 buttons 0\n");
-            let c = bench.c_record(&format!(
-                "{inputs}at 150 buttons {other}\nat 400 buttons 0\nprocess 1\nstate\n"
-            ));
-            let rust = bench.rust_record(
-                &format!("{inputs}at 150 buttons {other}\nat 400 buttons 0\nprocess 1\nstate\n"),
-                Fault::None,
-            );
-            // The two part directly after the first sample that finds the
-            // push released: C goes on with the next pass, the port ends
-            // the loop and waits no more.
-            let leave = first_difference(&c, &rust).unwrap_or_else(|| panic!("{name}: no part"));
-            assert_eq!(c[leave - 1], "sleep 10", "{name}");
-            let waits = rust[leave..]
-                .iter()
-                .filter(|line| line.starts_with("sleep "));
-            assert_eq!(waits.count(), 0, "{name}");
-            assert!(
-                c[leave..].iter().any(|line| line.starts_with("sleep ")),
-                "{name}"
-            );
-
-            // The port alone. In C this script has no end: the oracle stops
-            // at its limit of 200,000 waits.
-            let alone = bench.rust_record(&format!("{inputs}process 1\nstate\n"), Fault::None);
-            let (state, expected) = (alone.last().unwrap(), plain.last().unwrap());
-            for key in *fields {
-                assert_eq!(field(state, key), field(expected, key), "{name}: {key}");
+            bench.check(&format!("{label} step"), &plain_script, &mut reached);
+            let plain = bench.rust_record(&plain_script, Fault::None);
+            let expected = plain.last().unwrap();
+            if *name == "menu" {
+                menu_plain = Some(expected.clone());
             }
 
-            // A push that comes while the direction is held leaves no push
-            // in the stored state: C to the end.
+            // Part 2: the lever sample stores the push with the direction, both
+            // are released 100 ms later, and at 150 ms (< 500 ms) the push is
+            // down again with the other direction. C returns zero and ends; the
+            // port matches C line for line to the end.
+            let inputs = format!("{with_push}buttons {pushed}\nat 100 buttons 0\n");
+            bench.check(
+                &format!("{label} way out"),
+                &format!("{inputs}at 150 buttons {other}\nat 400 buttons 0\nprocess 1\nstate\n"),
+                &mut reached,
+            );
+
+            // Part 3: the port alone without a way out (no end in C). Ends at
+            // the exact first sample with dt >= 500 ms, preserving step fields
+            // and leaving `lb` at the pushed contacts.
+            let alone = bench.rust_record(&format!("{inputs}process 1\nstate\n"), Fault::None);
+            let state = alone.last().unwrap();
+            for key in *fields {
+                assert_eq!(field(state, key), field(expected, key), "{label}: {key}");
+            }
+            assert_eq!(field(state, "lb"), pushed.to_string(), "{label}: lb");
+            assert_eq!(sleep10(&alone), *short_waits, "{label}: short waits");
+
+            // L1: long push (700 ms) with the push stored (no end in C). Must
+            // not end on `DOWN_LONG` while the push is still down; ends at the
+            // first click event after release at 700 ms.
+            let long = bench.rust_record(
+                &format!("{with_push}buttons {pushed}\nat 700 buttons 0\nprocess 1\nstate\n"),
+                Fault::None,
+            );
+            let state = long.last().unwrap();
+            for key in *fields {
+                assert_eq!(
+                    field(state, key),
+                    field(expected, key),
+                    "{label} long: {key}"
+                );
+            }
+            assert_eq!(field(state, "lb"), pushed.to_string(), "{label} long: lb");
+            assert_eq!(sleep10(&long), *long_waits, "{label} long: waits");
+
+            // Part 4: a push that comes while the direction is held leaves no
+            // push in the stored state: C to the end.
             let script = format!(
                 "{without_push}buttons {direction}\nat 150 buttons {pushed}\nat 300 buttons {direction}\n\
                  at 900 buttons 0\nprocess 1\nstate\n"
             );
-            bench.check(&format!("{name} push while held"), &script, &mut reached);
+            bench.check(&format!("{label} push while held"), &script, &mut reached);
         }
+
+        // Menu boundary cases around dt = 500 ms: the fourth pass samples at
+        // 484 ms (dt = 430 ms < 500 ms), so the other direction at 455 ms
+        // (t = 477 ms) still ends in C and the port matches C to the end; from
+        // 465 ms (t = 487 ms) pass 5 samples at dt = 540 ms >= 500 ms so C
+        // never ends, while the port sees `DOWN_LONG` at pass 5 and ends on
+        // the release at pass 6.
+        let menu_base = format!("mode_menu\npoke selection 1\n{held}buttons 3\nat 100 buttons 0\n");
+        bench.check(
+            &format!("{target} menu way out at 455 ms"),
+            &format!("{menu_base}at 455 buttons 6\nat 600 buttons 0\nprocess 1\nstate\n"),
+            &mut reached,
+        );
+        let late = bench.rust_record(
+            &format!("{menu_base}at 465 buttons 6\nat 600 buttons 0\nprocess 1\nstate\n"),
+            Fault::None,
+        );
+        let late_state = late.last().unwrap();
+        let expected_menu = menu_plain.as_deref().unwrap();
+        for key in ["mode", "level", "menu", "sel"] {
+            assert_eq!(
+                field(late_state, key),
+                field(expected_menu, key),
+                "{target} menu 465 ms: {key}"
+            );
+        }
+        assert_eq!(field(late_state, "lb"), "3", "{target} menu 465 ms: lb");
+        assert_eq!(sleep10(&late), 6, "{target} menu 465 ms: waits");
 
         // Push and direction in one sample is a click for the menu
         // (ui.c:3083), with an end in C.
@@ -2345,6 +2395,11 @@ fn step_loops_end_at_the_release_of_the_push() {
             &format!("{target} menu, push and direction in one sample"),
             "mode_menu\npoke selection 1\nbuttons 3\nat 100 buttons 0\nprocess 1\nstate\n",
             &mut reached,
+        );
+        assert_reached(
+            target,
+            &reached,
+            &["sleep", "area", "cells_behind_menu", "redraw_marker"],
         );
     }
 }
