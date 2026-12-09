@@ -3539,6 +3539,50 @@ fn inputs_without_a_defined_c_result() {
                 );
             }
         }
+        // R51b LOW-1 (b): card grows past 65,535 while the browser is open
+        // (`file_count` already known at 65,535, card now 65,540): ordinals
+        // >= 65,535 are still never shown (C paints F65535..F65539 on its
+        // last page; Rust erases slots `15..per_page`).
+        {
+            let mut host = new();
+            host.command("poke card 1");
+            host.command("poke card_files 65535");
+            browser::mode_browser(&mut host, browser::format::S1P);
+            host.command("poke card_files 65540");
+            host.log.clear();
+            for line in [
+                "poke selection 0",
+                "buttons 2",
+                "process 1",
+                "buttons 0",
+                "process 1",
+                "state",
+            ] {
+                host.command(line);
+            }
+            assert!(
+                host.log
+                    .iter()
+                    .any(|line| line.ends_with(&hex(b"F65534.s1p"))),
+                "h4 {H4} grew past 65535: missing F65534.s1p"
+            );
+            for ord in 65_535u32..65_540 {
+                let name = hex(format!("F{ord:04}.s1p").as_bytes());
+                assert!(
+                    !host.log.iter().any(|line| line.ends_with(&name)),
+                    "h4 {H4} grew past 65535: ordinal {ord} must not be shown"
+                );
+            }
+            let footer_at = host.log.iter().position(|line| line == &footer).unwrap();
+            for place in last_files..per_page {
+                let [x, y, w, h, _] = browser::button_position(&board, 4 + place);
+                let fill = format!("fill {x} {y} {w} {h}");
+                assert!(
+                    host.log[..footer_at].contains(&fill),
+                    "h4 {H4} grew past 65535: missing erase {fill} for slot {place}"
+                );
+            }
+        }
         // Even if an adapter returns a wrapped `u16` count after painting page
         // 1 (65,536 -> 0, 65,537 -> 1), `draw_page` keeps `page_drawn` through
         // the erase loop and erases zero painted slots.
@@ -4011,6 +4055,53 @@ fn browser_matches_c() {
         let r_opendirs = r_stale.iter().filter(|l| l.starts_with("opendir ")).count();
         let c_opendirs = c_stale.iter().filter(|l| l.starts_with("opendir ")).count();
         assert_eq!((r_opendirs, c_opendirs), (5, 6), "{target} stale opendirs");
+
+        // R51b LOW-1 (a): busy-console behavior on stale last-page slot 16
+        // (ordinal 65,536, `direct = 1`). C's `(uint16_t)sel` passes the guard
+        // and sets `BROWSER_IMPORT_RETRY`, keeping the browser (and DEL) open
+        // and printing `Busy. Retry` once `direct = 0`. Rust treats the slot
+        // as empty: DEL mode leaves DEL and redraws (`ff=0, sel=-1`), normal
+        // mode closes (`mode=0`), neither shows `Busy. Retry`.
+        let busy_hex = hex(b"Busy. Retry");
+        let count_busy = |rec: &[String]| rec.iter().filter(|l| l.ends_with(&busy_hex)).count();
+        for del_mode in [true, false] {
+            let mut busy_stale = open(0, 65_521);
+            busy_stale += "poke selection 0\n";
+            lever(&mut busy_stale, 2);
+            busy_stale += "poke selection 3\n";
+            lever(&mut busy_stale, 2);
+            busy_stale += "poke selection 4\n";
+            lever(&mut busy_stale, 2);
+            if del_mode {
+                busy_stale += "poke selection 3\n";
+                lever(&mut busy_stale, 2);
+            }
+            busy_stale += "poke direct 1\npoke selection 20\n";
+            lever(&mut busy_stale, 2);
+            busy_stale += "poke direct 0\nprocess 1\nstate\n";
+            let c_rec = bench.c_record(&busy_stale);
+            let r_rec = bench.rust_record(&busy_stale, Fault::None);
+            let (c_end, r_end) = (c_rec.last().unwrap(), r_rec.last().unwrap());
+            assert_eq!(
+                count_busy(&c_rec),
+                1,
+                "{target} busy stale C del={del_mode}"
+            );
+            assert_eq!(
+                count_busy(&r_rec),
+                0,
+                "{target} busy stale Rust del={del_mode}"
+            );
+            if del_mode {
+                assert_eq!(field(c_end, "ff"), "1", "{target} C DEL kept");
+                assert_eq!(field(r_end, "ff"), "0", "{target} Rust DEL cleared");
+                assert_eq!(field(c_end, "sel"), "20", "{target} C sel kept");
+                assert_eq!(field(r_end, "sel"), "-1", "{target} Rust sel reset");
+            } else {
+                assert_eq!(field(c_end, "mode"), "3", "{target} C stays in browser");
+                assert_eq!(field(r_end, "mode"), "0", "{target} Rust closes browser");
+            }
+        }
 
         // MEDIUM-2: second page partly full (`files = per_page + 8`, buttons
         // `4..=11`): turn to page 2 by touching `RIGHT` (leaving `selection =
