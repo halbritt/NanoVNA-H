@@ -570,6 +570,17 @@ def experiment(
     print(
         f"{Path(path).name} {scenario} {'diagnostic PSP' if diagnostic else 'normal PSP'}: {scheduling}; PSP write {ptop - lows[0]} B{p_loc}, observed exception depth {ptop - exception_low} B, reserved {reserve} B; MSP write {mtop - lows[1]} B{m_loc}; audio {wakeups}, display transfers {display_cells}, button reads {button_reads}, USB {output[:120]!r}"
     )
+    # Interrupts use a basic frame on M0 and can use the extended FP frame on
+    # M4. Hardware rounds the interrupted PSP down to an eight-byte boundary.
+    frame = 104 if h4 else 32
+    deepest_entry = ptop - ((lows[0] & ~7) - frame)
+    observed_entry = ptop - exception_low  # Already includes the exception frame.
+    required = max(deepest_entry, observed_entry)
+    assert required <= 1744, (
+        f"{scenario}: {required} B exceeds the 1744 B PSP limit "
+        f"(stack low-water plus aligned exception {deepest_entry}, observed exception {observed_entry})"
+    )
+    print(f"PSP with exception: {required}/1744 B")
     if modal:
         assert scheduling == "done" and bus.sent and not usb_input
         irq = modal.serial
