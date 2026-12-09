@@ -17,6 +17,14 @@ host_test() {
     cargo test --locked --workspace --exclude nanovna-h --exclude nanovna-h4
 }
 
+size_probes() {
+    local manifest
+    for manifest in crates/vna-core/tests/{t06_size,t08c_size}/Cargo.toml; do
+        cargo build --manifest-path "$manifest" --locked --release --target "$h"
+        cargo build --manifest-path "$manifest" --locked --release --target "$h4" --features h4
+    done
+}
+
 build() {
     cargo build --locked --release --target "$1" --package "$2"
 }
@@ -33,6 +41,7 @@ case "${1:-}" in
     build-h) build "$h" nanovna-h ;;
     build-h4) build "$h4" nanovna-h4 ;;
     size) sizes ;;
+    size-probes) size_probes ;;
     stack|boundary)
         target="$CARGO_TARGET_DIR/stack"
         cargo build --locked --release --target "$h" -p nanovna-h --features stack-probe --target-dir "$target"
@@ -82,6 +91,6 @@ PYMAP
         build "$h4" nanovna-h4
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
-    check) checks/c-source-guard; host_test; sizes ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|e1|e1-h4|plain|stack|boundary|transport|negative|boot|check}" >&2; exit 2 ;;
+    check) checks/c-source-guard; host_test; size_probes; sizes ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|boot|check}" >&2; exit 2 ;;
 esac
