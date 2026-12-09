@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Thumb code and read-only data of the T08c probe for each board, next to the
 # share of ui.o in the C baseline images that the port replaces so far.
+# Then the runtime helpers and the deepest call chain of the probe (stack.py).
 # Usage: measure [--symbols]
 #
 # The probe links the setters of vna_core::app, vna_core::cal and
@@ -24,22 +25,11 @@ probe() { # board target [feature]
     work=$(mktemp -d "$CARGO_TARGET_DIR/probe.XXXXXXXX")
     object=$("$arm_bin/arm-none-eabi-ar" t "$archive" | grep '^t08c_size')
     (cd "$work" && "$arm_bin/arm-none-eabi-ar" x "$archive" "$object")
-    # A section carries the mangled path of its function or table: the module
-    # after "8vna_core" says whose it is.
-    "$arm_bin/arm-none-eabi-size" -A "$work/$object" | awk -v board="$1" -v show="${symbols:-}" '
-        $1 ~ /^\.(text|rodata)/ {
-            kind = $1 ~ /^\.text/ ? "text" : "rodata"
-            other = $1 ~ /8vna_core(3app|3cal|7storage|4math|3dsp|7runtime)/ && $1 !~ /8vna_core2ui/
-            size[kind, other] += $2
-            if (show) printf "  %5d %s %s\n", $2, other ? "base" : "ui  ", $1
-        }
-        $1 ~ /^\.(data|bss)/ { ram += $2 }
-        END {
-            printf "%s Rust probe, UI: text %d, rodata %d, total %d; static RAM %d\n", board,
-                size["text", 0], size["rodata", 0], size["text", 0] + size["rodata", 0], ram
-            printf "%s Rust probe, setters of the base modules (not UI): text %d, rodata %d\n", board,
-                size["text", 1], size["rodata", 1]
-        }'
+    "$arm_bin/arm-none-eabi-size" -A "$work/$object" > "$CARGO_TARGET_DIR/$1.sizes"
+    if [ -n "${symbols:-}" ]; then
+        awk -v board="$1" '$1 ~ /^\.(text|rodata|data|bss)/ { printf "%s %5d %s\n", board, $2, $1 }' \
+            "$CARGO_TARGET_DIR/$1.sizes"
+    fi
     # No panic may be linked: a panic path carries the core formatter.
     if "$arm_bin/arm-none-eabi-nm" -C "$work/$object" |
         grep -E 'core::panicking|core::fmt|4core9panicking|4core3fmt' >&2; then
@@ -48,11 +38,16 @@ probe() { # board target [feature]
     fi
     echo "$1 Rust probe: no core::panicking or core::fmt symbol; undefined runtime helpers:" \
         "$("$arm_bin/arm-none-eabi-nm" -u "$work/$object" | awk '$2 ~ /^(__aeabi|mem|__)/ { printf "%s ", $2 }')"
+    python3 stack.py "$arm_bin/arm-none-eabi-objdump" "$work/$object" | sed "s/^/$1 Rust probe, stack: /"
     rm -r "$work"
 }
 
 [ "${1:-}" = --symbols ] && symbols=1
 probe H thumbv6m-none-eabi
 probe H4 thumbv7em-none-eabihf h4
+# The areas of both sides. A section of the probe carries the mangled path of
+# its function or table, and the module in that path says whose it is.
+python3 split.py --probe "$CARGO_TARGET_DIR/H.sizes" "$CARGO_TARGET_DIR/H4.sizes"
+echo
 # The C side: the input sections of ui.o in the linker maps of the baseline.
-python3 split.py | tail -n 10
+python3 split.py | tail -n 11

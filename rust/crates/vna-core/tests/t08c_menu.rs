@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::process::Command;
 
 use t08c_common::{MENUS, build_oracle, unhex};
-use vna_core::ui::keypad;
+use vna_core::ui::{draw, keypad};
 
 use vna_core::ui::menu::{self as engine, Item};
 use vna_core::ui::menu_data::{ITEMS, cb, menu};
@@ -112,7 +112,9 @@ fn run_oracle(target: &str) -> Oracle {
             continue;
         }
         if fields[0] != "item" && fields[0] != "walk" {
-            oracle.other.push(fields.iter().map(|f| f.to_string()).collect());
+            oracle
+                .other
+                .push(fields.iter().map(|f| f.to_string()).collect());
             continue;
         }
         let label = match fields[5] {
@@ -236,6 +238,7 @@ fn check(target: &str, board: Board) {
 
     // The keypad tables: modes, layouts, button grids and the font of the board.
     let mut modes = 0;
+    let mut icons = 0;
     for record in &oracle.other {
         let number = |i: usize| record[i].parse::<i64>().unwrap();
         match record[0].as_str() {
@@ -248,8 +251,15 @@ fn check(target: &str, board: Board) {
                     record[1]
                 );
                 // C prints the name as a pattern: "%%" is one percent sign.
-                let name = String::from_utf8(unhex(&record[5])).unwrap().replace("%%", "%");
-                assert_eq!(keypad::name(mode), name.as_bytes(), "{target}: {}", record[1]);
+                let name = String::from_utf8(unhex(&record[5]))
+                    .unwrap()
+                    .replace("%%", "%");
+                assert_eq!(
+                    keypad::name(mode),
+                    name.as_bytes(),
+                    "{target}: {}",
+                    record[1]
+                );
                 modes += 1;
             }
             "kp" => {
@@ -265,12 +275,34 @@ fn check(target: &str, board: Board) {
                 assert_ne!(keys, unhex(&record[4]), "{target}: layout {layout}");
             }
             "keypos" => {
-                let layout = if number(1) == 0 { 0 } else { keypad::layout::TEXT };
-                let grid: Vec<i64> = keypad::grid(board, layout).iter().map(|&v| v as i64).collect();
-                assert_eq!(grid, [number(2), number(3), number(4), number(5)], "{target}");
+                let layout = if number(1) == 0 {
+                    0
+                } else {
+                    keypad::layout::TEXT
+                };
+                let grid: Vec<i64> = keypad::grid(board, layout)
+                    .iter()
+                    .map(|&v| v as i64)
+                    .collect();
+                assert_eq!(
+                    grid,
+                    [number(2), number(3), number(4), number(5)],
+                    "{target}"
+                );
+            }
+            "icons" => {
+                // `ICON_WIDTH`, `ICON_HEIGHT` and `ICON_SIZE` are 11, 11 and
+                // 14 in `draw`; the menu drawing is compared by events.
+                assert_eq!((number(1), number(2), number(3)), (11, 11, 14), "{target}");
+                assert_eq!(draw::ICONS.to_vec(), unhex(&record[4]), "{target}: icons");
+                icons += 1;
             }
             "font" => assert_eq!(
-                (board.font_width as i64, board.font_height as i64, board.small_font as i64),
+                (
+                    board.font_width as i64,
+                    board.font_height as i64,
+                    board.small_font as i64
+                ),
                 (number(1), number(2), number(3)),
                 "{target}: font"
             ),
@@ -278,6 +310,7 @@ fn check(target: &str, board: Board) {
         }
     }
     assert_eq!(modes, keypad::MODES.len(), "{target}: keypad modes");
+    assert_eq!(icons, 1, "{target}: the icon record");
 
     // Negative control: two items of the top menu in the wrong order are found.
     let mut reordered = ITEMS;

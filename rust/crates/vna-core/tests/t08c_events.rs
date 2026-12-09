@@ -26,8 +26,7 @@ use vna_core::cal;
 use vna_core::fmt::Decimal;
 use vna_core::storage::{Config, H_POINTS, H4_POINTS, Trace};
 use vna_core::ui::{
-    self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui, callbacks, draw, input, keypad,
-    menu,
+    self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui, callbacks, draw, input, keypad, menu,
 };
 
 /// Limits of one script on both sides. An input that the script never gives
@@ -44,7 +43,9 @@ const RECORD_BYTES: u64 = 256 << 20;
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// What the oracle prints about plot.c for the stand-ins of the Rust host.
@@ -512,7 +513,11 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             "draw" => draw::menu(self, number(1) as u32),
             "msg" => {
                 let a = number(1);
-                let text: Option<&[u8]> = if a & 0x10000 != 0 { None } else { Some(b"Text") };
+                let text: Option<&[u8]> = if a & 0x10000 != 0 {
+                    None
+                } else {
+                    Some(b"Text")
+                };
                 draw::message_box(self, Some(b"Head"), text, (a & 0xffff) as u32);
             }
             "apply_mode" => callbacks::apply_vna_mode(self, number(1) as u16, number(2) as u8),
@@ -603,7 +608,11 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         // the line just before, as C does with `palSetPad` and `palClearPad`.
         if let PinMode::OutputLow | PinMode::OutputHigh = mode {
             let level = self.levels[line as usize];
-            assert_eq!(level, Some(mode == PinMode::OutputHigh), "{line:?} {mode:?}");
+            assert_eq!(
+                level,
+                Some(mode == PinMode::OutputHigh),
+                "{line:?} {mode:?}"
+            );
         }
         let mode = match mode {
             PinMode::Input => "in",
@@ -647,8 +656,8 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         assert!(Self::BOARD.small_font);
         self.record(format!("font {}", small as u8));
     }
-    fn lcd_icon(&mut self, x: i16, y: i16, icon: u8) {
-        self.record(format!("icon {x} {y} {icon}"));
+    fn lcd_bitmap(&mut self, x: i16, y: i16, width: u8, height: u8, bitmap: &[u8]) {
+        self.record(format!("bitmap {x} {y} {width} {height} {}", hex(bitmap)));
     }
     fn lcd_digit(&mut self, glyph: u8, x: i16, y: i16) {
         self.record(format!("digit {glyph} {x} {y}"));
@@ -668,7 +677,11 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         // arguments. What it prints is the formatter's own check (T07).
         let mut real = [0; 64];
         let accepted = vna_core::fmt::format_buf(&mut real, pattern, args, Decimal::Dot);
-        assert!(accepted.is_ok(), "{:?}: {accepted:?}", String::from_utf8_lossy(pattern));
+        assert!(
+            accepted.is_ok(),
+            "{:?}: {accepted:?}",
+            String::from_utf8_lossy(pattern)
+        );
         let text = render(pattern, args);
         let length = text.len().min(out.len() - 1);
         out[..length].copy_from_slice(&text[..length]);
@@ -1127,12 +1140,35 @@ fn every_menu_item_matches_c() {
             target,
             &reached,
             &[
-                "area", "band_mode", "cal_collect", "cal_done", "cells_behind_menu",
-                "clear_config", "eterm_defaults", "flip", "freq_offset", "group_delay", "icon",
-                "load_properties", "marker_search", "marker_search_dir", "measure_mode",
-                "pending", "redraw_after_flip", "reset_console", "rtc_toggle", "save_config",
-                "save_slot", "serial_speed", "slot_range", "sleep", "synth_power",
-                "system_reset", "text", "toggle_stored", "value",
+                "area",
+                "band_mode",
+                "cal_collect",
+                "cal_done",
+                "cells_behind_menu",
+                "clear_config",
+                "eterm_defaults",
+                "flip",
+                "freq_offset",
+                "group_delay",
+                "bitmap",
+                "load_properties",
+                "marker_search",
+                "marker_search_dir",
+                "measure_mode",
+                "pending",
+                "redraw_after_flip",
+                "reset_console",
+                "rtc_toggle",
+                "save_config",
+                "save_slot",
+                "serial_speed",
+                "slot_range",
+                "sleep",
+                "synth_power",
+                "system_reset",
+                "text",
+                "toggle_stored",
+                "value",
             ],
         );
     }
@@ -1199,7 +1235,11 @@ fn every_trace_type_matches_c() {
             }
         }
         assert_eq!(found_menus, TYPE_MENUS.len(), "{target}");
-        assert_reached(target, &reached, &["group_delay", "value", "text", "icon"]);
+        assert_reached(
+            target,
+            &reached,
+            &["group_delay", "value", "text", "bitmap"],
+        );
     }
 }
 
@@ -1217,9 +1257,15 @@ fn every_measure_and_band_mode_matches_c() {
         // `MEASURE_END` is 8 (the rows of `menu_measure_list`, ui.c); the
         // band modes are the three names of `menu_band_sel_acb`.
         for measure in 0..8 {
-            let setup = format!("fill\npoke measure {measure}\npoke band_mode {}\n", measure % 3);
+            let setup = format!(
+                "fill\npoke measure {measure}\npoke band_mode {}\n",
+                measure % 3
+            );
             for (name, buttons) in &menus {
-                if !buttons.iter().any(|(callback, _)| CALLBACKS.contains(&callback.as_str())) {
+                if !buttons
+                    .iter()
+                    .any(|(callback, _)| CALLBACKS.contains(&callback.as_str()))
+                {
                     continue;
                 }
                 let mut script = String::new();
@@ -1232,7 +1278,11 @@ fn every_measure_and_band_mode_matches_c() {
                     );
                     lever(&mut script, 2);
                 }
-                bench.check(&format!("{target} measure {measure} {name}"), &script, &mut reached);
+                bench.check(
+                    &format!("{target} measure {measure} {name}"),
+                    &script,
+                    &mut reached,
+                );
                 scripts += 1;
             }
         }
@@ -1283,7 +1333,9 @@ fn menu_lever_matches_c() {
         let unswapped = bench.rust_record(&script, Fault::LeverNotSwapped);
         let flipped = c.iter().position(|line| line == "> poke vna_mode 0x90");
         let found = first_difference(&c, &unswapped).expect("an unswapped lever must differ");
-        let next_event = c[found..].iter().position(|line| line.starts_with("> process"));
+        let next_event = c[found..]
+            .iter()
+            .position(|line| line.starts_with("> process"));
         assert!(found > flipped.unwrap(), "{target}: line {found}");
         let events_between = c[flipped.unwrap()..found]
             .iter()
@@ -1349,7 +1401,11 @@ fn menu_touch_matches_c() {
         }
         let mut reached = BTreeSet::new();
         bench.check(&format!("{target} touch"), &script, &mut reached);
-        assert_reached(target, &reached, &["adc", "pin", "wdg", "claim", "sleep", "icon"]);
+        assert_reached(
+            target,
+            &reached,
+            &["adc", "pin", "wdg", "claim", "sleep", "bitmap"],
+        );
 
         // Negative control: the spin loop of `touch_wait_release` without its
         // service wait is found at the first pass that lost its wait.
@@ -1385,7 +1441,24 @@ fn keypad_matches_c() {
     let entries: [&[u8]; 9] = [
         &[1, 2, key::PERIOD, 5],
         &[key::MINUS, 3, key::PERIOD, key::PERIOD, 7, key::MINUS, 4],
-        &[9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, key::MINUS, key::BS, key::BS],
+        &[
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            9,
+            key::MINUS,
+            key::BS,
+            key::BS,
+        ],
         // Emptied again: the key that ends an entry then abandons it.
         &[4, 5, key::BS, key::BS],
         &[2, 3, 1, 2, 3, 1, 5, 9],
@@ -1535,11 +1608,21 @@ fn message_box_and_modes_match_c() {
         script += "set menu_display\nmode_menu\ndraw 0x5\ndraw 0x8000\ndraw 0\n";
         script += "set menu_trace\npoke selection 1\ndraw 0xffff\n";
         let mut reached = BTreeSet::new();
-        bench.check(&format!("{target} message box and modes"), &script, &mut reached);
+        bench.check(
+            &format!("{target} message box and modes"),
+            &script,
+            &mut reached,
+        );
         assert_reached(
             target,
             &reached,
-            &["flip", "marker_search", "redraw_after_flip", "reset_console", "sleep"],
+            &[
+                "flip",
+                "marker_search",
+                "redraw_after_flip",
+                "reset_console",
+                "sleep",
+            ],
         );
     }
 }
@@ -1551,5 +1634,8 @@ fn script_constants_match_the_port() {
     assert_eq!(sweep_mode::REMOTE_MODAL, 0x10);
     assert_eq!(sweep_mode::UI_MODE, 0x80);
     assert_eq!(vna_mode::FLIP_DISPLAY, 7);
-    assert_eq!(cal::APPLY | cal::INTERPOLATED | cal::ENHANCED_RESPONSE, 0x700);
+    assert_eq!(
+        cal::APPLY | cal::INTERPOLATED | cal::ENHANCED_RESPONSE,
+        0x700
+    );
 }

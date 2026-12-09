@@ -343,6 +343,9 @@ int main(int argc, char **argv) {
   printf("font\t%d\t%d\t%d\n", FONT_WIDTH, FONT_GET_HEIGHT, _USE_FONT_ != _USE_SMALL_FONT_);
   // The mode bits that `apply_VNA_mode` has a table row for.
   printf("modes\t%d\n", (int)COUNT(vna_mode_data));
+  printf("icons\t%d\t%d\t%d\t", ICON_WIDTH, ICON_HEIGHT, ICON_SIZE);
+  for (size_t i = 0; i < sizeof(button_icons); i++) printf("%02x", button_icons[i]);
+  putchar('\n');
   // The plot texts and trace properties that the event test gives to its Rust host.
   for (int t = 0; t < HOST_TRACE_TYPES; t++) {
     #undef trace_info_list
@@ -511,8 +514,11 @@ void lcd_set_background(uint16_t bg) { host_log("bg %d", bg); }
 void lcd_set_foreground(uint16_t fg) { host_log("fg %d", fg); }
 void lcd_fill(int x, int y, int w, int h) { host_log("fill %d %d %d %d", x, y, w, h); }
 void lcd_blitBitmap(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const uint8_t *bitmap) {
-  (void)width; (void)height;
-  host_log("icon %d %d %d", x, y, (int)((bitmap - button_icons) / (2 * ICON_HEIGHT)));
+  int bytes = ((width + 7) / 8) * height;
+  if (bytes > 64) { fprintf(stderr, "bitmap of %d bytes\n", bytes); exit(3); }
+  printf("bitmap %d %d %d %d ", x, y, width, height);
+  for (int i = 0; i < bytes; i++) printf("%02x", bitmap[i]);
+  putchar('\n');
 }
 void lcd_drawfont(uint8_t ch, int x, int y) { host_log("digit %d %d %d", ch, x, y); }
 int lcd_drawchar_size(uint8_t ch, int x, int y, uint8_t size) {

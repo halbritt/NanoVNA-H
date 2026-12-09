@@ -187,8 +187,9 @@ pub trait Host<const POINTS: usize> {
     /// `lcd_set_font`: the small font or the normal one. Called only where
     /// [`Board::small_font`] is set.
     fn lcd_font(&mut self, small: bool);
-    /// `lcd_blitBitmap` of one 11x11 button icon (`ICON_GET_DATA`, icons_menu.c).
-    fn lcd_icon(&mut self, x: i16, y: i16, icon: u8);
+    /// `lcd_blitBitmap`: a bitmap of `width` by `height` pixels. A row is
+    /// whole bytes, the left pixel in the high bit of the first byte.
+    fn lcd_bitmap(&mut self, x: i16, y: i16, width: u8, height: u8, bitmap: &[u8]);
     /// `lcd_drawfont`: one 16x22 glyph of the numeric font (`KP_*`, nanovna.h:795).
     fn lcd_digit(&mut self, glyph: u8, x: i16, y: i16);
     /// `lcd_drawchar_size`: one character of the normal font, enlarged.

@@ -3,10 +3,15 @@
 
 Each row is marked UI (task T08c), T09b (file formats, file flows and directory
 reading) or shared (one C function holds code of both). A UI row that the port
-does not replace before milestone M2 or M3 is marked "UI later". The sizes are
+does not replace before milestone M2 or M3 is marked "UI later"; a UI row whose
+content has another owner in the port is marked "UI elsewhere". The sizes are
 the input sections of ui.o in the linker maps, so the rows add up to the
-object's share of the image. Usage: split.py [H.map H4.map]; prints a Markdown
-table.
+object's share of the image.
+
+Usage: split.py [H.map H4.map] prints the table of symbols and the totals.
+       split.py --probe H.sizes H4.sizes prints the replaced part by area next
+       to the Rust probe, from the `size -A` listing of the probe object of
+       each board (see ./measure).
 """
 import collections
 import os
@@ -31,7 +36,114 @@ browser_get_button_pos browser_get_max browser_mode current_page file_count page
 ui_browser_lever ui_browser_touch ui_mode_browser save_retry_notice""".split())
 # The text of the save notice in `ui_process` comes with M3; its code is ported.
 LATER_KEYS = {("ui_process", "strings")}
+# The two interrupt handlers and their flag word. In the port the request
+# flags are behind `Host::requests` and belong to the sweep service (T06).
+ELSEWHERE = {"handle_button_interrupt", "handle_touch_interrupt", "operation_requested"}
 KIND = {"text": "code", "rodata": "rodata", "data": "data", "bss": "bss"}
+
+# The areas of the comparison with the Rust probe. With link-time optimization
+# a Rust function holds the functions that it calls once, so only groups of
+# functions can be set against each other.
+INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, TABLES, GLUE = (
+    "Buttons and touch", "Process, modes, menu and keypad engine", "Drawing",
+    "Menu callbacks", "Keypad callbacks", "Tables, texts and initial data",
+    "Probe only: `Host` methods and shared code")
+C_AREAS = {
+    INPUT: """btn_check btn_wait_release get_buttons touch_check touch_position
+        touch_prepare_sense touch_start_watchdog touch_stop_watchdog touch_wait_release
+        remote_touch_set""",
+    ENGINE: """ui_process ui_mode_keypad ui_mode_menu ui_mode_normal menu_invoke menu_move_back
+        menu_push_submenu ensure_selection current_menu_get_count ui_menu_lever ui_menu_touch
+        ui_keypad_lever ui_keypad_touch keypad_click period_pos""",
+    DRAWING: "ui_draw_button ui_message_box menu_draw keypad_draw_button",
+    MENU_CB: "apply_VNA_mode select_lever_mode ui_set_slot_label",
+    KEYPAD_CB: "keyboard_get_float keyboard_get_freq",
+}
+
+
+def c_area(symbol, kind):
+    """The area of a replaced UI symbol of ui.o."""
+    if kind in ("rodata", "data") or symbol == "(file scope)":
+        return TABLES
+    for area, names in C_AREAS.items():
+        if symbol in names.split():
+            return area
+    if symbol.startswith("input_"):
+        return KEYPAD_CB
+    if re.search(r"_a?cb$", symbol):
+        return MENU_CB
+    sys.exit(f"no area for the C symbol {symbol}")
+
+
+def rust_area(section):
+    """The area of a text or read-only section of the probe; None for the
+    setters of the base modules, whose C counterparts are not in ui.o."""
+    if re.search(r"8vna_core(3app|3cal|7storage|4math|3dsp|7runtime)", section) \
+            and "8vna_core2ui" not in section:
+        return None
+    if section.startswith(".rodata"):
+        return TABLES
+    exported = {"t08c_ui_process": ENGINE, "t08c_remote_touch_set": INPUT,
+                "t08c_touch_position": INPUT, "t08c_apply_vna_mode": MENU_CB,
+                "t08c_message_box": DRAWING}
+    if section[len(".text."):] in exported:
+        return exported[section[len(".text."):]]
+    path = re.search(r"8vna_core2ui(.*)", section)
+    if not path:
+        return GLUE  # `core` helpers and the code that the compiler outlines
+    names, rest = [], path.group(1)
+    while re.match(r"\d+", rest):
+        length = re.match(r"\d+", rest)
+        start = length.end()
+        names.append(rest[start:start + int(length.group(0))])
+        rest = rest[start + int(length.group(0)):]
+    module, function = names[0], names[1] if len(names) > 1 else ""
+    if module == "keypad":
+        return DRAWING if function == "draw_button" else KEYPAD_CB if function == "callback" else ENGINE
+    if (module, function) == ("menu", "draw"):
+        return DRAWING  # it holds `draw::menu`
+    areas = {"input": INPUT, "menu": ENGINE, "mode_normal": ENGINE, "process": ENGINE,
+             "draw": DRAWING, "callbacks": MENU_CB, "Host": GLUE}
+    if module not in areas:
+        sys.exit(f"no area for the probe section {section}")
+    return areas[module]
+
+
+def probe(paths):
+    """The areas of the replaced C part next to the probe of each board."""
+    maps = [BUILD + "/f072/H.map", BUILD + "/f303/H4.map"]
+    c = collections.defaultdict(lambda: [0, 0])
+    rust = collections.defaultdict(lambda: [0, 0])
+    base, ram = [0, 0], [0, 0]
+    for board in range(2):
+        for key, size in sections(maps[board]).items():
+            if label(key) == "UI" and key[1] != "bss":
+                c[c_area(*key)][board] += size
+        for line in open(paths[board]):
+            fields = line.split()
+            if len(fields) < 2 or not fields[1].isdigit():
+                continue
+            if re.match(r"^\.(data|bss)", fields[0]):
+                ram[board] += int(fields[1])
+            if not re.match(r"^\.(text|rodata)", fields[0]):
+                continue
+            area = rust_area(fields[0])
+            if area is None:
+                base[board] += int(fields[1])
+            else:
+                rust[area][board] += int(fields[1])
+    print("| Area | C, H | Rust, H | C, H4 | Rust, H4 |")
+    print("|---|---:|---:|---:|---:|")
+    for area in (INPUT, ENGINE, DRAWING, MENU_CB, KEYPAD_CB, TABLES, GLUE):
+        print(f"| {area} | {c[area][0]} | {rust[area][0]} | {c[area][1]} | {rust[area][1]} |")
+    totals = [sum(v[i] for v in c.values()) for i in range(2)], [sum(v[i] for v in rust.values()) for i in range(2)]
+    print(f"| Total | {totals[0][0]} | {totals[1][0]} | {totals[0][1]} | {totals[1][1]} |")
+    print()
+    for board, name in enumerate(("H", "H4")):
+        print(f"{name}: Rust {totals[1][board]} B, C {totals[0][board]} B, "
+              f"difference {totals[1][board] - totals[0][board]:+d} B; "
+              f"static RAM of the probe object {ram[board]} B; "
+              f"setters of the base modules, not counted: {base[board]} B")
 
 
 def sections(map_path):
@@ -63,16 +175,22 @@ def owner(symbol):
 
 
 def label(key):
-    later = key[0] in LATER or key in LATER_KEYS
-    return "UI later" if owner(key[0]) == "UI" and later else owner(key[0])
+    if owner(key[0]) != "UI":
+        return owner(key[0])
+    if key[0] in ELSEWHERE:
+        return "UI elsewhere"
+    return "UI later" if key[0] in LATER or key in LATER_KEYS else "UI"
 
 
 def main():
+    if sys.argv[1:2] == ["--probe"]:
+        return probe(sys.argv[2:4])
     maps = sys.argv[1:3] if len(sys.argv) == 3 else [BUILD + "/f072/H.map", BUILD + "/f303/H4.map"]
     h, h4 = sections(maps[0]), sections(maps[1])
     keys = list(h) + [key for key in h4 if key not in h]
     flash = collections.defaultdict(lambda: [0, 0])
     later = [0, 0]
+    elsewhere = [0, 0]
     ram = [0, 0]
     print("| Symbol | Kind | H | H4 | Owner |")
     print("|---|---|---:|---:|---|")
@@ -86,14 +204,18 @@ def main():
                 flash[owner(symbol)][board] += sizes[board]
                 if label(key) == "UI later":
                     later[board] += sizes[board]
+                if label(key) == "UI elsewhere":
+                    elsewhere[board] += sizes[board]
                 if kind == "data":
                     ram[board] += sizes[board]
         print(f"| `{symbol}` | {kind} | {sizes[0]} | {sizes[1]} | {label(key)} |")
     print()
     print("| Owner | H flash | H4 flash |")
     print("|---|---:|---:|")
-    print(f"| UI, replaced through M1 | {flash['UI'][0] - later[0]} | {flash['UI'][1] - later[1]} |")
+    replaced = [flash["UI"][board] - later[board] - elsewhere[board] for board in range(2)]
+    print(f"| UI, replaced through M1 | {replaced[0]} | {replaced[1]} |")
     print(f"| UI, later milestones | {later[0]} | {later[1]} |")
+    print(f"| UI, another owner in the port | {elsewhere[0]} | {elsewhere[1]} |")
     for name in ("UI", "shared", "T09b"):
         print(f"| {name} | {flash[name][0]} | {flash[name][1]} |")
     print(f"| ui.o | {sum(v[0] for v in flash.values())} | {sum(v[1] for v in flash.values())} |")

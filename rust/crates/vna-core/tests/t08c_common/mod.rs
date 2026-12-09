@@ -101,7 +101,10 @@ pub fn build_oracle(target: &str, tag: &str) -> PathBuf {
         ])
         .arg(format!("-I{}", baseline.join("tests/host/stubs").display()))
         .arg(format!("-I{}", baseline.display()))
-        .arg(format!("-I{}", baseline.join("NANOVNA_STM32_F072").display()))
+        .arg(format!(
+            "-I{}",
+            baseline.join("NANOVNA_STM32_F072").display()
+        ))
         .arg(crate_dir.join("src/ui/oracle.c"))
         .args(["-lm", "-Wl,--unresolved-symbols=ignore-all", "-o"])
         .arg(&executable);

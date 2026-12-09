@@ -44,9 +44,101 @@ pub(crate) mod icon {
     pub const CHECK_AUTO: i8 = 4;
 }
 
-/// `ICON_WIDTH`, `ICON_HEIGHT` and `ICON_SIZE`, icons_menu.c: both boards.
+/// `ICON_WIDTH`, `ICON_HEIGHT` and `ICON_SIZE`, icons_menu.c:70-72: both boards.
+const ICON_WIDTH: i32 = 11;
 const ICON_HEIGHT: i32 = 11;
 const ICON_SIZE: i32 = 14;
+/// The bytes of one icon: two a row.
+const ICON_BYTES: usize = 2 * ICON_HEIGHT as usize;
+
+/// `button_icons`, icons_menu.c:74: the icons of [`icon`], 11 rows each. A
+/// row is 16 bits, the left pixel in the high bit and the high byte first
+/// (`_BMP16`).
+pub static ICONS: [u8; 6 * ICON_BYTES] = icon_rows([
+    // `BUTTON_ICON_NOCHECK`
+    0b1111111111000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1111111111000000,
+    // `BUTTON_ICON_CHECK`
+    0b1111111111000000,
+    0b1000000000100000,
+    0b1000000001100000,
+    0b1000000011000000,
+    0b1000000110000000,
+    0b1010001101000000,
+    0b1011011001000000,
+    0b1001110001000000,
+    0b1000100001000000,
+    0b1000000001000000,
+    0b1111111111000000,
+    // `BUTTON_ICON_GROUP`
+    0b0000000000000000,
+    0b0001111000000000,
+    0b0010000100000000,
+    0b0100000010000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b1000000001000000,
+    0b0100000010000000,
+    0b0010000100000000,
+    0b0001111000000000,
+    // `BUTTON_ICON_GROUP_CHECKED`
+    0b0000000000000000,
+    0b0001111000000000,
+    0b0010000100000000,
+    0b0100110010000000,
+    0b1001111001000000,
+    0b1011111101000000,
+    0b1011111101000000,
+    0b1001111001000000,
+    0b0100110010000000,
+    0b0010000100000000,
+    0b0001111000000000,
+    // `BUTTON_ICON_CHECK_AUTO`
+    0b1111111111100000,
+    0b1000000000100000,
+    0b1000111110100000,
+    0b1001100110100000,
+    0b1011000110100000,
+    0b1011000110100000,
+    0b1011111110100000,
+    0b1011000110100000,
+    0b1011000110100000,
+    0b1000000000100000,
+    0b1111111111100000,
+    // `BUTTON_ICON_CHECK_MANUAL`
+    0b1111111111100000,
+    0b1000000000100000,
+    0b1011000110100000,
+    0b1011000110100000,
+    0b1011101110100000,
+    0b1011111110100000,
+    0b1011010110100000,
+    0b1011010110100000,
+    0b1011000110100000,
+    0b1000000000100000,
+    0b1111111111100000,
+]);
+
+const fn icon_rows(rows: [u16; 66]) -> [u8; 6 * ICON_BYTES] {
+    let mut bytes = [0; 6 * ICON_BYTES];
+    let mut row = 0;
+    while row < rows.len() {
+        bytes[2 * row] = (rows[row] >> 8) as u8;
+        bytes[2 * row + 1] = rows[row] as u8;
+        row += 1;
+    }
+    bytes
+}
 /// `MENU_BUTTON_BORDER`, `MENU_TEXT_OFFSET` and `MENU_ICON_OFFSET`, nanovna.h:648-663.
 const MENU_BORDER: i32 = 1;
 const MENU_TEXT_OFFSET: i32 = 6;
@@ -263,10 +355,14 @@ pub fn menu<const POINTS: usize, H: Host<POINTS>>(host: &mut H, mask: u32) {
             button(host, left, y, width, height, &b);
             let mut text_x = left + MENU_BORDER + MENU_TEXT_OFFSET;
             if b.icon >= 0 {
-                host.lcd_icon(
+                // `ICON_GET_DATA`, icons_menu.c:73.
+                let start = b.icon as usize * ICON_BYTES;
+                host.lcd_bitmap(
                     (left + MENU_BORDER + MENU_ICON_OFFSET) as i16,
                     (y + (height - ICON_HEIGHT) / 2) as i16,
-                    b.icon as u8,
+                    ICON_WIDTH as u8,
+                    ICON_HEIGHT as u8,
+                    ICONS.get(start..start + ICON_BYTES).unwrap_or(&[]),
                 );
                 text_x = left + MENU_BORDER + MENU_ICON_OFFSET + ICON_SIZE;
             }

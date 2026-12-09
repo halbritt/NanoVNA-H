@@ -49,12 +49,19 @@ unsafe extern "C" {
     fn lcd_fill(x: i16, y: i16, width: i16, height: i16);
     fn lcd_text(x: i16, y: i16, text: *const u8, len: usize);
     fn lcd_font(small: bool);
-    fn lcd_icon(x: i16, y: i16, icon: u8);
+    fn lcd_bitmap(x: i16, y: i16, width: u8, height: u8, bitmap: *const u8, len: usize);
     fn lcd_digit(glyph: u8, x: i16, y: i16);
     fn lcd_char_size(character: u8, x: i16, y: i16, size: u8);
     fn lcd_text_size(text: *const u8, len: usize, x: i16, y: i16, size: u8);
     fn lcd_set_flip(flip: bool);
-    fn fmt_format(out: *mut u8, size: usize, pattern: *const u8, len: usize, args: *const Arg<'_>, count: usize) -> usize;
+    fn fmt_format(
+        out: *mut u8,
+        size: usize,
+        pattern: *const u8,
+        len: usize,
+        args: *const Arg<'_>,
+        count: usize,
+    ) -> usize;
     fn fmt_parse_float(text: *const u8, len: usize) -> f32;
     fn fmt_parse_uint(text: *const u8, len: usize) -> u32;
     fn plot_set_area_size(width: u16, height: u16);
@@ -63,7 +70,13 @@ unsafe extern "C" {
     fn plot_trace_type_name(kind: u8, smith: i8, len: &mut usize) -> *const u8;
     fn plot_smith_format_name(format: u8, len: &mut usize) -> *const u8;
     fn plot_trace_symbol(kind: u8, len: &mut usize) -> *const u8;
-    fn plot_trace_value(image: &mut Image, kind: u8, channel: u8, index: u16, value: &mut f32) -> bool;
+    fn plot_trace_value(
+        image: &mut Image,
+        kind: u8,
+        channel: u8,
+        index: u16,
+        value: &mut f32,
+    ) -> bool;
     fn plot_group_delay(image: &mut Image, channel: u8, index: u16) -> f32;
     fn plot_marker_search(image: &mut Image);
     fn plot_marker_search_dir(image: &mut Image, from: u16, direction: i8);
@@ -182,8 +195,8 @@ impl Host<POINTS> for Image {
     fn lcd_font(&mut self, small: bool) {
         unsafe { lcd_font(small) }
     }
-    fn lcd_icon(&mut self, x: i16, y: i16, icon: u8) {
-        unsafe { lcd_icon(x, y, icon) }
+    fn lcd_bitmap(&mut self, x: i16, y: i16, width: u8, height: u8, bitmap: &[u8]) {
+        unsafe { lcd_bitmap(x, y, width, height, bitmap.as_ptr(), bitmap.len()) }
     }
     fn lcd_digit(&mut self, glyph: u8, x: i16, y: i16) {
         unsafe { lcd_digit(glyph, x, y) }
@@ -198,7 +211,16 @@ impl Host<POINTS> for Image {
         unsafe { lcd_set_flip(flip) }
     }
     fn format(&mut self, out: &mut [u8], pattern: &[u8], args: &[Arg<'_>]) -> usize {
-        unsafe { fmt_format(out.as_mut_ptr(), out.len(), pattern.as_ptr(), pattern.len(), args.as_ptr(), args.len()) }
+        unsafe {
+            fmt_format(
+                out.as_mut_ptr(),
+                out.len(),
+                pattern.as_ptr(),
+                pattern.len(),
+                args.as_ptr(),
+                args.len(),
+            )
+        }
     }
     fn parse_float(&mut self, text: &[u8]) -> f32 {
         unsafe { fmt_parse_float(text.as_ptr(), text.len()) }
@@ -343,30 +365,33 @@ macro_rules! export {
 }
 
 export! {
-    // What ui.o exports, and what the unported modes and screens call.
+    // What other modules call in ui.o, of the part that is ported: main.c
+    // calls `ui_process` (:308), `apply_VNA_mode` (:699), `touch_position`
+    // (:2717), `remote_touch_set` (:3039, :3049) and `ui_message_box` (:3139).
+    // Every other ported function is called inside ui.o only, and is reached
+    // here through `ui::process` as it is in the image.
     t08c_ui_process(image) { ui::process(image) }
     t08c_remote_touch_set(image, state: u8, x: i16, y: i16) -> u8 { ui::input::remote_touch_set(image, state, x, y) }
-    t08c_ui_mode_normal(image) { ui::mode_normal(image) }
-    t08c_ui_mode_menu(image) { ui::menu::mode_menu(image) }
-    t08c_ui_mode_keypad(image, mode: u8) { ui::keypad::mode_keypad(image, mode) }
-    t08c_menu_move_back(image, leave_ui: bool) { ui::menu::move_back(image, leave_ui) }
-    t08c_menu_push_submenu(image, submenu: u16) { ui::menu::push_submenu(image, submenu) }
-    t08c_menu_set_submenu(image, submenu: u16) { ui::menu::set_submenu(image, submenu) }
-    t08c_menu_draw(image, mask: u32) { ui::draw::menu(image, mask) }
     t08c_apply_vna_mode(image, index: u16, operation: u8) { ui::callbacks::apply_vna_mode(image, index, operation) }
-    t08c_btn_check(image) -> u8 { ui::input::btn_check(image) }
-    t08c_btn_wait_release(image) -> u8 { ui::input::btn_wait_release(image) }
-    t08c_touch_check(image) -> u8 { ui::input::touch_check(image) }
-    t08c_touch_wait_release(image) { ui::input::touch_wait_release(image) }
     t08c_touch_position(image, out: &mut [i16; 2]) { let (x, y) = ui::input::touch_position(image); *out = [x, y]; }
-    t08c_touch_stop_watchdog(image) { ui::input::touch_stop_watchdog(image) }
-    t08c_touch_prepare_sense(image) { ui::input::touch_prepare_sense(image) }
 }
 
 /// `ui_message_box`, ui.c:542, with both texts.
 #[unsafe(no_mangle)]
-pub extern "C" fn t08c_message_box(image: &mut Image, header: *const u8, header_len: usize, body: *const u8, body_len: usize, delay_ms: u32) {
-    ui::draw::message_box(image, Some(text(header, header_len)), Some(text(body, body_len)), delay_ms);
+pub extern "C" fn t08c_message_box(
+    image: &mut Image,
+    header: *const u8,
+    header_len: usize,
+    body: *const u8,
+    body_len: usize,
+    delay_ms: u32,
+) {
+    ui::draw::message_box(
+        image,
+        Some(text(header, header_len)),
+        Some(text(body, body_len)),
+        delay_ms,
+    );
 }
 
 #[panic_handler]

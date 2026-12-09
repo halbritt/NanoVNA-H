@@ -69,11 +69,7 @@ fn check(b: &mut Button, on: bool) {
 }
 
 fn group(b: &mut Button, on: bool) {
-    b.icon = if on {
-        icon::GROUP_CHECKED
-    } else {
-        icon::GROUP
-    };
+    b.icon = if on { icon::GROUP_CHECKED } else { icon::GROUP };
 }
 
 fn bit(index: u8) -> u32 {
@@ -97,7 +93,11 @@ pub(crate) fn select_lever_mode<const POINTS: usize, H: Host<POINTS>>(
 /// `apply_VNA_mode`, ui.c:1083: clear, set or toggle one bit of the stored
 /// mode word, then do what the change needs. The console command `vna_mode`
 /// calls it too.
-pub fn apply_vna_mode<const POINTS: usize, H: Host<POINTS>>(host: &mut H, index: u16, operation: u8) {
+pub fn apply_vna_mode<const POINTS: usize, H: Host<POINTS>>(
+    host: &mut H,
+    index: u16,
+    operation: u8,
+) {
     let app = host.app();
     let mask = 1u32.checked_shl(index as u32).unwrap_or(0) as u16;
     let old = app.config.mode;
@@ -340,12 +340,19 @@ fn auto_scale<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     }
     let app = host.app();
     app.set_trace_scale(current, step);
-    app.set_trace_refpos(current, NGRIDY / 2.0 - ((middle / step + 0.5) as i32) as f32);
+    app.set_trace_refpos(
+        current,
+        NGRIDY / 2.0 - ((middle / step + 0.5) as i32) as f32,
+    );
     mode_normal(host);
 }
 
 /// `menu_format_acb`, ui.c:959. The high bit of `data` selects S21.
-fn format<const POINTS: usize, H: Host<POINTS>>(host: &mut H, data: u8, button: Option<&mut Button>) {
+fn format<const POINTS: usize, H: Host<POINTS>>(
+    host: &mut H,
+    data: u8,
+    button: Option<&mut Button>,
+) {
     let app = host.app();
     let current = app.props.current_trace as usize;
     let Some(&trace) = app.props.traces.get(current) else {
@@ -573,11 +580,18 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
                 app.request_to_redraw(redraw::CAL_STATUS);
                 return;
             };
-            check(b, app.props.calibration_status & cal::ENHANCED_RESPONSE != 0);
+            check(
+                b,
+                app.props.calibration_status & cal::ENHANCED_RESPONSE != 0,
+            );
         }
         cb::TRACE_ACB => {
             let current = app.props.current_trace;
-            let enabled = app.props.traces.get(data as usize).is_some_and(|t| t.enabled != 0);
+            let enabled = app
+                .props
+                .traces
+                .get(data as usize)
+                .is_some_and(|t| t.enabled != 0);
             let Some(b) = button else {
                 if enabled && data as i8 != current {
                     app.set_active_trace(data as i8);
@@ -766,14 +780,20 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
             let Some(b) = button else {
                 host.set_measure_mode(data);
                 let mode = host.app().props.measurement as usize;
-                set_submenu(host, MEASURE_MENUS.get(mode).copied().unwrap_or(menus::MEASURE));
+                set_submenu(
+                    host,
+                    MEASURE_MENUS.get(mode).copied().unwrap_or(menus::MEASURE),
+                );
                 return;
             };
             group(b, app.props.measurement == data);
         }
         cb::MARKER_SEARCH_DIR_CB => {
             let props = &app.props;
-            let from = props.markers.get(props.active_marker as usize).map_or(0, |m| m.index);
+            let from = props
+                .markers
+                .get(props.active_marker as usize)
+                .map_or(0, |m| m.index);
             host.marker_search_dir(from, if data == MK_SEARCH_RIGHT { 1 } else { -1 });
             host.app().props.mode &= !props_mode::TD_MARKER_TRACK;
         }
@@ -872,7 +892,10 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
         }
         cb::MEASURE_CB => {
             let mode = app.props.measurement as usize;
-            push_submenu(host, MEASURE_MENUS.get(mode).copied().unwrap_or(menus::MEASURE));
+            push_submenu(
+                host,
+                MEASURE_MENUS.get(mode).copied().unwrap_or(menus::MEASURE),
+            );
         }
         cb::PAUSE_ACB => {
             let Some(b) = button else {

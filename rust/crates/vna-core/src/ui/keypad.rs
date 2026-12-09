@@ -108,8 +108,11 @@ mod cb {
 }
 
 /// One row of `keypads_mode_tbl`, ui.c:3505: the layout, the callback, its
-/// argument and the number of the name in [`NAMES`].
+/// argument and the number of the name in [`NAMES`]. A row is one aligned
+/// word, so that a copy of it is one load on Cortex-M0 and not a call of the
+/// unaligned read helper.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C, align(4))]
 pub struct Mode {
     pub layout: u8,
     pub data: u8,
@@ -180,7 +183,10 @@ pub fn name(mode: Mode) -> &'static [u8] {
 
 fn current<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> Mode {
     let at = host.ui().keypad_mode as usize;
-    MODES.get(at).copied().unwrap_or(row(layout::FREQ, 0, cb::FREQ, 0))
+    MODES
+        .get(at)
+        .copied()
+        .unwrap_or(row(layout::FREQ, 0, cb::FREQ, 0))
 }
 
 /// The number of buttons of a layout.
@@ -389,11 +395,17 @@ fn num_click<const POINTS: usize, H: Host<POINTS>>(host: &mut H, glyph: u8) -> C
         }
         index -= 1;
     } else if glyph == key::MINUS {
+        // The two `memmove` of ui.c:3684 and 3688, by bytes: a slice copy
+        // would bring its range checks and their panic path.
         if at(buffer, 0) == b'-' {
-            buffer.copy_within(1..=NUMINPUT_LEN, 0);
+            for i in 0..NUMINPUT_LEN {
+                put(buffer, i, at(buffer, i + 1));
+            }
             index = index.wrapping_sub(1);
         } else {
-            buffer.copy_within(0..NUMINPUT_LEN, 1);
+            for i in (0..NUMINPUT_LEN).rev() {
+                put(buffer, i + 1, at(buffer, i));
+            }
             put(buffer, 0, b'-');
             if index < limit {
                 index += 1;
@@ -422,7 +434,11 @@ fn text_click<const POINTS: usize, H: Host<POINTS>>(host: &mut H, character: u8)
     let buffer = &mut host.ui().kp_buf;
     let mut index = length(buffer);
     if character == key::TEXT_ENTER {
-        return if index == 0 { Click::Cancel } else { Click::Done };
+        return if index == 0 {
+            Click::Cancel
+        } else {
+            Click::Done
+        };
     }
     if character == key::TEXT_BACK {
         if index == 0 {
@@ -657,7 +673,12 @@ pub(crate) fn callback<const POINTS: usize, H: Host<POINTS>>(
                 host.app().set_electrical_delay(channel, value);
                 return;
             };
-            let delay = app.props.electrical_delay.get(channel).copied().unwrap_or(0.0);
+            let delay = app
+                .props
+                .electrical_delay
+                .get(channel)
+                .copied()
+                .unwrap_or(0.0);
             b.print(
                 host,
                 b"E-DELAY S%d1\n \x02\x19%.7Fs",
@@ -691,7 +712,11 @@ pub(crate) fn callback<const POINTS: usize, H: Host<POINTS>>(
                 b.print(
                     host,
                     b"%s\n \x02\x19%.4F%s",
-                    &[Arg::Str(b"CABLE LENGTH"), Arg::Float(metres), Arg::Str(b"m")],
+                    &[
+                        Arg::Str(b"CABLE LENGTH"),
+                        Arg::Float(metres),
+                        Arg::Str(b"m"),
+                    ],
                 );
             }
         }
@@ -793,7 +818,11 @@ fn amplitude<const POINTS: usize, H: Host<POINTS>>(
         bottom = value;
     }
     scale = (top - bottom) / NGRIDY;
-    let reference = if top == bottom { -value } else { -bottom / scale };
+    let reference = if top == bottom {
+        -value
+    } else {
+        -bottom / scale
+    };
     let app = host.app();
     app.set_trace_scale(current, scale);
     app.set_trace_refpos(current, reference);
