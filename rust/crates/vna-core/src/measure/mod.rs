@@ -36,6 +36,8 @@ use cell::Cell;
 pub const UPDATE_SWEEP: u8 = 1 << 0;
 /// `MEASURE_UPD_FREQ`: the active marker moved.
 pub const UPDATE_FREQUENCY: u8 = 1 << 1;
+/// `MARKERS_MAX`.
+const MARKERS: u8 = 8;
 
 /// What the modules read from the instrument state and move in it. Each method
 /// names the C object or function it stands for.
@@ -50,7 +52,7 @@ pub trait Instrument {
     fn sweep_points(&self) -> u16;
     /// `frequency0` and `frequency1`, the configured ends of the sweep.
     fn sweep_range(&self) -> (u32, u32);
-    /// `getFrequency`.
+    /// `getFrequency`. The modules ask only for indexes below `sweep_points`.
     fn frequency(&self, index: u16) -> u32;
     /// `getFrequencyStep`.
     fn frequency_step(&self) -> u32;
@@ -59,7 +61,8 @@ pub trait Instrument {
     fn sample(&self, channel: usize, index: u16) -> [f32; 2];
     /// `active_marker`; -1 when there is none.
     fn active_marker(&self) -> i8;
-    /// `markers[marker].index`, for the active marker.
+    /// `markers[marker].index`, asked only for a marker from 0 to 7. Any
+    /// stored value will do: the modules bound it.
     fn marker_index(&self, marker: i8) -> u16;
     /// `get_marker_frequency`: 0 when `marker` is out of range.
     fn marker_frequency(&self, marker: i8) -> u32;
@@ -88,6 +91,13 @@ pub trait CellText {
     /// in the current cell, with `cell_printf`'s clip test. `pattern` can hold
     /// firmware glyph bytes.
     fn print(&mut self, x: i32, y: i32, pattern: &[u8], args: &[Arg]);
+}
+
+/// The point of the sweep that `marker` is on. The stored index is saved device
+/// state, which C uses unchecked: it can lie past the sweep.
+fn marker_point<I: Instrument>(instrument: &I, marker: i8) -> u16 {
+    let last = instrument.sweep_points().saturating_sub(1);
+    instrument.marker_index(marker).min(last)
 }
 
 /// `STR_MEASURE_X`, `_Y`, `_WIDTH`, `_HEIGHT` and `CELLHEIGHT` of one board.

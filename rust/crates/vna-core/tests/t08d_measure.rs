@@ -285,6 +285,46 @@ fn channels_of_each_mode_match_c() {
     assert_eq!(c, Some(rust.join(" ").as_str()));
 }
 
+/// Saved marker state can hold an index past the sweep (C then reads old samples
+/// or extrapolates) and a marker number past the eight. The module uses the last
+/// point, or no marker: the World's accessors assert both, so an adapter that
+/// indexes arrays cannot be made to panic.
+#[test]
+fn stored_marker_state_out_of_range() {
+    // Mismatched everywhere but at the last point.
+    let mut s11 = vec![[0.9f32.to_bits(), 0]; 101];
+    s11[100] = [0, 0];
+    let s21 = vec![[0, 0]; 101];
+    let setup = Setup {
+        h4: false,
+        points: 101,
+        f0: 1_000_000,
+        f1: 2_000_000,
+        time: false,
+        active: 0,
+        vf: 70,
+        r: 50.0,
+        length: 0.0,
+        markers: [(60_000, 1_000_000); 8],
+    };
+    // "at %.4FHz" of the cable loss line: the last point, or no marker.
+    for (active, loss_at) in [(0, 2_000_000.0), (100, 0.0)] {
+        let mut bench = Bench::new(Setup { active, ..setup }, [&s11, &s21]);
+        let mut log = Lines::default();
+        for op in [Op::Mode(1), Op::Prepare, Op::Draw(0, 64)] {
+            bench.step(op, &mut log);
+        }
+        let none_needed = r#"print 10 28 "No need for LC match""#;
+        assert!(log.0.iter().any(|l| l == none_needed), "{:?}", log.0);
+        let mut log = Lines::default();
+        for op in [Op::Mode(6), Op::Prepare, Op::Draw(0, 64)] {
+            bench.step(op, &mut log);
+        }
+        let loss = log.0.iter().find(|l| l.contains("\"Loss = ")).unwrap();
+        assert!(loss.ends_with(&format!(" f{}", float(loss_at))), "{loss}");
+    }
+}
+
 /// Where C would read through a null pointer or the previous module's bytes,
 /// the port prints an empty header and zeros.
 #[test]

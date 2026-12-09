@@ -2,7 +2,7 @@
 
 use super::cell::Cell;
 use super::search::quadratic;
-use super::{Arg, Board, CellText, Instrument, Layout, Redraw, values};
+use super::{Arg, Board, CellText, Instrument, Layout, Redraw, marker_point, values};
 
 /// One L network, as reactances in ohms (`t_lc_match`).
 #[derive(Clone, Copy, Default)]
@@ -35,7 +35,7 @@ impl LcMatch {
         }
         self.r0 = values::PORT_Z;
         self.hz = hz;
-        let load = instrument.sample(0, instrument.marker_index(marker));
+        let load = instrument.sample(0, marker_point(instrument, marker));
         self.count = self.solve(load, board.sqrtf);
         Redraw::rows(6)
     }

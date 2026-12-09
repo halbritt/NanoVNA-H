@@ -80,6 +80,8 @@ impl Instrument for World<'_> {
         (self.setup.f0, self.setup.f1)
     }
     fn frequency(&self, index: u16) -> u32 {
+        // The module promises to stay inside the sweep.
+        assert!(index < self.setup.points);
         let steps = u32::from(self.setup.points) - 1;
         let span = self.setup.f1.wrapping_sub(self.setup.f0);
         let (index, delta, error) = (u32::from(index), span / steps, span % steps);
@@ -100,7 +102,8 @@ impl Instrument for World<'_> {
         self.setup.active
     }
     fn marker_index(&self, marker: i8) -> u16 {
-        self.setup.markers.get(marker as usize).map_or(0, |m| m.0)
+        // Panics for a number outside 0..8, which the module promises not to ask.
+        self.setup.markers[marker as usize].0
     }
     fn marker_frequency(&self, marker: i8) -> u32 {
         self.setup.markers.get(marker as usize).map_or(0, |m| m.1)

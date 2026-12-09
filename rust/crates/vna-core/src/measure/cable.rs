@@ -2,7 +2,10 @@
 
 use super::cell::Cell;
 use super::search::{RIGHT, parabolic_regression, sample_at, search_value};
-use super::{Arg, Board, CellText, Instrument, Redraw, UPDATE_FREQUENCY, UPDATE_SWEEP, values};
+use super::{
+    Arg, Board, CellText, Instrument, MARKERS, Redraw, UPDATE_FREQUENCY, UPDATE_SWEEP,
+    marker_point, values,
+};
 
 /// `SPEED_OF_LIGHT` in m/s.
 const SPEED_OF_LIGHT: f32 = 299_792_458.0;
@@ -44,8 +47,9 @@ impl Cable {
             self.sweep(instrument, board, cable_length);
         }
         let marker = instrument.active_marker();
-        if flags & (UPDATE_SWEEP | UPDATE_FREQUENCY) != 0 && marker != -1 {
-            self.freq = instrument.frequency(instrument.marker_index(marker)) as f32;
+        // C tests for -1 only, and reads past its markers for other numbers.
+        if flags & (UPDATE_SWEEP | UPDATE_FREQUENCY) != 0 && (marker as u8) < MARKERS {
+            self.freq = instrument.frequency(marker_point(instrument, marker)) as f32;
             let ghz = self.freq * 1e-9;
             self.mloss = self.a + self.b * (board.sqrtf)(ghz) + self.c * ghz;
         }
