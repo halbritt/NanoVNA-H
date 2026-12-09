@@ -42,11 +42,16 @@ Built and verified before `rust/crates/vna-app` lands from T13:
   records, zero `FAIL` / `-> FAIL` lines and equal flash counts in `events.log`,
   candidate `lcd.trace` RAMWR/MADCTL invariants, byte-exact `*.rgb565` frames
   and `flash.bin`, strict tick-stripped `i2c.trace`, and console replies/floats
-  with `--allow-build-time-diff` normalizing only the `Build Time:` line on
-  `info` without skipping scenario assertions), full negative-control suite
-  (`--self-check`), and an AST reporting-site + regex/logic mutation audit
-  killing 100% of reporting sites with zero allow-list exemptions (executed
-  inside `tests/host-sim/run check` and standalone via `tests/host-sim/run mutants`).
+  — normalizing only the `Build Time:` line in place on `info` when
+  `--allow-build-time-diff` is passed, enforcing `expect-reply`,
+  `expect-capture`, and `expect-magnitude` uniformly across all commands
+  including `data`/`scan`; runner-level directives such as `expect-flash`,
+  `expect-complex`, `expect-tone`, and `expect-synth` are enforced through
+  `manifest.json` `exit_status == 0` and zero `-> FAIL` lines in `events.log`),
+  full negative-control suite (`--self-check`), and an AST reporting-site +
+  regex/logic mutation audit killing 100% of reporting sites with zero
+  allow-list exemptions (executed inside `tests/host-sim/run check` and
+  standalone via `tests/host-sim/run mutants`).
 
 ## Usage (host rule: 6 GiB memory cap, max 3 jobs)
 
