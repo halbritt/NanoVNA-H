@@ -1,8 +1,9 @@
-"""Compare the linked H4 instrument's I2C1 transactions with the later C fixture."""
+"""Record and check the linked H4 instrument's I2C1 transactions."""
 
+import argparse
+import hashlib
 import json
 from pathlib import Path
-import sys
 
 from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, arm_const as reg
 
@@ -15,44 +16,70 @@ BUSY, TXIS, TC, RXNE, STOPF, TCR = (1 << bit for bit in (15, 1, 6, 2, 5, 7))
 NACK, BERR, ARLO, OVR = (1 << bit for bit in (4, 8, 9, 10))
 RD, START, RELOAD, AUTOEND = (1 << bit for bit in (10, 13, 24, 25))
 TIMINGS = (0x01545064, 0x00AA2841)
+C_SOURCE = "4837afc9748ef1850fb997988d2f70001d916ee9"
+CLEAR_FLAGS = STOPF | NACK | BERR | ARLO | OVR
+RX_PATTERN = b"\x78\xa5"
 
 
 class Bus:
-    def __init__(self, uc, address, *, stall=0, busy_polls=0, fault_on=0, fault=0):
-        self.address = address
+    def __init__(self, uc, *, stall=0, busy_polls=0, fault_on=0, fault=0):
         self.stall, self.busy_polls = stall, busy_polls
         self.fault_on, self.fault = fault_on, fault
-        self.remaining = self.command = self.polls = 0
-        self.starts = self.berr_clears = self.pe_low_apb_reads = 0
-        self.sent = bytearray()
-        self.disabled = False
+        self.remaining = self.command = self.sticky_faults = 0
         self.hooks = [
             uc.hook_add(UC_HOOK_MEM_WRITE, self.write, begin=CR1, end=TXDR),
             uc.hook_add(UC_HOOK_MEM_READ, self.read, begin=CR1, end=RXDR),
         ]
 
+    def start_capture(self):
+        self.polls = self.berr_clears = self.pe_low_apb_reads = 0
+        self.phases, self.events = [], []
+
+    def release_stimulus(self):
+        # Preserve controller state and sticky flags for the following transfer.
+        self.stall = self.busy_polls = self.fault_on = self.fault = 0
+
     def write(self, uc, access, address, size, value, arg):
-        if address == CR1 and not value & 1:
-            self.disabled = True
-            self.remaining = self.command = 0
+        if address == CR1:
+            enabled = bool(value & 1)
+            self.events.append(["pe", enabled])
+            if not enabled:
+                self.remaining = self.command = 0
         elif address == CR2:
             assert word(uc, CR1) & 1 and not value & (1 << 14), hex(value)
-            assert value & 1023 == self.address << 1, hex(value)
             assert value & START or self.command & RELOAD, hex(value)
-            self.starts += bool(value & START)
-            self.command, self.remaining = value, (value >> 16) & 255
+            assert not value & ((1 << 11) | (1 << 12)), hex(value)
+            self.command, self.remaining = value, (value >> 16) & 0xFF
+            self.events.append(["phase", len(self.phases)])
+            self.phases.append(
+                dict(
+                    address=(value & 0x3FF) >> 1,
+                    direction="read" if value & RD else "write",
+                    nbytes=self.remaining,
+                    start=bool(value & START),
+                    reload=bool(value & RELOAD),
+                    autoend=bool(value & AUTOEND),
+                    payload=[],
+                )
+            )
         elif address == ICR:
-            self.berr_clears += value == BERR
+            self.sticky_faults &= ~value
+            if value == BERR:
+                self.berr_clears += 1
+            else:
+                self.events.append(["clear", value])
         elif address == TXDR:
             assert self.remaining and not self.command & RD
-            self.sent.append(value)
+            self.phases[-1]["payload"].append(value)
             self.remaining -= 1
         else:
             assert address != TIMINGR, "recovery must preserve TIMINGR"
 
     def read(self, uc, access, address, size, value, arg):
         if address == CR1:
-            self.pe_low_apb_reads += self.disabled and not word(uc, CR1) & 1
+            if self.events and self.events[-1] == ["pe", False]:
+                assert not word(uc, CR1) & 1
+                self.pe_low_apb_reads += 1
         elif address == ISR:
             if not self.command:
                 status = (
@@ -69,12 +96,15 @@ class Bus:
                 if status != STOPF:
                     status |= BUSY
                 if flag == self.fault_on:
-                    status |= self.fault
-            write_word(uc, ISR, status)
+                    self.sticky_faults |= self.fault
+            write_word(uc, ISR, status | self.sticky_faults)
         elif address == RXDR:
             assert self.remaining and self.command & RD
+            payload = self.phases[-1]["payload"]
+            value = RX_PATTERN[len(payload) % len(RX_PATTERN)]
+            payload.append(value)
             self.remaining -= 1
-            write_word(uc, RXDR, 0x78)
+            write_word(uc, RXDR, value)
 
     def close(self, uc):
         for hook in self.hooks:
@@ -89,8 +119,10 @@ def write_word(uc, address, value):
     uc.mem_write(address, (value & 0xFFFFFFFF).to_bytes(4, "little"))
 
 
-def transfer(uc, syms, start_tick, tx, rn, *, address=0x60, **stimulus):
-    bus = Bus(uc, address, **stimulus)
+def transfer(uc, syms, bus, start_tick, tx, rn, *, address=0x60):
+    bus.start_capture()
+    enabled_before = bool(word(uc, CR1) & 1)
+    faults_before = bus.sticky_faults
     syscnt = TIMER + 0x24
     write_word(uc, syscnt, start_tick)
 
@@ -121,33 +153,68 @@ def transfer(uc, syms, start_tick, tx, rn, *, address=0x60, **stimulus):
         assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH, "transfer failed to return"
     finally:
         uc.hook_del(clock)
-        bus.close(uc)
     result = uc.reg_read(reg.UC_ARM_REG_R0)
-    assert bus.sent == tx[: len(bus.sent)]
-    if result == 0:
-        assert bus.sent == tx and bytes(uc.mem_read(rxbuf, rn)) == b"\x78" * rn
+    phases = bus.phases
+    received = list(uc.mem_read(rxbuf, rn)) if rn else []
     return result, dict(
         ok=result == 0,
         polls=bus.polls,
         elapsed_ticks=bus.polls,
-        starts=bus.starts,
-        bytes_sent=len(bus.sent),
+        starts=sum(phase["start"] for phase in phases),
+        bytes_sent=sum(
+            len(phase["payload"]) for phase in phases if phase["direction"] == "write"
+        ),
         berr_clears=bus.berr_clears,
         pe_enabled_after=bool(word(uc, CR1) & 1),
         pe_low_apb_reads=bus.pe_low_apb_reads,
+        trace=dict(
+            pe_enabled_before=enabled_before,
+            faults_before=faults_before,
+            faults_after=bus.sticky_faults,
+            events=bus.events,
+            phases=phases,
+            rx_buffer=received,
+        ),
     )
 
 
-def main(image, fixture_path):
-    fixture = json.loads(Path(fixture_path).read_text())
-    assert fixture["c_commit"] == "4837afc9748ef1850fb997988d2f70001d916ee9"
-    assert (
-        tuple(
-            int(fixture["constants"][k], 16)
-            for k in ("stm32_i2c_init_t", "stm32_i2c_timingr")
-        )
-        == TIMINGS
+def phase(
+    address, direction, size, payload, *, start=True, reload=False, autoend=False
+):
+    return dict(
+        address=address,
+        direction=direction,
+        nbytes=size,
+        payload=list(payload),
+        start=start,
+        reload=reload,
+        autoend=autoend,
     )
+
+
+def check_trace(observed, expected, *, error=0, attempted=True, before=True):
+    # From C's i2c_begin/send/receive and wait at 4837afc. PE-off follows
+    # the last failed poll. Only a subsequent i2c_begin turns it back on.
+    events = [["pe", True], ["clear", CLEAR_FLAGS]] if attempted else []
+    events.extend(["phase", i] for i in range(len(expected)))
+    if attempted and error:
+        events.append(["pe", False])
+    trace = observed["trace"]
+    assert trace["phases"] == expected, (expected, trace["phases"])
+    assert trace["events"] == events, (events, trace["events"])
+    data = [
+        byte
+        for item in expected
+        if item["direction"] == "read"
+        for byte in item["payload"]
+    ]
+    assert trace["rx_buffer"] == data + [0] * (len(trace["rx_buffer"]) - len(data))
+    assert trace["pe_enabled_before"] == before
+    assert observed["pe_enabled_after"] == (not attempted or error == 0)
+    assert observed["pe_low_apb_reads"] == (3 if attempted and error else 0)
+
+
+def main(image, *, fixture_path=None, trace_path=None):
     uc, syms = run(image, True, stop_at_instrument=True)
     assert word(uc, TIMINGR) == TIMINGS[0]
     uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
@@ -155,32 +222,86 @@ def main(image, fixture_path):
     assert word(uc, TIMINGR) == TIMINGS[1]
     state = uc.context_save()
 
-    def check(case, error, tx=b"\x21\x67", rn=0, start_tick=0xFFFFFFF8, **stimulus):
+    transfer_data = b"\x21\x67"
+    select = b"\x21"
+    send = phase(0x60, "write", 2, transfer_data, autoend=True)
+    send_stalled = phase(0x60, "write", 2, [], autoend=True)
+    select_register = phase(0x18, "write", 1, select)
+    read_register = phase(0x18, "read", 1, b"\x78", autoend=True)
+
+    def check(
+        case,
+        expected,
+        error=0,
+        *,
+        tx=transfer_data,
+        rn=0,
+        address=0x60,
+        start_tick=0xFFFFFFF8,
+        berr_clears=0,
+        **stimulus,
+    ):
         uc.context_restore(state)
         write_word(uc, CR1, 1)
-        result, observed = transfer(uc, syms, start_tick, tx, rn, **stimulus)
-        assert result == error, (case, result, error)
-        actual.append(dict(id=case, **observed))
-        if error and observed["pe_low_apb_reads"]:
-            result, retry = transfer(uc, syms, start_tick, tx, rn)
-            assert result == 0 and retry["pe_enabled_after"], (case, retry)
+        bus = Bus(uc, **stimulus)
+        try:
+            result, observed = transfer(
+                uc, syms, bus, start_tick, tx, rn, address=address
+            )
+            assert result == error, (case, result, error)
+            attempted = bool(tx or rn)
+            check_trace(observed, expected, error=error, attempted=attempted)
+            assert observed["elapsed_ticks"] == (2001 if error == 2 else int(attempted))
+            assert observed["berr_clears"] == berr_clears
+            record = dict(id=case, error=result, **observed)
+            if attempted and error:
+                bus.release_stimulus()
+                retry_data = b"\x52\xa7"
+                result, retry = transfer(
+                    uc, syms, bus, start_tick + observed["elapsed_ticks"], retry_data, 2
+                )
+                assert result == 0, (case, retry)
+                check_trace(
+                    retry,
+                    [
+                        phase(0x60, "write", 2, retry_data),
+                        phase(0x60, "read", 2, b"\x78\xa5", autoend=True),
+                    ],
+                    before=False,
+                )
+                assert retry["polls"] == 1 and not retry["berr_clears"], (case, retry)
+                assert (
+                    retry["trace"]["faults_before"] == observed["trace"]["faults_after"]
+                )
+                assert not retry["trace"]["faults_after"], (case, retry)
+                record["retry"] = retry
+            actual.append(record)
+        finally:
+            bus.close(uc)
         assert word(uc, TIMINGR) == TIMINGS[1]
 
     actual = []
-    check("tx_normal_wrap", 0)
-    check("rx_repeated_start", 0, tx=b"\x21", rn=1, address=0x18)
-    check("invalid_len_rejected", 3, tx=b"", address=0x18, start_tick=100)
-    for phase, flag in (
-        ("busy", BUSY),
-        ("txis", TXIS),
-        ("tc", TC),
-        ("rxne", RXNE),
-        ("stopf", STOPF),
+    check("tx_normal_wrap", [send])
+    check(
+        "rx_repeated_start",
+        [select_register, read_register],
+        tx=select,
+        rn=1,
+        address=0x18,
+    )
+    check("invalid_len_rejected", [], 3, tx=b"", address=0x18, start_tick=100)
+    for name, flag, expected in (
+        ("busy", BUSY, []),
+        ("txis", TXIS, [phase(0x18, "write", 1, [])]),
+        ("tc", TC, [select_register]),
+        ("rxne", RXNE, [select_register, phase(0x18, "read", 1, [], autoend=True)]),
+        ("stopf", STOPF, [select_register, read_register]),
     ):
         check(
-            f"timeout_{phase}_20ms",
+            f"timeout_{name}_20ms",
+            expected,
             2,
-            tx=b"\x21",
+            tx=select,
             rn=1,
             stall=flag,
             address=0x18,
@@ -188,19 +309,34 @@ def main(image, fixture_path):
         )
     check(
         "shared_single_deadline_busy_then_txis",
+        [send_stalled],
         2,
         stall=TXIS,
         busy_polls=1201,
         start_tick=1000,
     )
-    check("spurious_berr_on_txis_succeeds", 0, fault_on=TXIS, fault=BERR)
-    check("spurious_berr_on_stopf_succeeds", 0, fault_on=STOPF, fault=BERR)
+    check(
+        "spurious_berr_on_txis_succeeds",
+        [send],
+        fault_on=TXIS,
+        fault=BERR,
+        berr_clears=2,
+    )
+    check(
+        "spurious_berr_on_stopf_succeeds",
+        [send],
+        fault_on=STOPF,
+        fault=BERR,
+        berr_clears=1,
+    )
     check(
         "spurious_berr_does_not_extend_deadline",
+        [send_stalled],
         2,
         stall=TXIS,
         fault_on=TXIS,
         fault=BERR,
+        berr_clears=2000,
         start_tick=0xFFFFFFFF - 500,
     )
     for name, fault, error in (
@@ -209,33 +345,68 @@ def main(image, fixture_path):
         ("late_final_byte_ovr_stopf", OVR, 3),
         ("berr_with_nack_stopf_aborts", BERR | NACK, 1),
     ):
-        check(name, error, fault_on=STOPF, fault=fault)
+        check(
+            name,
+            [send],
+            error,
+            fault_on=STOPF,
+            fault=fault,
+            berr_clears=int(bool(fault & BERR)),
+        )
     check(
         "nack_on_tc_before_repeated_start",
+        [select_register],
         1,
-        tx=b"\x21",
+        tx=select,
         rn=1,
         address=0x18,
         fault_on=TC,
         fault=NACK,
     )
 
-    expected = [
-        {k: v for k, v in case.items() if k != "source_commit"}
-        for case in fixture["cases"]
-    ]
-    for reference, observed in zip(expected, actual, strict=True):
-        assert observed == reference, (reference, observed)
+    if fixture_path:
+        fixture = json.loads(fixture_path.read_text())
+        assert fixture["c_commit"] == C_SOURCE
+        for reference, observed in zip(fixture["cases"], actual, strict=True):
+            scalar = {
+                k: v
+                for k, v in observed.items()
+                if k not in {"error", "trace", "retry"}
+            }
+            assert scalar == {
+                k: v for k, v in reference.items() if k != "source_commit"
+            }
+        print(f"{len(actual)} records matched the provisional C aggregates.")
 
     # The C case also rejects 256 bytes. The established Rust HAL supports
-    # reload across both phases, and its address-only transfer is rejected above.
-    result, reload = transfer(
-        uc, syms, 0xFFFFFFF8, bytes(range(256)), 257, busy_polls=13
+    # reload across both phases.
+    uc.context_restore(state)
+    write_word(uc, CR1, 1)
+    bus = Bus(uc, busy_polls=13)
+    try:
+        result, reload = transfer(uc, syms, bus, 0xFFFFFFF8, bytes(range(256)), 257)
+    finally:
+        bus.close(uc)
+    assert result == 0 and reload["polls"] == 13, reload
+    check_trace(
+        reload,
+        [
+            phase(0x60, "write", 255, range(255), reload=True),
+            phase(0x60, "write", 1, [255], start=False),
+            phase(0x60, "read", 255, b"\x78\xa5" * 127 + b"\x78", reload=True),
+            phase(0x60, "read", 2, b"\x78\xa5", start=False, autoend=True),
+        ],
     )
-    assert result == 0 and reload["starts"] == 2 and reload["polls"] == 13, reload
+    if trace_path:
+        evidence = {
+            "c_source": C_SOURCE,
+            "image_sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
+            "cases": actual,
+            "reload": reload,
+        }
+        trace_path.write_text(json.dumps(evidence, indent=2) + "\n")
     print(
-        f"{len(actual)} later C fixture records matched on the linked H4 instrument "
-        "(the length case uses an empty transfer)."
+        f"{len(actual)} H4 bus traces and all PE-reset retries matched independent expectations."
     )
     print(
         "Length difference: Rust rejects empty transfers and supports 256/257-byte reload; "
@@ -244,4 +415,13 @@ def main(image, fixture_path):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", type=Path)
+    parser.add_argument(
+        "fixture", type=Path, nargs="?", help="provisional C aggregates"
+    )
+    parser.add_argument(
+        "--trace", type=Path, help="write observed register and payload traces"
+    )
+    args = parser.parse_args()
+    main(args.image, fixture_path=args.fixture, trace_path=args.trace)

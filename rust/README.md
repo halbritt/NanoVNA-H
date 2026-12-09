@@ -22,14 +22,21 @@ A fault or timeout leaves PE low after three CR1 reads. The next transfer
 re-enables PE and clears stale flags with the same TIMINGR. H/F072 keeps its
 per-flag timeout, BERR failure and STOP/timing recovery.
 
-The separate H4 comparison uses later C source `4837afc` and the provisional
-fixture from `2ddb14d`. Run `rust/run instrument` with your chosen
-`CARGO_TARGET_DIR`, then extract
-`tests/reference-c-h4-4837afc/fixtures/h4-4837afc-i2c-v2.json` from that fixture
-commit with `git show`. Run
-`"$BOOT_PYTHON" -B rust/checks/h4_i2c.py "$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4" /path/to/fixture.json`.
-The linked production entry point is compared for outcomes, polling, STARTs,
-transmitted bytes, BERR clears and PE cleanup. The fixture's length case
-rejects both empty transfers and lengths above 255. H4 rejects the empty
-transfer and preserves the Rust HAL's 256/257-byte reload behavior, checked
-separately across counter wrap. The regular C baseline is `cb6427c`.
+Run `rust/run instrument` to link the H4 image. The standalone check compares
+the linked production entry point with independent expectations from C
+`4837afc:i2c_v2.c`. It records ordered START and reload phases with their
+7-bit addresses, direction, NBYTES, AUTOEND, TX/RX bytes and received buffers.
+After a fault, it carries the same peripheral state into a second transfer
+and checks PE re-enable, the flag clear, and the new payload.
+
+```sh
+"$BOOT_PYTHON" -B rust/checks/h4_i2c.py \
+  "$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4" \
+  --trace "$CARGO_TARGET_DIR/h4-i2c-traces.json"
+```
+
+An optional second positional argument loads the provisional `2ddb14d` JSON
+for aggregate diagnostics. Acceptance requires an independently approved
+fixture and judge. C rejects empty transfers and lengths above 255. H4 rejects
+the empty transfer and preserves the Rust HAL's 256/257-byte reload support,
+checked separately across counter wrap. The regular C baseline is `cb6427c`.
