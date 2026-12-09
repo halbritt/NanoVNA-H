@@ -1576,6 +1576,65 @@ mod storage_api {
         assert_eq!(store.slot_label(&flash, 1), None);
     }
 
+    /// A flash that no call may reach.
+    struct Untouched;
+
+    impl Flash for Untouched {
+        type Error = ();
+
+        fn view(&self, address: u32, _: usize) -> Result<&[u8], ()> {
+            panic!("a read at {address:#010x}")
+        }
+
+        fn erase_page(&mut self, address: u32) -> Result<(), ()> {
+            panic!("an erase at {address:#010x}")
+        }
+
+        fn program(&mut self, address: u32, _: &[u16]) -> Result<(), ()> {
+            panic!("a program at {address:#010x}")
+        }
+    }
+
+    /// Review R24c: a save to a slot that the board does not have is refused
+    /// before the record gets its magic and its checksum. On both boards and
+    /// both layouts it calls no flash function and changes nothing.
+    #[test]
+    fn a_save_to_a_slot_that_does_not_exist_changes_nothing() {
+        // Not the magic and the checksum of a sealed record.
+        const MARKS: (u32, u32) = (0x1234_5678, 0x9abc_def0);
+        let mut rng = Rng(0xa24_000d);
+        let mut record = h_record(&mut rng);
+        (record.magic, record.checksum) = MARKS;
+        for slot in [storage::H.slots(), storage::H.slots() + 1, 0x8000, u16::MAX] {
+            let mut store = Storage::new(storage::H);
+            assert_eq!(
+                store.save_slot(&mut Untouched, slot, &mut record),
+                Err(storage::Error::InvalidSlot)
+            );
+            assert_eq!((record.magic, record.checksum), MARKS, "H slot {slot}");
+            assert_eq!(store.last_slot(), Some(0));
+        }
+
+        let mut record = Box::<H4Properties>::default();
+        record.sweep_start = rng.next() as u32;
+        (record.magic, record.checksum) = MARKS;
+        for slot in [storage::H4.slots(), 0x8000, u16::MAX] {
+            let mut store = Storage::new(storage::H4);
+            assert_eq!(
+                store.save_slot(&mut Untouched, slot, &mut record),
+                Err(storage::Error::InvalidSlot)
+            );
+            assert_eq!((record.magic, record.checksum), MARKS, "H4 slot {slot}");
+            assert_eq!(store.last_slot(), Some(0));
+        }
+        // A slot that the board has is sealed and written: the test flash
+        // refuses the first call.
+        let caught = std::panic::catch_unwind(move || {
+            let _ = Storage::new(storage::H4).save_slot(&mut Untouched, 0, &mut record);
+        });
+        assert!(caught.is_err());
+    }
+
     #[cfg(not(feature = "a24-storage"))]
     #[test]
     fn without_the_feature_the_f072_board_keeps_the_c_layout() {
