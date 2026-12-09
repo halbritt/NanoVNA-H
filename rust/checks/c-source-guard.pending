@@ -1,3 +1,2 @@
 # Files that still take C firmware sources from the working tree. The owner
 # removes its line in the commit that moves the file to checks/c-baseline.
-rust/crates/vna-core/tests/t05_author.rs  # T05b

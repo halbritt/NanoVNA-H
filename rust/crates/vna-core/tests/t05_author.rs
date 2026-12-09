@@ -13,9 +13,21 @@ use vna_core::storage::{
     NO_SAVE_SLOT, PAGE_SIZE, Properties, Recall, Storage, checksum_step,
 };
 
+/// The directory of the pinned C baseline. The helper verifies it on every call.
+fn c_baseline() -> PathBuf {
+    let helper = concat!(env!("CARGO_MANIFEST_DIR"), "/../../checks/c-baseline");
+    let printed = Command::new(helper).output().unwrap();
+    assert!(
+        printed.status.success(),
+        "{helper} failed: {}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    PathBuf::from(String::from_utf8(printed.stdout).unwrap().trim_end())
+}
+
 fn compile_oracle(module: &str, target: &str, sources: impl FnOnce(&Path, &Path)) -> Vec<u8> {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../../..");
+    let repo = c_baseline();
     let test_binary = std::env::current_exe().unwrap();
     let output_dir = test_binary.parent().unwrap();
     let scratch = output_dir.join(format!("t05-{module}-{target}-{}", std::process::id()));
