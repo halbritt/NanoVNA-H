@@ -291,6 +291,15 @@ impl PanelFamily for DynamicPanel {
 }
 
 /// Stateful LCD controller handle that borrows the shared `SpiBus` only per operation.
+///
+/// # Latched SPI fault contract
+///
+/// Display drawing and configuration methods (`send_command`, `set_rotation`, `set_flip`,
+/// `set_inversion`, `set_sleep`, `set_display_on`, `fill`, `bulk`, `fill_hline_spans`) are
+/// **non-reporting**: they never call [`SpiBus::take_fault`], leaving any SPI fault latched in
+/// the HAL bus until the next **reporting** call (`init`, `send_register`, `stream_cells`, or
+/// `read_memory`). `Error::BufferTooSmall` validation exits likewise leave any latched SPI
+/// fault intact without clearing it.
 pub struct Lcd<P, Panel = DynamicPanel> {
     panel: Panel,
     rst: P,
@@ -385,6 +394,9 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     }
 
     /// Reset, detect panel ID on multi-controller targets (H), and run controller init.
+    ///
+    /// **Reporting**: checks and clears [`SpiBus::take_fault`] before returning `Ok(_)`,
+    /// returning `Err(Error::SpiFault)` if any SPI fault occurred or was already latched.
     pub fn init<S: SpiBus, M: Monotonic>(
         &mut self,
         spi: &mut S,
@@ -426,6 +438,8 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     }
 
     /// Send one display command and optional parameter bytes (`DisplayWrite`).
+    ///
+    /// **Non-reporting**: leaves any SPI bus fault latched in [`SpiBus`].
     #[inline(never)]
     pub fn send_command<S: SpiBus>(&mut self, spi: &mut S, cmd: u8, data: &[u8]) {
         let mut tx = spi.select(SpiMode::DisplayWrite);
@@ -433,6 +447,9 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     }
 
     /// Send a command and read a 32-bit big-endian register value (`DisplayIdentify`).
+    ///
+    /// **Reporting**: checks and clears [`SpiBus::take_fault`], returning `Err(Error::SpiFault)`
+    /// if a bus fault occurred or was already latched.
     pub fn send_register<S: SpiBus>(
         &mut self,
         spi: &mut S,
@@ -452,12 +469,16 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     }
 
     /// Set display MADCTL rotation.
+    ///
+    /// **Non-reporting**: leaves any SPI bus fault latched in [`SpiBus`].
     pub fn set_rotation<S: SpiBus>(&mut self, spi: &mut S, rotation: Rotation) {
         let val = [self.panel.madctl(rotation as u8)];
         self.send_command(spi, MADCTL, &val);
     }
 
     /// Flip display 180 degrees (`Deg180`) or restore landscape (`Deg0`).
+    ///
+    /// **Non-reporting**: leaves any SPI bus fault latched in [`SpiBus`].
     pub fn set_flip<S: SpiBus>(&mut self, spi: &mut S, flip: bool) {
         self.flipped = flip;
         let rot = if flip { Rotation::Deg180 } else { Rotation::Deg0 };
@@ -465,6 +486,8 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     }
 
     /// Enable or disable panel inversion (`INVON` / `INVOFF`).
+    ///
+    /// **Non-reporting**: leaves any SPI bus fault latched in [`SpiBus`].
     pub fn set_inversion<S: SpiBus>(&mut self, spi: &mut S, inverted: bool) {
         self.inverted = inverted;
         let cmd = if inverted { INVON } else { INVOFF };
@@ -472,6 +495,8 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     }
 
     /// Enter or exit controller sleep mode (`SLPIN` / `SLPOUT`).
+    ///
+    /// **Non-reporting**: leaves any SPI bus fault latched in [`SpiBus`].
     pub fn set_sleep<S: SpiBus>(&mut self, spi: &mut S, sleep: bool) {
         self.sleeping = sleep;
         let cmd = if sleep { SLPIN } else { SLPOUT };
@@ -479,6 +504,8 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     }
 
     /// Turn panel output on or off (`DISPON` / `DISPOFF`).
+    ///
+    /// **Non-reporting**: leaves any SPI bus fault latched in [`SpiBus`].
     pub fn set_display_on<S: SpiBus>(&mut self, spi: &mut S, on: bool) {
         let cmd = if on { DISPON } else { DISPOFF };
         self.send_command(spi, cmd, &[]);
@@ -487,6 +514,8 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     /// Fill a rectangle with a C-encoded `pixel_t` (`u16` byte-swapped RGB565).
     ///
     /// Minimum pixel buffer required: 0 bytes (streams directly over SPI).
+    ///
+    /// **Non-reporting**: leaves any SPI bus fault latched in [`SpiBus`].
     pub fn fill<S: SpiBus>(&mut self, spi: &mut S, x: u16, y: u16, w: u16, h: u16, pixel_le: u16) {
         if w == 0 || h == 0 {
             return;
@@ -500,6 +529,10 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     /// Minimum `bytes.len()`: `w * h * 2` bytes. When using the 2,048 B
     /// mounted-SD scratch half (`Workspace::HALF` on H), callers must keep
     /// `w * h <= 1024` pixels (e.g., at most one 32x32 cell).
+    ///
+    /// **Non-reporting**: does not check or clear [`SpiBus::take_fault`]; SPI faults
+    /// during transfer or already latched prior to an `Err(Error::BufferTooSmall)`
+    /// validation failure remain latched in [`SpiBus`].
     #[inline(never)]
     pub fn bulk<S: SpiBus>(
         &mut self,
@@ -523,6 +556,8 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     /// Stream horizontal pixel runs matching C `lcd_line` SPI windowing.
     ///
     /// Minimum pixel buffer required: 0 bytes (streams directly over SPI).
+    ///
+    /// **Non-reporting**: leaves any SPI bus fault latched in [`SpiBus`].
     pub fn fill_hline_spans<S: SpiBus, I>(&mut self, spi: &mut S, pixel_le: u16, spans: I)
     where
         I: IntoIterator<Item = HLineSpan>,
@@ -550,7 +585,11 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     ///
     /// Each yielded cell requires `rect.w * rect.h * 2 <= HALF` (2,048 B on
     /// H/H4, i.e., up to 32x32 pixels). `start_write` joins DMA, RX, and wire
-    /// before returning (or before `Drop` releases CS), and checks `take_fault` once.
+    /// before returning (or before `Drop` releases CS).
+    ///
+    /// **Reporting**: checks `tx.faulted()` throughout the pass (including the final cell)
+    /// and clears [`SpiBus::take_fault`], returning `Err(Error::SpiFault)` on fault. An
+    /// `Err(Error::BufferTooSmall)` exit leaves any pre-existing latched fault intact.
     pub fn stream_cells<S: SpiBus, const HALF: usize, F>(
         &mut self,
         spi: &mut S,
@@ -579,15 +618,15 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
         if let Some(mut rect) = next_cell(active) {
             let mut tx = spi.select(SpiMode::DisplayWrite);
             loop {
-                if tx.faulted() {
-                    faulted = true;
-                    break;
-                }
                 let byte_len = usize::from(rect.w) * usize::from(rect.h) * 2;
                 let Some(payload) = active.get(..byte_len) else {
                     drop(tx);
                     return Err(Error::BufferTooSmall);
                 };
+                if tx.faulted() {
+                    faulted = true;
+                    break;
+                }
                 if byte_len != 0 {
                     write_window_cmd(&mut tx, rect.x, rect.y, rect.w, rect.h, RAMWR);
                     if tx.faulted() {
@@ -629,6 +668,10 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     /// 2 bytes on ST7796S (1 RGB565 pixel), plus `out.len() >= w * h`. Within
     /// the 2,048 B H scratch half (mounted SD), each SPI read chunk transfers
     /// up to 682 px (H) or 1,024 px (H4), covering an entire scanline (960 B).
+    ///
+    /// **Reporting**: checks and clears [`SpiBus::take_fault`], returning
+    /// `Err(Error::SpiFault)` if a bus fault occurred or was already latched. Any
+    /// `Err(Error::BufferTooSmall)` exit leaves any latched SPI fault intact.
     pub fn read_memory<S: SpiBus>(
         &mut self,
         spi: &mut S,
@@ -641,7 +684,11 @@ impl<P: GpioPin, Panel: PanelFamily> Lcd<P, Panel> {
     ) -> Result<(), Error> {
         let total = usize::from(w) * usize::from(h);
         if total == 0 {
-            return Ok(());
+            return if spi.take_fault() {
+                Err(Error::SpiFault)
+            } else {
+                Ok(())
+            };
         }
         let out_slice = out.get_mut(..total).ok_or(Error::BufferTooSmall)?;
         let is_565 = match Panel::IS_RGB565_READBACK {

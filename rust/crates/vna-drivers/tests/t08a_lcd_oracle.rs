@@ -1322,3 +1322,124 @@ fn gfx_through_lcd_display_adapter_matches_c_oracle_and_tests_screen_and_remote(
     }
     model.borrow_mut().tx_only_fault = false;
 }
+
+#[test]
+fn latched_fault_contract_across_all_public_calls() {
+    let model = RefCell::new(DisplayModel::new(DisplayController::Ili9341, 320, 240, 0));
+    let mut spi = MockSpi { model: &model, defer_start_write: false };
+    let clock = MockClock(Cell::new(0));
+    let mut lcd = Lcd::for_h(RstPin(&model));
+    let mut ws = HWorkspace::new();
+    let mut scratch = [0u8; 64];
+    let mut read_out = [0u16; 16];
+
+    // 1. Every non-reporting public call leaves an SPI fault during its execution latched
+    //    until the next reporting call reports Err(SpiFault) and clears the latch.
+    let mut probe_non_reporting = |cmd_trigger: u8, name: &str, call: &mut dyn FnMut(&mut Lcd<RstPin<'_>, _>, &mut MockSpi<'_>)| {
+        model.borrow_mut().fault_after_cmd = Some(cmd_trigger);
+        call(&mut lcd, &mut spi);
+        assert!(
+            model.borrow().fault_after_cmd.is_none(),
+            "{name} did not issue expected SPI command {cmd_trigger:#x}"
+        );
+        assert!(
+            model.borrow().fault_latched,
+            "{name} must leave bus fault latched instead of clearing it"
+        );
+        // Next reporting call observes & clears the latch.
+        assert_eq!(
+            lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch, &mut read_out),
+            Err(Error::SpiFault),
+            "read_memory must report fault left latched by {name}"
+        );
+        assert!(!model.borrow().fault_latched, "reporting call must clear latch after {name}");
+    };
+
+    probe_non_reporting(0x36, "send_command", &mut |l, s| l.send_command(s, 0x36, &[0x28]));
+    probe_non_reporting(0x36, "set_rotation", &mut |l, s| l.set_rotation(s, Rotation::Deg90));
+    probe_non_reporting(0x36, "set_flip", &mut |l, s| l.set_flip(s, true));
+    probe_non_reporting(0x21, "set_inversion", &mut |l, s| l.set_inversion(s, true));
+    probe_non_reporting(0x10, "set_sleep", &mut |l, s| l.set_sleep(s, true));
+    probe_non_reporting(0x28, "set_display_on", &mut |l, s| l.set_display_on(s, false));
+    probe_non_reporting(0x2C, "fill", &mut |l, s| l.fill(s, 0, 0, 4, 2, 0x1234));
+    probe_non_reporting(0x2C, "bulk", &mut |l, s| l.bulk(s, 0, 0, 2, 2, &[0u8; 8]).unwrap());
+    probe_non_reporting(0x2C, "fill_hline_spans", &mut |l, s| {
+        l.fill_hline_spans(s, 0x1234, [HLineSpan { x: 0, y: 0, window_w: 4, count: 2 }])
+    });
+
+    // 2. Each reporting call catches faults occurring during itself AND pre-latched faults,
+    //    and clears the HAL fault latch.
+    model.borrow_mut().fault_after_cmd = Some(0x04); // RDDID inside H init
+    assert_eq!(lcd.init(&mut spi, &clock), Err(Error::SpiFault));
+    assert!(!model.borrow().fault_latched);
+
+    model.borrow_mut().fault_after_cmd = Some(0x01); // SWRESET after RDDID inside H init
+    assert_eq!(lcd.init(&mut spi, &clock), Err(Error::SpiFault));
+    assert!(!model.borrow().fault_latched);
+
+    let mut lcd_h4 = Lcd::for_h4(RstPin(&model));
+    model.borrow_mut().fault_after_cmd = Some(0x01); // SWRESET inside H4 init (no RDDID)
+    assert_eq!(lcd_h4.init(&mut spi, &clock), Err(Error::SpiFault));
+    assert!(!model.borrow().fault_latched);
+    assert_eq!(lcd_h4.init(&mut spi, &clock), Ok(DisplayController::St7796s));
+
+    model.borrow_mut().fault_after_cmd = Some(0x09); // send_register direct fault
+    assert_eq!(lcd.send_register(&mut spi, 0x09, &[]), Err(Error::SpiFault));
+    assert!(!model.borrow().fault_latched);
+    assert!(lcd.send_register(&mut spi, 0x09, &[]).is_ok());
+
+    model.borrow_mut().fault_after_cmd = Some(0x2E); // RAMRD inside read_memory
+    assert_eq!(lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch, &mut read_out), Err(Error::SpiFault));
+    assert!(!model.borrow().fault_latched);
+
+    // Pre-latched fault reported even on 0-cell stream_cells or 0-pixel read_memory.
+    model.borrow_mut().fault_after_cmd = Some(0x2C);
+    lcd.fill(&mut spi, 0, 0, 1, 1, 0xFFFF);
+    assert_eq!(lcd.stream_cells(&mut spi, &mut ws, |_| None), Err(Error::SpiFault));
+    assert!(!model.borrow().fault_latched);
+
+    model.borrow_mut().fault_after_cmd = Some(0x2C);
+    lcd.fill(&mut spi, 0, 0, 1, 1, 0xFFFF);
+    assert_eq!(lcd.read_memory(&mut spi, 0, 0, 0, 2, &mut scratch, &mut read_out), Err(Error::SpiFault));
+    assert!(!model.borrow().fault_latched);
+
+    // 3. BufferTooSmall in bulk, stream_cells, and read_memory must preserve an active latched fault.
+    for case in ["bulk", "stream_cells", "read_out_small", "read_scratch_small"] {
+        model.borrow_mut().fault_after_cmd = Some(0x2C);
+        lcd.fill(&mut spi, 0, 0, 1, 1, 0x1111);
+        assert!(model.borrow().fault_latched);
+        let res = match case {
+            "bulk" => lcd.bulk(&mut spi, 0, 0, 2, 2, &[0u8; 4]),
+            "stream_cells" => lcd.stream_cells(&mut spi, &mut ws, |_| {
+                Some(CellRect { x: 0, y: 0, w: 33, h: 32 })
+            }),
+            "read_out_small" => lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch, &mut read_out[..2]),
+            _ => lcd.read_memory(&mut spi, 0, 0, 2, 2, &mut scratch[..2], &mut read_out),
+        };
+        assert_eq!(res, Err(Error::BufferTooSmall), "{case} must return BufferTooSmall");
+        assert!(
+            model.borrow().fault_latched,
+            "{case} BufferTooSmall must leave prior SPI fault latched"
+        );
+        assert_eq!(
+            lcd.send_register(&mut spi, 0x04, &[]).map(|_| ()),
+            Err(Error::SpiFault),
+            "subsequent reporting call must still see fault preserved by {case}"
+        );
+        assert!(!model.borrow().fault_latched);
+    }
+
+    // 4. LcdDisplay DisplayTarget/Screen non-reporting calls leave faults latched until Screen::stream_cells.
+    let mut no_remote = NoRemote;
+    {
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, &FontSet::H, &mut no_remote);
+        model.borrow_mut().fault_after_cmd = Some(0x2C);
+        DisplayTarget::fill(&mut screen, 0, 0, 2, 2, Pixel(0x1234));
+    }
+    assert!(model.borrow().fault_latched);
+    {
+        let mut screen = LcdDisplay::new(&mut lcd, &mut spi, &mut ws, &FontSet::H, &mut no_remote);
+        assert!(!Screen::stream_cells(&mut screen, &mut |_| None));
+    }
+    assert!(!model.borrow().fault_latched);
+}
