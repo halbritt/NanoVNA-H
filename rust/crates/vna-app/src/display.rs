@@ -1,7 +1,7 @@
 //! The plot uses the display owner's single DMA path for both boards.
 use crate::{Hal, Port, Profile};
 use vna_core::{
-    app::{AppState, PlotHooks, Stimulus},
+    app::{AppState, PlotHooks},
     fmt,
     gfx::{self, CellPos, CellSurface, FontSet, Pixel},
     math, plot,
@@ -146,22 +146,7 @@ impl<H: Hal<N>, const N: usize> plot::System for Output<'_, H, N> {
         self.slot
     }
     fn update_backup<const P: usize>(&mut self, s: &AppState<P>) {
-        let c = &s.config;
-        let word = u32::from(s.configured_sweep_points() & 511)
-            | (u32::from(c.bandwidth & 511) << 9)
-            | (u32::from(self.slot & 15) << 18)
-            | (u32::from(c.lever_mode & 7) << 22)
-            | (u32::from(c.brightness & 127) << 25);
-        for (i, v) in [
-            word,
-            s.props.sweep_start,
-            s.props.sweep_stop,
-            s.sweep_frequency(Stimulus::Var),
-            u32::from(c.mode),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, v) in s.backup_words(self.slot).into_iter().enumerate() {
             let _ = self.rtc.set_backup_word(i as u8, v);
         }
     }

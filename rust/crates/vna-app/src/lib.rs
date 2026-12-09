@@ -1,13 +1,13 @@
 //! Shared NanoVNA instrument. The caller owns the state, peripherals and interrupt source.
 #![no_std]
 use vna_core::{
-    app::{self, AppState},
+    app::{self, AppState, PlotHooks, SettingsHooks},
     console::{
         Console,
         wire::{Serial, Wire},
     },
     plot,
-    storage::{self, Config, Layout, Storage},
+    storage::{self, Config, Layout, Storage, Trace},
     sweep,
 };
 use vna_drivers::{
@@ -16,7 +16,7 @@ use vna_drivers::{
     si5351::{BandMode, Si5351, Target},
     tlv320aic3204::Tlv320Aic3204,
 };
-use vna_hal::{self as hal, Flash, Monotonic, Ticks, board};
+use vna_hal::{self as hal, Flash, Monotonic, RtcControl, Ticks, board};
 
 mod browser;
 mod commands;
@@ -211,6 +211,38 @@ pub fn load_config<B: Profile<N>, const N: usize>(state: &mut AppState<N>, flash
     state.init(&config);
 }
 
+struct Settings<'a, B: Profile<N>, const N: usize> {
+    graph: &'a mut Graph<B, N>,
+    measurement: &'a mut Measurements,
+}
+impl<B: Profile<N>, const N: usize> PlotHooks for Settings<'_, B, N> {
+    fn update_grid(&mut self, start: u32, stop: u32) {
+        self.graph.update_grid(start, stop)
+    }
+    fn request_to_draw_marker(&mut self, t: &[Trace; 4], index: u16) {
+        self.graph.request_to_draw_marker(t, index)
+    }
+    fn trace_defaults(&self, kind: u8) -> (f32, f32) {
+        self.graph.trace_defaults(kind)
+    }
+}
+impl<B: Profile<N>, const N: usize> SettingsHooks<N> for Settings<'_, B, N> {
+    fn set_measure_mode(&mut self, state: &mut AppState<N>, mode: u8) {
+        self.measurement.mode(state, self.graph, mode)
+    }
+}
+
+fn read_backup(rtc: &impl RtcControl) -> [u32; app::BACKUP_WORDS] {
+    let mut words = [0; app::BACKUP_WORDS];
+    for (i, word) in words.iter_mut().enumerate() {
+        let Ok(value) = rtc.backup_word(i as u8) else {
+            return [0; app::BACKUP_WORDS];
+        };
+        *word = value;
+    }
+    words
+}
+
 /// Initialize the instrument and queue its first full redraw. The caller draws
 /// before the first loop step, after this function has released its stack frame.
 #[inline(never)]
@@ -219,9 +251,19 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
     mut hw: Hardware<'a, H, N>,
 ) -> Port<'a, H, N> {
     let mut storage = Storage::new(H::Board::LAYOUT);
-    if storage.recall_slot(&hw.flash, 0, &mut app.props).is_err() {
-        app.load_default_properties();
-    }
+    // The retained constructor makes flash config visible to early C readers.
+    // RTC registers are readable here, after rtc_init has enabled their clocks.
+    let backup = read_backup(&hw.rtc);
+    let startup = app.load_config(&storage, &hw.flash, &backup);
+    app.load_slot(
+        &mut storage,
+        &hw.flash,
+        startup,
+        &mut Settings {
+            graph: hw.graph,
+            measurement: hw.measurements,
+        },
+    );
     hw.audio.reference(app.config.if_frequency);
     let mode = BandMode::from_raw(app.config.band_mode.into());
     let synth = Si5351::new(
@@ -289,7 +331,6 @@ pub fn boot<'a, H: Hal<N>, const N: usize>(
         Console::default(),
         Wire::new(hw.cdc, hw.uart, port.clock, commands::connection(app)),
     )));
-    port.apply_properties(app);
     app.request_to_redraw(app::redraw::PLOT | app::redraw::ALL);
     port
 }

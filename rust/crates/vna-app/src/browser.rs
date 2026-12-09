@@ -1,12 +1,12 @@
 //! Front-panel file operations share the display workspace and the SD/LCD SPI bus.
 use crate::{
-    Graph, Hal, Measurements, Port, Profile,
+    Hal, Port, Profile, Settings,
     commands::Device,
     display::{DrawScratch, UiDraw},
 };
 use core::cell::RefCell;
 use vna_core::{
-    app::{AppState, PlotHooks, SettingsHooks, Stimulus, capture, props_mode, redraw, sweep_mode},
+    app::{AppState, Stimulus, capture, props_mode, redraw, sweep_mode},
     cal::Sample,
     console::{
         self,
@@ -18,8 +18,7 @@ use vna_core::{
         calibration, image, script, touchstone,
     },
     gfx::{ColorId, Pixel},
-    storage::{self, Trace},
-    sweep, ui,
+    storage, sweep, ui,
 };
 use vna_drivers::sd::DiskResult;
 use vna_fatfs::{DiskBackend, SdDisk, pack_fattime};
@@ -431,27 +430,6 @@ impl<H: Hal<N>, const N: usize> calibration::Record for FileDevice<'_, '_, '_, H
         let mut p = self.port.borrow_mut();
         p.storage.detach();
         p.apply_properties(self.state);
-    }
-}
-
-struct Settings<'a, B: Profile<N>, const N: usize> {
-    graph: &'a mut Graph<B, N>,
-    measurement: &'a mut Measurements,
-}
-impl<B: Profile<N>, const N: usize> PlotHooks for Settings<'_, B, N> {
-    fn update_grid(&mut self, start: u32, stop: u32) {
-        self.graph.update_grid(start, stop)
-    }
-    fn request_to_draw_marker(&mut self, t: &[Trace; 4], index: u16) {
-        self.graph.request_to_draw_marker(t, index)
-    }
-    fn trace_defaults(&self, kind: u8) -> (f32, f32) {
-        self.graph.trace_defaults(kind)
-    }
-}
-impl<B: Profile<N>, const N: usize> SettingsHooks<N> for Settings<'_, B, N> {
-    fn set_measure_mode(&mut self, state: &mut AppState<N>, mode: u8) {
-        self.measurement.mode(state, self.graph, mode)
     }
 }
 
