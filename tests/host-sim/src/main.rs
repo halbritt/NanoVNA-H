@@ -196,22 +196,39 @@ fn cmd_cap_control() -> ExitCode {
     }
 }
 
+fn cmd_run(scenario: &str, out_dir: &str) -> ExitCode {
+    #[cfg(feature = "instrument")]
+    {
+        use std::path::Path;
+        match nanovna_host_sim::runner::run_scenario(Path::new(scenario), Path::new(out_dir)) {
+            Ok(0) => ExitCode::SUCCESS,
+            Ok(code) => ExitCode::from(code.clamp(1, 255) as u8),
+            Err(e) => {
+                eprintln!("host-sim: {e}");
+                ExitCode::from(2)
+            }
+        }
+    }
+    #[cfg(not(feature = "instrument"))]
+    {
+        let _ = out_dir;
+        if cmd_parse_scenario(scenario) != ExitCode::SUCCESS {
+            return ExitCode::from(2);
+        }
+        eprintln!(
+            "host-sim: scenario {scenario} valid; built without --features instrument (requires rust/crates/vna-app)"
+        );
+        ExitCode::from(4)
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("parse-scenario") if args.len() == 3 => cmd_parse_scenario(&args[2]),
         Some("decode-i2c-trace") if args.len() == 3 => cmd_decode_i2c_trace(&args[2]),
         Some("cap-control") if args.len() == 2 => cmd_cap_control(),
-        Some("run") if args.len() == 4 => {
-            if cmd_parse_scenario(&args[2]) != ExitCode::SUCCESS {
-                return ExitCode::from(2);
-            }
-            eprintln!(
-                "host-sim: scenario {} valid; production Instrument runner awaits rust/crates/vna-app pin from T13",
-                args[2]
-            );
-            ExitCode::from(4)
-        }
+        Some("run") if args.len() == 4 => cmd_run(&args[2], &args[3]),
         _ => {
             eprintln!(
                 "usage: nanovna-host-sim {{parse-scenario FILE|decode-i2c-trace FILE|cap-control|run SCENARIO OUTDIR}}"

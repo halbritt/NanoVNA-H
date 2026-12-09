@@ -6,6 +6,8 @@ pub mod adapters;
 pub mod ffi;
 pub mod limits;
 pub mod record;
+#[cfg(feature = "instrument")]
+pub mod runner;
 pub mod scenario;
 
 /// Run a bounded stepping loop up to `limits.max_loop_steps`, returning an
@@ -367,6 +369,15 @@ mod tests {
             run_bounded_loop(tight, |_| false),
             Err(LimitExceeded::LoopSteps { count: 51, cap: 50 })
         );
+
+        // R33b M2: wall-clock cap aborts loops that poll Monotonic::now() without advancing virtual time.
+        let wall_clock = SimClock::default();
+        wall_clock.set_wall_timeout_ms(Some(5));
+        let wall_err = catch_sim_abort(|| loop {
+            let _ = wall_clock.now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        });
+        assert!(matches!(wall_err, Err(LimitExceeded::WallClock { cap_ms: 5, .. })));
     }
 
     #[test]

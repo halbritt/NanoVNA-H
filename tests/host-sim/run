@@ -6,6 +6,8 @@
 #                                             and all runnable negative controls
 #   tests/host-sim/run test                   compile & run C + Rust unit tests only
 #   tests/host-sim/run c-oracle SCN OUTDIR    run T12a C oracle on SCN into OUTDIR
+#   tests/host-sim/run run-rust SCN OUTDIR    run Rust nanovna-host-sim on SCN into OUTDIR
+#   tests/host-sim/run compare-rust SCN       run C oracle + Rust host-sim on SCN and compare
 #   tests/host-sim/run compare --c-dir C_DIR --rust-dir R_DIR --scenario SCN
 #                                             compare C and Rust records
 #   tests/host-sim/run mutants                run compare.py reporting-site mutant check
@@ -111,41 +113,63 @@ build_and_test_rust() {
         local st="$OUT/stage-tree"
         rm -rf "$st" && mkdir -p "$st"
         cp -r "$repo/rust" "$st/rust"
+        [ -d "$repo/FatFs" ] && cp -r "$repo/FatFs" "$st/FatFs"
         cp -r "$here" "$st/rust/host-sim"
         manifest="$st/rust/Cargo.toml"
         target_dir="$OUT/target-tree"
     else
         local st="$OUT/stage-${HAL_SHA:0:12}"
         rm -rf "$st" && mkdir -p "$st"
-        git -C "$repo" archive "$HAL_SHA" -- rust | tar -x -C "$st"
+        if git -C "$repo" cat-file -e "${HAL_SHA}:FatFs" 2>/dev/null; then
+            git -C "$repo" archive "$HAL_SHA" -- rust FatFs | tar -x -C "$st"
+        else
+            git -C "$repo" archive "$HAL_SHA" -- rust | tar -x -C "$st"
+        fi
         cp -r "$here" "$st/rust/host-sim"
         manifest="$st/rust/Cargo.toml"
         target_dir="$OUT/target-${HAL_SHA:0:12}"
     fi
-    python3 -I -B - "$(dirname "$manifest")" <<'PY'
+    local has_vna_app=0
+    if [ -d "$(dirname "$manifest")/crates/vna-app" ]; then
+        has_vna_app=1
+    fi
+    python3 -I -B - "$(dirname "$manifest")" "$has_vna_app" <<'PY'
 import pathlib, re, sys
 root = pathlib.Path(sys.argv[1])
+has_app = sys.argv[2] == "1"
 hs = root / "host-sim" / "Cargo.toml"
-hs.write_text(hs.read_text("utf-8").replace("../../rust/crates/", "../crates/"), "utf-8")
+txt = hs.read_text("utf-8").replace("../../rust/crates/", "../crates/")
+if has_app and "vna-app" not in txt:
+    txt = txt.replace(
+        'vna-sim = { path = "../crates/vna-sim" }\n',
+        'vna-sim = { path = "../crates/vna-sim" }\nvna-core = { path = "../crates/vna-core" }\nvna-app = { path = "../crates/vna-app" }\n',
+    )
+hs.write_text(txt, "utf-8")
 ws = root / "Cargo.toml"
 ws.write_text(re.sub(r'(members\s*=\s*\[)', r'\1"host-sim", ', ws.read_text("utf-8"), count=1), "utf-8")
 lk = root / "Cargo.lock"
 if 'name = "nanovna-host-sim"' not in lk.read_text("utf-8"):
+    deps = ' "vna-app",\n "vna-core",\n "vna-hal",\n "vna-sim",\n' if has_app else ' "vna-hal",\n "vna-sim",\n'
     lk.write_text(
         lk.read_text("utf-8")
         + '\n[[package]]\nname = "nanovna-host-sim"\nversion = "0.1.0"\n'
-        + 'dependencies = [\n "vna-hal",\n "vna-sim",\n]\n',
+        + f'dependencies = [\n{deps}]\n',
         "utf-8",
     )
 PY
+    local feat_args=()
+    if [ "$has_vna_app" = "1" ]; then
+        feat_args=(--features instrument)
+        say "detected crates/vna-app: building nanovna-host-sim with --features instrument"
+    fi
     CARGO_TARGET_DIR="$target_dir" \
     SIM_MODELS_CANONICAL_DIR="$sim_models" \
     SIM_MODELS_DIR="$models_dir" \
-        cargo test --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim
+        cargo test --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim "${feat_args[@]}"
     CARGO_TARGET_DIR="$target_dir" \
     SIM_MODELS_CANONICAL_DIR="$sim_models" \
     SIM_MODELS_DIR="$models_dir" \
-        cargo build --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim --bin nanovna-host-sim
+        cargo build --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' -p nanovna-host-sim --bin nanovna-host-sim "${feat_args[@]}"
     bin="$target_dir/debug/nanovna-host-sim"
     echo "$bin" > "$OUT/host-sim-bin.path"
 }
@@ -223,8 +247,38 @@ case "${1:-}" in
         [ $# -eq 3 ] || die "usage: $0 [--use-tree] c-oracle SCENARIO OUTDIR"
         record_provenance
         refsh=$(prepare_t12a)
-        REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
+        [ -x "$OUT/refapp-build/O2/refapp" ] || REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
         REFAPP_BUILD="$OUT/refapp-build" "$refsh" run O2 "$2" "$3"
+        ;;
+    run-rust)
+        [ $# -eq 3 ] || die "usage: $0 [--use-tree] run-rust SCENARIO OUTDIR"
+        record_provenance
+        build_and_test_rust
+        bin=$(cat "$OUT/host-sim-bin.path")
+        "$bin" run "$2" "$3"
+        ;;
+    compare-rust)
+        [ $# -eq 2 ] || die "usage: $0 [--use-tree] compare-rust SCENARIO"
+        record_provenance
+        build_and_test_rust
+        bin=$(cat "$OUT/host-sim-bin.path")
+        scn="$2"
+        stem=$(basename "$scn" .scn)
+        c_dir="$OUT/cmp-c-$stem"
+        r_dir="$OUT/cmp-rust-$stem"
+        rm -rf "$c_dir" "$r_dir"
+        refsh=$(prepare_t12a)
+        [ -x "$OUT/refapp-build/O2/refapp" ] || REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
+        REFAPP_BUILD="$OUT/refapp-build" "$refsh" run O2 "$scn" "$c_dir"
+        r_rc=0
+        "$bin" run "$scn" "$r_dir" || r_rc=$?
+        say "Rust host-sim finished $stem (exit=$r_rc); comparing against C oracle..."
+        python3 -I -B "$here/py/compare.py" \
+            --c-dir "$c_dir" \
+            --rust-dir "$r_dir" \
+            --scenario "$scn" \
+            --allow-build-time-diff \
+            --json-out "$OUT/cmp-$stem.json"
         ;;
     compare)
         shift
@@ -262,6 +316,6 @@ case "${1:-}" in
         say "ALL M1 GROUNDWORK CHECKS PASSED"
         ;;
     *)
-        die "usage: $0 [--use-tree] {check|test|mutants|c-oracle SCENARIO OUTDIR|compare ...}"
+        die "usage: $0 [--use-tree] {check|test|mutants|c-oracle SCN OUTDIR|run-rust SCN OUTDIR|compare-rust SCN|compare ...}"
         ;;
 esac

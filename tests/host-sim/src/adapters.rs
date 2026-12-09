@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use vna_hal::board::Capabilities;
 use vna_hal::{
@@ -65,6 +66,13 @@ impl SimScheduler {
     }
 }
 
+/// Optional cooperative time-stop hook used by the scenario runner to pause
+/// execution cleanly at `run for` / `run until` deadlines (even mid-`delay()`).
+pub trait TimeGate {
+    fn deadline_us(&self) -> Option<u64>;
+    fn on_deadline(&self, now_us: u64);
+}
+
 /// Monotonic 64-bit microsecond clock paired with `vna_sim::VirtualClock`.
 /// Enforces `max_virtual_ticks` on every advance and `delay()` (F3) and
 /// dispatches due interrupt sources during `delay()` when attached (F6).
@@ -72,7 +80,10 @@ pub struct SimClock {
     inner: VirtualClock,
     us: Cell<u64>,
     max_virtual_ticks: Cell<u64>,
+    wall_start: Cell<Option<Instant>>,
+    wall_cap_ms: Cell<Option<u64>>,
     scheduler: RefCell<Option<Rc<RefCell<SimScheduler>>>>,
+    time_gate: RefCell<Option<Rc<dyn TimeGate>>>,
 }
 
 impl Default for SimClock {
@@ -87,7 +98,41 @@ impl SimClock {
             inner: VirtualClock::default(),
             us: Cell::new(0),
             max_virtual_ticks: Cell::new(max_virtual_ticks),
+            wall_start: Cell::new(None),
+            wall_cap_ms: Cell::new(None),
             scheduler: RefCell::new(None),
+            time_gate: RefCell::new(None),
+        }
+    }
+    pub fn attach_time_gate(&self, gate: Rc<dyn TimeGate>) {
+        *self.time_gate.borrow_mut() = Some(gate);
+    }
+    pub fn time_gate(&self) -> Option<Rc<dyn TimeGate>> {
+        self.time_gate.borrow().clone()
+    }
+    pub fn check_deadline(&self) {
+        let cur = self.now_us();
+        if let Some(gate) = self.time_gate() {
+            if let Some(d) = gate.deadline_us() {
+                if d <= cur {
+                    gate.on_deadline(cur);
+                }
+            }
+        }
+    }
+    pub fn set_wall_timeout_ms(&self, cap_ms: Option<u64>) {
+        self.wall_start.set(cap_ms.map(|_| Instant::now()));
+        self.wall_cap_ms.set(cap_ms);
+    }
+    pub fn check_wall_timeout(&self) {
+        if let (Some(start), Some(cap_ms)) = (self.wall_start.get(), self.wall_cap_ms.get()) {
+            let elapsed = start.elapsed();
+            if elapsed > Duration::from_millis(cap_ms) {
+                abort_sim(LimitExceeded::WallClock {
+                    elapsed_ms: elapsed.as_millis() as u64,
+                    cap_ms,
+                });
+            }
         }
     }
     pub fn set_max_virtual_ticks(&self, cap: u64) {
@@ -108,6 +153,7 @@ impl SimClock {
         }
     }
     pub fn now_us(&self) -> u64 {
+        self.check_wall_timeout();
         let vt_us = u64::from(self.inner.now().0) * 10;
         let cur = self.us.get();
         let cur_mod = (cur / 10) & 0xFFFF_FFFF;
@@ -130,27 +176,50 @@ impl SimClock {
     }
     pub(crate) fn dispatch_until(&self, end_us: u64) {
         self.check_time_cap(end_us);
-        let sched = self.scheduler.borrow().clone();
-        if let Some(sched) = sched {
-            loop {
-                let next = {
-                    let mut s = sched.borrow_mut();
-                    match s.next_source() {
-                        Some((at_us, src)) if at_us <= end_us => {
-                            self.check_time_cap(at_us);
-                            s.charge_interrupt();
-                            Some((at_us, src))
+        loop {
+            let cur = self.now_us();
+            let gate = self.time_gate();
+            let deadline = gate.as_ref().and_then(|g| g.deadline_us());
+            if let (Some(g), Some(d)) = (&gate, deadline) {
+                if d <= cur {
+                    g.on_deadline(cur);
+                    continue;
+                }
+            }
+            if cur >= end_us {
+                break;
+            }
+            let step_end = match deadline {
+                Some(d) if d < end_us => d,
+                _ => end_us,
+            };
+            let sched = self.scheduler.borrow().clone();
+            if let Some(sched) = sched {
+                loop {
+                    let next = {
+                        let mut s = sched.borrow_mut();
+                        match s.next_source() {
+                            Some((at_us, src)) if at_us <= step_end => {
+                                self.check_time_cap(at_us);
+                                s.charge_interrupt();
+                                Some((at_us, src))
+                            }
+                            _ => None,
                         }
-                        _ => None,
-                    }
-                };
-                let Some((at_us, src)) = next else { break };
-                self.advance_to_us(at_us);
-                let now = self.now();
-                src.borrow_mut().dispatch(now);
+                    };
+                    let Some((at_us, src)) = next else { break };
+                    self.advance_to_us(at_us);
+                    let now = self.now();
+                    src.borrow_mut().dispatch(now);
+                }
+            }
+            self.advance_to_us(step_end);
+            if let (Some(g), Some(d)) = (&gate, deadline) {
+                if step_end == d {
+                    g.on_deadline(step_end);
+                }
             }
         }
-        self.advance_to_us(end_us);
     }
 }
 
@@ -303,6 +372,37 @@ impl GpioPin for SimLcdResetPin {
     }
 }
 
+/// Unified GPIO pin for `vna_app::Hal::Pin` (LCD reset pin or touch line).
+pub enum SimPin {
+    LcdReset(SimLcdResetPin),
+    Line(bool),
+}
+
+impl GpioPin for SimPin {
+    fn configure(&mut self, mode: PinMode) {
+        match self {
+            Self::LcdReset(p) => p.configure(mode),
+            Self::Line(high) => match mode {
+                PinMode::OutputLow => *high = false,
+                PinMode::OutputHigh => *high = true,
+                _ => {}
+            },
+        }
+    }
+    fn set_high(&mut self, high: bool) {
+        match self {
+            Self::LcdReset(p) => p.set_high(high),
+            Self::Line(h) => *h = high,
+        }
+    }
+    fn is_high(&self) -> bool {
+        match self {
+            Self::LcdReset(p) => p.is_high(),
+            Self::Line(h) => *h,
+        }
+    }
+}
+
 /// Known 7-bit I2C addresses wired on the NanoVNA-H/H4 board (codec + Si5351A).
 pub const KNOWN_I2C_ADDRS: &[u8] = &[0x18, 0x60];
 
@@ -410,6 +510,35 @@ pub enum SimFlashError {
     ProgramError,
 }
 
+/// Read-only shadow of flash state and bus-level counters so the scenario runner
+/// can inspect `flash.bin` and `expect-flash` while `Port` owns `SimFlash`.
+#[derive(Clone, Debug)]
+pub struct FlashSnapshot {
+    pub base: u32,
+    pub storage_start: u32,
+    pub storage_end: u32,
+    pub bytes: Vec<u8>,
+    pub erases: u64,
+    pub programs: u64,
+    pub errors: u64,
+}
+
+impl FlashSnapshot {
+    pub fn save_area_bytes(&self) -> &[u8] {
+        let off = (self.storage_start - self.base) as usize;
+        let len = (self.storage_end - self.storage_start) as usize;
+        &self.bytes[off..off + len]
+    }
+    pub fn slice(&self, address: u32, size: u32) -> Option<&[u8]> {
+        let end = address.checked_add(size)?;
+        if address < self.storage_start || end > self.storage_end {
+            return None;
+        }
+        let off = (address - self.base) as usize;
+        Some(&self.bytes[off..off + size as usize])
+    }
+}
+
 /// `vna_hal::Flash` + `ProgramFlash` adapter backed by shared `flash.c`.
 /// Enforces the exact board rules (`rust/boards/retained/peripherals.rs:216-243`):
 /// atomic pre-check before writing any halfword, identical rewrite -> `Ok`,
@@ -420,6 +549,7 @@ pub struct SimFlash {
     storage_start: u32,
     storage_end: u32,
     page_size: u32,
+    snapshot: Rc<RefCell<FlashSnapshot>>,
 }
 
 impl SimFlash {
@@ -427,18 +557,45 @@ impl SimFlash {
         let base = 0x0800_0000u32;
         let size = board.storage.flash_end - base;
         let page_size = vna_hal::board::Storage::PAGE_BYTES;
+        let model = FlashModel::new(base, size, page_size);
+        let snapshot = Rc::new(RefCell::new(FlashSnapshot {
+            base,
+            storage_start: board.storage.start,
+            storage_end: board.storage.flash_end,
+            bytes: model.bytes().to_vec(),
+            erases: 0,
+            programs: 0,
+            errors: 0,
+        }));
         Self {
-            model: FlashModel::new(base, size, page_size),
+            model,
             storage_start: board.storage.start,
             storage_end: board.storage.flash_end,
             page_size,
+            snapshot,
         }
+    }
+    pub fn snapshot(&self) -> Rc<RefCell<FlashSnapshot>> {
+        Rc::clone(&self.snapshot)
+    }
+    fn sync_snapshot_range(&self, address: u32, len: usize) {
+        let mut s = self.snapshot.borrow_mut();
+        let off = (address - self.model.base()) as usize;
+        s.bytes[off..off + len].copy_from_slice(&self.model.bytes()[off..off + len]);
+        s.erases = self.model.erases();
+        s.programs = self.model.programs();
+        s.errors = self.model.errors();
     }
     pub fn model(&self) -> &FlashModel {
         &self.model
     }
     pub fn model_mut(&mut self) -> &mut FlashModel {
         &mut self.model
+    }
+    pub fn save_area_bytes(&self) -> &[u8] {
+        let off = (self.storage_start - self.model.base()) as usize;
+        let len = (self.storage_end - self.storage_start) as usize;
+        &self.model.bytes()[off..off + len]
     }
     fn slice_range(&self, address: u32, len: usize, lo: u32, hi: u32) -> Result<&[u8], SimFlashError> {
         let end_addr = address
@@ -470,8 +627,10 @@ impl Flash for SimFlash {
             return Err(SimFlashError::OutOfBounds);
         }
         if self.model.erase_page(page_address) {
+            self.sync_snapshot_range(page_address, self.page_size as usize);
             Ok(())
         } else {
+            self.snapshot.borrow_mut().errors = self.model.errors();
             Err(SimFlashError::OutOfBounds)
         }
     }
@@ -509,9 +668,11 @@ impl Flash for SimFlash {
             }
             let run_addr = address + (start as u32) * 2;
             if !self.model.program(run_addr, &halfwords[start..i]) {
+                self.sync_snapshot_range(address, byte_len as usize);
                 return Err(SimFlashError::ProgramError);
             }
         }
+        self.sync_snapshot_range(address, byte_len as usize);
         Ok(())
     }
 }
@@ -693,6 +854,9 @@ impl<S: AudioBlockSink> SimAudioSource<S> {
     pub fn sink(&self) -> &S {
         &self.sink
     }
+    pub fn blocks_dispatched(&self) -> u64 {
+        u64::from(self.sequence)
+    }
     pub fn set_enabled(&mut self, enabled: bool, now_us: u64) {
         self.next_us = if enabled { Some(now_us.saturating_add(AUDIO_BLOCK_US)) } else { None };
     }
@@ -765,23 +929,47 @@ impl SystemControl for BoundedSystem {
         self.clock.dispatch_until(end_us);
     }
     fn wait_for_interrupt(&mut self) {
-        let bound_us = self.clock.now_us().saturating_add(WFI_BOUND_US);
+        let cur = self.clock.now_us();
+        let gate = self.clock.time_gate();
+        let deadline = gate.as_ref().and_then(|g| g.deadline_us());
+        if let (Some(g), Some(d)) = (&gate, deadline) {
+            if d <= cur {
+                g.on_deadline(cur);
+                return;
+            }
+        }
+        let mut bound_us = cur.saturating_add(WFI_BOUND_US);
+        if let Some(d) = deadline {
+            if d < bound_us {
+                bound_us = d;
+            }
+        }
         let next = {
             let mut sched = self.scheduler.borrow_mut();
             match sched.next_source() {
                 Some((at_us, src)) if at_us <= bound_us => {
                     self.clock.advance_to_us(at_us);
                     sched.charge_interrupt();
-                    Some(src)
+                    Some((at_us, src))
                 }
                 _ => None,
             }
         };
-        if let Some(src) = next {
+        if let Some((at_us, src)) = next {
             let now = self.clock.now();
             src.borrow_mut().dispatch(now);
+            if let (Some(g), Some(d)) = (&gate, deadline) {
+                if at_us == d {
+                    g.on_deadline(at_us);
+                }
+            }
         } else {
             self.clock.advance_to_us(bound_us);
+            if let (Some(g), Some(d)) = (&gate, deadline) {
+                if bound_us == d {
+                    g.on_deadline(bound_us);
+                }
+            }
         }
     }
 }
@@ -857,7 +1045,7 @@ pub struct SimRtc {
 impl Default for SimRtc {
     fn default() -> Self {
         Self {
-            calendar: Calendar { year: 2026, month: 1, day: 1, hour: 0, minute: 0, second: 0 },
+            calendar: Calendar { year: 2026, month: 12, day: 8, hour: 12, minute: 0, second: 0 },
             trim_ppm: 0.0,
             output_512hz: false,
             backup: [0; 5],
