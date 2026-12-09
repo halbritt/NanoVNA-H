@@ -14,6 +14,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vna_core::app::{
     AppState, BACKUP_WORDS, H_DEFAULT_CONFIG, H4_DEFAULT_CONFIG, PlotHooks, SettingsHooks,
@@ -785,10 +786,12 @@ struct Oracle(PathBuf);
 
 impl Oracle {
     fn build(target: &str) -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
         let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let test_binary = std::env::current_exe().unwrap();
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let executable = test_binary.parent().unwrap().join(format!(
-            "t06-settings-oracle-{target}-{}",
+            "t06-settings-oracle-{target}-{}-{seq}",
             std::process::id()
         ));
         let mut compiler = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
