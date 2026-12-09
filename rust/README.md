@@ -40,11 +40,11 @@ python3 -B "$oracle_dir/py/verify.py" \
 ```
 
 Set `oracle_dir` to the extracted `tests/reference-c-h4-4837afc` directory
-from `b71e82f`. The candidate JSON retains bytes observed before a failed
-STOP wait. In `timeout_stopf_20ms`, the linked H4 reads `0x78` before the
-timeout, consistent with the pinned C read loop. The fixture reports an
-empty RX list for this case, so the strict judge reports a mismatch.
-Acceptance requires an independently approved fixture and judge.
+from `f1a425d0ba2421268afa941461c9911b4fa17c82`. The strict judge compares
+20 cases. The candidate JSON records the RX buffer before and after each
+transfer and preserves bytes read before a timeout. The STOPF timeout cases
+retain a received `0x78` or `0x00`. The partial RXNE timeout writes `0x00`
+into the first byte and leaves the second byte at the `0xaa` sentinel.
 
 The candidate length case exercises empty-transfer rejection. C also rejects
 lengths above 255. The separate Rust reload check exercises a 256-byte write

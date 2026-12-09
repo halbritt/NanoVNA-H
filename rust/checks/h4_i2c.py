@@ -19,12 +19,24 @@ TIMINGS = (0x01545064, 0x00AA2841)
 C_SOURCE = "4837afc9748ef1850fb997988d2f70001d916ee9"
 CLEAR_FLAGS = STOPF | NACK | BERR | ARLO | OVR
 RX_PATTERN = b"\x78\xa5"
+RX_SENTINEL = 0xAA
 
 
 class Bus:
-    def __init__(self, uc, *, stall=0, busy_polls=0, fault_on=0, fault=0):
+    def __init__(
+        self,
+        uc,
+        *,
+        stall=0,
+        busy_polls=0,
+        fault_on=0,
+        fault=0,
+        rx_feed=RX_PATTERN,
+        rxne_stall_after=0,
+    ):
         self.stall, self.busy_polls = stall, busy_polls
         self.fault_on, self.fault = fault_on, fault
+        self.rx_feed, self.rxne_stall_after = rx_feed, rxne_stall_after
         self.remaining = self.command = self.sticky_faults = 0
         self.hooks = [
             uc.hook_add(UC_HOOK_MEM_WRITE, self.write, begin=CR1, end=TXDR),
@@ -33,6 +45,7 @@ class Bus:
 
     def start_capture(self):
         self.polls = self.berr_clears = self.pe_low_apb_reads = 0
+        self.rx_reads = 0
         self.phases, self.events = [], []
 
     def release_stimulus(self):
@@ -92,7 +105,10 @@ class Bus:
                     flag = TCR
                 else:
                     flag = STOPF if self.command & AUTOEND else TC
-                status = flag if self.stall != flag else 0
+                held = self.stall == flag and (
+                    flag != RXNE or self.rx_reads >= self.rxne_stall_after
+                )
+                status = 0 if held else flag
                 if status != STOPF:
                     status |= BUSY
                 if flag == self.fault_on:
@@ -101,8 +117,9 @@ class Bus:
         elif address == RXDR:
             assert self.remaining and self.command & RD
             payload = self.phases[-1]["payload"]
-            value = RX_PATTERN[len(payload) % len(RX_PATTERN)]
+            value = self.rx_feed[len(payload) % len(self.rx_feed)]
             payload.append(value)
+            self.rx_reads += 1
             self.remaining -= 1
             write_word(uc, RXDR, value)
 
@@ -137,7 +154,8 @@ def transfer(uc, syms, bus, start_tick, tx, rn, *, address=0x60):
     if tx:
         uc.mem_write(txbuf, tx)
     if rn:
-        uc.mem_write(rxbuf, bytes(rn))
+        uc.mem_write(rxbuf, bytes([RX_SENTINEL]) * rn)
+    rx_initial = list(uc.mem_read(rxbuf, rn)) if rn else []
     write_word(uc, sp, rn)
     for name, value in (
         (reg.UC_ARM_REG_SP, sp),
@@ -173,6 +191,7 @@ def transfer(uc, syms, bus, start_tick, tx, rn, *, address=0x60):
             faults_after=bus.sticky_faults,
             events=bus.events,
             phases=phases,
+            rx_buffer_initial=rx_initial,
             rx_buffer=received,
         ),
     )
@@ -208,7 +227,9 @@ def check_trace(observed, expected, *, error=0, attempted=True, before=True):
         if item["direction"] == "read"
         for byte in item["payload"]
     ]
-    assert trace["rx_buffer"] == data + [0] * (len(trace["rx_buffer"]) - len(data))
+    initial = trace["rx_buffer_initial"]
+    assert initial == [RX_SENTINEL] * len(trace["rx_buffer"])
+    assert trace["rx_buffer"] == data + initial[len(data) :]
     assert trace["pe_enabled_before"] == before
     assert observed["pe_enabled_after"] == (not attempted or error == 0)
     assert observed["pe_low_apb_reads"] == (3 if attempted and error else 0)
@@ -237,7 +258,7 @@ def judge_bus_fields(observed):
 
 
 def judge_case(observed):
-    retry = observed.get("retry")
+    trace, retry = observed["trace"], observed.get("retry")
     recovery_retry = None
     if retry is not None:
         recovery_retry = dict(
@@ -248,10 +269,12 @@ def judge_case(observed):
     return dict(
         **{k: v for k, v in observed.items() if k not in {"error", "trace", "retry"}},
         **judge_bus_fields(observed),
+        rx_buf_init=[f"0x{byte:02x}" for byte in trace["rx_buffer_initial"]],
+        rx_buf_after=[f"0x{byte:02x}" for byte in trace["rx_buffer"]],
         # Keep any received bytes even when the final STOP wait fails.
         rx_bytes=[
             f"0x{byte:02x}"
-            for item in observed["trace"]["phases"]
+            for item in trace["phases"]
             if item["direction"] == "read"
             for byte in item["payload"]
         ],
@@ -358,6 +381,29 @@ def main(image, *, candidate_path=None, trace_path=None):
             start_tick=0xFFFFFFFF - 500,
         )
     check(
+        "timeout_stopf_20ms_rx_zero",
+        [select_register, phase(0x18, "read", 1, b"\x00", autoend=True)],
+        2,
+        tx=select,
+        rn=1,
+        stall=STOPF,
+        address=0x18,
+        rx_feed=b"\x00",
+        start_tick=0xFFFFFFFF - 500,
+    )
+    check(
+        "timeout_rxne_20ms_partial_prefix",
+        [select_register, phase(0x18, "read", 2, b"\x00", autoend=True)],
+        2,
+        tx=select,
+        rn=2,
+        stall=RXNE,
+        address=0x18,
+        rx_feed=b"\x00\x78",
+        rxne_stall_after=1,
+        start_tick=0xFFFFFFFF - 500,
+    )
+    check(
         "shared_single_deadline_busy_then_txis",
         [send_stalled],
         2,
@@ -460,6 +506,7 @@ def main(image, *, candidate_path=None, trace_path=None):
                 stm32_i2c_timingr=f"0x{working_timing:08x}",
                 deadline_ms=20,
                 deadline_ticks=2000,
+                rx_buf_sentinel=f"0x{RX_SENTINEL:02x}",
             ),
             cases=[judge_case(case) for case in actual],
         )
@@ -476,7 +523,9 @@ def main(image, *, candidate_path=None, trace_path=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
-    parser.add_argument("--candidate", type=Path, help="write b71e82f judge input")
+    parser.add_argument(
+        "--candidate", type=Path, help="write f1a425d strict judge input"
+    )
     parser.add_argument(
         "--trace", type=Path, help="write observed register and payload traces"
     )
