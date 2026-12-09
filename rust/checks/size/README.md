@@ -452,11 +452,13 @@ The self-test covers:
 - each kind of site key and its stale case, call counts, tables with
   exceptions;
 - inline jump tables (including one cut short by a constant, and the
-  padding byte after one), inline tables of addresses (with padding before
-  them), tables of addresses and their stale keys, and branches past a
-  function's start or to no function;
+  padding byte after one), the form after `adr` with a register-offset load
+  (and the same with another base or another path in, unresolved), inline
+  tables of addresses (with padding before them), tables of addresses and
+  their stale keys, and branches past a function's start or to no function;
 - the interrupt mask, the context rules (including excluded calls and their
-  stale case), the callers of a site with exceptions, what-ifs, `--through`
+  stale case, and `direct` rules, which act only on the direct callees of
+  their `inside`), the callers of a site with exceptions, what-ifs, `--through`
   (also below a recursion), the main stack sum and recursion.
 
 Limits:
