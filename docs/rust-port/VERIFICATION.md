@@ -731,9 +731,11 @@ observed error never exceeds `0.1792` of `tol` (`max_tol` `5.62818e+29` on F072
 and `6.30229e+29` on F303 from `2^118` `large` inputs; `0.118828` and
 `0.174476` on the committed 36-row subsets). Finite-overflow (`[2^120, 0]*N` in
 `large`) and non-finite (`nonfinite`) rows raise `Unbounded("may overflow")` /
-`Unbounded("not finite")` (`refmath.py:182,430` / `:170`) and take `nan_any`
-for NaN outputs and `exact` for Inf and finite-unbounded outputs, where
-`H4.elf`, `H-fft.elf`, and `models.fft_model(..., order="written")` all agree.
+`Unbounded("not finite")` (`refmath.py:182,430` / `:170,379`) and take `nan_any`
+for NaN outputs and `exact` for Inf and finite-unbounded outputs. On `F072` the
+generator requires `H-fft.elf = models.fft_model(..., order="f072")` on every
+row; on `F303` it requires `H4.elf = models.fft_model(..., order="written")` on
+every unbounded row.
 Coverage gap of the bound: finite inputs above the `2^118` bounded regime
 whose non-trivial twiddle intermediates cross `F32_OVERFLOW` (`abs(v) + p >=
 F32_OVERFLOW`) without exact cancellation can differ between `H4.elf` fused

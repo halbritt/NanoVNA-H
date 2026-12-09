@@ -52,7 +52,7 @@ class Controls:
         passed = not fails
         ok = passed if expect_pass else len(fails) >= min_failures
         self.results.append((ok, name, "pass" if expect_pass else "fail",
-                             "pass" if passed else f"fail ({len(fails)} rows)"))
+                             "pass" if passed else f"fail ({len(fails)} values)"))
 
     # -- helpers --------------------------------------------------------------
     @staticmethod
