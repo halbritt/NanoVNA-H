@@ -40,6 +40,8 @@ use crate::scenario::{BoardKind, Directive, Scenario, parse_scenario};
 
 thread_local! {
     static REFERENCE_TABLE: RefCell<SinCosTable> = const { RefCell::new(SinCosTable::ZERO) };
+    #[cfg(not(feature = "legacy-vna-app"))]
+    static START_CONSOLE_CALLS: Cell<u32> = const { Cell::new(0) };
 }
 
 #[derive(Clone, Copy)]
@@ -71,10 +73,12 @@ struct SimAudioState {
 
 struct SimAudio {
     state: Rc<SimAudioState>,
-    #[cfg(vna_app_boot_hooks)]
+    #[cfg(not(feature = "legacy-vna-app"))]
     audio_src: Rc<RefCell<SimAudioSource<SimAudioSink>>>,
-    #[cfg(vna_app_boot_hooks)]
+    #[cfg(not(feature = "legacy-vna-app"))]
     clock: Rc<SimClock>,
+    #[cfg(not(feature = "legacy-vna-app"))]
+    start_calls: Rc<Cell<u32>>,
 }
 
 impl SimAudio {
@@ -109,8 +113,9 @@ impl SimAudio {
 
 impl vna_app::Audio for SimAudio {
     type Sums = SimSums;
-    #[cfg(vna_app_boot_hooks)]
+    #[cfg(not(feature = "legacy-vna-app"))]
     fn start(&mut self) {
+        self.start_calls.set(self.start_calls.get().saturating_add(1));
         self.audio_src.borrow_mut().set_enabled(true, self.clock.now_us());
     }
     fn gate(&self) -> &Acquisition<SimSums> {
@@ -121,7 +126,12 @@ impl vna_app::Audio for SimAudio {
         table.generate(offset);
         REFERENCE_TABLE.with(|t| *t.borrow_mut() = table);
     }
-    #[cfg(vna_app_audio_le_bytes)]
+    // Explicit ABI selection via Cargo features (no build.rs text probing):
+    // default `--features instrument` requires `Audio::start`, `Hal::start_console`,
+    // and byte-slice `Audio::capture(&mut [[u8; 2]; 192])`; `--features legacy-vna-app`
+    // selects the pre-boot-hooks `i16` capture ABI and fails compilation (E0034)
+    // if the pinned `vna-app` crate defines either boot hook.
+    #[cfg(not(feature = "legacy-vna-app"))]
     fn capture(
         &mut self,
         now: u32,
@@ -137,7 +147,7 @@ impl vna_app::Audio for SimAudio {
             *dst = sample.to_le_bytes();
         }
     }
-    #[cfg(not(vna_app_audio_le_bytes))]
+    #[cfg(feature = "legacy-vna-app")]
     fn capture(
         &mut self,
         now: u32,
@@ -303,12 +313,41 @@ impl<'a> vna_app::Hal<H_POINTS> for HostHal<'a> {
     }
     type Clock = SimClock;
     type Audio = SimAudio;
-    #[cfg(vna_app_boot_hooks)]
+    #[cfg(not(feature = "legacy-vna-app"))]
     fn start_console(clock: &Self::Clock) {
         // Matches retained board_glue.c::vna_start_console (100 ms USB bus reconnect).
+        START_CONSOLE_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         clock.delay(Ticks::from_ms(100));
     }
 }
+
+#[cfg(feature = "legacy-vna-app")]
+const _: () = {
+    // Compile-time fail-closed guard: `legacy-vna-app` must never silently build
+    // against a `vna-app` crate that exposes `Audio::start` or `Hal::start_console`.
+    // If either trait defines that item, invoking it with both traits in scope
+    // triggers E0034 (multiple applicable items in scope) instead of silently
+    // leaving the hook at its default no-op.
+    trait ForbidAudioStart {
+        fn start(&mut self);
+    }
+    impl<T: vna_app::Audio> ForbidAudioStart for T {
+        fn start(&mut self) {}
+    }
+    trait ForbidHalStartConsole {
+        fn start_console(_clock: &SimClock);
+    }
+    impl<T: vna_app::Hal<H_POINTS, Clock = SimClock>> ForbidHalStartConsole for T {
+        fn start_console(_clock: &SimClock) {}
+    }
+
+    #[allow(dead_code, unused_imports)]
+    fn assert_no_vna_app_boot_hooks(audio: &mut SimAudio, clock: &SimClock) {
+        use vna_app::{Audio as _, Hal as _};
+        audio.start();
+        HostHal::start_console(clock);
+    }
+};
 
 struct RunnerShutdown;
 
@@ -591,6 +630,8 @@ fn run_worker(
 ) -> WorkerArtifacts {
     let _close_guard = WorkerCloseGuard(Arc::clone(&ch));
     REFERENCE_TABLE.with(|t| *t.borrow_mut() = SinCosTable::ZERO);
+    #[cfg(not(feature = "legacy-vna-app"))]
+    START_CONSOLE_CALLS.with(|c| c.set(0));
     let clock = Rc::new(SimClock::with_limit(limits.max_virtual_ticks));
     clock.set_wall_timeout_ms(wall_timeout_ms);
     let scheduler = Rc::new(RefCell::new(SimScheduler::new(limits)));
@@ -648,10 +689,11 @@ fn run_worker(
         // Hardware .init_array runs load_config before USB/I2S startup.
         vna_app::load_config::<plot::H, H_POINTS>(&mut app, &flash);
 
-        // Older pins (pre-start_console/Audio::start) ran the 100 ms USB wait and
-        // enabled I2S DMA in board_glue.c before entering vna_rust_main. Newer pins
-        // (e.g. 5cd5427) drive both via Hal::start_console and Audio::start inside boot().
-        #[cfg(not(vna_app_boot_hooks))]
+        // Legacy pins (`--features legacy-vna-app`, e.g. 58405c5) ran the 100 ms USB wait
+        // and enabled I2S DMA in board_glue.c before entering vna_rust_main. Default
+        // integration pins (`--features instrument`, e.g. 5cd5427) drive both via
+        // Hal::start_console and Audio::start inside boot().
+        #[cfg(feature = "legacy-vna-app")]
         {
             clock.delay(Ticks::from_ms(100));
             audio_src.borrow_mut().set_enabled(true, clock.now_us());
@@ -672,12 +714,16 @@ fn run_worker(
         let mut console_slot = None;
         let lcd_reset = SimPin::LcdReset(SimLcdResetPin::new(Rc::clone(&lcd)));
         let touch = [SimPin::Line(true), SimPin::Line(true), SimPin::Line(true), SimPin::Line(true)];
+        #[cfg(not(feature = "legacy-vna-app"))]
+        let audio_start_calls = Rc::new(Cell::new(0u32));
         let audio = SimAudio {
             state: Rc::clone(&audio_state),
-            #[cfg(vna_app_boot_hooks)]
+            #[cfg(not(feature = "legacy-vna-app"))]
             audio_src: Rc::clone(&audio_src),
-            #[cfg(vna_app_boot_hooks)]
+            #[cfg(not(feature = "legacy-vna-app"))]
             clock: Rc::clone(&clock),
+            #[cfg(not(feature = "legacy-vna-app"))]
+            start_calls: Rc::clone(&audio_start_calls),
         };
 
         let mut port = vna_app::boot(
@@ -703,6 +749,19 @@ fn run_worker(
                 console: &mut console_slot,
             },
         );
+        #[cfg(not(feature = "legacy-vna-app"))]
+        {
+            let sc_calls = START_CONSOLE_CALLS.with(Cell::get);
+            let as_calls = audio_start_calls.get();
+            assert_eq!(
+                sc_calls, 1,
+                "vna_app::boot must invoke Hal::start_console once (got {sc_calls})"
+            );
+            assert_eq!(
+                as_calls, 1,
+                "vna_app::boot must invoke Audio::start once (got {as_calls})"
+            );
+        }
         // P3 (58405c5): board wrapper calls port.draw once after vna_app::boot returns.
         port.draw(&mut app);
 
@@ -1459,6 +1518,29 @@ mod tests {
             let ev = fs::read_to_string(d1.join("events.log")).unwrap();
             let summary = ev.lines().rev().find(|l| l.contains(" summary ")).unwrap();
             last_tick[idx] = summary.split_whitespace().next().unwrap().parse().unwrap();
+            if timing == SpiTiming::ZeroTick {
+                let i2c_txt = fs::read_to_string(d1.join("i2c.trace")).unwrap();
+                let first_line = i2c_txt
+                    .lines()
+                    .find(|l| !l.is_empty() && !l.starts_with('#'))
+                    .expect("i2c.trace must have at least one event");
+                let first_tick: u64 = first_line
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                #[cfg(not(feature = "legacy-vna-app"))]
+                assert!(
+                    first_tick < 10_000,
+                    "integration boot hooks must run synth init before the 100 ms start_console delay (first I2C tick={first_tick})"
+                );
+                #[cfg(feature = "legacy-vna-app")]
+                assert!(
+                    first_tick >= 10_000,
+                    "legacy pre-boot delay must place first I2C write at/after 100 ms (first I2C tick={first_tick})"
+                );
+            }
         }
         // ZeroTick SPI charges 0 wire ticks vs TimedSpi's 24 MHz SPI wire time.
         assert!(
