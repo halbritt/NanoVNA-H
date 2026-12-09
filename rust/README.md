@@ -13,3 +13,23 @@ For a direct board build, run Cargo **from `rust/`** so it selects the pinned Ru
 `rust/run e1-h4` links the corresponding H4 boundary. `rust/run plain` measures the default F072 boot entry in its own target directory. `rust/run stack` boots an F072 measurement image. It runs a file command from a modeled modal console service through the Rust volume and SD driver, retained C FatFs, and board SPI/DMA against a writable FAT12 sector model. It also runs nested audio/TIM2 and audio/USART interrupt fixtures. Use the same `BOOT_PYTHON` as for the reset test. The earlier scheduler and pure-Rust boot configuration can be reproduced at `df98c14`.
 
 `rust/run transport` boots both CPUs and executes the linked CDC and USART adapters and their four ChibiOS queues. It models bytes, interrupts and expiration of a kernel wait. `rust/run boundary` checks the SPI wire join and fault latch under chip select, I²C repeated START and recovery, the input overflow queue and DAC register writes. The F303 fixture also transmits from CCM. Both commands use the same `BOOT_PYTHON` as `rust/run boot`.
+
+The H4 instrument uses the I²C polling and recovery behavior from C revisions
+`c373b72` and `0a0134a`. Bus acquisition, TX/RX, reload, repeated START and
+STOP share one 2,000-tick (20 ms) wait budget. Master BERR is cleared in place.
+NACK, ARLO and OVR take precedence over ready flags, including TC and STOPF.
+A fault or timeout leaves PE low after three CR1 reads. The next transfer
+re-enables PE and clears stale flags with the same TIMINGR. H/F072 keeps its
+per-flag timeout, BERR failure and STOP/timing recovery.
+
+The separate H4 comparison uses later C source `4837afc` and the provisional
+fixture from `2ddb14d`. Run `rust/run instrument` with your chosen
+`CARGO_TARGET_DIR`, then extract
+`tests/reference-c-h4-4837afc/fixtures/h4-4837afc-i2c-v2.json` from that fixture
+commit with `git show`. Run
+`"$BOOT_PYTHON" -B rust/checks/h4_i2c.py "$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4" /path/to/fixture.json`.
+The linked production entry point is compared for outcomes, polling, STARTs,
+transmitted bytes, BERR clears and PE cleanup. The fixture's length case
+rejects both empty transfers and lengths above 255. H4 rejects the empty
+transfer and preserves the Rust HAL's 256/257-byte reload behavior, checked
+separately across counter wrap. The regular C baseline is `cb6427c`.
