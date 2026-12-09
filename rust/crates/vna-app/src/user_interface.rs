@@ -391,7 +391,10 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         }
     }
     fn draw_all(&mut self) {
-        vna_core::sweep::Frontend::draw_all(self.port, self.state);
+        // Screenshot saving has left the menu and still owns the display workspace.
+        // Paint the plot before the codec borrows that workspace and reads GRAM.
+        self.port.flip_redraw_pending = false;
+        self.port.draw(self.state);
     }
     fn browser_page(
         &mut self,

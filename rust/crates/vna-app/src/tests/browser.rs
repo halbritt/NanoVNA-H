@@ -252,3 +252,41 @@ fn h_front_panel_files_round_trip_over_sd_spi() {
 fn h4_front_panel_files_round_trip_over_sd_spi() {
     exercise::<plot::H4, { storage::H4_POINTS }>()
 }
+
+#[test]
+fn screenshots_draw_the_flipped_plot_before_the_first_pixel_read() {
+    use vna_core::ui::{menu, menu_data};
+    fn check<B: Profile<P>, const P: usize>() {
+        with_board::<B, P>(|_, _| {}, |state, port, io| {
+            io.card.replace(Some(ImageSpiCard::new(crate::fatfs_test::Fat12Disk::new().bytes)));
+            state.config.mode |= 1 << vna_mode::AUTO_NAME;
+            for kind in [format::BMP, format::TIF] {
+                if kind == format::TIF {
+                    state.config.mode |= 1 << vna_mode::TIFF;
+                } else {
+                    state.config.mode &= !(1 << vna_mode::TIFF);
+                }
+                for _ in 0..2 {
+                    let mut dev = Device::new(state, port);
+                    menu::mode_menu(&mut dev);
+                    menu::set_submenu(&mut dev, menu_data::menu::SDCARD);
+                    let orientation = dev.port.panel.is_flipped();
+                    shell(dev.state, dev.port, io, b"config flip 2");
+                    assert_ne!(dev.port.panel.is_flipped(), orientation);
+                    assert!(dev.port.flip_redraw_pending);
+                    io.first_screen_read.set(None);
+                    let fills = io.full_screen_fills.get();
+                    let pixels = io.display_writes.get();
+                    menu::invoke(&mut dev, 3); // SCREENSHOT
+                    let (clears_at_read, pixels_at_read) = io.first_screen_read.get().unwrap();
+                    assert_eq!(clears_at_read, fills + 1);
+                    assert!(pixels_at_read > pixels + (B::LCD_WIDTH * B::LCD_HEIGHT) as usize);
+                    assert!(!dev.port.flip_redraw_pending);
+                    assert_eq!(io.full_screen_fills.get(), clears_at_read);
+                }
+            }
+        });
+    }
+    check::<H, N>();
+    check::<plot::H4, { storage::H4_POINTS }>();
+}
