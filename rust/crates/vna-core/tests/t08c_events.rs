@@ -2187,6 +2187,168 @@ fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, 
     assert!(last.starts_with("state mode=0 "), "{target}: {last}");
 }
 
+/// The value of one field of a state line: `sel` for `sel=3`, `M0` for the
+/// word after `M0`.
+fn field<'a>(state: &'a str, key: &str) -> &'a str {
+    let words: Vec<&str> = state.split(' ').collect();
+    for (i, word) in words.iter().enumerate() {
+        if let Some(value) = word
+            .strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            return value;
+        }
+        if *word == key {
+            return words[i + 1];
+        }
+    }
+    panic!("no field {key} in {state}");
+}
+
+/// The second place where the port leaves ui.c on purpose (lead, 2026-12-08;
+/// COMPAT `compat-lever-endless-loop`): every step loop over the lever ends
+/// at the release of the push when the stored lever state has the push
+/// (`input::btn_wait_step`).
+///
+/// `btn_wait_release` gives the click event when the push differs from the
+/// stored lever state and stores nothing then (ui.c:299). No caller acts on
+/// that event, so with the push in the stored state every sample after the
+/// release gives it again and the loop has no end: the menu (ui.c:3102), the
+/// keypad (ui.c:3787), the marker lever (ui.c:3823), and the waits of the
+/// frequency lever (ui.c:3879) and of the delay lever (ui.c:3897). The stored
+/// state has the push after a lever sample with the push and a direction
+/// both new, where the handler does not take that as a click (the keypad),
+/// and after a direction that comes while the push of an earlier click is
+/// still down (every loop; the lever interrupt is on the rising edge only).
+///
+/// For each loop: C and the port up to the sample where they part, with a
+/// way out for C; the port alone, which ends with the state of the last
+/// step; and a push that leaves no push in the stored state, where the port
+/// is C to the end.
+#[test]
+fn step_loops_end_at_the_release_of_the_push() {
+    use vna_core::app::{LM_EDELAY, LM_FREQ_0, LM_MARKER};
+    let _one = one_at_a_time();
+    // A click with the push released again, and the same click with the
+    // push still down when the next line runs.
+    let released = "buttons 2\nprocess 1\nbuttons 0\nprocess 1\n";
+    let held = "buttons 2\nprocess 1\n";
+    // The plot with a lever mode. The click on a selection past the last
+    // item closes the menu (ui.c:3084).
+    let plot = |mode: u8| {
+        format!(
+            "mode_normal\npoke lever_mode {mode}\nmarker 0 enabled 1\npoke active_marker 0\n\
+             poke edelay0 0x3089705f\nmode_menu\npoke selection 99\n"
+        )
+    };
+    // Name, the lines up to the click, whether a click comes before the
+    // lever sample, the contacts of that sample without the push, and the
+    // fields of the state that the step sets.
+    let loops: [(&str, String, bool, u8, &[&str]); 6] = [
+        (
+            "menu",
+            "mode_menu\npoke selection 1\n".to_owned(),
+            true,
+            1,
+            &["mode", "level", "menu", "sel"],
+        ),
+        (
+            "keypad, push and direction in one sample",
+            "keypad 0\n".to_owned(),
+            false,
+            1,
+            &["mode", "km", "sel", "kp"],
+        ),
+        (
+            "keypad",
+            "keypad 0\npoke selection 2\n".to_owned(),
+            true,
+            4,
+            &["mode", "km", "sel", "kp"],
+        ),
+        ("marker lever", plot(LM_MARKER), true, 4, &["mode", "M0"]),
+        (
+            "frequency lever",
+            plot(LM_FREQ_0),
+            true,
+            4,
+            &["mode", "f0", "f1"],
+        ),
+        ("delay lever", plot(LM_EDELAY), true, 4, &["mode", "ed"]),
+    ];
+    for (target, _, _) in BOARDS {
+        let bench = Bench::new(target);
+        let mut reached = BTreeSet::new();
+        for (name, set_up, click, direction, fields) in &loops {
+            let name = format!("{target} {name}");
+            let pushed = direction | 2;
+            let other = (direction ^ 5) | 2;
+            let (with_push, without_push) = if *click {
+                (format!("{set_up}{held}"), format!("{set_up}{released}"))
+            } else {
+                (set_up.clone(), set_up.clone())
+            };
+
+            // One step without the push: the state that the loop must leave.
+            let plain =
+                format!("{without_push}buttons {direction}\nat 100 buttons 0\nprocess 1\nstate\n");
+            bench.check(&format!("{name} step"), &plain, &mut reached);
+            let plain = bench.rust_record(&plain, Fault::None);
+
+            // The lever sample stores the push with the direction, and both
+            // are released 100 ms later. C gets a way out that the port does
+            // not need: 150 ms after the sample the push is down again with
+            // the other direction, which is a change without the push, and
+            // `btn_wait_release` gives zero.
+            let inputs = format!("{with_push}buttons {pushed}\nat 100 buttons 0\n");
+            let c = bench.c_record(&format!(
+                "{inputs}at 150 buttons {other}\nat 400 buttons 0\nprocess 1\nstate\n"
+            ));
+            let rust = bench.rust_record(
+                &format!("{inputs}at 150 buttons {other}\nat 400 buttons 0\nprocess 1\nstate\n"),
+                Fault::None,
+            );
+            // The two part directly after the first sample that finds the
+            // push released: C goes on with the next pass, the port ends
+            // the loop and waits no more.
+            let leave = first_difference(&c, &rust).unwrap_or_else(|| panic!("{name}: no part"));
+            assert_eq!(c[leave - 1], "sleep 10", "{name}");
+            let waits = rust[leave..]
+                .iter()
+                .filter(|line| line.starts_with("sleep "));
+            assert_eq!(waits.count(), 0, "{name}");
+            assert!(
+                c[leave..].iter().any(|line| line.starts_with("sleep ")),
+                "{name}"
+            );
+
+            // The port alone. In C this script has no end: the oracle stops
+            // at its limit of 200,000 waits.
+            let alone = bench.rust_record(&format!("{inputs}process 1\nstate\n"), Fault::None);
+            let (state, expected) = (alone.last().unwrap(), plain.last().unwrap());
+            for key in *fields {
+                assert_eq!(field(state, key), field(expected, key), "{name}: {key}");
+            }
+
+            // A push that comes while the direction is held leaves no push
+            // in the stored state: C to the end.
+            let script = format!(
+                "{without_push}buttons {direction}\nat 150 buttons {pushed}\nat 300 buttons {direction}\n\
+                 at 900 buttons 0\nprocess 1\nstate\n"
+            );
+            bench.check(&format!("{name} push while held"), &script, &mut reached);
+        }
+
+        // Push and direction in one sample is a click for the menu
+        // (ui.c:3083), with an end in C.
+        bench.check(
+            &format!("{target} menu, push and direction in one sample"),
+            "mode_menu\npoke selection 1\nbuttons 3\nat 100 buttons 0\nprocess 1\nstate\n",
+            &mut reached,
+        );
+    }
+}
+
 /// The lever in a menu: steps, held repeat, leaving past either end, a long
 /// push, and the swap of the two directions under a flipped display.
 #[test]

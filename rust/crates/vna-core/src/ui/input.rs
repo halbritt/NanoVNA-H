@@ -123,6 +123,25 @@ pub fn btn_wait_release<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u
     }
 }
 
+/// `btn_wait_release` for a step loop, which runs until the result is zero
+/// (`while ((status = btn_wait_release()) != 0)`).
+///
+/// One change against C (lead, 2026-12-08, COMPAT `compat-lever-endless-loop`):
+/// the click event gives zero when the stored lever state has the push. That
+/// event is the release of the push. C stores nothing for it (ui.c:299), so
+/// it gives the same event at every later sample, and no caller acts on it:
+/// the step loop has no end, and the UI takes no input until a reset. The
+/// stored state has the push after a lever sample with the push and a
+/// direction both new, and after a direction that comes while the push of an
+/// earlier click is still down. Every other result is that of C.
+pub fn btn_wait_step<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> u8 {
+    let status = btn_wait_release(host);
+    if status == event::CLICK && host.ui().buttons & button::PUSH != 0 {
+        return 0;
+    }
+    status
+}
+
 /// `touch_status`, ui.c:379.
 fn touch_status<const POINTS: usize, H: Host<POINTS>>(host: &mut H) -> bool {
     host.touch_sample(TouchAxis::Y) > TOUCH_THRESHOLD

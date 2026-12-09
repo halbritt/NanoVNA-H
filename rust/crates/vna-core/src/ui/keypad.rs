@@ -580,7 +580,7 @@ pub fn lever<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u8) {
         draw_button(host, old);
         draw_button(host, selection);
         host.wait(100 * TICKS_PER_MS);
-        status = input::btn_wait_release(host);
+        status = input::btn_wait_step(host);
         if status == 0 {
             return;
         }
