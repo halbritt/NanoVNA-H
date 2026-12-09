@@ -68,6 +68,9 @@ fn c_observations() -> String {
 
 #[test]
 fn pinned_firmware_and_live_adapters_agree() {
+    // matrix: UI-SLOTS H [effect]
+    // matrix: UI-CAL H [effect]
+    // matrix: ACQ-SWEEP H [effect]
     let expected = c_observations();
     let mut observations = String::new();
     with_board::<H, N>(

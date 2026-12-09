@@ -1176,10 +1176,15 @@ fn check_cal_points_recall<const POINTS: usize>(
 
 #[test]
 fn h_bad_cal_points_reject_like_bad_checksum() {
+    // matrix: P-CONFIG H [error,effect]
+    // matrix: P-SLOTS H [error,effect]
     check_cal_points_recall::<H_POINTS>("F072", H, &H_DEFAULT_CONFIG);
 }
 
 #[test]
 fn h4_bad_cal_points_reject_like_bad_checksum() {
+    // matrix: P-CONFIG H4 [error,effect]
+    // matrix: P-SLOTS H4 [error,effect]
+    // matrix: P-SLOTS-EXT H4 [error,effect]
     check_cal_points_recall::<H4_POINTS>("F303", H4, &H4_DEFAULT_CONFIG);
 }

@@ -910,6 +910,8 @@ fn abandoning_1mib_written_file_closes_cleanly_on_fat12() {
 
 #[test]
 fn arm_fatfs_objects_match_firmware_flags() {
+    // matrix: SD-FAT H,H4 [effect]
+    // matrix: SD-EXFAT H4 [effect]
     fn find_arm_tool(name: &str) -> PathBuf {
         if let Some(dir) = std::env::var_os("ARM_GCC_BIN") {
             let p = PathBuf::from(dir).join(name);

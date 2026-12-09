@@ -763,10 +763,19 @@ fn cal_points_recall_bounds_match_c<const POINTS: usize>(target: &str, layout: L
 
 #[test]
 fn h_cal_points_recall_bounds_match_c() {
+    // matrix: P-PROPS H [query,set,error,effect]
+    // matrix: P-SLOTS H [query,set,error,effect]
+    // matrix: P-CHECKSUM H [query,set,error,effect]
+    // matrix: UI-CAL H [query,set,error,effect]
     cal_points_recall_bounds_match_c("F072", H);
 }
 
 #[test]
 fn h4_cal_points_recall_bounds_match_c() {
+    // matrix: P-PROPS H4 [query,set,error,effect]
+    // matrix: P-SLOTS H4 [query,set,error,effect]
+    // matrix: P-SLOTS-EXT H4 [query,set,error,effect]
+    // matrix: P-CHECKSUM H4 [query,set,error,effect]
+    // matrix: UI-CAL H4 [query,set,error,effect]
     cal_points_recall_bounds_match_c("F303", H4);
 }

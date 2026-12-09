@@ -429,6 +429,8 @@ fn check_apply(filename: &str, target: &str) -> usize {
 
 #[test]
 fn cal_f072_matches_oracle_fixture() {
+    // matrix: ACQ-SWEEP H [effect]
+    // matrix: UI-CAL H [effect]
     assert!(check_eterm::<H_POINTS>("eterm-F072.vec", "F072") > 0);
     assert!(check_interpolate::<H_POINTS>("interpolate-F072.vec", "F072") > 0);
     assert!(check_apply("apply-F072.vec", "F072") > 0);
@@ -436,6 +438,8 @@ fn cal_f072_matches_oracle_fixture() {
 
 #[test]
 fn cal_f303_matches_oracle_fixture() {
+    // matrix: ACQ-SWEEP H4 [effect]
+    // matrix: UI-CAL H4 [effect]
     assert!(check_eterm::<H4_POINTS>("eterm-F303.vec", "F303") > 0);
     assert!(check_interpolate::<H4_POINTS>("interpolate-F303.vec", "F303") > 0);
     assert!(check_apply("apply-F303.vec", "F303") > 0);

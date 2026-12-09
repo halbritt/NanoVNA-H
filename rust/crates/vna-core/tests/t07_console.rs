@@ -929,6 +929,7 @@ fn dump_replies_and_lanes_match_c() {
 
 #[test]
 fn compressed_h4_literal_row_uses_the_full_c_capacity() {
+    // matrix: CMD-capture H4 [query]
     let mut fixture = Fixture::new(0, true);
     fixture.capture.dimensions = (H4.lcd_size.0, 1);
     fixture.capture.all_literals = true;
@@ -948,6 +949,7 @@ fn compressed_h4_literal_row_uses_the_full_c_capacity() {
 
 #[test]
 fn compressed_capture_rejects_a_short_row() {
+    // matrix: CMD-capture H4 [error]
     let mut fixture = Fixture::new(0, true);
     fixture.capture.dimensions = (H4.lcd_size.0, 1);
     fixture.capture.short_row = true;
@@ -1254,6 +1256,7 @@ fn extended_command_replies_match_c() {
     // matrix: CMD-edelay H,H4 [query,set,effect]
     // matrix: CMD-s21offset H,H4 [query,set,effect]
     // matrix: CMD-refresh H,H4 [set,effect]
+    // matrix: UI-REMOTE H,H4 [set,effect]
     // matrix: CMD-reset H,H4 [set,effect]
     // matrix: CMD-usart H,H4 [query,effect]
     // matrix: CMD-info H,H4 [query]
@@ -1417,6 +1420,7 @@ fn command_effects_match_c() {
             ],
         ),
         // matrix: CMD-release H,H4 [set,effect]
+        // matrix: UI-REMOTE H,H4 [set,effect]
         ("release", &["release 15 22", "@touch", "release", "@touch"]),
         // matrix: CMD-sd_delete H,H4 [error,set,effect]
         (
@@ -1494,6 +1498,7 @@ fn command_effects_match_c() {
             ],
         ),
         // matrix: CMD-touch H,H4 [set,effect]
+        // matrix: UI-REMOTE H,H4 [set,effect]
         (
             "touch",
             &[
@@ -1575,6 +1580,7 @@ fn command_effects_match_c() {
 
 #[test]
 fn sweep_span_and_cw_follow_named_contract() {
+    // matrix: CMD-sweep H,H4 [set,effect]
     // COMPAT.md (compat-sweep-keywords): pinned C's command table swaps
     // these two modes. Verify the C defect and the named Rust contract
     // independently on the same initial grid (1–21 MHz, 21 points).
@@ -1665,6 +1671,7 @@ fn stored_command_is_visible_until_the_sweep_point_or_cancellation() {
 
 #[test]
 fn scan_waits_for_the_sweep_point_and_writes_short_chunks_once() {
+    // matrix: CMD-scan_bin H [admission,effect]
     let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
@@ -1701,6 +1708,7 @@ fn scan_waits_for_the_sweep_point_and_writes_short_chunks_once() {
 
 #[test]
 fn pending_config_waits_in_an_ordinary_modal_and_replies_busy_in_a_remote_modal() {
+    // matrix: CMD-config H [admission]
     let mut fixture = Fixture::new(0, false);
     fixture.activity.set(Activity::UI, true);
     let output = RefCell::new(Vec::new());
@@ -1728,6 +1736,7 @@ fn pending_config_waits_in_an_ordinary_modal_and_replies_busy_in_a_remote_modal(
 
 #[test]
 fn ui_claim_cancels_even_a_command_allowed_to_run_during_the_modal() {
+    // matrix: CMD-touch H [admission]
     let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
@@ -1760,6 +1769,7 @@ fn ui_claim_cancels_even_a_command_allowed_to_run_during_the_modal() {
 
 #[test]
 fn a_wait_during_an_interactive_command_has_no_service_point() {
+    // matrix: CMD-msg H [admission]
     let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
@@ -1788,6 +1798,10 @@ fn a_wait_during_an_interactive_command_has_no_service_point() {
 
 #[test]
 fn script_message_polls_touch_release_and_rejects_config() {
+    // matrix: CMD-msg H [effect]
+    // matrix: CMD-touch H [admission,effect]
+    // matrix: CMD-release H [admission,effect]
+    // matrix: CMD-config H [admission]
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
         input: b"touch 10 20\rconfig flip 1\rrelease\r"
@@ -1887,6 +1901,8 @@ fn dispatch_and_script_flags_are_applied() {
 
 #[test]
 fn invalid_flash_slot_has_a_defined_usage_reply() {
+    // matrix: CMD-save H,H4 [usage]
+    // matrix: CMD-recall H,H4 [usage]
     // main.c passes these two format arguments in reverse order, so the
     // pinned C branch cannot serve as a byte oracle for this usage reply.
     assert_eq!(command_bytes(0, b"save 5"), b"usage: save 0..4\r\n");
@@ -1903,6 +1919,7 @@ fn invalid_flash_slot_has_a_defined_usage_reply() {
 
 #[test]
 fn sweep_keywords_use_the_named_stimulus_modes() {
+    // matrix: CMD-sweep H [set,effect]
     let mut fixture = Fixture::new(0, false);
     command_bytes_with_fixture(&mut fixture, &H, b"sweep span 16000");
     assert_eq!(fixture.last_frequency_change, Some((4, 16000)));
@@ -1912,6 +1929,7 @@ fn sweep_keywords_use_the_named_stimulus_modes() {
 
 #[test]
 fn sd_read_closes_the_file_if_the_host_stops_reading() {
+    // matrix: CMD-sd_read H [error]
     let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
@@ -1931,6 +1949,8 @@ fn sd_read_closes_the_file_if_the_host_stops_reading() {
 
 #[test]
 fn sd_chunks_and_serial_bridge_do_not_drop_short_writes() {
+    // matrix: CMD-sd_read H [query]
+    // matrix: CMD-usart H [query,effect]
     let mut fixture = Fixture::new(0, false);
     let output = RefCell::new(Vec::new());
     let mut usb = CdcPort {
@@ -2080,6 +2100,7 @@ impl Cdc for TimedCdc<'_> {
 
 #[test]
 fn recoverable_capture_error_keeps_the_prompt() {
+    // matrix: CMD-capture H [error]
     let clock = TestClock::default();
     let host = UsbHost::new();
     host.input.borrow_mut().extend(b"capture\r");
@@ -2436,6 +2457,7 @@ fn nested_service_preserves_split_input_and_cancels_a_waiter_on_reconnect() {
 
 #[test]
 fn stored_wait_command_survives_input_wait_while_immediate_query_is_refused() {
+    // matrix: CMD-config H,H4 [admission]
     for caps in [&H, &H4] {
         let mut fixture = Fixture::new(0, false);
         let clock = TestClock::default();

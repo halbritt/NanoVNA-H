@@ -435,6 +435,7 @@ fn smoothing_matches_the_firmware() {
 
 #[test]
 fn h4_delay_matches_the_firmware() {
+    // matrix: ACQ-SWEEP H4 [effect]
     let count = check_h4_delay(VECTORS).unwrap_or_else(|e| panic!("{e}"));
     assert!(count >= MIN_H4_DELAY_CASES);
     let (fault_count, wrong) =
@@ -448,6 +449,7 @@ fn h4_delay_matches_the_firmware() {
 
 #[test]
 fn h4_s21_offset_matches_the_firmware() {
+    // matrix: ACQ-SWEEP H4 [effect]
     let count = check_h4_offset(VECTORS).unwrap_or_else(|e| panic!("{e}"));
     assert!(count >= MIN_H4_OFFSET_CASES);
     let (fault_count, wrong) = differences_in::<H4_POINTS>(
@@ -465,6 +467,7 @@ fn h4_s21_offset_matches_the_firmware() {
 
 #[test]
 fn h4_smoothing_matches_the_firmware() {
+    // matrix: UI-BW H4 [effect]
     let count = check_h4_smooth(VECTORS).unwrap_or_else(|e| panic!("{e}"));
     assert!(count >= MIN_H4_SMOOTH_CASES);
     let (fault_count, wrong) =

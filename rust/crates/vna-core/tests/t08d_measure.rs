@@ -265,6 +265,14 @@ fn check_h4_coverage(text: &str) -> Result<(), String> {
 
 #[test]
 fn matches_the_c_firmware() {
+    // matrix: UI-MEASURE H,H4 [query,set,effect]
+    // matrix: MEAS-LC H,H4 [effect]
+    // matrix: MEAS-CABLE H,H4 [effect]
+    // matrix: MEAS-RESONANCE H,H4 [effect]
+    // matrix: MEAS-SHUNT H,H4 [effect]
+    // matrix: MEAS-SERIES H,H4 [effect]
+    // matrix: MEAS-XTAL H,H4 [effect]
+    // matrix: MEAS-FILTER H,H4 [effect]
     let steps = replay(VECTORS, &data_sets(VECTORS));
     let events: usize = steps.iter().map(|s| s.expected.len()).sum();
     assert!(events > 800, "only {events} events in the vector file");
@@ -456,6 +464,13 @@ fn unused_helpers_match_c() {
 /// table, read from the firmware images.
 #[test]
 fn channels_of_each_mode_match_c() {
+    // matrix: MEAS-LC H,H4 [query]
+    // matrix: MEAS-CABLE H,H4 [query]
+    // matrix: MEAS-RESONANCE H,H4 [query]
+    // matrix: MEAS-SHUNT H,H4 [query]
+    // matrix: MEAS-SERIES H,H4 [query]
+    // matrix: MEAS-XTAL H,H4 [query]
+    // matrix: MEAS-FILTER H,H4 [query]
     let c = VECTORS.lines().find_map(|l| l.strip_prefix("channels "));
     let rust: Vec<_> = (0..=u8::MAX)
         .map_while(Mode::from_u8)

@@ -299,12 +299,16 @@ fn check_fft_oracle_fixture<const N: usize>(filename: &str, target: &str) -> usi
 
 #[test]
 fn fft_f072_matches_oracle_fixture() {
+    // matrix: ACQ-DSP H [effect]
+    // matrix: UI-TIME H [effect]
     let rows = check_fft_oracle_fixture::<256>("fft-F072.vec", "F072");
     assert!(rows > 0);
 }
 
 #[test]
 fn fft_f303_matches_oracle_fixture() {
+    // matrix: ACQ-DSP H4 [effect]
+    // matrix: UI-TIME H4 [effect]
     let rows = check_fft_oracle_fixture::<512>("fft-F303.vec", "F303");
     assert!(rows > 0);
 }
