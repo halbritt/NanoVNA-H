@@ -554,7 +554,8 @@ impl Truth {
 /// that both metadata pages are in use.
 fn seeded(rng: &mut Rng, start: Cells) -> (Cells, Truth) {
     let mut flash = start;
-    for slot in [3, 0, 4, 1, 2] {
+    // Each slot once, not in the order of the addresses.
+    for slot in (0..SLOTS).map(|index| (3 + 3 * index) % SLOTS) {
         run(&mut flash, &Op::Slot(slot, record(rng))).unwrap();
     }
     run(&mut flash, &Op::Config(config(rng))).unwrap();
@@ -588,11 +589,12 @@ fn cut_points(flash: &Cells, op: &Op, all: bool) -> Vec<u64> {
         .collect()
 }
 
-/// The region as the C firmware leaves it: the records of C slots 1 to 4 from
-/// 0x08018000 + n * 0x1800 and the C configuration page at 0x0801F800.
+/// The region as the C firmware leaves it: the end of the 32 KiB with the
+/// five C records from 0x08018000 + n * 0x1800 and the C configuration page
+/// at 0x0801F800.
 fn c_content(rng: &mut Rng) -> Vec<u8> {
     let mut region = vec![0xff; 0x8000];
-    for slot in 0..SLOTS {
+    for slot in 0..5 {
         let at = slot * 0x1800;
         region[at..at + RECORD].copy_from_slice(&record(rng));
     }
@@ -822,7 +824,7 @@ fn a_cut_at_each_flash_event_of_the_first_saves_keeps_the_records() {
         for op in [
             Op::Config(config(&mut rng)),
             Op::Slot(1, record(&mut rng)),
-            Op::Slot(4, record(&mut rng)),
+            Op::Slot(SLOTS - 1, record(&mut rng)),
         ] {
             cuts += cut_everywhere("first saves", &flash, &truth, &op, &DECAYS);
             run(&mut flash, &op).unwrap();
@@ -1391,7 +1393,10 @@ fn reads_refuse_what_c_refuses() {
     // A valid image with a sweep point count outside the range: C shows the
     // label (get_properties, data_storage.c:112) and refuses the recall
     // (caldata_recall, data_storage.c:137).
-    for (slot, points) in [(0usize, 20u16), (1, 102), (2, 21), (3, 101)] {
+    // The last slot stays empty here; `beyond` is no slot.
+    let (last, beyond) = (SLOTS as u16 - 1, SLOTS as u16);
+    for (index, points) in [20u16, 102, 21, 101].into_iter().enumerate() {
+        let slot = index % 3;
         let mut bytes = record(&mut rng);
         bytes[26..28].copy_from_slice(&points.to_le_bytes());
         let bytes = seal(bytes, PROPERTIES_MAGIC);
@@ -1413,21 +1418,21 @@ fn reads_refuse_what_c_refuses() {
     }
     let good = halfwords(&record(&mut rng));
     assert_eq!(
-        a24::save_slot(&mut flash, 5, &good),
+        a24::save_slot(&mut flash, beyond, &good),
         Err(Error::InvalidSlot)
     );
-    assert_eq!(a24::slot_label(&flash, 5), None);
-    assert_eq!(a24::slot_label(&flash, 4), None);
+    assert_eq!(a24::slot_label(&flash, beyond), None);
+    assert_eq!(a24::slot_label(&flash, last), None);
     let mut output = vec![0; RECORD];
     assert_eq!(
-        a24::recall_slot(&flash, 5, &mut output),
+        a24::recall_slot(&flash, beyond, &mut output),
         Err(Error::InvalidSlot)
     );
-    assert!(a24::recall_slot(&flash, 4, &mut output).is_err());
+    assert!(a24::recall_slot(&flash, last, &mut output).is_err());
     // A record or a buffer of another size is refused before any flash event.
     let before = flash.data.clone();
     flash.events = 0;
-    assert!(a24::save_slot(&mut flash, 4, &good[1..]).is_err());
+    assert!(a24::save_slot(&mut flash, last, &good[1..]).is_err());
     assert!(a24::save_config(&mut flash, &good[..CONFIG / 2 + 1]).is_err());
     assert!(a24::recall_slot(&flash, 2, &mut output[1..]).is_err());
     assert_eq!((flash.events, &flash.data), (0, &before));
@@ -1445,19 +1450,19 @@ fn reads_refuse_what_c_refuses() {
     ] {
         let mut bytes = sealed.clone();
         bytes[at] ^= 0x10;
-        a24::save_slot(&mut flash, 4, &halfwords(&bytes)).unwrap();
-        assert_eq!(a24::slot_label(&flash, 4), None, "byte {at}");
+        a24::save_slot(&mut flash, last, &halfwords(&bytes)).unwrap();
+        assert_eq!(a24::slot_label(&flash, last), None, "byte {at}");
         let mut output = vec![0; RECORD];
         assert_eq!(
-            a24::recall_slot(&flash, 4, &mut output),
+            a24::recall_slot(&flash, last, &mut output),
             Err(Error::Image(error)),
             "byte {at}"
         );
         assert!(output.iter().all(|&byte| byte == 0));
     }
-    a24::save_slot(&mut flash, 4, &halfwords(&sealed)).unwrap();
+    a24::save_slot(&mut flash, last, &halfwords(&sealed)).unwrap();
     let mut output = vec![0; RECORD];
-    assert_eq!(a24::recall_slot(&flash, 4, &mut output), Ok(()));
+    assert_eq!(a24::recall_slot(&flash, last, &mut output), Ok(()));
     assert_eq!(output, sealed);
     let sealed = config(&mut rng);
     for at in [0, 50, CONFIG - 1] {
