@@ -200,14 +200,14 @@ These rows extend the feature matrix with integration checks for the retained C 
 | RET-I2S | Register I2S2 RX and half/full DMA interrupt. Verify that `i2s_lld_serve_rx_interrupt` hands each half-buffer to the accumulators without locking. Exercise sample ordering, overruns and IRQ timing under E2. `hardware.c:67–75`, `hardware.h:276–280`, `NANOVNA_STM32_F072/i2s.c:23–65`, `NANOVNA_STM32_F303/i2s.c:23–65`, `main.c:1193–1219`, decision §1 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 | RET-ADC | Register ADC and touch watchdog. Verify that retained TIM3 triggers the watchdog and that Rust `handle_touch_interrupt` records the event and masks the watchdog until the executor serves it. Both ADC drivers read `config._vbat_offset` from the Rust-exported object. `hardware.c:25–33,109–129`, `hardware.h:30–45`, `NANOVNA_STM32_F072/adc_v1.c:122,157`, `NANOVNA_STM32_F303/adc_v3.c:205,241`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 | RET-DAC | DAC register backend and enabled callers on H4. The default H build disables the DAC console and brightness control and drops the unreferenced DAC sections at link time. `hardware.c:57–65`, `main.c:3622–3626`, `nanovna.h:42–49`, `ui.c:1424–1428` | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
-| RET-RTC | Target RTC initialization, source fallback, time/calibration and backup domain access. Verify the `get_fattime` seam from FatFs through the retained RTC reading via `rtc_get_FAT`. `hardware.c:45–55`, `hardware.h:92–151`, `lcd.c:1435–1437`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-RTC | Target RTC initialization, source fallback, time/calibration and backup domain access. Verify that production FatFs `get_fattime` reads retained RTC BCD via `vna_rtc_read_bcd` and packs the timestamp in Rust. The pinned C baseline uses `rtc_get_FAT` for its FatFs hook. `hardware.c:45–55`, `hardware.h:92–151`, `lcd.c:1435–1437`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 | RET-EXTI | Target EXTI driver and input edge delivery. Verify that Rust `handle_button_interrupt` records the edge. `hardware.c:100–107`, `NANOVNA_STM32_F072/exti_v1.c:23–65`, `NANOVNA_STM32_F303/exti_v1.c:23–86`, `ui.c:4079–4083,4131–4145`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 | RET-FLASH | Register erase, program, read and failure status across the bounded saved-data API. `hardware.c:77–82`, `hardware.h:171–205` | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 | RET-GPIO | Register pin configuration and I/O wired to the board boundary. `hardware.c:84–91`, `hardware.h:215–268` | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 | RET-DMA | Retained DMA register layer. New SPI1 and DMA integration under `rust/` provides asynchronous display transfers and blocking FatFs transfers after display DMA completes. Verify shared bus ownership, F303 audio and display/SD workspace buffers in main SRAM, and the linker assertion that excludes CCM. `hardware.c:93–98`, `hardware.h:273–295`, decision §1 and §8 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 | RET-USBCFG | Application descriptor and endpoint configuration, UID and CDC callbacks feeding the Rust byte pipe. Verify serial descriptor selection via `config._vna_mode` on the Rust-exported `config_t` object. `usbcfg.c:35–141,150–259,273–356` (UID check at line 255), `nanovna.h:1421`, decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 | RET-FATFS | Synchronous FatFs C library and target filesystem options. Verify all six hooks individually (`disk_initialize`, `disk_status`, `disk_read`, `disk_write`, `disk_ioctl`, `get_fattime`), shared bus ownership and blocking SPI after display DMA, and volume/file lifetimes including detach on close failure. Exercise FAT on both targets and writable exFAT and LFN on H4. `Makefile:159–160`, `FatFs/ff.c:3694–3741,4241–4280`, `FatFs/ff.h:27–33`, `FatFs/ffconf_072.h:116,234`, `FatFs/ffconf_303.h:116–117,234`, `lcd.c:1435–1441,1539–1545,1583,1631` (C baseline hooks), decision §1 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
-| RET-LIBGCC | Retained arithmetic helpers from `libgcc.a` and memory helpers from newlib `libc_nano.a`. Use the production link map to verify ownership of the linked `__aeabi_*` helpers and that the image links a single arithmetic runtime. Check the F072 audio IRQ software-float instruction and stack costs under E2 and E5. [C link maps](BASELINE.md#flash-by-linked-input), decision §2 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
+| RET-LIBGCC | For H and H4, the Rust retained link uses `libgcc.a` for compiler and arithmetic helpers and newlib `libc_nano.a` for `strchr` and memory helpers as needed. Use the Rust link maps to attribute `__aeabi_*` helpers to their supplying archives and verify a single arithmetic runtime. The pinned C maps record `libg_nano.a` separately (104 B H, 88 B H4). Check the F072 audio IRQ software-float instruction and stack costs under E2 and E5. [C link maps](BASELINE.md#flash-by-linked-input), decision §2 and §7 | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | IMPLEMENTED, NOT VERIFIED | PENDING |
 
 ### H4 board and retained C evidence
 
@@ -224,8 +224,10 @@ The observations use the firmware and fixtures at
 `64fa214e940574e9bfa43c2b8a7979ede4c9d645`. The production instrument ELF
 used for the standalone I²C checks had SHA-256
 `5eaed3e0a7f22097f2052df02a76724554838595874faa4cb6689dd64f029aad`.
-Run these commands from the repository root with a scratch `CARGO_TARGET_DIR`
-and `BOOT_PYTHON` pointing to Python with Unicorn 2.1.4.
+Run these commands from the repository root with a scratch `CARGO_TARGET_DIR`.
+Set `BOOT_PYTHON` to Python with Unicorn 2.1.4 and `ARM_GCC_BIN` to the GNU Arm
+Embedded tool directory. The default tool directory is
+`$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin`.
 
 - `rust/run instrument` links the production H4 image and exercises the eight
   H4 scenarios in [instrument-images](../../rust/checks/instrument-images).
@@ -237,19 +239,29 @@ and `BOOT_PYTHON` pointing to Python with Unicorn 2.1.4.
   `$CARGO_TARGET_DIR/thumbv7em-none-eabihf/release/nanovna-h4`.
 - `rust/run boundary` builds separate stack-probe images. Its SPI fault,
   flash-program, DAC and ROM-vector checks apply to those linked probes.
-- Use the [standalone I²Cv2 commands](../../rust/README.md) with the production
-  ELF and the strict judge and fixture at
-  `f1a425d0ba2421268afa941461c9911b4fa17c82`. The oracle uses later C
-  `4837afc`. The standard comparison baseline remains `cb6427c`.
+
+The [checked-in H4 I²Cv2 oracle](../../tests/reference-c-h4-4837afc) landed at
+`8a980db1d08fa1d045e05a8355c4cb72374e45f3` and uses later C `4837afc`.
+The standard comparison baseline remains `cb6427c`. With the production
+`elf` from above, run the linked check and the strict judge.
+
+```sh
+oracle_dir=tests/reference-c-h4-4837afc
+candidate="$CARGO_TARGET_DIR/h4-i2c-candidate.json"
+"$BOOT_PYTHON" -B rust/checks/h4_i2c.py "$elf" --candidate "$candidate"
+python3 -B "$oracle_dir/py/verify.py" \
+  --fixture "$oracle_dir/fixtures/h4-4837afc-i2c-v2.json" --candidate "$candidate"
+```
 
 #### Observations by row
 
 - **`BRD-MCU`, `RET-CHIBIOS-KERNEL`.** Inspect the production ELF with
-  `arm-none-eabi-readelf -h -A -lW "$elf"` and
-  `arm-none-eabi-nm -S "$elf"`. The image uses ARM v7E-M and VFPv4 hard float.
-  The flash load ends at `0x0801e55c` in the observed ELF, before saved data at
-  `0x08023800`. [Link assertions](../../rust/backend/invariants.ld) also bound
-  the main SRAM allocation below the DFU word. The ELF reserves 640 B MSP and
+  `"$ARM_GCC_BIN/arm-none-eabi-readelf" -h -A -lW "$elf"` and
+  `"$ARM_GCC_BIN/arm-none-eabi-nm" -S "$elf"`. The image uses ARM v7E-M and
+  VFPv4 hard float. The flash load ends at `0x0801e55c` in the observed ELF,
+  before saved data at `0x08023800`.
+  [Link assertions](../../rust/backend/invariants.ld) bound the main SRAM
+  allocation below the DFU word. The ELF reserves 640 B MSP and
   2304 B PSP and omits `waThread1`. Default boot reaches the first pulse.
   The linked `version` and `script-display-uart` scenarios exercise
   PRIMASK/BASEPRI guards, modeled IRQ wakeup and stack reserves. The UART
@@ -279,7 +291,7 @@ and `BOOT_PYTHON` pointing to Python with Unicorn 2.1.4.
   Pin waveforms and RF reinitialization across a link failure are open.
 - **`BRD-I2S`, `RET-I2S`, `BRD-M4DSP`.** The pinned F303 I2S2 code sets
   circular DMA1 channel 4. Linked scenarios feed modeled half/full callbacks
-  with 48 pairs and exercise acquisition. `arm-none-eabi-objdump -d "$elf"`
+  with 48 pairs and exercise acquisition. `"$ARM_GCC_BIN/arm-none-eabi-objdump" -d "$elf"`
   shows `smlalbb` in the linked H4 audio callback. The retained host DSP
   reference checks F303 accumulator values. Missing-DMA recovery and
   interrupt timing need separate proof.
@@ -307,20 +319,32 @@ and `BOOT_PYTHON` pointing to Python with Unicorn 2.1.4.
   direct DFU path lives in `vna_dfu` in
   [board_glue.c](../../rust/backend/board_glue.c). The boundary probe checks
   peripheral quiescence, VTOR, MSP and the branch to a modeled ROM vector.
-  This stops before any ROM code or USB enumeration.
+  Six of the twelve checked register masks are active before the stack-probe
+  handoff. A separate production-ELF check seeded all twelve before applying
+  the same assertions. Both checks stop at ROM entry.
 - **`BRD-RTC`, `RET-RTC`, `RET-FLASH`, `RET-FATFS`.** Linked `version`
   checks BCD reads, writes, rejected writes and backup restore, including
   reading the seeded flash config. The stack probe checks flash program
-  stores. The production image links all six FatFs callbacks, including the
-  `get_fattime` seam to `rtc_get_FAT`. The H4 FAT12 listing and script
-  scenarios exercise reads. The [F303 exFAT/LFN host round trip](../../rust/crates/vna-fatfs/tests/t09a_fatfs.rs)
+  stores. The H4 production image links all six FatFs callbacks. Its
+  `get_fattime` uses the active Rust disk backend, reads retained BCD through
+  `RtcPort::read_bcd` and `vna_rtc_read_bcd`, and packs the result with Rust
+  `RtcRegisters::fattime`. Among these Rust builds, `rtc_get_FAT` is linked
+  only in the size and stack probes through `RtcPort::fat_timestamp`. The
+  pinned C baseline calls `rtc_get_FAT` directly from its FatFs hook. The H4
+  FAT12 listing and script scenarios exercise reads. The
+  [F303 exFAT/LFN host round trip](../../rust/crates/vna-fatfs/tests/t09a_fatfs.rs)
   exercises the library and Rust wrapper. Linked writable exFAT, RTC
   timestamp writes, close and detach failures, oscillator fallback and
   full flash erase and persistence remain open.
 - **`BRD-SWITCHES`, `RET-LIBGCC`.** `COMMON_OPTIONS` in
   [board.rs](../../rust/crates/vna-hal/src/board.rs) is an inventory.
-  Use the separate feature rows for behavior evidence. The production
-  `firmware.map` under the H4 instrument build's `out/` directory attributes
-  arithmetic to GNU Arm 8.2.1 hard-float `libgcc.a` and memory helpers to
-  `libc_nano.a`. [The linker wrapper](../../rust/backend/retained-lld) removes
-  `libcompiler_builtins` from that retained link.
+  Use the separate feature rows for behavior evidence. The H4 production
+  `instrument-check/thumbv7em-none-eabihf/release/build/nanovna-h4-*/out/firmware.map`
+  attributes arithmetic to GNU Arm 8.2.1 hard-float `libgcc.a` and
+  `__aeabi_mem*` and other memory helpers to `libc_nano.a`. The F072
+  analysis-only instrument map from [h-analysis-link](../../rust/checks/h-analysis-link)
+  also shows Thumb-1 case dispatch and unaligned access helpers in
+  `libgcc.a`, and `strchr` alongside memory helpers in `libc_nano.a`.
+  The F072 instrument exceeds the production flash window.
+  [The linker wrapper](../../rust/backend/retained-lld) removes
+  `libcompiler_builtins` from the default retained link on both targets.
