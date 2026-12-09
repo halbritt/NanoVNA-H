@@ -183,19 +183,27 @@ version = "0.1.0"
 dependencies = [
  "vna-core",
  "vna-hal",
+ "vna-sd",
 ]
 
 [[package]]
 name = "vna-fatfs"
 version = "0.1.0"
 dependencies = [
- "vna-drivers",
  "vna-hal",
+ "vna-sd",
 ]
 
 [[package]]
 name = "vna-hal"
 version = "0.1.0"
+
+[[package]]
+name = "vna-sd"
+version = "0.1.0"
+dependencies = [
+ "vna-hal",
+]
 
 [[package]]
 name = "vna-sim"

@@ -2,12 +2,12 @@ use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use vna_drivers::sd::{
-    DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SpiBus, SpiMode, SpiTransaction, Ticks,
-};
 use vna_fatfs::{DiskBackend, FatError, OpenMode, SdDisk, attr, pack_fattime};
 use vna_fatfs::{f072, f303};
 use vna_hal::workspace::{H4Workspace, HWorkspace};
+use vna_sd::sd::{
+    DiskResult, Monotonic, SECTOR_SIZE, STA_NOINIT, SdCard, SpiBus, SpiMode, SpiTransaction, Ticks,
+};
 
 #[derive(Clone)]
 struct RamDisk {

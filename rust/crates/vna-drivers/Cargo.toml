@@ -8,3 +8,4 @@ publish.workspace = true
 [dependencies]
 vna-core.workspace = true
 vna-hal.workspace = true
+vna-sd.workspace = true
