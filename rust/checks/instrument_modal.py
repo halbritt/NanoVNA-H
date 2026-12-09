@@ -6,9 +6,20 @@ from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE, arm_const as reg
 from boot import FLASH
 from stack import disk_image
 
-# Deliberate expectation update from baseline 1.2.50 per C 4837afc:
-# vna-app defaults to 1.2.50-h1 unless VERSION sets a non-empty override.
-VERSION = os.environ.get("VERSION", "").strip().encode() or b"1.2.50-h1"
+# Consistent with rust/crates/vna-app/src/version_spec.rs: check raw UTF-8
+# bytes for displayable ASCII (0x20..=0x7e) BEFORE ordinary-space trimming.
+def normalize_version(raw):
+    if raw is None:
+        return b"1.2.50-h1"
+    raw_bytes = raw.encode("utf-8")
+    if any(b < 0x20 or b > 0x7e for b in raw_bytes):
+        raise ValueError(
+            "VERSION must contain only displayable ASCII (0x20..=0x7e) before trimming"
+        )
+    return raw_bytes.strip(b" ") or b"1.2.50-h1"
+
+
+VERSION = normalize_version(os.environ.get("VERSION"))
 
 
 class ModalConsole:
@@ -49,6 +60,7 @@ class ModalConsole:
         self.sleep = None
         self.switch_depth = 0
         self.received = bytearray()
+        self.observed = bytearray()
         self.in_dialog = False
         self.checked_reply = False
         self.ram_size = 0xa000 if h4 else 0x4000
@@ -104,9 +116,12 @@ class ModalConsole:
         if self.script and data == b"err: busy\r\n":
             assert self.in_dialog
             self.checked_reply = True
-        if data == VERSION:
+        # Match the executed version command reply immediately after its echoed
+        # command line, not 1-byte console input echoes inside the modal dialog.
+        if self.observed.endswith(b"version\r\n") and data == VERSION:
             assert not self.in_dialog, "version executed within the message box"
             self.checked_reply = True
+        self.observed.extend(data)
 
     def transfer_record(self, data, records):
         if not records.observe(data):

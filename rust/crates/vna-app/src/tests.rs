@@ -1077,15 +1077,52 @@ fn transform_resets_the_lever_only_when_the_domain_changes() {
 }
 
 #[test]
+fn version_override_grammar_validates_raw_ascii_before_normalization() {
+    use crate::version_spec::normalize_version;
+
+    assert_eq!(normalize_version(None), Ok("1.2.50-h1"));
+    assert_eq!(normalize_version(Some("")), Ok("1.2.50-h1"));
+    assert_eq!(normalize_version(Some("   ")), Ok("1.2.50-h1"));
+    assert_eq!(
+        normalize_version(Some("  1.2.50-trimmed  ")),
+        Ok("1.2.50-trimmed")
+    );
+    assert_eq!(normalize_version(Some("1")), Ok("1"));
+    assert_eq!(normalize_version(Some("~")), Ok("~"));
+
+    for invalid in [
+        "1.2.50-nl\n",
+        "\n1.2.50",
+        "\r\n",
+        "a\nb",
+        "a\rb",
+        "\t1.2.50",
+        "1.2.50\t",
+        "1.2.50\0",
+        "1.2.50\x02\x06x",
+        "\x01",
+        "\x08",
+        "\x16",
+        "\x1c1.2.50\x1c",
+        "\x1f",
+        "1.2.50\x7f",
+        "1.2.50-é",
+    ] {
+        assert!(
+            normalize_version(Some(invalid)).is_err(),
+            "expected rejection for {invalid:?}"
+        );
+    }
+}
+
+#[test]
 fn version_metadata_matches_console_info_and_config_version_screen() {
     use vna_core::ui::{Host, screens};
 
     // Deliberate expectation update from baseline 1.2.50 per C 4837afc:
     // vna-app defaults to 1.2.50-h1 unless VERSION sets a non-empty override.
-    let expected_version = option_env!("VERSION")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("1.2.50-h1");
+    let expected_version =
+        crate::version_spec::normalize_version(option_env!("VERSION")).expect("valid VERSION");
     assert_eq!(crate::VERSION, expected_version);
 
     fn check<B: Profile<P>, const P: usize>(profile: &str, expected_version: &str) {
