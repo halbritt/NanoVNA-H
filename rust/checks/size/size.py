@@ -141,7 +141,48 @@ class Elf:
 
     @property
     def hard_float(self) -> bool:
-        return bool(self.flags & EF_ARM_ABI_FLOAT_HARD)
+        return bool(self.flags & EF_ARM_ABI_FLOAT_HARD) or self.arm_attributes().get(28) == 1
+
+    def arm_attributes(self) -> dict[int, int | str]:
+        """The public "aeabi" file attributes (Tag_CPU_arch = 6, Tag_ABI_VFP_args = 28)."""
+        sec = next((s for s in self.sections if s.name == ".ARM.attributes" and s.size), None)
+        if sec is None or self.data[sec.offset] != 0x41:
+            return {}
+        data, pos, end, tags = self.data, sec.offset + 1, sec.offset + sec.size, {}
+
+        def uleb(at):
+            value = shift = 0
+            while True:
+                byte = data[at]
+                at += 1
+                value |= (byte & 0x7F) << shift
+                shift += 7
+                if byte < 0x80:
+                    return value, at
+        while pos + 4 <= end:
+            (length,) = struct.unpack_from("<I", data, pos)
+            vendor = cstr(data, pos + 4)
+            if vendor == "aeabi" and length:
+                at, stop = pos + 4 + len(vendor) + 1, pos + length
+                while at < stop:
+                    kind, at = uleb(at)
+                    (size,) = struct.unpack_from("<I", data, at - 1 + 1)
+                    body, sub_end = at + 4, min(at - 1 + size, stop)
+                    while kind == 1 and body < sub_end:  # Tag_File: attributes of the whole file
+                        tag, body = uleb(body)
+                        if tag in (4, 5, 67) or (tag > 32 and tag % 2):
+                            text = cstr(data, body)
+                            tags[tag], body = text, body + len(text) + 1
+                        elif tag == 32:  # Tag_compatibility: ULEB128 then a string
+                            _, body = uleb(body)
+                            body += len(cstr(data, body)) + 1
+                        else:
+                            tags[tag], body = uleb(body)
+                    at = sub_end
+            if not length:
+                break
+            pos += length
+        return tags
 
     def has_section(self, name: str) -> bool:
         return any(s.name == name and s.size for s in self.sections)
@@ -269,7 +310,37 @@ def map_matches(elf: Elf, path: Path) -> bool:
         pending = None
         if len(numbers) == 2 and all(n.startswith("0x") for n in numbers):
             listed.add((name, int(numbers[0], 16), int(numbers[1], 16)))
-    return all((s.name, s.addr, s.size) in listed for s in elf.sections if s.loadable)
+    if not all((s.name, s.addr, s.size) in listed for s in elf.sections if s.loadable):
+        return False
+    # Same sections can come from another link order: every input section named after a
+    # function (-ffunction-sections) must start where the ELF has that function.
+    functions = defaultdict(set)
+    for sym in elf.symbols:
+        if sym.type == STT_FUNC and sym.size:
+            functions[sym.value & ~1].add(sym.name)
+    loads = [s for s in elf.sections if s.loadable]
+    for inp in parse_map(path):
+        if not inp.size or not inp.name.startswith(".text.") or not any(s.addr <= inp.addr < s.end for s in loads):
+            continue
+        at = functions.get(inp.addr)  # GCC also writes .text.startup.main, .text.unlikely.NAME
+        if at and not any(inp.name.endswith("." + name) for name in at):
+            return False
+    # And every sized symbol lies inside one listed input (inputs of another link order
+    # straddle the ELF's symbols unless the swapped inputs have equal sizes).
+    ranges = sorted((i.addr, i.addr + i.size) for i in parse_map(path)
+                    if i.size and any(s.addr <= i.addr < s.end for s in loads))
+    starts, reach, best = [r[0] for r in ranges], [], 0
+    for _, end in ranges:
+        best = max(best, end)
+        reach.append(best)
+    load_index = {s.index for s in loads}
+    for sym in elf.symbols:
+        if sym.size and sym.shndx in load_index and sym.type in (STT_FUNC, STT_OBJECT):
+            start = sym.value & ~1 if sym.type == STT_FUNC else sym.value
+            k = bisect.bisect_right(starts, start) - 1
+            if k < 0 or reach[k] < start + sym.size:
+                return False
+    return True
 
 
 def find_map(elf: Elf, elf_path: Path, given: str | None) -> Path | None:
@@ -281,7 +352,10 @@ def find_map(elf: Elf, elf_path: Path, given: str | None) -> Path | None:
         if not map_matches(elf, Path(given)):
             raise ToolError(f"{given} does not describe {elf_path}: rebuild them as a pair")
         return Path(given)
-    candidates = sorted(elf_path.parent.glob(f"build/{elf_path.name}-*/out/*.map"))
+    # Build-script outputs: build/<package>-<hash>/out, or build/<package>/<hash>/out
+    # in newer Cargo layouts.
+    patterns = (f"build/{elf_path.name}-*/out/*.map", f"build/{elf_path.name}/*/out/*.map")
+    candidates = sorted({c for p in patterns for c in elf_path.parent.glob(p)})
     matching = [c for c in candidates if map_matches(elf, c)]
     if len(matching) != 1:
         raise ToolError(f"--map auto found {len(matching)} matching maps among {len(candidates)} "
@@ -325,9 +399,24 @@ def member_of(origin: str) -> str:
     return Path(origin).name
 
 
+HEX_MEMBER = re.compile(r"[0-9a-f]{16}-[\w.]+\.o")
+HEX_MEMBERS: dict[str, bool] = {}  # `<hash>-name.o` member -> whether its symbols are compiler-rt's
+
+
+def note_hex_member(member: str, names) -> None:
+    """The cc crate names both compiler-rt's objects (in compiler-builtins) and other build
+    scripts' C objects `<hash>-name.o`; only compiler-rt defines nothing but `__` names."""
+    if HEX_MEMBER.fullmatch(member):
+        names = [n for n in names if n and not n.startswith("$")]
+        if names:
+            HEX_MEMBERS[member] = HEX_MEMBERS.get(member, True) and all(n.startswith("__") for n in names)
+
+
 def is_builtins_member(member: str) -> bool:
-    """compiler-builtins' Rust objects, and the compiler-rt C objects it bundles (`<hash>-name.o`)."""
-    return member.startswith("compiler_builtins-") or re.fullmatch(r"[0-9a-f]{16}-[\w.]+\.o", member) is not None
+    """compiler-builtins' Rust objects, and the compiler-rt C objects it bundles (`<hash>-name.o`
+    whose symbols are all compiler-rt's)."""
+    return member.startswith("compiler_builtins-") or (HEX_MEMBER.fullmatch(member) is not None
+                                                        and HEX_MEMBERS.get(member, True))
 
 
 def runtime_of(origin: str) -> str | None:
@@ -532,6 +621,7 @@ class Item:
     input: str = ""
     owner: str = ""
     category: str = ""  # rust, std, glue, exports, c, helper, linker, shared, unreferenced, alignment, exidx
+    std_path: str = ""  # the standard-library path of an item charged to its callers
 
     @property
     def end(self) -> int:
@@ -555,8 +645,13 @@ class Image:
             self.items.extend(self._section_items(sec, targets))
         self.items.sort(key=lambda i: i.start)
         self.starts = [i.start for i in self.items]
+        self.ranges, self.fill, self.overlap, self.extended = self._disjoint_inputs()
         self._origins()
+        for item in self.items:
+            if item.named and item.origin:
+                note_hex_member(member_of(item.origin), item.names)
         self.owner_categories: dict[str, str] = {}
+        self.folded = 0  # probe-glue line bytes charged to modules by --fold-wrappers
         self.edges: dict[int, set[int]] = defaultdict(set)  # item index -> referenced item indexes
         self.calls: dict[int, set[int]] = defaultdict(set)
         for src, tgt, kind in raw:
@@ -690,14 +785,54 @@ class Image:
                     items.append(Item(a, b - a, sec))
         return items
 
+    def _disjoint_inputs(self):
+        """Input ranges that do not overlap. GNU ld lists merged string inputs with their
+        sizes before merging, so listed ranges can overlap the next input: each range is
+        clipped at the next start. Uncovered bytes after an input that are not small fill
+        (zeros, LLD's 0xd4) are its merged strings and extend it. An input that runs past
+        its output section is an error."""
+        ranges, fill, overlap, extended = [], 0, 0, 0
+        for sec in self.loads:
+            # Of inputs listed at one address the larger covers the smaller.
+            inside = sorted((i for i in self.inputs if sec.addr <= i.addr < sec.end and i.size),
+                            key=lambda i: (i.addr, -i.size))
+            starts = sorted({i.addr for i in inside})
+            for inp in inside:
+                if inp.addr + inp.size > sec.end:
+                    raise ToolError(f"map input {inp.name} of {inp.origin} runs {inp.addr + inp.size - sec.end} B "
+                                    f"past {sec.name}: the map does not describe this image")
+            cursor, previous = sec.addr, None
+            for k, inp in enumerate(inside):
+                later = bisect.bisect_right(starts, inp.addr)
+                end = min(inp.addr + inp.size, starts[later] if later < len(starts) else sec.end)
+                start = max(inp.addr, cursor)
+                if start > cursor:  # bytes no input lists
+                    gap = self.elf.data[sec.offset + cursor - sec.addr:sec.offset + start - sec.addr]
+                    if previous is not None and not (len(gap) < 8 and set(gap) <= {0x00, 0xD4}):
+                        previous[1], extended = start, extended + len(gap)
+                    else:
+                        fill += len(gap)
+                overlap += inp.size - max(0, end - start)
+                if end > start:
+                    previous = [start, end, inp]
+                    ranges.append(previous)
+                cursor = max(cursor, end)
+            if cursor < sec.end:
+                gap = self.elf.data[sec.offset + cursor - sec.addr:sec.offset + sec.end - sec.addr]
+                if previous is not None and not (len(gap) < 8 and set(gap) <= {0x00, 0xD4}):
+                    previous[1], extended = sec.end, extended + len(gap)
+                else:
+                    fill += len(gap)
+        return [tuple(r) for r in ranges], fill, overlap, extended
+
     def _origins(self) -> None:
-        if not self.inputs:
+        if not self.ranges:
             return
-        starts = [i.addr for i in self.inputs]
+        starts = [r[0] for r in self.ranges]
         for item in self.items:
             k = bisect.bisect_right(starts, item.start) - 1
-            if k >= 0 and item.start < self.inputs[k].addr + self.inputs[k].size:
-                item.origin, item.input = self.inputs[k].origin, self.inputs[k].name
+            if k >= 0 and item.start < self.ranges[k][1]:
+                item.origin, item.input = self.ranges[k][2].origin, self.ranges[k][2].name
 
     def find(self, address: int) -> int | None:
         k = bisect.bisect_right(self.starts, address) - 1
@@ -735,6 +870,44 @@ class Image:
                 item.owner = item.category = "alignment"
             else:
                 item.owner = item.category = "unreferenced"
+
+    def charge_std(self) -> None:
+        """Standard-library items take the modules that call or reference them, as anonymous
+        data does: one module, else shared. Reached only from glue, exports or helpers,
+        they stay standard library."""
+        incoming: dict[int, set[int]] = defaultdict(set)
+        for table in (self.calls, self.edges):
+            for src, targets in table.items():
+                for tgt in targets:
+                    incoming[tgt].add(src)
+        std = [k for k, i in enumerate(self.items) if i.category == "std"]
+        labels: dict[int, set[str]] = {k: set() for k in std}
+
+        def modules_of(k):
+            item = self.items[k]
+            if k in labels:
+                return labels[k]
+            if item.category == "rust":
+                return {item.owner}
+            if item.category == "shared":
+                return set(item.owner.removeprefix("shared: ").split(" + "))
+            return set()
+        changed = True
+        while changed:
+            changed = False
+            for k in std:
+                new = set(labels[k])
+                for src in incoming.get(k, ()):
+                    new |= modules_of(src)
+                if new != labels[k]:
+                    labels[k], changed = new, True
+        for k in std:
+            item, found = self.items[k], labels[k]
+            item.std_path = item.owner
+            if len(found) == 1:
+                item.owner, item.category = next(iter(found)), "rust"
+            elif found:
+                item.owner, item.category = "shared: " + " + ".join(sorted(found)), "shared"
 
     def is_padding(self, item: Item, referrers) -> bool:
         """Unreferenced fill between items: LLD's 0xd4 trap fill in code, zeros in data."""
@@ -809,6 +982,7 @@ def classify_rust(image: Image, elf_path: Path, demangled: dict, opts: Options) 
     image.owner_categories = categories
     line_split = split_exports_by_lines(image, export_items, elf_path, opts) if export_items else {}
     image.propagate()
+    image.charge_std()
     return line_split
 
 
@@ -816,6 +990,9 @@ def split_exports_by_lines(image: Image, export_items: list[int], elf_path: Path
     """Charge bytes of unmangled Rust functions (probe exports, C entry points) to the
     workspace module whose source the innermost inlined frame names (DWARF lines)."""
     if not opts.lines or not image.elf.has_section(".debug_line"):
+        if opts.lines:
+            print(f"size.py: {len(export_items)} exported functions stay in the exports row: no line tables "
+                  "(build with CARGO_PROFILE_RELEASE_DEBUG=line-tables-only)", file=sys.stderr)
         return {}
     tool = opts.addr2line or str(DEFAULT_ARM_BIN / "arm-none-eabi-addr2line")
     # Files of mangled Rust functions name their module: a bin crate's sources
@@ -871,6 +1048,7 @@ def split_exports_by_lines(image: Image, export_items: list[int], elf_path: Path
             # charged too: they stand in for the out-of-line function C has.
             shares[main] += shares.pop("exports", 0)
             if opts.fold_wrappers:
+                image.folded += shares.get("probe glue", 0)
                 shares[main] += shares.pop("probe glue", 0)
             item.owner = main  # constant data this function references follows it
             image.owner_categories.setdefault(main, "rust")
@@ -883,16 +1061,41 @@ def display_name(item: Item, demangled: dict) -> str:
     return plain[0] if plain else demangled.get(item.names[0]) or item.names[0] if item.names else f"{item.start:#x}"
 
 
+GAPS = "gaps between output sections"
+
+
 def rust_report(image: Image, line_split: dict, demangled: dict) -> dict:
     rows: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     categories = dict(image.owner_categories)
     helpers: dict[str, dict] = {}
+    # owner -> standard-library path -> bytes charged to that owner by charge_std
+    std_charged = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+    incoming: dict[int, set[int]] = defaultdict(set)
+    for table in (image.calls, image.edges):
+        for src, targets in table.items():
+            for tgt in targets:
+                incoming[tgt].add(src)
+
+    def callers_of(k):
+        """Owners that reach a helper, through other helpers."""
+        seen, stack, found = {k}, [k], set()
+        while stack:
+            for src in incoming.get(stack.pop(), ()):
+                if src not in seen:
+                    seen.add(src)
+                    if image.items[src].category == "helper":
+                        stack.append(src)
+                    else:
+                        found.add(image.items[src].owner)
+        return found
     for k, item in enumerate(image.items):
         kind = item.section.kind
         if item.category == "helper":
             label = display_name(item, demangled) if item.names else f"({member_of(item.origin)})"
-            entry = helpers.setdefault(label, {"size": 0, "origin": item.owner.removeprefix("helper ")})
+            entry = helpers.setdefault(label, {"size": 0, "origin": item.owner.removeprefix("helper "),
+                                               "callers": []})
             entry["size"] += item.size
+            entry["callers"] = sorted(set(entry["callers"]) | callers_of(k))
             continue
         if k in line_split:
             for label, n in line_split[k].items():
@@ -902,17 +1105,31 @@ def rust_report(image: Image, line_split: dict, demangled: dict) -> dict:
             continue
         rows[item.owner][kind] += item.size
         categories.setdefault(item.owner, item.category)
+        if item.std_path and item.std_path != item.owner:
+            std_charged[item.owner][item.std_path][kind] += item.size
     gaps = image.elf.load_extent() - sum(image.flash_sections.values())
     if gaps > 0:
-        rows["gaps between output sections"]["text"] += gaps
-        categories["gaps between output sections"] = "alignment"
+        rows[GAPS]["text"] += gaps
+        categories[GAPS] = "alignment"
     checks = run_checks(image, demangled)
+    categories = {o: c for o, c in categories.items() if o in rows}  # charge_std emptied some owners
+    counted = sum(sum(v.values()) for v in rows.values()) + sum(h["size"] for h in helpers.values())
+    if counted != image.elf.load_extent():
+        raise ToolError(f"rows and helpers add up to {counted} B, the load extent is {image.elf.load_extent()} B")
     return {
+        "std_charged": {o: {p: dict(c) for p, c in paths.items()} for o, paths in std_charged.items()},
         "rows": {k: dict(v) for k, v in rows.items()},
         "categories": categories,
         "helpers": dict(sorted(helpers.items(), key=lambda kv: -kv[1]["size"])),
         "checks": checks,
+        "folded_wrapper_lines": image.folded,
     }
+
+
+# Path matches start at a path boundary: `vna_core::fmt::format` is not core::fmt.
+CORE_FMT = re.compile(r"(?<![\w$])core::fmt::")
+PANIC_PATH = re.compile(r"(?<![\w$])(?:core::panicking::|core::panic::)"
+                        r"|panic_bounds_check|unwrap_failed|expect_failed|slice_\w+_fail|rust_begin_unwind")
 
 
 def run_checks(image: Image, demangled: dict) -> dict:
@@ -922,10 +1139,9 @@ def run_checks(image: Image, demangled: dict) -> dict:
             continue
         for name in item.names:
             text = demangled.get(name) or name
-            if "core::fmt" in text:
+            if CORE_FMT.search(text):
                 fmt.append({"name": text, "size": item.size})
-            elif re.search(r"core::panicking|panic_bounds_check|unwrap_failed|expect_failed|slice_\w+_fail"
-                           r"|rust_begin_unwind|core::panic::", text):
+            elif PANIC_PATH.search(text):
                 panic_paths.append({"name": text, "size": item.size})
         if item.section.kind in ("rodata", "data") and item.category not in ("c", "helper"):
             for match in re.finditer(rb"[\x20-\x7e]{4,}", image.bytes_of(item)):
@@ -1000,9 +1216,22 @@ def objects_of(path: Path):
     if data[:8] == b"!<arch>\n":
         for name, body in ar_members(data, str(path)):
             if body[:4] == b"\x7fELF":
-                yield name, Elf(body, f"{path}({name})")
+                elf = Elf(body, f"{path}({name})")
+                note_hex_member(name, [y.name for y in elf.symbols if y.shndx and y.bind != STB_LOCAL])
+                yield name, elf
     else:
         yield path.name, Elf(data, str(path))
+
+
+def target_of(elf: Elf) -> str:
+    """thumbv6m or thumbv7em-hf from the object's attributes; refuse to guess."""
+    attrs = elf.arm_attributes()
+    if elf.hard_float:
+        return "thumbv7em-none-eabihf"
+    if attrs.get(6) in (11, 12):  # Tag_CPU_arch: ARMv6-M, ARMv6S-M
+        return "thumbv6m-none-eabi"
+    raise ToolError(f"{elf.label}: cannot tell the target from its attributes (Tag_CPU_arch "
+                    f"{attrs.get(6)}, Tag_ABI_VFP_args {attrs.get(28)}): give --target")
 
 
 def link(inputs: list[Path], target: str | None, roots: list[str], runtime: str, work: Path,
@@ -1016,7 +1245,7 @@ def link(inputs: list[Path], target: str | None, roots: list[str], runtime: str,
     if not own:
         raise ToolError("no objects of the probe crate in the input")
     if target is None:
-        target = "thumbv7em-none-eabihf" if own[0][2].hard_float else "thumbv6m-none-eabi"
+        target = target_of(own[0][2])
     archives = gcc_runtime(target, arm_bin) if runtime == "libgcc" else []
     defined, undefined, exports = set(), set(), set()
     for _, name, elf in members + [m for a in archives for m in
@@ -1044,7 +1273,22 @@ def link(inputs: list[Path], target: str | None, roots: list[str], runtime: str,
            f"-Map={map_path}", "-o", str(elf_path)]
     cmd += [f"--undefined={r}" for r in roots]
     cmd += [f"--defsym={s}={STUB_ADDRESS:#x}" for s in stubs]
-    cmd += archives + [str(p) for p in inputs]
+    if archives:
+        # LLD resolves --undefined before it reads any input, so a runtime archive ahead of
+        # the probe would supply a symbol the probe defines itself (strchr). The probe's own
+        # objects go first, as in a firmware link; the runtime archives still come before
+        # the staticlib, so libgcc wins over the compiler-builtins objects bundled in it.
+        first = []
+        for k, (path, name, elf) in enumerate(own):
+            if path.suffix == ".a":
+                obj = work / f"own-{k}-{name}"
+                obj.write_bytes(elf.data)
+                first.append(str(obj))
+            else:
+                first.append(str(path))
+        cmd += first + archives + [str(p) for p in inputs if p.suffix == ".a"]
+    else:
+        cmd += [str(p) for p in inputs]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode:
         raise ToolError("rust-lld failed:\n" + result.stderr)
@@ -1120,7 +1364,10 @@ def measure_rust(args) -> dict:
     else:
         elf = Elf(data, str(artifact))
         elf_path, map_path = artifact, find_map(elf, artifact, args.map)
-        target = args.target or ("thumbv7em-none-eabihf" if elf.hard_float else "thumbv6m-none-eabi")
+        if map_path is None:
+            raise ToolError(f"{artifact}: a linked image needs its linker map (--map FILE, or --map auto for "
+                            "a firmware.map among the build-script outputs); without one C code is not told apart")
+        target = args.target or target_of(elf)
     elf = Elf(elf_path.read_bytes(), str(elf_path))
     image = Image(elf, parse_map(map_path) if map_path else None)
     demangled = Demangler(args.cxxfilt).demangle([n for item in image.items for n in item.names])
@@ -1175,24 +1422,51 @@ def c_tables(elf: Elf, inputs: list[Input]) -> dict:
     image = Image(elf, inputs)
     groups: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     counted = 0
-    for inp in inputs:
-        sec = image.section_at(inp.addr)
-        if sec is None:
-            continue
-        groups[c_group(inp.origin, inp.name)][sec.kind] += inp.size
-        counted += inp.size
+    for start, end, inp in image.ranges:
+        sec = image.section_at(start)
+        groups[c_group(inp.origin, inp.name)][sec.kind] += end - start
+        counted += end - start
     total = sum(s.size for s in image.loads)
     fill = elf.load_extent() - counted
     return {"groups": {k: dict(v) for k, v in groups.items()}, "fill": fill, "extent": elf.load_extent(),
-            "sections": total}
+            "sections": total, "overlap": image.overlap, "merged_tails": image.extended}
+
+
+def object_label(origin: str | None) -> str:
+    """`chprintf.o` for build/H/obj/chprintf.o, `_udivsi3.o` for libgcc.a(_udivsi3.o)."""
+    if not origin:
+        return "?"
+    member = re.search(r"\(([^()]+)\)$", origin)
+    return Path(member.group(1) if member else origin).name
+
+
+CLONE_SUFFIX = re.compile(r"\.(?:constprop|isra|part|cold|lto_priv|localalias)(?:\.\d+)?$|\.\d+$")
+
+
+def c_base(name: str) -> str:
+    """GCC's clones and local-static numbering fold into the base name:
+    snp_parse_line.constprop.51 and rev_nibble.7673 are snp_parse_line and rev_nibble."""
+    while (stripped := CLONE_SUFFIX.sub("", name)) != name:
+        name = stripped
+    return name
 
 
 def c_symbols(elf: Elf, inputs: list[Input], wanted: list[str]) -> dict:
-    """Each wanted C symbol with the anonymous constant data only it references."""
+    """Each wanted C symbol with the anonymous constant data only it references, plus the
+    data that only wanted symbols use: named data (a Rust module row includes its statics
+    too) and anonymous data several of them share, each counted once, to its first user."""
     image = Image(elf, inputs)
+
+    def base(item):
+        return c_base(item.names[0])
+    objects = defaultdict(set)  # symbol name -> objects that define it
     for item in image.items:
         if item.named:
-            item.owner = re.sub(r"\.\d+$", "", item.names[0])
+            objects[base(item)].add(object_label(item.origin))
+    for item in image.items:
+        if item.named:
+            name = base(item)
+            item.owner = name if len(objects[name]) == 1 else f"{object_label(item.origin)}:{name}"
             item.category = "c"
         elif item.origin and runtime_of(item.origin):
             item.owner, item.category = "helper", "helper"
@@ -1201,19 +1475,65 @@ def c_symbols(elf: Elf, inputs: list[Input], wanted: list[str]) -> dict:
     by_name: dict[str, list[Item]] = defaultdict(list)
     for item in image.items:
         by_name[item.owner].append(item)
+    # Named data whose users are all wanted (or data already joined), when it is not wanted itself.
+    keys = {}
+    for name in wanted:
+        obj, _, bare = name.rpartition(":")
+        bare = c_base(bare)
+        keys[name] = bare if not obj or objects.get(bare) == {obj} else f"{obj}:{bare}"
+    users: dict[str, set[str]] = defaultdict(set)
+    for src, targets in image.edges.items():
+        for tgt in targets:
+            if image.items[tgt].named and image.items[tgt].section.kind != "text":
+                users[image.items[tgt].owner].add(image.items[src].owner)
+    wanted_keys = set(keys.values())
+    member = {k: k for k in wanted_keys}  # owner -> the wanted key whose figure counts it
+    changed = True
+    while changed:
+        changed = False
+        for data_owner, by in sorted(users.items()):
+            by.discard(data_owner)
+            if data_owner not in member and by and all(b in member for b in by):
+                member[data_owner], changed = member[min(by)], True
+    joins: dict[str, list[str]] = defaultdict(list)  # wanted key -> named data owners it absorbs
+    for owner, key in member.items():
+        if owner != key:
+            joins[key].append(owner)
+    shared_in_set: dict[str, list[Item]] = defaultdict(list)
+    for item in image.items:
+        if item.category == "shared":
+            among = item.owner.removeprefix("shared: ").split(" + ")
+            if all(u in member for u in among):
+                shared_in_set[member[min(among)]].append(item)
     result = {}
     for name in wanted:
-        own = [i for i in by_name.get(name, []) if i.named]
+        obj, _, bare = name.rpartition(":")
+        bare = c_base(bare)
+        if not obj and len(objects.get(bare, ())) > 1:
+            raise ToolError(f"C symbol {bare} is defined in {', '.join(sorted(objects[bare]))}:"
+                            f" select one as OBJECT:{bare}")
+        key = keys[name]
+        own = [i for i in by_name.get(key, []) if i.named]
         if not own:
             result[name] = None
             continue
         cols = defaultdict(int)
-        for item in by_name[name]:
+        named_data = {}
+        for owner in [key] + sorted(joins.get(key, [])):
+            for item in by_name[owner]:
+                cols[item.section.kind] += item.size
+            if owner != key:
+                named_data[owner] = sum(i.size for i in by_name[owner])
+        for item in shared_in_set.get(key, []):
             cols[item.section.kind] += item.size
         shared = sorted({i.owner.removeprefix("shared: ") for i in image.items if i.category == "shared"
-                         and name in i.owner.removeprefix("shared: ").split(" + ")})
+                         and key in i.owner.removeprefix("shared: ").split(" + ")
+                         and not all(u in member for u in i.owner.removeprefix("shared: ").split(" + "))})
         result[name] = {"columns": dict(cols), "origin": own[0].origin, "shared_with": shared,
-                        "anonymous": sum(i.size for i in by_name[name] if not i.named)}
+                        "group": c_group(own[0].origin, own[0].input),
+                        "anonymous": sum(i.size for i in by_name[key] if not i.named),
+                        "named_data": named_data,
+                        "shared_in_set": sum(i.size for i in shared_in_set.get(key, []))}
     return {"symbols": result, "references": image.method}
 
 
@@ -1226,13 +1546,16 @@ def cmd_c(args) -> int:
     rows = dict(tables["groups"])
     rows["Linker fill and alignment"] = {"text": tables["fill"]}
     print_rows(rows, {}, "C owner (BASELINE.md)")
+    print(f"map inputs: {tables['overlap']} B listed twice (merged strings, each range clipped at the next "
+          f"input); {tables['merged_tails']} B listed by no input after one and counted to it")
     wanted = [s for chunk in args.symbol for s in chunk.split(",") if s]
     if args.symbol_file:
         wanted += Path(args.symbol_file).read_text().split()
     if wanted:
         sym = c_symbols(elf, inputs, wanted)
         out["symbols"] = sym["symbols"]
-        print(f"C symbols with the anonymous constant data only they reference (references from {sym['references']}):")
+        print(f"C symbols with the constant data only selected symbols use, named data after `with` "
+              f"(references from {sym['references']}):")
         totals = defaultdict(int)
         for name, entry in sym["symbols"].items():
             if entry is None:
@@ -1242,6 +1565,8 @@ def cmd_c(args) -> int:
             for c, n in cols.items():
                 totals[c] += n
             print(f"  {name:32s}" + "".join(f" {c} {cols.get(c, 0):5d}" for c in ("text", "rodata", "data"))
+                  + (f"  with {', '.join(f'{d} {n}' for d, n in entry['named_data'].items())}"
+                     if entry["named_data"] else "")
                   + (f"  shared: {', '.join(entry['shared_with'])}" if entry["shared_with"] else ""))
         print("  total" + "".join(f" {c} {totals.get(c, 0)}" for c in ("text", "rodata", "data"))
               + f" = {sum(totals.values())}")
@@ -1259,13 +1584,42 @@ SELFTEST = {  # variant: (core::fmt expected, panic strings expected)
 }
 
 
+def nm_owners(elf_path: Path, demangled_of, std_caller: str) -> tuple[dict[str, int], int]:
+    """Expected code per owner of the clean fixture, from the symbol table alone: each sized
+    Rust function counts to its module (depth 2); core's to `std_caller`, the fixture's only
+    caller of standard-library code. Also the number of core functions (unnamed data such as
+    core's UTF-8 width table has no symbol size, so only code is compared)."""
+    elf = Elf(elf_path.read_bytes(), str(elf_path))
+    loads = {s.index: s for s in elf.sections if s.loadable}
+    expected: dict[str, int] = defaultdict(int)
+    seen, std_functions = set(), 0
+    for sym in elf.symbols:
+        if not sym.size or sym.shndx not in loads or sym.type != STT_FUNC:
+            continue
+        key = (sym.value & ~1, sym.size)
+        text = demangled_of.get(sym.name)
+        if not text or key in seen:
+            continue
+        seen.add(key)
+        module = rust_module(text, 2)
+        crate = module.split("::")[0]
+        if crate == "compiler_builtins":
+            continue
+        owner = std_caller if crate in STD_CRATES else module
+        std_functions += crate in STD_CRATES
+        expected[owner] += sym.size
+    return expected, std_functions
+
+
 def cmd_selftest(args) -> int:
-    """Build the fixtures in selftest/ and check that each density check fires only where it should."""
+    """Build the fixtures in selftest/ and check that each density check fires only where it
+    should, that rows and helpers add up to the image (a ToolError otherwise) and, on the clean
+    fixture, that every module row equals the symbol sizes of that module."""
     channel = toolchain_channel()
     root = Path(default_work_root())
     failures = []
     for variant, (want_fmt, want_panic) in SELFTEST.items():
-        target_dir = root / f"selftest-{variant}"
+        target_dir = root / f"selftest-{variant}"  # cargo locks it; the link directory is per run
         cmd = ["cargo"] + ([f"+{channel}"] if channel else []) + [
             "build", "--offline", "--locked", "--release", "--target", "thumbv6m-none-eabi",
             "--manifest-path", str(HERE / "selftest/Cargo.toml")]
@@ -1275,18 +1629,37 @@ def cmd_selftest(args) -> int:
                                capture_output=True, text=True)
         if build.returncode:
             raise ToolError(f"selftest build {variant} failed:\n{build.stderr}")
-        lib = target_dir / "thumbv6m-none-eabi/release/libsize_selftest.a"
+        lib = target_dir / "thumbv6m-none-eabi/release/libselftest_core.a"
+        work = Path(tempfile.mkdtemp(prefix=f"selftest-{variant}-", dir=root))
         ns = argparse.Namespace(
             artifact=str(lib), map=None, target=None, root=[], extra=[], runtime="builtins", depth=2,
-            glue_crate=[], glue_path=[], fold_wrappers=False, no_lines=False, items=False, work=str(root / f"selftest-{variant}-link"),
+            glue_crate=[], glue_path=[], fold_wrappers=False, no_lines=False, items=False, work=str(work),
             lld=args.lld, arm_bin=args.arm_bin, addr2line=None, cxxfilt=None)
         report = measure_rust(ns)
         got_fmt, got_panic = bool(report["checks"]["core_fmt"]), bool(report["checks"]["panic_strings"])
         total = sum(sum(r.values()) for r in report["rows"].values())
-        verdict = "ok" if (got_fmt, got_panic) == (want_fmt, want_panic) and total > 0 else "FAILED"
+        problems = []
+        if (got_fmt, got_panic) != (want_fmt, want_panic):
+            problems.append("density checks")
+        if variant == "clean":
+            elf_path = Path(report["link"]["elf"])
+            names = [y.name for y in Elf(elf_path.read_bytes(), str(elf_path)).symbols if y.name]
+            expected, std_functions = nm_owners(elf_path, Demangler(None).demangle(names), "selftest_core::alpha")
+            for owner, code in sorted(expected.items()):
+                got = report["rows"].get(owner, {}).get("text", 0)
+                if got != code:
+                    problems.append(f"{owner}: code {got} B in the rows, {code} B in the symbol table")
+            if not {"selftest_core::fmt", "selftest_core::alpha"} <= set(expected):
+                problems.append(f"fixture modules missing from the image: {sorted(expected)}")
+            if not std_functions:
+                problems.append("the fixture links no out-of-line core function to charge")
+            stray = [o for o, c in report["categories"].items() if c == "std"]
+            if stray:
+                problems.append(f"standard-library rows left uncharged: {stray}")
+        verdict = "ok" if not problems else "FAILED: " + "; ".join(problems)
         print(f"{variant:14s} {total:6d} B  core::fmt {'linked' if got_fmt else 'none':6s}  "
               f"panic strings {'linked' if got_panic else 'none':6s}  {verdict}")
-        if verdict != "ok":
+        if problems:
             failures.append(variant)
     if failures:
         print("FAIL: " + ", ".join(failures), file=sys.stderr)
