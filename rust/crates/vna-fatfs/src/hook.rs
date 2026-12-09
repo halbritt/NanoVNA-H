@@ -285,15 +285,14 @@ impl HookSlot {
         unsafe { (&*ptr).status() }
     }
 
-    /// # Safety
-    /// When `count > 0` and an active backend is installed, `buff` must point to at least
-    /// `count * SECTOR_SIZE` writable bytes for the duration of the call.
-    pub(crate) unsafe fn on_disk_read(
+    #[inline(never)]
+    unsafe fn on_disk_rw(
         &self,
         pdrv: u8,
         buff: *mut u8,
         sector: u32,
         count: u32,
+        is_write: bool,
     ) -> FatRc {
         if pdrv != 0 {
             return DiskResult::NotReady as FatRc;
@@ -313,11 +312,33 @@ impl HookSlot {
         let Some((_restore, ptr)) = self.take_active() else {
             return DiskResult::NotReady as FatRc;
         };
-        // SAFETY: FatFs guarantees `buff` points to `count * SECTOR_SIZE` writable bytes for
-        // the duration of `disk_read`, and `_restore` holds exclusive access to `*ptr`.
-        let slice = unsafe { core::slice::from_raw_parts_mut(buff, byte_len) };
-        // SAFETY: Same exclusive `HookSlot` borrow as `slice`.
-        unsafe { (&mut *ptr).read(sector, slice) as FatRc }
+        if is_write {
+            // SAFETY: FatFs guarantees `buff` points to `count * SECTOR_SIZE` readable bytes for
+            // the duration of `disk_write`, and `_restore` holds exclusive access to `*ptr`.
+            let slice = unsafe { core::slice::from_raw_parts(buff, byte_len) };
+            // SAFETY: Same exclusive `HookSlot` borrow as `slice`.
+            unsafe { (&mut *ptr).write(sector, slice) as FatRc }
+        } else {
+            // SAFETY: FatFs guarantees `buff` points to `count * SECTOR_SIZE` writable bytes for
+            // the duration of `disk_read`, and `_restore` holds exclusive access to `*ptr`.
+            let slice = unsafe { core::slice::from_raw_parts_mut(buff, byte_len) };
+            // SAFETY: Same exclusive `HookSlot` borrow as `slice`.
+            unsafe { (&mut *ptr).read(sector, slice) as FatRc }
+        }
+    }
+
+    /// # Safety
+    /// When `count > 0` and an active backend is installed, `buff` must point to at least
+    /// `count * SECTOR_SIZE` writable bytes for the duration of the call.
+    pub(crate) unsafe fn on_disk_read(
+        &self,
+        pdrv: u8,
+        buff: *mut u8,
+        sector: u32,
+        count: u32,
+    ) -> FatRc {
+        // SAFETY: Forwarded from `disk_read` caller contract.
+        unsafe { self.on_disk_rw(pdrv, buff, sector, count, false) }
     }
 
     /// # Safety
@@ -330,29 +351,8 @@ impl HookSlot {
         sector: u32,
         count: u32,
     ) -> FatRc {
-        if pdrv != 0 {
-            return DiskResult::NotReady as FatRc;
-        }
-        if count == 0 {
-            return DiskResult::Ok as FatRc;
-        }
-        let Some(byte_len) = usize::try_from(count)
-            .ok()
-            .and_then(|c| c.checked_mul(SECTOR_SIZE))
-        else {
-            return DiskResult::InvalidParameter as FatRc;
-        };
-        if buff.is_null() {
-            return DiskResult::InvalidParameter as FatRc;
-        }
-        let Some((_restore, ptr)) = self.take_active() else {
-            return DiskResult::NotReady as FatRc;
-        };
-        // SAFETY: FatFs guarantees `buff` points to `count * SECTOR_SIZE` readable bytes for
-        // the duration of `disk_write`, and `_restore` holds exclusive access to `*ptr`.
-        let slice = unsafe { core::slice::from_raw_parts(buff, byte_len) };
-        // SAFETY: Same exclusive `HookSlot` borrow as `slice`.
-        unsafe { (&mut *ptr).write(sector, slice) as FatRc }
+        // SAFETY: Forwarded from `disk_write` caller contract; `is_write = true` reads only.
+        unsafe { self.on_disk_rw(pdrv, buff.cast_mut(), sector, count, true) }
     }
 
     /// # Safety
