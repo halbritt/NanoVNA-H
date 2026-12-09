@@ -11,12 +11,14 @@
 
 mod consts;
 mod defaults;
+mod settings;
 mod stimulus;
 
 pub use consts::*;
 pub use defaults::{
     H_DEFAULT_CONFIG, H_TOUCH_CALIBRATION, H4_DEFAULT_CONFIG, H4_TOUCH_CALIBRATION, default_config,
 };
+pub use settings::{BACKUP_WORDS, SettingsHooks, StartupSlot};
 
 use core::cell::Cell;
 

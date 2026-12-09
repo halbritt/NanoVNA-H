@@ -3,9 +3,9 @@
 //! C functions call into plot.c, si5351.c, tlv320aic3204.c, dsp.c and ui.c.
 #![no_std]
 
-use vna_core::app::{AppState, PlotHooks, Stimulus};
+use vna_core::app::{AppState, BACKUP_WORDS, PlotHooks, SettingsHooks, Stimulus};
 use vna_core::cal::{Grid, Sample, Standard};
-use vna_core::storage::Trace;
+use vna_core::storage::{Flash, Storage, Trace};
 use vna_core::sweep::{self, Accumulator, Acquisition, Frontend, Instrument};
 use vna_hal::AudioBlock;
 
@@ -253,6 +253,65 @@ export! {
     }
     t06_cal_collect(app, standard: Standard) { sweep::cal_collect(app, &mut Board, standard) }
     t06_loop_step(app) { sweep::loop_step(app, &mut Board) }
+}
+
+// The settings. C counterparts: load_settings (inline in main), load_properties,
+// restore_after_cal_read_error and update_backup_data of main.c, with
+// config_recall, caldata_recall and get_properties of data_storage.c, which
+// the Rust functions contain as vna_core::storage code.
+
+unsafe extern "C" {
+    fn flash_view(address: u32, len: usize) -> *const u8;
+    fn plot_set_measure_mode(app: *mut core::ffi::c_void, mode: u8);
+    fn board_start();
+    fn rtc_set_backup(index: usize, word: u32);
+}
+
+impl SettingsHooks<POINTS> for Board {
+    fn set_measure_mode(&mut self, app: &mut App, mode: u8) {
+        unsafe { plot_set_measure_mode(core::ptr::from_mut(app).cast(), mode) }
+    }
+}
+
+/// The board maps the saved-data region and checks the range.
+impl Flash for Board {
+    type Error = ();
+    fn view(&self, address: u32, len: usize) -> Result<&[u8], ()> {
+        let bytes = unsafe { flash_view(address, len) };
+        if bytes.is_null() {
+            return Err(());
+        }
+        Ok(unsafe { core::slice::from_raw_parts(bytes, len) })
+    }
+    fn erase_page(&mut self, _page_address: u32) -> Result<(), ()> {
+        Err(())
+    }
+    fn program(&mut self, _address: u32, _halfwords: &[u16]) -> Result<(), ()> {
+        Err(())
+    }
+}
+
+type Slots = Storage<POINTS>;
+
+export! {
+    // The two parts as a board calls them, with its start-up work between.
+    t06_load_settings(app, storage: &mut Slots, backup: &[u32; BACKUP_WORDS]) {
+        let startup = app.load_config(storage, &Board, backup);
+        unsafe { board_start() };
+        app.load_slot(storage, &Board, startup, &mut Board)
+    }
+    t06_load_properties(app, storage: &mut Slots, slot: u16) -> bool {
+        app.load_properties(storage, &Board, slot, &mut Board)
+    }
+    t06_restore_after_cal_read_error(app, storage: &mut Slots, display_domain: u8) -> bool {
+        app.restore_after_cal_read_error(storage, &Board, display_domain, &mut Board)
+    }
+    // update_backup_data with its five register writes.
+    t06_update_backup(app, last_slot: u16) {
+        for (index, word) in app.backup_words(last_slot).iter().enumerate() {
+            unsafe { rtc_set_backup(index, *word) }
+        }
+    }
 }
 
 #[panic_handler]
