@@ -587,7 +587,16 @@ The self-test covers:
 - the P2 cycle-only widening control (`control_widen_cycle`): acyclic 10-way
   `tbb` fan-in keeps its exact floor, single-entry and irreducible two-entry
   loops widen to `MINKEY` via Tarjan SCCs, and exceeding the iteration budget
-  raises `ToolError`.
+  raises `ToolError`;
+- the R46k vtable-base provenance and DWARF trait-walk controls
+  (`control_dwarf_trait_walk`, `control_vtable_base_provenance`): full
+  cycle-safe recursive DWARF type walking (structs, unions, enum variants,
+  arrays, pointers, qualifiers, typedefs, and subroutine types) failing closed
+  with `ToolError` on unhandled tags or typeless members, and fail-closed
+  `vt_sources` refusing vtable loads through call-returned pointers (including
+  spilled method, vtable, and base pointers), unverified RAM constants, globals
+  with uncovered traits or out-of-bounds offsets, and lost bases regardless of
+  whether supertrait pointers exist in the image.
 
 Limits:
 - The bound is as good as `h.toml`: a wrong target set, table size, interrupt

@@ -113,18 +113,19 @@ A register call (blx rN, or bx rN other than lr) is resolved, in order:
      smaller one;
   4. rN is an argument of a Rust function: the values its callers pass (three levels).
 Otherwise the call is unresolved and the run exits 2. In (3) each origin of the vtable pointer
-must be one that the tool follows to a vtable (vt_sources): an argument or a stack argument, a
-word loaded from an object (a vtable of one of the traits), a supertrait pointer of a vtable, or
-a constant inside a vtable. A call's result, a value computed or loaded at an offset that the
-tool does not know, a load through a register that may hold a stack address and a chain of more
-than eight loads leave the call unresolved; so does a `trait` entry whose slot the tool cannot
-read that way (name the targets instead). For the base of a load that may read a supertrait
-pointer the rule is narrower, as the load reads one only when the base holds a vtable: an origin
-that the tool cannot follow (a value computed or loaded at an offset that it does not know, a
-value that it lost, a register's value at entry other than an argument) stops it whenever the
-image has a supertrait pointer, as the value may be a vtable's address plus the pointer's
-offset; a call's result, a whole word that the callee returns, stops it when the load's offset
-is that of a supertrait pointer; a constant is followed to the address that the load reads.
+must be one whose static type is covered by the function's DWARF traits or yields a known vtable
+(vt_sources): an argument or a stack argument, a local stack address (as base of a load), a
+DWARF-verified static global whose walked traits lie in the function's traits (as base of a
+load), a word loaded through a verified base (checking supertrait pointers at every hop), or a
+constant inside a known vtable. Every other origin — a call's result, a lost/escaped origin, a
+constant outside any verified vtable or global, a value computed or loaded at an offset that the
+tool does not know, a load through a register that may hold a stack address, and a chain of more
+than eight loads — leaves the call unresolved, both for the vtable pointer itself and for any
+base pointer it is loaded through (whether the method pointer, vtable pointer, or base pointer is
+spilled or kept in registers); so does a `trait` entry whose slot the tool cannot read that way
+(name the targets instead). DWARF trait discovery walks every reachable field, variant, element,
+pointer, qualifier, typedef, and subroutine-type signature of each function's parameters, local
+variables (inlined included), and return type, stopping with ToolError on any unhandled DWARF tag.
 
 Vtables. The DWARF build is a build of the same commit with full debug information
 (CARGO_PROFILE_RELEASE_DEBUG=full). It names each vtable `<T as Trait>::{vtable}` with its
@@ -2446,8 +2447,101 @@ def expand_vtables(raw, dword, names_at, carry, ret_of=lambda a: None):
     return views
 
 
+_DWARF_DYN_RE = re.compile(r"^(?:&mut |&|\*mut |\*const )?dyn (.+)$")
+_DWARF_LEAF_TAGS = frozenset({"DW_TAG_base_type", "DW_TAG_enumeration_type", "DW_TAG_unspecified_type"})
+_DWARF_WRAP_TAGS = frozenset({
+    "DW_TAG_pointer_type", "DW_TAG_reference_type", "DW_TAG_rvalue_reference_type",
+    "DW_TAG_const_type", "DW_TAG_volatile_type", "DW_TAG_restrict_type",
+    "DW_TAG_atomic_type", "DW_TAG_typedef",
+})
+_DWARF_AGG_TAGS = frozenset({"DW_TAG_structure_type", "DW_TAG_union_type", "DW_TAG_class_type"})
+_DWARF_AGG_SKIP = frozenset({
+    "DW_TAG_subprogram", "DW_TAG_template_type_param", "DW_TAG_template_value_param",
+    "DW_TAG_structure_type", "DW_TAG_union_type", "DW_TAG_class_type",
+    "DW_TAG_enumeration_type", "DW_TAG_typedef", "DW_TAG_variable",
+    "DW_TAG_imported_declaration", "DW_TAG_imported_module", "DW_TAG_GNU_template_parameter_pack",
+})
+
+
+def dwarf_type_traits(d, root_t):
+    """All normalized `dyn` traits reachable from DWARF type DIE `root_t`. Walks nested structs,
+    unions, classes, enum variants, arrays, pointers, references, qualifiers, typedefs, and
+    subroutine types with a cycle-safe visited set. Fails closed with ToolError on any unhandled
+    type tag or structural child tag rather than skipping it silently."""
+    out, seen, stack = set(), set(), [root_t]
+    while stack:
+        cur = stack.pop()
+        if cur is None or cur in seen:
+            continue
+        seen.add(cur)
+        die = d.dies[cur]
+        tag = die["tag"]
+        mm = _DWARF_DYN_RE.match(d.name(cur))
+        if mm:
+            out.add(norm_trait(mm.group(1)))
+            continue
+        if tag in _DWARF_LEAF_TAGS:
+            continue
+        if tag in _DWARF_WRAP_TAGS:
+            nxt = d.ref(cur)
+            if nxt is not None:
+                stack.append(nxt)
+            continue
+        if tag == "DW_TAG_array_type":
+            for ch in die["children"]:
+                ct = d.dies[ch]["tag"]
+                if ct not in ("DW_TAG_subrange_type", "DW_TAG_enumeration_type"):
+                    raise ToolError(f"dwarf_info: unhandled child tag {ct} of {tag} at DIE {cur:#x}")
+            nxt = d.ref(cur)
+            if nxt is not None:
+                stack.append(nxt)
+            continue
+        if tag in _DWARF_AGG_TAGS:
+            for ch in die["children"]:
+                ct = d.dies[ch]["tag"]
+                if ct in ("DW_TAG_member", "DW_TAG_inheritance"):
+                    mt = d.ref(ch)
+                    if mt is None:
+                        raise ToolError(f"dwarf_info: {ct} without DW_AT_type at DIE {ch:#x}")
+                    stack.append(mt)
+                elif ct in ("DW_TAG_variant_part", "DW_TAG_variant"):
+                    stack.append(ch)
+                elif ct not in _DWARF_AGG_SKIP:
+                    raise ToolError(f"dwarf_info: unhandled child tag {ct} of {tag} at DIE {cur:#x}")
+            continue
+        if tag in ("DW_TAG_variant_part", "DW_TAG_variant"):
+            for ch in die["children"]:
+                ct = d.dies[ch]["tag"]
+                if ct == "DW_TAG_member":
+                    mt = d.ref(ch)
+                    if mt is None:
+                        raise ToolError(f"dwarf_info: {ct} without DW_AT_type at DIE {ch:#x}")
+                    stack.append(mt)
+                elif ct in ("DW_TAG_variant", "DW_TAG_variant_part"):
+                    stack.append(ch)
+                else:
+                    raise ToolError(f"dwarf_info: unhandled child tag {ct} of {tag} at DIE {cur:#x}")
+            continue
+        if tag == "DW_TAG_subroutine_type":
+            nxt = d.ref(cur)
+            if nxt is not None:
+                stack.append(nxt)
+            for ch in die["children"]:
+                ct = d.dies[ch]["tag"]
+                if ct == "DW_TAG_formal_parameter":
+                    mt = d.ref(ch)
+                    if mt is not None:
+                        stack.append(mt)
+                elif ct != "DW_TAG_unspecified_parameters":
+                    raise ToolError(f"dwarf_info: unhandled child tag {ct} of {tag} at DIE {cur:#x}")
+            continue
+        raise ToolError(f"dwarf_info: unhandled DWARF type tag {tag} at DIE {cur:#x}")
+    return out
+
+
 def dwarf_info(dwarf_elf, img, readelf):
-    """Vtable views (expand_vtables) and the dyn traits of each function of img."""
+    """Vtable views (expand_vtables), the dyn traits of each function of img, and the verified
+    static globals of img holding dyn traits."""
     d = size.Dwarf(Path(dwarf_elf), readelf)
     dimg = size.Elf(Path(dwarf_elf).read_bytes(), str(dwarf_elf))
     dsecs = [s for s in dimg.sections if s.loadable and s.type != 8]
@@ -2497,13 +2591,50 @@ def dwarf_info(dwarf_elf, img, readelf):
                     "supers": sorted(o for nm, o, _, _ in members if nm.startswith("__super_trait_ptr"))})
     vtables = expand_vtables(raw, dword, names_at, carry, rets.get)
     traits = defaultdict(set)
-    dyn = re.compile(r"^(?:&mut |&|\*mut |\*const )?dyn (.+)$")
+    # Verified static global objects: map DWARF DW_TAG_variable DW_OP_addr -> img OBJECT symbols.
+    same_elf = dimg.data == img.elf.data
+    dobjs = defaultdict(set)
+    for sym in dimg.symbols:
+        if sym.type == 1 and sym.size:
+            dobjs[sym.value].add(sym.name)
+    dobj_dem = size.Demangler(None).demangle(sorted({n for s in dobjs.values() for n in s}))
+    iobjs = defaultdict(list)
+    idem = size.Demangler(None).demangle(sorted({s.name for s in img.elf.symbols if s.type == 1 and s.size}))
+    for sym in img.elf.symbols:
+        if sym.type == 1 and sym.size:
+            iobjs[idem.get(sym.name) or sym.name].append((sym.value, sym.size))
+    globals_traits = []
+    seen_glob = set()
     for off, die in d.dies.items():
+        if die["tag"] == "DW_TAG_variable" and not d.name(off).endswith("::{vtable}"):
+            m = re.search(r"\(DW_OP_addr: ([0-9a-f]+)\)$", die.get("DW_AT_location", ""))
+            t = d.ref(off) if m else None
+            if m and t is not None:
+                gts = frozenset(dwarf_type_traits(d, t))
+                if gts:
+                    da, dsz = int(m.group(1), 16), d.size(t)
+                    mapped = []
+                    if same_elf and dsz:
+                        mapped.append((da, dsz))
+                    else:
+                        for dn in dobjs.get(da, ()):
+                            for ia, isz in iobjs.get(dobj_dem.get(dn) or dn, ()):
+                                if not dsz or isz == dsz:
+                                    mapped.append((ia, isz))
+                    for ia, isz in mapped:
+                        key = (ia, isz, gts)
+                        if key not in seen_glob:
+                            seen_glob.add(key)
+                            globals_traits.append(key)
         if die["tag"] != "DW_TAG_subprogram" or "DW_AT_low_pc" not in die:
             continue
         lows = carry(int(re.match(r"(0x[0-9a-f]+)", die["DW_AT_low_pc"]).group(1), 16) & ~1)
         if not lows:
             continue
+        found = set()
+        rt = d.ref(off)
+        if rt is not None:
+            found |= dwarf_type_traits(d, rt)
         stack = list(die["children"])
         while stack:
             c = stack.pop()
@@ -2511,33 +2642,23 @@ def dwarf_info(dwarf_elf, img, readelf):
             stack.extend(cd["children"])
             if cd["tag"] not in ("DW_TAG_variable", "DW_TAG_formal_parameter"):
                 continue
-            t = d.ref(c)
-            if t is None and (o := d.ref(c, "DW_AT_abstract_origin")) is not None:
+            t, o = d.ref(c), c
+            while t is None and (o := d.ref(o, "DW_AT_abstract_origin")) is not None:
                 t = d.ref(o)
-            for _ in range(4):
-                if t is None:
-                    break
-                if (mm := dyn.match(d.name(t))):
-                    for low in lows:
-                        traits[low].add(norm_trait(mm.group(1)))
-                    break
-                if d.dies[t]["tag"] == "DW_TAG_structure_type":
-                    # a struct holding a fat pointer: look at its members once
-                    for _, _, _, mt in d.members(t):
-                        if mt is not None and (mm := dyn.match(d.name(mt))):
-                            for low in lows:
-                                traits[low].add(norm_trait(mm.group(1)))
-                    break
-                t = d.ref(t)
-    return vtables, traits
+            if t is not None:
+                found |= dwarf_type_traits(d, t)
+        for low in lows:
+            traits[low] |= found
+    return vtables, traits, globals_traits
 
 
 class Bound:
     """Call graph with the register calls resolved, and the depth queries over it."""
 
-    def __init__(self, img, assume, vtables=(), traits=None, tables=None):
+    def __init__(self, img, assume, vtables=(), traits=None, tables=None, globals_traits=()):
         self.img, self.assume = img, assume
         self.vtables, self.traits = list(vtables), traits or {}
+        self.globals = list(globals_traits)
         self.by_base, self.gaps = defaultdict(list), defaultdict(list)
         for v in self.vtables:
             self.by_base[v.get("base") or trait_key(v["trait"])].append(v)
@@ -2911,25 +3032,32 @@ class Bound:
                 raise Unattributed(f"{self.img.label[f]} refers to dyn {t}, which has no vtable in the image")
         return out
 
+    def _verified_global(self, base, off, tset):
+        """Whether [base + off, base + off + 4) lies inside a DWARF-verified static global whose
+        walked dyn traits are all covered by tset."""
+        tkeys = {norm_trait(t) for t in tset}
+        at = base + off
+        return any(ga <= at and at + 4 <= ga + gs and gt and gt <= tkeys for ga, gs, gt in self.globals)
+
     def vt_sources(self, f, k, reg, tset, hops=0, off=None):
         """(vtable, add) pairs that the vtable pointer in reg before instruction k of f can be, add
         being the constant added to it (module docstring). Each origin of the value (origins) must
-        be one that the tool follows to a vtable: an argument, or a word loaded from an object, is a
-        vtable of one of the traits tset; a word loaded from a vtable's supertrait pointer is the
-        vtable that the pointer holds; a constant is the vtable at that address. Unattributed for
-        every other origin: a call's result, a value computed or loaded at an offset that the tool
-        does not know, a value that it cannot follow (origins).
-        With off, reg is the base register of a load at that offset, which reads a supertrait
-        pointer only if reg holds a vtable: an origin that the tool cannot follow then stops it only
-        when the word that the load reads can be a supertrait pointer of a vtable in the image."""
+        be one whose static type is covered by tset or yields a known vtable: an argument or stack
+        argument, a local stack address (as base of a load), a DWARF-verified static global whose
+        walked traits lie in tset (as base of a load), a word loaded through a verified base
+        (checking supertrait pointers at every hop), or a constant inside a known vtable.
+        Unattributed for every other origin — a call's result, a lost/escaped origin, a constant
+        outside any verified vtable or global, a chain of more than eight loads, or an unmodeled
+        load or computed value — both for the vtable pointer itself and for any base pointer it is
+        loaded through."""
         flow, img, out = self.flow[f], self.img, {}
         what = "the vtable pointer" if off is None else f"the base of the load at +{off}"
         for j, add, r in flow.origins(k, reg):
-            why, word, vs = None, True, []
+            why, vs = None, []
             if j == "stack argument" or j in ENTRY_ARGS:
                 vs = [(v, 0) for v in self.trait_vtables(f, tset)]
             elif isinstance(j, str):
-                why, word = {"call": "a call's result"}.get(j, j), j == "call"
+                why = {"call": "a call's result"}.get(j, j)
             else:
                 a, mn, ops = flow.ins[j]
                 lo, c = flow.load_of(j, r), flow.result(j, r)
@@ -2948,8 +3076,8 @@ class Bound:
                 elif c is not None:
                     at = c + (add + off if off is not None else 0)  # the address that a load reads
                     vs = [(v, c - v["addr"]) for v in self.vtables if v["addr"] <= at < v["addr"] + 12 + 4 * len(v["words"])]
-                    if not vs and off is None:
-                        why = f"the constant {c:#x} at {a:#x}, inside no vtable"
+                    if not vs and not (off is not None and self._verified_global(c + add, off, tset)):
+                        why = f"the constant {c:#x} at {a:#x}, inside no verified vtable or global"
                 elif flow.stack_address(j, r):
                     if off is None:
                         why = f"the stack address that {a:#x} computes"
@@ -2957,15 +3085,8 @@ class Bound:
                     is_ld = mn in ("ldr", "ldrd") or mn in LDM_MNS
                     why = f"{mn} {ops} at {a:#x}, " + ("a load at an offset that the tool does not know"
                                                          if is_ld else "a value that it computes")
-                    word = False
             if why is not None:
-                if off is None:
-                    raise Unattributed(f"{img.label[f]} {flow.ins[k][0]:#x}: {what} in {reg} comes from {why}")
-                if (off + add in self.super_at) if word else bool(self.super_at):
-                    raise Unattributed(f"{img.label[f]} {flow.ins[k][0]:#x}: {what} in {reg} comes from {why}; "
-                                       + (f"+{off + add} is a supertrait pointer of a vtable" if word else
-                                          "the load can read a supertrait pointer"))
-                continue
+                raise Unattributed(f"{img.label[f]} {flow.ins[k][0]:#x}: {what} in {reg} comes from {why}")
             for v, delta in vs:
                 out[(id(v), add + delta)] = (v, add + delta)
         return list(out.values())
@@ -3340,10 +3461,10 @@ def main(argv):
                 subprocess.run([arm_tool("objdump"), "-d", "--no-show-raw-insn", args.image], stdout=out, check=True)
         img = Image(args.image, dis)
     assume = tomllib.loads(Path(args.assume).read_text())
-    vtables, traits = dwarf_info(dwarf, img, arm_tool("readelf"))
+    vtables, traits, globals_traits = dwarf_info(dwarf, img, arm_tool("readelf"))
     if not vtables:
         raise ToolError(f"{dwarf}: no vtable in its DWARF; pass a full-DWARF build of the same commit as --dwarf")
-    b = Bound(img, assume, vtables, traits)
+    b = Bound(img, assume, vtables, traits, globals_traits=globals_traits)
     report = b.run(args.without, args.through, frames)
     report.update(image=str(args.image), dwarf=str(dwarf), assume=str(args.assume))
     if args.json:
@@ -3629,7 +3750,8 @@ CONTROLS = ("control_branch", "control_mov_sp", "control_vtables", "control_view
             "control_t2_mem_wb", "control_t2_wide_ops", "control_conservative_default", "control_fpu_ext_frame",
             "control_basepri_lock", "control_t2_writeback", "control_t2_quiet_callee",
             "control_outlined_inline", "control_outlined_refuse", "control_compiler_helpers",
-            "control_vmov_taint", "control_widen_cycle")
+            "control_vmov_taint", "control_widen_cycle",
+            "control_dwarf_trait_walk", "control_vtable_base_provenance")
 
 
 def controls(check, raises, failures):
@@ -3646,12 +3768,15 @@ def controls(check, raises, failures):
 C20, ROOT, W, F = 0x2000, 0x2100, 0x2200, 0x2400
 
 
-def one(name, ins, extra=None, assume=None, words=None, traits=None, vtables=(), mem=None):
+def one(name, ins, extra=None, assume=None, words=None, traits=None, vtables=(), mem=None, globals_traits=()):
     """A Bound of one function `name` (code ins), the 20 B leaf c20, and extra functions
     {address: (name, code)}."""
     leaf = [(C20, "push", "{r4, r5, r6, r7, lr}"), (C20 + 2, "pop", "{r4, r5, r6, r7, pc}")]
     fs = {C20: ("c20", 0x10), ins[0][0]: (name, 0x80), **{a: (n, 0x10) for a, (n, _) in (extra or {}).items()}}
     code = {C20: leaf, ins[0][0]: ins, **{a: c for a, (_, c) in (extra or {}).items()}}
+    if globals_traits:
+        return Bound(FakeImage(fs, code, words or {}, mem=mem), {"roots": [], **(assume or {})},
+                     vtables, traits, globals_traits=globals_traits)
     return Bound(FakeImage(fs, code, words or {}, mem=mem), {"roots": [], **(assume or {})}, vtables, traits)
 
 
@@ -3915,7 +4040,8 @@ def control_lost_base(check, raises):
         return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
     pre = [("ldr", "r1, [r0, #4]"), ("adds", "r1, r1, #20")]
     check("a base that the tool follows", run(pre + [("ldr", "r1, [r1, #0]")]), ([[M1, SM]], 0))
-    check("a call's result", run([("bl", f"{C20:x} <c20>"), ("ldr", "r1, [r0, #4]")]), ([[M1]], 0))
+    check("a call's result stays unresolved (R46k Fix 2)", run([("bl", f"{C20:x} <c20>"), ("ldr", "r1, [r0, #4]")]),
+          ([], 1))
     check("spill in a function of inexact depth", run(pre + [("str", "r1, [sp, #4]"), ("cmp", "r0, #0"),
                                                             ("beq", f"{F + 14:x} <f+0xe>"), ("sub", "sp, #8"),
                                                             ("ldr", "r1, [sp, #4]"), ("ldr", "r1, [r1, #0]")]), ([], 1))
@@ -3946,14 +4072,16 @@ def control_escape(check, raises):
         b = one("_ZN1f", ins, {**METHODS, A0: ("arg0", [(A0, "ldr", "r0, [sp, #0]"), (A0 + 2, "bx", "lr")])},
                 traits={F: {"T"}}, vtables=vts)
         return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
-    spill = [("ldr", "r1, [r0, #4]"), ("ldr", "r1, [r1, #20]"), ("str", "r1, [sp, #8]"), ("add", "r4, sp, #8")]
+    spill = [("mov", "r6, r0"), ("ldr", "r1, [r0, #4]"), ("ldr", "r1, [r1, #20]"), ("str", "r1, [sp, #8]"), ("add", "r4, sp, #8")]
     call = ("bl", f"{C20:x} <c20>")
-    check("no address left: the call's result", run(spill + [call, ("ldr", "r1, [r0, #4]")]), ([[M1]], 0))
+    check("no address left: the call's result does not taint memory",
+          run(spill + [call, ("str", "r0, [r5, #0]"), ("ldr", "r1, [r6, #4]")]), ([[M1]], 0))
     check("a load through the pointer before the store", run(spill + [("ldr", "r1, [r3, #4]"), ("str", "r4, [r3, #0]")]),
           ([[M1]], 0))
     check("in a stack argument of a call", run(spill + [("str", "r4, [sp, #0]"), ("bl", f"{A0:x} <arg0>"),
-                                                        ("ldr", "r1, [r0, #0]")]), ([], 1))
-    check("stored through a pointer, then a call", run(spill + [("str", "r4, [r3, #0]"), call, ("ldr", "r1, [r0, #0]")]),
+                                                        ("str", "r0, [r5, #0]"), ("ldr", "r1, [r6, #4]")]), ([], 1))
+    check("stored through a pointer, then a call", run(spill + [("str", "r4, [r3, #0]"), call,
+                                                                ("str", "r0, [r5, #0]"), ("ldr", "r1, [r6, #4]")]),
           ([], 1))
     check("stored through a pointer, then loaded back", run(spill + [("str", "r4, [r3, #0]"), ("ldr", "r6, [r3, #0]"),
                                                                       ("ldr", "r1, [r6, #0]")]), ([], 1))
@@ -4030,14 +4158,17 @@ Q, Q2 = 0x2300, 0x2380
 
 
 def quiet_run(callee, more=None, words=None):
-    """f gives c20 the address sp+8, so every word at or above it may hold an address that c20
-    stored there; f then calls q with r0 = its own argument and r1 = 0, and calls through the
-    vtable at +4 of q's result."""
+    """f gives c20 the address sp+8 (so every word at or above it may hold an address that c20
+    stored there), calls q with r0 = its own argument and r1 = 0, stores q's result through a
+    pointer [r5, #0], and calls through the vtable at +4 of its entry argument r6: if q received
+    or returned a stack address, storing r0 taints memory and leaves the call unresolved; if q is
+    quiet, r0 is untainted and the call resolves."""
     vts = [{**VT_T, "subs": {20: VT_S}}, VT_S]
-    body = [("push", "{r4, r5, r6, r7, lr}"), ("sub", "sp, #16"), ("mov", "r6, r0"), ("add", "r1, sp, #8"),
-            ("bl", f"{C20:x} <c20>"), ("movs", "r1, #0"), ("mov", "r0, r6"), ("bl", f"{Q:x} <q>"),
-            ("ldr", "r1, [r0, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2"), ("add", "sp, #16"),
-            ("pop", "{r4, r5, r6, r7, pc}")]
+    body = [("push", "{r4, r5, r6, r7, lr}"), ("sub", "sp, #16"), ("mov", "r6, r0"),
+            ("add", "r1, sp, #8"), ("bl", f"{C20:x} <c20>"),
+            ("movs", "r1, #0"), ("mov", "r0, r6"), ("bl", f"{Q:x} <q>"),
+            ("str", "r0, [r5, #0]"), ("ldr", "r1, [r6, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2"),
+            ("add", "sp, #16"), ("pop", "{r4, r5, r6, r7, pc}")]
     ins = []
     for mn, ops in body:
         ins.append((ins[-1][0] + (4 if ins[-1][1] == "bl" else 2) if ins else F, mn, ops))
@@ -4457,10 +4588,11 @@ def control_t2_quiet_callee(check, raises):
     q2_rd = [(Q2, "ldr", "r0, [sp, #0]"), (Q2 + 2, "bx", "lr")]
 
     def run(callee, call_seq=(("bl.w", f"{Q:x} <q>"),), more=None, pre_call=()):
-        body = ([("push", "{r4, r5, r6, r7, lr}"), ("sub", "sp, #16"), ("mov", "r6, r0"), ("add", "r1, sp, #8"),
-                 ("bl", f"{C20:x} <c20>"), ("movs", "r1, #0"), ("mov", "r0, r6")]
+        body = ([("push", "{r4, r5, r6, r7, lr}"), ("sub", "sp, #16"), ("mov", "r6, r0"),
+                 ("add", "r1, sp, #8"), ("bl", f"{C20:x} <c20>"),
+                 ("movs", "r1, #0"), ("mov", "r0, r6")]
                 + list(pre_call) + list(call_seq)
-                + [("ldr", "r1, [r0, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2"),
+                + [("str", "r0, [r5, #0]"), ("ldr", "r1, [r6, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2"),
                    ("add", "sp, #16"), ("pop", "{r4, r5, r6, r7, pc}")])
         ins = [(F + 4 * i, mn, ops) for i, (mn, ops) in enumerate(body)]
         extra = {**METHODS, Q: ("_ZN1q", callee), **(more or {})}
@@ -4831,6 +4963,136 @@ def control_widen_cycle(check, raises):
     # (4) Exceeding the fixed iteration budget raises ToolError
     raises("exceeding dataflow iteration budget raises ToolError",
            lambda: bl.flow[F].forward(budget=5), "exceeded budget")
+
+
+def control_dwarf_trait_walk(check, raises):
+    """R46k Fix 1: full recursive fail-closed DWARF type walk (dwarf_type_traits):
+    (1) trait objects 3 levels deep (Wire -> RefCell -> UnsafeCell -> &mut dyn Cdc/Serial);
+    (2) enum variant_part/variant, array, cyclic struct pointer, and subroutine_type signatures;
+    (3) unhandled DWARF type tag or structural child tag or typeless member raises ToolError."""
+    class FakeDwarf:
+        def __init__(self, dies):
+            self.dies = dies
+        def name(self, off):
+            return self.dies[off].get("name", "")
+        def ref(self, off, attr="DW_AT_type"):
+            return self.dies[off].get(attr)
+    # (1) 3 levels deep: &Wire -> Wire { clock: &dyn Monotonic, usb: RefCell<UnsafeCell<&mut dyn Cdc>>,
+    #                                    serial: RefCell<UnsafeCell<&mut dyn Serial>> }
+    d3 = FakeDwarf({
+        1: {"tag": "DW_TAG_pointer_type", "DW_AT_type": 2, "children": []},
+        2: {"tag": "DW_TAG_structure_type", "name": "Wire", "children": [3, 4, 5, 6]},
+        3: {"tag": "DW_TAG_member", "DW_AT_type": 10, "children": []},
+        4: {"tag": "DW_TAG_member", "DW_AT_type": 20, "children": []},
+        5: {"tag": "DW_TAG_member", "DW_AT_type": 30, "children": []},
+        6: {"tag": "DW_TAG_subprogram", "children": []},
+        10: {"tag": "DW_TAG_structure_type", "name": "&dyn vna_hal::Monotonic", "children": []},
+        20: {"tag": "DW_TAG_structure_type", "name": "RefCell", "children": [21]},
+        21: {"tag": "DW_TAG_member", "DW_AT_type": 22, "children": []},
+        22: {"tag": "DW_TAG_structure_type", "name": "UnsafeCell", "children": [23]},
+        23: {"tag": "DW_TAG_member", "DW_AT_type": 24, "children": []},
+        24: {"tag": "DW_TAG_structure_type", "name": "&mut dyn vna_hal::Cdc", "children": []},
+        30: {"tag": "DW_TAG_structure_type", "name": "RefCell", "children": [31]},
+        31: {"tag": "DW_TAG_member", "DW_AT_type": 32, "children": []},
+        32: {"tag": "DW_TAG_structure_type", "name": "UnsafeCell", "children": [33]},
+        33: {"tag": "DW_TAG_member", "DW_AT_type": 34, "children": []},
+        34: {"tag": "DW_TAG_structure_type", "name": "&mut dyn vna_core::console::wire::Serial", "children": []},
+    })
+    check("trait objects 3 levels deep (Wire -> RefCell -> UnsafeCell -> dyn)",
+          sorted(dwarf_type_traits(d3, 1)),
+          ["vna_core::console::wire::Serial", "vna_hal::Cdc", "vna_hal::Monotonic"])
+    # (2) Cyclic struct + enum variant_part + array + subroutine_type
+    dc = FakeDwarf({
+        1: {"tag": "DW_TAG_structure_type", "name": "Node", "children": [2, 3, 4]},
+        2: {"tag": "DW_TAG_member", "DW_AT_type": 10, "children": []},
+        3: {"tag": "DW_TAG_member", "DW_AT_type": 20, "children": []},
+        4: {"tag": "DW_TAG_member", "DW_AT_type": 30, "children": []},
+        10: {"tag": "DW_TAG_pointer_type", "DW_AT_type": 1, "children": []},  # cycle!
+        20: {"tag": "DW_TAG_structure_type", "name": "Opt", "children": [21]},
+        21: {"tag": "DW_TAG_variant_part", "children": [22]},
+        22: {"tag": "DW_TAG_variant", "children": [23]},
+        23: {"tag": "DW_TAG_member", "DW_AT_type": 24, "children": []},
+        24: {"tag": "DW_TAG_array_type", "DW_AT_type": 26, "children": [25]},
+        25: {"tag": "DW_TAG_subrange_type", "children": []},
+        26: {"tag": "DW_TAG_structure_type", "name": "&mut dyn T", "children": []},
+        30: {"tag": "DW_TAG_pointer_type", "DW_AT_type": 31, "children": []},
+        31: {"tag": "DW_TAG_subroutine_type", "children": [32]},
+        32: {"tag": "DW_TAG_formal_parameter", "DW_AT_type": 33, "children": []},
+        33: {"tag": "DW_TAG_structure_type", "name": "&mut dyn U", "children": []},
+    })
+    check("cyclic struct + enum variant + array + fn pointer", sorted(dwarf_type_traits(dc, 1)), ["T", "U"])
+    # (3) Fail closed on unhandled type tag, child tag, or typeless member
+    raises("unhandled DWARF type tag raises ToolError",
+           lambda: dwarf_type_traits(FakeDwarf({1: {"tag": "DW_TAG_ptr_to_member_type", "children": []}}), 1),
+           "unhandled DWARF type tag")
+    raises("unhandled struct child tag raises ToolError",
+           lambda: dwarf_type_traits(FakeDwarf({1: {"tag": "DW_TAG_structure_type", "children": [2]},
+                                                2: {"tag": "DW_TAG_friend", "children": []}}), 1),
+           "unhandled child tag")
+    raises("member without DW_AT_type raises ToolError",
+           lambda: dwarf_type_traits(FakeDwarf({1: {"tag": "DW_TAG_structure_type", "children": [2]},
+                                                2: {"tag": "DW_TAG_member", "children": []}}), 1),
+           "without DW_AT_type")
+
+
+def control_vtable_base_provenance(check, raises):
+    """R46k Fix 2: vtable base provenance must prove traits[f] covers the loaded object:
+    (1) must-pass positive cases: entry arg, nested field of entry arg, DWARF-verified static global;
+    (2) load through call-returned pointer (Thumb-1 ldr and Thumb-2 ldrd) -> unresolved;
+    (3) all three spilled forms of a call-returned pointer (method spilled = 7th H site, vtable
+        spilled, base pointer spilled) -> unresolved;
+    (4) unverified constant RAM global, mismatched global trait, out-of-bounds offset in global,
+        and lost base with no supertrait pointers in image -> unresolved."""
+    GLOB, lit = 0x20001000, F + 0x50
+    vts = [VT_T]  # no supertrait pointers (self.super_at is empty)
+
+    def run(body, globals_traits=()):
+        ins = [(F, "push", "{r4, r5, r6, r7, lr}"), (F + 2, "sub", "sp, #16")]
+        for mn, ops in body + [("add", "sp, #16"), ("pop", "{r4, r5, r6, r7, pc}")]:
+            step = 4 if ins[-1][1] in ("bl", "ldrd") else 2
+            ins.append((ins[-1][0] + step, mn, ops))
+        b = one("_ZN1f", ins, METHODS, traits={F: {"T"}}, vtables=vts, words={lit: GLOB},
+                globals_traits=globals_traits)
+        return [r[3] for r in b.resolved if r[0] == F], len(b.unresolved)
+
+    # (1) Must-pass positive cases (entry arg & nested field load)
+    check("entry arg field load resolves",
+          run([("ldr", "r1, [r0, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2")]), ([[M1]], 0))
+    check("nested entry arg field load resolves",
+          run([("ldr", "r0, [r0, #8]"), ("ldr", "r1, [r0, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2")]),
+          ([[M1]], 0))
+    # (2) Load through call-returned pointer (Thumb-1 ldr and Thumb-2 ldrd)
+    check("call-returned pointer (ldr) is unresolved",
+          run([("bl", f"{C20:x} <c20>"), ("ldr", "r1, [r0, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2")]),
+          ([], 1))
+    check("call-returned pointer (ldrd) is unresolved",
+          run([("bl", f"{C20:x} <c20>"), ("ldrd", "r0, r1, [r0]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2")]),
+          ([], 1))
+    # (3) All three spilled forms of a call-returned pointer
+    check("spilled method pointer from call-returned base (7th H site form) is unresolved",
+          run([("bl", f"{C20:x} <c20>"), ("ldr", "r0, [r0, #4]"), ("ldr", "r0, [r0, #12]"),
+               ("str", "r0, [sp, #4]"), ("ldr", "r5, [sp, #4]"), ("blx", "r5")]), ([], 1))
+    check("spilled vtable pointer from call-returned base is unresolved",
+          run([("bl", f"{C20:x} <c20>"), ("ldr", "r1, [r0, #4]"), ("str", "r1, [sp, #4]"),
+               ("ldr", "r1, [sp, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2")]), ([], 1))
+    check("spilled call-returned base pointer is unresolved",
+          run([("bl", f"{C20:x} <c20>"), ("str", "r0, [sp, #4]"), ("ldr", "r0, [sp, #4]"),
+               ("ldr", "r1, [r0, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2")]), ([], 1))
+    # (4) Unverified RAM global, lost base with empty super_at, and verified DWARF static global
+    g_load = [("ldr", f"r5, [pc, #{lit - ((F + 8) & ~3)}]"), ("ldr", "r1, [r5, #4]"),
+              ("ldr", "r2, [r1, #12]"), ("blx", "r2")]
+    check("unverified constant RAM global is unresolved", run(g_load), ([], 1))
+    check("lost base with empty super_at is unresolved",
+          run([("ldr", "r1, [r4, r5]"), ("ldr", "r1, [r1, #4]"), ("ldr", "r2, [r1, #12]"), ("blx", "r2")]),
+          ([], 1))
+    check("DWARF-verified static global resolves",
+          run(g_load, globals_traits=[(GLOB, 12, frozenset({"T"}))]), ([[M1]], 0))
+    check("verified global with trait outside traits[f] is unresolved",
+          run(g_load, globals_traits=[(GLOB, 12, frozenset({"U"}))]), ([], 1))
+    check("out-of-bounds offset in verified global is unresolved",
+          run([("ldr", f"r5, [pc, #{lit - ((F + 8) & ~3)}]"), ("ldr", "r1, [r5, #12]"),
+               ("ldr", "r2, [r1, #12]"), ("blx", "r2")], globals_traits=[(GLOB, 12, frozenset({"T"}))]),
+          ([], 1))
 
 
 def run_controls(other=None):
