@@ -2,12 +2,20 @@
 
 The feature IDs match [INVENTORY.md](INVENTORY.md) at C baseline `cb6427c9c20002ebe26efd55808e50daee837bce`. Each evidence cell describes Rust verification for one target. The C builds and host runs in [BASELINE.md](BASELINE.md) are comparison inputs. Hardware availability and qualification status live in [INDEX.md](INDEX.md).
 
-- **Host test** means a test of portable behavior or an independent C/captured fixture comparison.
+- **Host test** means a test of portable behavior, an independent C/captured fixture comparison, or an explicit **contract** check (behavior intentionally defined in [COMPAT.md](COMPAT.md) or a protocol/wire invariant where pinned C is undefined or untestable on host).
 - **Build or emulation** means a target-specific build assertion or a test of code from the target image. Record which ran when filling a cell.
 - **Simulation** means an end-to-end host instrument scenario with modeled devices and controlled scheduling.
 - **Hardware** means a result measured on the named physical board.
 
-For each verified cell, record the candidate and evidence reference (`HASH PATH::TEST`). An unavailable board leaves hardware verification pending. `IMPLEMENTED, NOT VERIFIED` means the Rust code is on `master`, but no test compares its behavior for that target against the pinned C oracle or contract yet. `NOT APPLICABLE` means the capability is absent in that target's baseline configuration.
+Cell values:
+
+- `HASH PATH::TEST`: verified against the pinned C baseline for this target across every class declared for the row (including `effect` when declared), where `HASH` matches the `HEAD` blob of `PATH`, `TEST` is an active top-level `#[test]` in `HEAD:PATH` (no `#[ignore]` or `#[cfg(...)]`), and `// matrix: <ROW_ID> <H|H4|H,H4> [<class>,...]` tags in `TEST` match the cell.
+- `PARTIAL HASH PATH::TEST [classes]`: verified against pinned C for the bracketed subset of classes only (`usage`, `query`, `set`, `error`, `admission`, `effect`; reply bytes only unless `effect` is listed). Separate multiple entries in one cell with `<br>`.
+- `CONTRACT HASH PATH::TEST`: verified against an explicit defined Rust expectation in [COMPAT.md](COMPAT.md) or protocol/wire test rather than a pinned C oracle (may accompany a `PARTIAL` entry via `<br>`).
+- `IMPLEMENTED, NOT VERIFIED`: the Rust code is on `HEAD` for this target, with no pinned C comparison or contract test in this column yet.
+- `UNIMPLEMENTED`: the Rust implementation for this feature is not yet present for this target on `HEAD`.
+- `PENDING`: verification is queued on an external gate or unavailable hardware board.
+- `NOT APPLICABLE`: the capability is absent in that target's baseline configuration (`Applies` / `Target` in [INVENTORY.md](INVENTORY.md)); `Applicability reason` must state why.
 
 ## Console
 
@@ -41,8 +49,8 @@ For each verified cell, record the candidate and evidence reference (`HASH PATH:
 | CMD-resume | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
 | CMD-msg | eeedb6d rust/crates/vna-core/tests/t07_console.rs::command_replies_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
 | CMD-cal | eeedb6d rust/crates/vna-core/tests/t07_console.rs::command_replies_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| CMD-save | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
-| CMD-recall | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
+| CMD-save | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | Defined Rust usage contract in COMPAT.md:99 (pinned C usage reply is undefined). |
+| CMD-recall | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | Defined Rust usage contract in COMPAT.md:99 (pinned C usage reply is undefined). |
 | CMD-trace | eeedb6d rust/crates/vna-core/tests/t07_console.rs::command_replies_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
 | CMD-marker | eeedb6d rust/crates/vna-core/tests/t07_console.rs::command_replies_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
 | CMD-edelay | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
