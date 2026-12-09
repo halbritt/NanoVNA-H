@@ -167,27 +167,81 @@ def _parse_strict_uint(
     return val
 
 
-def _parse_firmware_uint(text: str) -> int | None:
-    """Match firmware common.c:my_atoui (optional '+', 0x/0o/0b or decimal, exact token)."""
-    if not text:
-        return None
-    s = text[1:] if text.startswith("+") else text
+def _parse_firmware_uint(text: str) -> int:
+    """Match firmware common.c:my_atoui (optional '+', 0x/0o/0b or decimal, uint32 wrap, stops at non-digit)."""
+    i = 0
+    if i < len(text) and text[i] == "+":
+        i += 1
     base = 10
-    if s.startswith("0x"):
-        base, s = 16, s[2:]
-    elif s.startswith("0o"):
-        base, s = 8, s[2:]
-    elif s.startswith("0b"):
-        base, s = 2, s[2:]
-    if not s:
-        return None
-    allowed = "0123456789abcdefABCDEF"[:base]
-    if base == 16:
-        allowed = "0123456789abcdefABCDEF"
-    if not all(c in allowed for c in s):
-        return None
-    val = int(s, base)
-    return val if val <= 0xFFFFFFFF else None
+    if i + 1 < len(text) and text[i] == "0":
+        nxt = text[i + 1]
+        if nxt == "x":
+            base, i = 16, i + 2
+        elif nxt == "o":
+            base, i = 8, i + 2
+        elif nxt == "b":
+            base, i = 2, i + 2
+    val = 0
+    while i < len(text):
+        ch = text[i]
+        if "0" <= ch <= "9":
+            d = ord(ch) - 48
+        elif "a" <= ch <= "f":
+            d = ord(ch) - 87
+        elif "A" <= ch <= "F":
+            d = ord(ch) - 55
+        else:
+            break
+        if d >= base:
+            break
+        val = (val * base + d) & 0xFFFFFFFF
+        i += 1
+    return val
+
+
+def _apply_terminal_echo(raw_echo: bytes) -> bytes:
+    """Decode firmware terminal echo (`\\x08 \\x08\\x00` backspace erase sequences) into edited line bytes."""
+    out = bytearray()
+    i = 0
+    n = len(raw_echo)
+    while i < n:
+        if raw_echo[i : i + 4] == b"\x08 \x08\x00":
+            if out:
+                out.pop()
+            i += 4
+        else:
+            out.append(raw_echo[i])
+            i += 1
+    return bytes(out)
+
+
+def _parse_firmware_console_tokens(line: bytes) -> list[str]:
+    """Match firmware common.c:parse_line & vna-core input.rs:Tokens::parse (quote stripping)."""
+    nul = line.find(0)
+    if nul >= 0:
+        line = line[:nul]
+    out: list[str] = []
+    i = 0
+    n = len(line)
+    while i < n:
+        while i < n and line[i] in (0x20, 0x09):
+            i += 1
+        if i >= n:
+            break
+        if line[i] == 0x22:  # '"'
+            i += 1
+            start = i
+            while i < n and line[i] != 0x22:
+                i += 1
+            out.append(line[start:i].decode("latin1"))
+            if i < n:
+                i += 1
+        else:
+            start = i
+            while i < n and line[i] not in (0x20, 0x09):
+                i += 1
+            out.append(line[start:i].decode("latin1"))
+    return out
 
 
 def sha256_file(path: Path) -> str:
@@ -514,20 +568,16 @@ def _binary_scan_wire_spec(cmd_args: list[str], board: str) -> tuple[bytes, int]
         return None
     start = _parse_firmware_uint(cmd_args[1])
     stop = _parse_firmware_uint(cmd_args[2])
-    pts = _parse_firmware_uint(cmd_args[3])
-    raw_mask = _parse_firmware_uint(cmd_args[4])
+    pts = _parse_firmware_uint(cmd_args[3]) & 0xFFFF
+    raw_mask = _parse_firmware_uint(cmd_args[4]) & 0xFFFF
     max_pts = 401 if board == "F303" else 101
-    if (
-        start is None or stop is None or pts is None or raw_mask is None
-        or start == 0 or stop == 0 or start > stop or pts == 0 or pts > max_pts
-    ):
+    if start == 0 or stop == 0 or start > stop or pts == 0 or pts > max_pts:
         return None
-    mask = (raw_mask | 0x80) if cmd_args[0] == "scan_bin" else raw_mask
-    mask16 = mask & 0xFFFF
+    mask16 = ((raw_mask | 0x80) if cmd_args[0] == "scan_bin" else raw_mask) & 0xFFFF
     if not (mask16 & 0x80):
         return None
     rec_bytes = (4 if (mask16 & 1) else 0) + (8 if (mask16 & 2) else 0) + (8 if (mask16 & 4) else 0)
-    hdr = struct.pack("<HH", mask16, pts & 0xFFFF)
+    hdr = struct.pack("<HH", mask16, pts)
     return hdr, 4 + pts * rec_bytes
 
 
@@ -552,7 +602,7 @@ def split_console_segments(blob: bytes, board: str = "F072") -> tuple[bytes, boo
             break
         cmd = blob[pos:eol]
         reply_start = eol + 2
-        verb = cmd.decode("ascii", "replace").strip().split()
+        verb = _parse_firmware_console_tokens(_apply_terminal_echo(cmd))
         if verb == ["capture"]:
             found = None
             for cap_len in cap_lens:
@@ -819,6 +869,7 @@ def _parse_scenario_bytes(raw_bytes: bytes) -> tuple[dict, list[str]]:
     flash_expects: list[str] = []
     expected_cmds: list[dict] = []
     pending_line = bytearray()
+    pending_echo = bytearray()
     needs_initial_prompt = False
     last_cmd_idx: int | None = None
     last_frame: str | None = None
@@ -829,7 +880,18 @@ def _parse_scenario_bytes(raw_bytes: bytes) -> tuple[dict, list[str]]:
     refl = 0.0
     trans = 0.0
 
-    for lineno, raw_line in enumerate(raw_bytes.splitlines(), 1):
+    has_trailing_nl = raw_bytes.endswith(b"\n")
+    raw_lines = raw_bytes.split(b"\n") if raw_bytes else []
+    if has_trailing_nl:
+        raw_lines.pop()
+    total_lines = len(raw_lines)
+    for lineno, raw_line in enumerate(raw_lines, 1):
+        is_terminated = (lineno < total_lines) or has_trailing_nl
+        if is_terminated and raw_line.endswith(b"\r"):
+            raw_line = raw_line[:-1]
+        if b"\r" in raw_line:
+            parse_errors.append(f"scenario line {lineno}: bare carriage return (CR) inside line")
+            continue
         toks, terr = tokenize_scenario_line(raw_line, lineno)
         if terr is not None:
             parse_errors.append(terr)
@@ -910,14 +972,25 @@ def _parse_scenario_bytes(raw_bytes: bytes) -> tuple[dict, list[str]]:
                 if b in (0x08, 0x7F):
                     if pending_line:
                         pending_line.pop()
+                        pending_echo.extend(b"\x08 \x08\x00")
                 elif b == 0x0D:
                     needs_initial_prompt = True
                     last_cmd_idx = len(expected_cmds)
-                    expected_cmds.append({"cmd_bytes": bytes(pending_line), "waited_for_prompt": False, "line": lineno})
+                    expected_cmds.append(
+                        {
+                            "cmd_bytes": bytes(pending_line),
+                            "echo_bytes": bytes(pending_echo),
+                            "waited_for_prompt": False,
+                            "line": lineno,
+                        }
+                    )
                     pending_line.clear()
+                    pending_echo.clear()
                     submitted_here = True
-                elif 0x20 <= b <= 0x7E:
-                    pending_line.append(b)
+                elif b >= 0x20:
+                    if len(pending_line) < 63:
+                        pending_line.append(b)
+                        pending_echo.append(b)
             if not submitted_here:
                 last_cmd_idx = None
         elif w0 == "frame":
@@ -1088,13 +1161,13 @@ def _compare_numeric_reply(
     is_scan = name in ("scan", "scan_bin")
     max_pts = 401 if board == "F303" else 101
     if is_scan:
-        raw_mask = _parse_firmware_uint(cmd_args[4]) if len(cmd_args) >= 5 else 0
-        scan_mask = ((raw_mask or 0) | 0x80) if name == "scan_bin" else (raw_mask or 0)
+        raw_mask = (_parse_firmware_uint(cmd_args[4]) & 0xFFFF) if len(cmd_args) >= 5 else 0
+        scan_mask = ((raw_mask | 0x80) if name == "scan_bin" else raw_mask) & 0xFFFF
         if len(cmd_args) >= 4:
             s0 = _parse_firmware_uint(cmd_args[1])
             s1 = _parse_firmware_uint(cmd_args[2])
-            pts = _parse_firmware_uint(cmd_args[3])
-            if s0 and s1 and s0 <= s1 and pts and 1 <= pts <= max_pts:
+            pts = _parse_firmware_uint(cmd_args[3]) & 0xFFFF
+            if s0 and s1 and s0 <= s1 and 1 <= pts <= max_pts:
                 scan_points = pts
         if (scan_mask & 7) == 0 or (scan_mask & 0x80):
             bin_spec = _binary_scan_wire_spec(cmd_args, board)
@@ -1372,11 +1445,11 @@ def compare_console(
         if ccmd != rcmd:
             errors.append(f"console cmd #{idx}: echo differs C={ccmd!r} Rust={rcmd!r}")
             continue
-        if scn_valid and idx < len(expected_cmds) and ccmd != expected_cmds[idx]["cmd_bytes"]:
+        if scn_valid and idx < len(expected_cmds) and ccmd != expected_cmds[idx]["echo_bytes"]:
             errors.append(
-                f"console cmd #{idx}: echo {ccmd!r} does not match scenario send {expected_cmds[idx]['cmd_bytes']!r}"
+                f"console cmd #{idx}: echo {ccmd!r} does not match scenario send {expected_cmds[idx]['echo_bytes']!r}"
             )
-        verb = ccmd.decode("ascii", "replace").strip().split()
+        verb = _parse_firmware_console_tokens(_apply_terminal_echo(ccmd))
         name = verb[0] if verb else ""
         if c_has_p != r_has_p:
             errors.append(
@@ -1426,14 +1499,14 @@ def compare_console(
                     if sp is not None:
                         current_points = sp
             elif len(verb) == 4:
-                sp = _parse_firmware_uint(verb[3])
-                if sp is not None and 1 <= sp <= max_pts:
+                sp = _parse_firmware_uint(verb[3]) & 0xFFFF
+                if 1 <= sp <= max_pts:
                     current_points = sp
         elif name in ("scan", "scan_bin") and len(verb) >= 4:
             s0 = _parse_firmware_uint(verb[1])
             s1 = _parse_firmware_uint(verb[2])
-            sp = _parse_firmware_uint(verb[3])
-            if s0 and s1 and s0 <= s1 and sp is not None and 1 <= sp <= max_pts:
+            sp = _parse_firmware_uint(verb[3]) & 0xFFFF
+            if s0 and s1 and s0 <= s1 and 1 <= sp <= max_pts:
                 current_points = sp
         elif name == "recall":
             current_points = None
@@ -2894,6 +2967,74 @@ def build_self_check_cases(
     _resign_sums(cu_ref)
     check_neg("capture-unasserted-short-both", cu_cand, "console cmd #2 (capture): expected 153600 bytes for F072, got C=3 Rust=3", ref_dir=cu_ref, scn=scn_cap_unass)
 
+    # 29. R53d MEDIUM-4 FALSE-RED & EXECUTOR PARITY CONTROLS:
+    # Positive: quoted scan_bin args with prompt bytes + uint16-narrowed points (65537 -> 1).
+    for tag, scan_cmd_line, scan_wire_cmd in (
+        (
+            "quoted-scan-bin",
+            'send "scan_bin \\"540960867\\" \\"540960867\\" \\"1\\" \\"1\\"\\r"',
+            b'scan_bin "540960867" "540960867" "1" "1"',
+        ),
+        (
+            "narrowed-scan-bin-points",
+            'send "scan_bin 540960867 540960867 65537 1\\r"',
+            b"scan_bin 540960867 540960867 65537 1",
+        ),
+    ):
+        scn_sb = work_dir / f"ctrl-r53d-{tag}.scn"
+        scn_sb.write_text(
+            scenario.read_text("utf-8")
+            .replace('send "data 0\\r"', scan_cmd_line + '\nrun until console-wait\nsend "data 0\\r"')
+            .replace("points=101", "points=1"),
+            encoding="utf-8",
+        )
+        sb_c_bin = bp_raw[:bp_data_pos] + scan_wire_cmd + b"\r\n" + struct.pack("<HHI", 129, 1, 540960867) + PROMPT + bp_one_data
+        sb_p_ref = _make_copy(c_dir, work_dir / f"ctrl-r53d-{tag}-ref")
+        sb_p_cand = _make_copy(c_dir, work_dir / f"ctrl-r53d-{tag}-cand")
+        for d in (sb_p_ref, sb_p_cand):
+            (d / "console.bin").write_bytes(sb_c_bin)
+            _bind_manifest_scenario(d, scn_sb)
+            _resign_sums(d)
+        pos_cases.append((f"{tag} positive control (R53d-4)", sb_p_ref, sb_p_cand, scn_sb, False))
+
+    # Positive: terminal backspace (`sweeX\x08p\r`) and high-bit echo (`a\x80b\r`) + CRLF scenario.
+    scn_term = work_dir / "ctrl-r53d-term-echo.scn"
+    scn_term.write_bytes(
+        scenario.read_text("utf-8")
+        .replace('send "sweep\\r"', 'send "sweeX\\x08p\\r"')
+        .replace("\nend", '\nsend "a\\x80b\\r"\nrun until console-wait\nend', 1)
+        .replace("\n", "\r\n")
+        .encode("ascii")
+    )
+    term_raw = (
+        (c_dir / "console.bin").read_bytes()
+        .replace(b"ch> sweep\r\n", b"ch> sweeX\x08 \x08\x00p\r\n", 1)
+        + b"a\x80b\r\na\x80b?\r\n"
+        + PROMPT
+    )
+    term_ref = _make_copy(c_dir, work_dir / "ctrl-r53d-term-ref")
+    term_cand = _make_copy(c_dir, work_dir / "ctrl-r53d-term-cand")
+    for d in (term_ref, term_cand):
+        (d / "console.bin").write_bytes(term_raw)
+        _bind_manifest_scenario(d, scn_term)
+        _resign_sums(d)
+    pos_cases.append(("terminal backspace, high-bit echo, and CRLF positive control (R53d-4)", term_ref, term_cand, scn_term, False))
+
+    # Negative: interior CR inside scenario line, leading '+' on duration and points=.
+    for tag, bad_bytes, want_msg in (
+        ("interior-cr", scenario.read_bytes().replace(b"run for 300ms\n", b"run for 300ms\rframe unexpected\n", 1), "bare carriage return (CR) inside line"),
+        ("plus-duration", scenario.read_bytes().replace(b"run for 300ms", b"run for +300ms", 1), "bad duration '+300ms'"),
+        ("plus-points", scenario.read_bytes().replace(b"points=101", b"points=+101", 1), "bad 'points=+101'"),
+    ):
+        scn_f4 = work_dir / f"ctrl-r53d-4-{tag}.scn"
+        scn_f4.write_bytes(bad_bytes)
+        f4_ref = _make_copy(c_dir, work_dir / f"ctrl-r53d-4-{tag}-ref")
+        f4_cand = _make_copy(c_dir, work_dir / f"ctrl-r53d-4-{tag}-cand")
+        for d in (f4_ref, f4_cand):
+            _bind_manifest_scenario(d, scn_f4)
+        _resign_sums(f4_ref)
+        check_neg(f"scenario-{tag}", f4_cand, want_msg, ref_dir=f4_ref, scn=scn_f4)
+
     return pos_cases, neg_cases
 
 
@@ -2915,6 +3056,7 @@ def _run_scenario_parser_parity(host_sim_bin: Path, work_dir: Path) -> tuple[boo
             "expect-flash erased at=0x08018000 size=32768\nend\n"
         ),
         "boot_only": "nanovna-scenario 1\nscenario boot\nboard F303\ndut tone refl=0 trans=1\nrun for 100ms\nend\n",
+        "crlf": "nanovna-scenario 1\r\nscenario crlf_ok\r\nboard F072\r\ndut tone refl=0.5 trans=0.8\r\nrun for 100ms\r\nend\r\n",
     }
     invalid_cases = {
         "bad_hex": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nsend \"a\\xGG\"\nend\n",
@@ -2927,10 +3069,14 @@ def _run_scenario_parser_parity(host_sim_bin: Path, work_dir: Path) -> tuple[boo
         "dup_key": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-magnitude data s=0.5 s=0.5 points=1 tol=1e-4\nend\n",
         "unsupported_complex": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-complex s=0.5 tol=1e-4\nend\n",
         "missing_end": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 10ms\n",
+        "interior_cr": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for 10ms\rframe unexpected\nend\n",
+        "plus_duration": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nrun for +10ms\nend\n",
+        "plus_points": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-magnitude data s=0.5 points=+1 tol=1e-4\nend\n",
+        "plus_flash_size": "nanovna-scenario 1\nscenario x\nboard F072\ndut tone refl=0.5 trans=0.8\nexpect-flash erased at=0x08018000 size=+32768\nend\n",
     }
     for name, txt in valid_cases.items():
         p = parity_dir / f"valid_{name}.scn"
-        p.write_text(txt, encoding="utf-8")
+        p.write_bytes(txt.encode("ascii"))
         py_spec, py_errs = _parse_scenario_bytes(p.read_bytes())
         proc = subprocess.run([str(host_sim_bin), "parse-scenario", "--json", str(p)], text=True, capture_output=True)
         if py_errs or proc.returncode != 0:
@@ -2941,7 +3087,7 @@ def _run_scenario_parser_parity(host_sim_bin: Path, work_dir: Path) -> tuple[boo
             return False, f"valid parity case {name} mismatch: py={py_obj} rust={rust_obj}"
     for name, txt in invalid_cases.items():
         p = parity_dir / f"invalid_{name}.scn"
-        p.write_text(txt, encoding="utf-8")
+        p.write_bytes(txt.encode("ascii"))
         _, py_errs = _parse_scenario_bytes(p.read_bytes())
         proc = subprocess.run([str(host_sim_bin), "parse-scenario", "--json", str(p)], text=True, capture_output=True)
         if not py_errs or proc.returncode == 0:

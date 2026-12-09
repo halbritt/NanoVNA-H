@@ -146,17 +146,23 @@ fn unescape(b: &[u8], lineno: usize) -> Result<Vec<u8>, String> {
 }
 
 fn parse_duration_ticks(tok: &str, lineno: usize) -> Result<u64, String> {
+    let parse_strict_digits = |n: &str| -> Result<u64, String> {
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("line {lineno}: bad duration {tok}"));
+        }
+        n.parse::<u64>().map_err(|_| format!("line {lineno}: bad duration {tok}"))
+    };
     let (num_s, ticks) = if let Some(n) = tok.strip_suffix("us") {
-        let v: u64 = n.parse().map_err(|_| format!("line {lineno}: bad duration {tok}"))?;
+        let v = parse_strict_digits(n)?;
         if v % 10 != 0 {
             return Err(format!("line {lineno}: duration {tok} is not a whole number of 10 us ticks"));
         }
         (n, v / 10)
     } else if let Some(n) = tok.strip_suffix("ms") {
-        let v: u64 = n.parse().map_err(|_| format!("line {lineno}: bad duration {tok}"))?;
+        let v = parse_strict_digits(n)?;
         (n, v.checked_mul(100).ok_or_else(|| format!("line {lineno}: duration overflow"))?)
     } else if let Some(n) = tok.strip_suffix('s') {
-        let v: u64 = n.parse().map_err(|_| format!("line {lineno}: bad duration {tok}"))?;
+        let v = parse_strict_digits(n)?;
         (n, v.checked_mul(100_000).ok_or_else(|| format!("line {lineno}: duration overflow"))?)
     } else {
         return Err(format!("line {lineno}: duration {tok} missing us/ms/s suffix"));
@@ -185,11 +191,14 @@ fn parse_kv_u32(tok: &str, key: &str, lineno: usize) -> Result<u32, String> {
         .and_then(|s| s.strip_prefix('='))
         .ok_or_else(|| format!("line {lineno}: expected {key}=N, got {tok}"))?;
     let parsed = if let Some(hex) = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")) {
-        if hex.is_empty() {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("line {lineno}: bad {tok}"));
         }
         u32::from_str_radix(hex, 16)
     } else {
+        if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("line {lineno}: bad u32 {tok}"));
+        }
         val.parse::<u32>()
     };
     parsed.map_err(|_| format!("line {lineno}: bad u32 {tok}"))
@@ -204,8 +213,23 @@ pub fn parse_scenario(text: &str) -> Result<Scenario, String> {
     let mut seen_frames = std::collections::BTreeSet::new();
     let mut ended = false;
 
-    for (idx, raw_line) in text.lines().enumerate() {
+    let has_trailing_nl = text.ends_with('\n');
+    let mut parts: Vec<&str> = if text.is_empty() { Vec::new() } else { text.split('\n').collect() };
+    if has_trailing_nl {
+        parts.pop();
+    }
+    let total_lines = parts.len();
+    for (idx, mut raw_line) in parts.into_iter().enumerate() {
         let lineno = idx + 1;
+        let is_terminated = (lineno < total_lines) || has_trailing_nl;
+        if is_terminated {
+            if let Some(stripped) = raw_line.strip_suffix('\r') {
+                raw_line = stripped;
+            }
+        }
+        if raw_line.as_bytes().contains(&b'\r') {
+            return Err(format!("line {lineno}: bare carriage return (CR) inside line"));
+        }
         let toks = tokenize(raw_line, lineno)?;
         if toks.is_empty() {
             continue;

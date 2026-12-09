@@ -253,6 +253,32 @@ def main(argv: list[str]) -> int:
             "if len(crep) != want_capture_bytes or len(rrep) != want_capture_bytes:",
             "if False:",
         ),
+        # R53d MEDIUM-4 false-red & parity logic mutants:
+        (
+            "console quote tokenizer bypassed (R53d-4)",
+            'if line[i] == 0x22:  # \'"\'',
+            "if False:",
+        ),
+        (
+            "scan uint16 point narrowing bypassed (R53d-4)",
+            "pts = _parse_firmware_uint(cmd_args[3]) & 0xFFFF\n    raw_mask = _parse_firmware_uint(cmd_args[4]) & 0xFFFF",
+            "pts = _parse_firmware_uint(cmd_args[3])\n    raw_mask = _parse_firmware_uint(cmd_args[4]) & 0xFFFF",
+        ),
+        (
+            "terminal backspace echo sequence omitted (R53d-4)",
+            'pending_echo.extend(b"\\x08 \\x08\\x00")',
+            "pending_echo.pop()",
+        ),
+        (
+            "high-bit console echo byte dropped (R53d-4)",
+            "elif b >= 0x20:",
+            "elif 0x20 <= b <= 0x7E:",
+        ),
+        (
+            "bare interior CR rejection bypassed (R53d-4)",
+            'if b"\\r" in raw_line:',
+            "if False:",
+        ),
     ]
     extra_killed = 0
     for label, pat, repl in extra_checks:
