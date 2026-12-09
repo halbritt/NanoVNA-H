@@ -25,7 +25,7 @@ pattern_match = 5
 
 # ---- crt0 and ChibiOS
 [switch."_port_switch+0x12"]
-why = "ChibiOS's thread switch (chcoreasm_v6m.S): push {r4-r7, lr} and push of r8-r11 (+0x00..+0x0a, 36 B); mov r3, sp; str r3, [r1, #12] stores the outgoing thread's sp in otp->ctx (+0x0c, +0x0e); ldr r3, [r0, #12] loads the incoming thread's (+0x10); mov sp, r3 (+0x12). The incoming stack holds the same 36 B frame (pushed by that thread's own _port_switch, or laid out by PORT_SETUP_CONTEXT for a new thread, whose saved pc is _port_thread_start), which the pops at +0x14..+0x1e release"
+why = "ChibiOS's thread switch (submodule 669d4bb, os/common/ports/ARMCMx/compilers/GCC/chcoreasm_v6m.s:69-87; CONTEXT_OFFSET is 12 for RT, :45-46): push {r4-r7, lr} and push of r8-r11 (+0x00..+0x0a, 36 B); mov r3, sp; str r3, [r1, #12] stores the outgoing thread's sp in otp->ctx (+0x0c, +0x0e); ldr r3, [r0, #12] loads the incoming thread's (+0x10); mov sp, r3 (+0x12). The incoming stack holds the same 36 B frame (pushed by that thread's own _port_switch, or laid out by PORT_SETUP_CONTEXT for a new thread, whose saved pc is _port_thread_start), which the pops at +0x14..+0x1e release"
 [site."Reset_Handler+0x6e"]
 targets = ["nanovna_h::plain::load_config"]
 why = "crt0 init_array loop; the 4 B xtors section holds LOAD_CONFIG = load_config only"

@@ -422,7 +422,10 @@ sd_read, sd_delete and pattern_match (5 deep) are 1,612 B, 1,580 B, 1,556 B
 and 1,196 B. The frames of the functions agent-3611 listed for this pin are
 the same here (vna_rust_main 336 B, boot 152 B, draw 232 B, service 40 B,
 Console::poll 120 B, Console::dispatch 112 B, console::run 40 B, the SD list,
-read and remove 296 B, 264 B and 184 B, FatFs::mount 64 B).
+read and remove 296 B, 264 B and 184 B, FatFs::mount 64 B). agent-3611's
+build of e5964e6 (the boot text, above 58405c5; its ELFs, not built here)
+gives 1,708 B with the same `h.toml`, on its release link with the DWARF of
+its analysis link and on the analysis link alone.
 
 The self-test covers:
 - frames over the control flow graph, including a shrink-wrapped return and
@@ -455,7 +458,11 @@ Limits:
 - Recursion is refused unless `[recursion]` bounds it.
 - A vtable call takes every vtable of every `dyn` trait of the function, not
   only the receiver's: the bound can be larger than the program's deepest
-  chain, never smaller for a resolved call. A vtable that has no DWARF
+  chain, never smaller for a resolved call. At 58405c5 the governing chain
+  takes such a call: `Wire::usb_session_active` calls `connected` and
+  `generation` on its `dyn Cdc` (wire.rs:158-160), and the tool adds the
+  `Serial` and `Monotonic` methods at the same slots; without those three
+  edges the chain would be 1,692 B, not 1,716 B. A vtable that has no DWARF
   variable is found only as a supertrait of one that has.
 - An `add` or `sub` of sp by a register that holds no known constant stops
   the tool; `msr` never changes a frame.
