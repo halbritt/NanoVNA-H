@@ -23,6 +23,7 @@ use vna_core::app::{
     AppState, H_DEFAULT_CONFIG, H4_DEFAULT_CONFIG, PlotHooks, sweep_mode, vna_mode,
 };
 use vna_core::cal;
+use vna_core::fmt::Decimal;
 use vna_core::storage::{Config, H_POINTS, H4_POINTS, Trace};
 use vna_core::ui::{
     self, Arg, Board, Host, PinMode, TouchAxis, TouchLine, Ui, callbacks, draw, input, keypad,
@@ -147,7 +148,7 @@ fn render(pattern: &[u8], args: &[Arg<'_>]) -> Vec<u8> {
             continue;
         }
         let start = i;
-        while i < pattern.len() && b"-+ .0123456789bjl".contains(&pattern[i]) {
+        while i < pattern.len() && b"-+ .0123456789bj".contains(&pattern[i]) {
             i += 1;
         }
         if i >= pattern.len() {
@@ -169,13 +170,25 @@ fn render(pattern: &[u8], args: &[Arg<'_>]) -> Vec<u8> {
                 out.extend_from_slice(b"(null)");
                 continue;
             }
-            (b'd' | b'i', Arg::Signed(value)) => value.to_string(),
+            (b'd' | b'D' | b'i' | b'I', Arg::Signed(value)) => value.to_string(),
             (b'f' | b'F', Arg::Float(value)) => format!("{:08x}", value.to_bits()),
-            (b's' | b'd' | b'i' | b'f' | b'F', other) => {
-                panic!("%{} with {other:?}", conversion as char)
+            (b'q' | b'u' | b'U' | b'x' | b'X' | b'o' | b'O', Arg::Unsigned(value)) => {
+                value.to_string()
             }
-            (_, Arg::Unsigned(value)) => value.to_string(),
-            (_, other) => panic!("%{} with {other:?}", conversion as char),
+            (b'c', Arg::Char(value)) => value.to_string(),
+            (_, other) => panic!(
+                "%{} with {} in {:?}",
+                conversion as char,
+                match other {
+                    Arg::Signed(_) => "a signed number",
+                    Arg::Unsigned(_) => "an unsigned number",
+                    Arg::Float(_) => "a float",
+                    Arg::Char(_) => "a character",
+                    Arg::Str(_) => "a text",
+                    Arg::NullStr => "a null text",
+                },
+                String::from_utf8_lossy(pattern)
+            ),
         };
         out.push(b'{');
         out.extend_from_slice(&pattern[start..i]);
@@ -325,10 +338,10 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
         line += &format!(
             " | f0={} f1={} pts={} cs={:04x} pm={:04x} ct={} am={} pv={} pw={} cpw={} ms={} vf={} ed={:08x},{:08x} \
              vd={:08x} s21={:08x} vq={} sf={} ls={} cable={:08x} st={} rtc={}",
-            props.sweep.start,
-            props.sweep.stop,
-            props.sweep.points,
-            props.calibration.status,
+            props.sweep_start,
+            props.sweep_stop,
+            props.sweep_points,
+            props.calibration_status,
             props.mode,
             props.current_trace,
             props.active_marker,
@@ -376,7 +389,7 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             "current_trace" => props.current_trace = value as i8,
             "active_marker" => props.active_marker = value as i8,
             "previous_marker" => props.previous_marker = value as i8,
-            "cal_status" => props.calibration.status = value as u16,
+            "cal_status" => props.calibration_status = value as u16,
             "props_mode" => props.mode = value as u16,
             "sweep_mode" => {
                 let old = self.app.sweep_mode();
@@ -402,9 +415,9 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
             "stored" => self.stored = value as u8,
             "rtc_tr" => self.rtc_tr = value as u32,
             "rtc_dr" => self.rtc_dr = value as u32,
-            "cal_points" => props.calibration.grid.points = value as u16,
-            "cal_f0" => props.calibration.grid.start = value as u32,
-            "cal_f1" => props.calibration.grid.stop = value as u32,
+            "cal_points" => props.calibration_points = value as u16,
+            "cal_f0" => props.calibration_start = value as u32,
+            "cal_f1" => props.calibration_stop = value as u32,
             "redraw" => {
                 self.app.take_redraw_requests();
                 self.app.request_to_redraw(value as u16);
@@ -567,7 +580,7 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
     }
     fn cal_collect(&mut self, standard: u8) {
         self.record(format!("cal_collect {standard}"));
-        self.app.props.calibration.status |= 1 << standard;
+        self.app.props.calibration_status |= 1 << standard;
     }
 
     fn buttons(&mut self) -> u8 {
@@ -651,6 +664,11 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
     }
 
     fn format(&mut self, out: &mut [u8], pattern: &[u8], args: &[Arg<'_>]) -> usize {
+        // The formatter of the firmware accepts the pattern with these
+        // arguments. What it prints is the formatter's own check (T07).
+        let mut real = [0; 64];
+        let accepted = vna_core::fmt::format_buf(&mut real, pattern, args, Decimal::Dot);
+        assert!(accepted.is_ok(), "{:?}: {accepted:?}", String::from_utf8_lossy(pattern));
         let text = render(pattern, args);
         let length = text.len().min(out.len() - 1);
         out[..length].copy_from_slice(&text[..length]);
@@ -733,7 +751,7 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
 
     fn cal_done(&mut self) {
         self.record("cal_done".to_owned());
-        self.app.props.calibration.status |= cal::APPLY;
+        self.app.props.calibration_status |= cal::APPLY;
     }
     fn cal_eterm_defaults(&mut self) {
         self.record("eterm_defaults".to_owned());

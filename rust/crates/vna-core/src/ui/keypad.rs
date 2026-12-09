@@ -598,7 +598,7 @@ pub(crate) fn callback<const POINTS: usize, H: Host<POINTS>>(
             };
             let app = host.app();
             let step = app.props.frequency_step;
-            let points = app.props.sweep.points;
+            let points = app.props.sweep_points;
             let span = app.sweep_frequency(Stimulus::Span);
             if data == Stimulus::Var as u8 && step != 0 {
                 b.print(host, b"JOG STEP\n \x02\x19%.3qHz", &[Arg::Unsigned(step)]);
@@ -630,7 +630,7 @@ pub(crate) fn callback<const POINTS: usize, H: Host<POINTS>>(
                 app.set_sweep_points(plot, points as u16);
                 return;
             };
-            b.value = host.app().props.sweep.points as u32;
+            b.value = host.app().props.sweep_points as u32;
         }
         cb::AMPLITUDE => amplitude(host, data, text, button),
         cb::SCALE | cb::REF => {

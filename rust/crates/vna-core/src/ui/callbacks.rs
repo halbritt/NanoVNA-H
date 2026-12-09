@@ -286,7 +286,7 @@ fn auto_scale<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     let Some(&trace) = app.props.traces.get(current) else {
         return;
     };
-    let points = app.props.sweep.points;
+    let points = app.props.sweep_points;
     let (mut low, mut high) = (0.0f32, 0.0f32);
     let mut i = 0;
     loop {
@@ -458,7 +458,7 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
                 host.ui().selection = CALOP_NEXT.get(data as usize).copied().unwrap_or(0);
                 return;
             };
-            if app.props.calibration.status as u32 & bit(data) & 0x1f != 0 {
+            if app.props.calibration_status as u32 & bit(data) & 0x1f != 0 {
                 b.icon = icon::CHECK;
             }
         }
@@ -515,9 +515,8 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
             }
         }
         cb::CAL_RANGE_ACB => {
-            let calibration = &app.props.calibration;
-            let status = calibration.status;
-            let grid = calibration.grid;
+            let status = app.props.calibration_status;
+            let grid = app.props.calibration_grid();
             if status & 0xff == 0 {
                 // Nothing is measured or computed: the item has no range.
                 return;
@@ -549,19 +548,19 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
         }
         cb::CAL_RESET_CB => {
             // The enhanced-response choice stays.
-            app.props.calibration.status &= cal::ENHANCED_RESPONSE;
+            app.props.calibration_status &= cal::ENHANCED_RESPONSE;
             app.request_to_redraw(redraw::CAL_STATUS);
             host.detach_save_slot();
         }
         cb::CAL_APPLY_ACB => {
-            let status = app.props.calibration.status;
+            let status = app.props.calibration_status;
             let Some(b) = button else {
                 // Off is always allowed; on needs a completed calibration.
                 if status & cal::APPLY != 0 {
-                    app.props.calibration.status = status & !cal::APPLY;
+                    app.props.calibration_status = status & !cal::APPLY;
                 } else if cal::can_apply(status) {
                     host.cal_eterm_defaults();
-                    host.app().props.calibration.status |= cal::APPLY;
+                    host.app().props.calibration_status |= cal::APPLY;
                 }
                 host.app().request_to_redraw(redraw::CAL_STATUS);
                 return;
@@ -570,11 +569,11 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
         }
         cb::CAL_ENH_ACB => {
             let Some(b) = button else {
-                app.props.calibration.status ^= cal::ENHANCED_RESPONSE;
+                app.props.calibration_status ^= cal::ENHANCED_RESPONSE;
                 app.request_to_redraw(redraw::CAL_STATUS);
                 return;
             };
-            check(b, app.props.calibration.status & cal::ENHANCED_RESPONSE != 0);
+            check(b, app.props.calibration_status & cal::ENHANCED_RESPONSE != 0);
         }
         cb::TRACE_ACB => {
             let current = app.props.current_trace;
@@ -722,7 +721,7 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
                 app.set_sweep_points(plot, points);
                 return;
             };
-            group(b, app.props.sweep.points == points);
+            group(b, app.props.sweep_points == points);
             b.value = points as u32;
         }
         cb::POINTS_SEL_ACB => {
@@ -730,7 +729,7 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
                 push_submenu(host, menus::SWEEP_POINTS);
                 return;
             };
-            b.value = app.props.sweep.points as u32;
+            b.value = app.props.sweep_points as u32;
         }
         cb::MARKER_SEL_ACB => marker_select(host, data, button),
         cb::MARKER_DISABLE_ALL_CB => {

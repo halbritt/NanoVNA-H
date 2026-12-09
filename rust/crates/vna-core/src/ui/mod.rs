@@ -100,16 +100,8 @@ pub enum TouchAxis {
     Y,
 }
 
-/// One argument of a text pattern, as `vna_core::fmt` (T07) takes them.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Arg<'a> {
-    Signed(i32),
-    Unsigned(u32),
-    Float(f32),
-    Str(&'a [u8]),
-    /// A null `%s` argument, which C prints as `(null)`.
-    NullStr,
-}
+/// One argument of a text pattern: the argument type of `vna_core::fmt` (T07).
+pub use crate::fmt::Arg;
 
 /// The screens and flows of later milestones, for [`Host::pending_screen`].
 pub mod screen {
@@ -208,8 +200,10 @@ pub trait Host<const POINTS: usize> {
 
     // ---- Text: `vna_core::fmt` (T07) and the console number parser (T03) ----
 
-    /// `plot_printf`: format into `out`, keep room for the final zero byte as
-    /// C does, and return the number of bytes written.
+    /// `plot_printf`: `fmt::format_buf` with the decimal sign of
+    /// `VNA_MODE_SEPARATOR` (`DIGIT_SEPARATOR`, nanovna.h:1425). Format into
+    /// `out`, keep room for the final zero byte as C does, and return the
+    /// number of bytes written.
     fn format(&mut self, out: &mut [u8], pattern: &[u8], args: &[Arg<'_>]) -> usize;
     /// `my_atof`, common.c:72.
     fn parse_float(&mut self, text: &[u8]) -> f32;
