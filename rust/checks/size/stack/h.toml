@@ -44,8 +44,8 @@ why = "crt0 jumps to __default_exit after main returns (literal 0x8000188)"
 targets = ["_idle_thread"]
 why = "the only created thread: chSysInit calls chThdCreate (bl at +0x30) with idle_descriptor (literal at +0x4c), whose funcp holds _idle_thread|1; main runs on the reset context"
 [site."chSysTimerHandlerI+0x42"]
-targets = ["wakeup"]
-why = "virtual timer callbacks: chVTDoSetI has one caller, chSchGoSleepTimeoutS, passing wakeup (literal at chSchGoSleepTimeoutS+0x3c)"
+targets = ["wakeup", "vna_audio_timeout"]
+why = "virtual timer callbacks (re-read at 5cd5427): chVTDoSetI, which sets them, has two callers. chSchGoSleepTimeoutS (bl at +0x12) passes wakeup (r2 from the literal at +0x3c, 0x801721d); vna_wait_for_interrupt (bl at +0x14) passes vna_audio_timeout (r2 from the literal at +0x2c, 0x80176b5; board_glue.c:366, a bx lr)"
 [site."__early_init+0x58"]
 targets = []
 why = "__early_init jumps to the ROM DFU bootloader after msr MSP; it never returns and uses the bootloader's stack"
