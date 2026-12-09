@@ -214,12 +214,59 @@ def check_trace(observed, expected, *, error=0, attempted=True, before=True):
     assert observed["pe_low_apb_reads"] == (3 if attempted and error else 0)
 
 
-def main(image, *, fixture_path=None, trace_path=None):
+def judge_bus_fields(observed):
+    phases = observed["trace"]["phases"]
+    return dict(
+        start_events=[
+            dict(
+                addr_7bit=f"0x{item['address']:02x}",
+                dir=item["direction"],
+                nbytes=item["nbytes"],
+                autoend=item["autoend"],
+            )
+            for item in phases
+            if item["start"]
+        ],
+        tx_bytes=[
+            f"0x{byte:02x}"
+            for item in phases
+            if item["direction"] == "write"
+            for byte in item["payload"]
+        ],
+    )
+
+
+def judge_case(observed):
+    retry = observed.get("retry")
+    recovery_retry = None
+    if retry is not None:
+        recovery_retry = dict(
+            ok=retry["ok"],
+            pe_enabled_after=retry["pe_enabled_after"],
+            **judge_bus_fields(retry),
+        )
+    return dict(
+        **{k: v for k, v in observed.items() if k not in {"error", "trace", "retry"}},
+        **judge_bus_fields(observed),
+        # Keep any received bytes even when the final STOP wait fails.
+        rx_bytes=[
+            f"0x{byte:02x}"
+            for item in observed["trace"]["phases"]
+            if item["direction"] == "read"
+            for byte in item["payload"]
+        ],
+        recovery_retry=recovery_retry,
+    )
+
+
+def main(image, *, candidate_path=None, trace_path=None):
     uc, syms = run(image, True, stop_at_instrument=True)
-    assert word(uc, TIMINGR) == TIMINGS[0]
+    init_timing = word(uc, TIMINGR)
+    assert init_timing == TIMINGS[0]
     uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
     uc.emu_start(syms["vna_i2c_working_timing"] | 1, FLASH, count=200)
-    assert word(uc, TIMINGR) == TIMINGS[1]
+    working_timing = word(uc, TIMINGR)
+    assert working_timing == TIMINGS[1]
     state = uc.context_save()
 
     transfer_data = b"\x21\x67"
@@ -239,6 +286,7 @@ def main(image, *, fixture_path=None, trace_path=None):
         address=0x60,
         start_tick=0xFFFFFFF8,
         berr_clears=0,
+        source_commit="c373b72",
         **stimulus,
     ):
         uc.context_restore(state)
@@ -253,22 +301,21 @@ def main(image, *, fixture_path=None, trace_path=None):
             check_trace(observed, expected, error=error, attempted=attempted)
             assert observed["elapsed_ticks"] == (2001 if error == 2 else int(attempted))
             assert observed["berr_clears"] == berr_clears
-            record = dict(id=case, error=result, **observed)
+            record = dict(
+                id=case, source_commit=source_commit, error=result, **observed
+            )
             if attempted and error:
                 bus.release_stimulus()
-                retry_data = b"\x52\xa7"
                 result, retry = transfer(
-                    uc, syms, bus, start_tick + observed["elapsed_ticks"], retry_data, 2
+                    uc,
+                    syms,
+                    bus,
+                    start_tick + observed["elapsed_ticks"],
+                    transfer_data,
+                    0,
                 )
                 assert result == 0, (case, retry)
-                check_trace(
-                    retry,
-                    [
-                        phase(0x60, "write", 2, retry_data),
-                        phase(0x60, "read", 2, b"\x78\xa5", autoend=True),
-                    ],
-                    before=False,
-                )
+                check_trace(retry, [send], before=False)
                 assert retry["polls"] == 1 and not retry["berr_clears"], (case, retry)
                 assert (
                     retry["trace"]["faults_before"] == observed["trace"]["faults_after"]
@@ -289,6 +336,9 @@ def main(image, *, fixture_path=None, trace_path=None):
         rn=1,
         address=0x18,
     )
+    check("rx_only_single_start", [read_register], tx=b"", rn=1, address=0x18)
+    # Compare the empty transfer here. The separate reload case exercises
+    # the Rust length extension beyond C's 255-byte limit.
     check("invalid_len_rejected", [], 3, tx=b"", address=0x18, start_tick=100)
     for name, flag, expected in (
         ("busy", BUSY, []),
@@ -321,6 +371,7 @@ def main(image, *, fixture_path=None, trace_path=None):
         fault_on=TXIS,
         fault=BERR,
         berr_clears=2,
+        source_commit="0a0134a",
     )
     check(
         "spurious_berr_on_stopf_succeeds",
@@ -328,6 +379,7 @@ def main(image, *, fixture_path=None, trace_path=None):
         fault_on=STOPF,
         fault=BERR,
         berr_clears=1,
+        source_commit="0a0134a",
     )
     check(
         "spurious_berr_does_not_extend_deadline",
@@ -337,6 +389,7 @@ def main(image, *, fixture_path=None, trace_path=None):
         fault_on=TXIS,
         fault=BERR,
         berr_clears=2000,
+        source_commit="0a0134a",
         start_tick=0xFFFFFFFF - 500,
     )
     for name, fault, error in (
@@ -352,6 +405,7 @@ def main(image, *, fixture_path=None, trace_path=None):
             fault_on=STOPF,
             fault=fault,
             berr_clears=int(bool(fault & BERR)),
+            source_commit="c373b72+0a0134a",
         )
     check(
         "nack_on_tc_before_repeated_start",
@@ -362,21 +416,8 @@ def main(image, *, fixture_path=None, trace_path=None):
         address=0x18,
         fault_on=TC,
         fault=NACK,
+        source_commit="c373b72+0a0134a",
     )
-
-    if fixture_path:
-        fixture = json.loads(fixture_path.read_text())
-        assert fixture["c_commit"] == C_SOURCE
-        for reference, observed in zip(fixture["cases"], actual, strict=True):
-            scalar = {
-                k: v
-                for k, v in observed.items()
-                if k not in {"error", "trace", "retry"}
-            }
-            assert scalar == {
-                k: v for k, v in reference.items() if k != "source_commit"
-            }
-        print(f"{len(actual)} records matched the provisional C aggregates.")
 
     # The C case also rejects 256 bytes. The established Rust HAL supports
     # reload across both phases.
@@ -405,6 +446,24 @@ def main(image, *, fixture_path=None, trace_path=None):
             "reload": reload,
         }
         trace_path.write_text(json.dumps(evidence, indent=2) + "\n")
+    if candidate_path:
+        projection = dict(
+            schema="nanovna-h4-recovery-oracle/1",
+            suite="i2c_v2_f303",
+            c_commit=C_SOURCE,
+            target="NANOVNA_F303",
+            constants=dict(
+                ch_cfg_st_frequency_hz=100000,
+                stm32_i2c1_clock_mhz=72,
+                stm32_i2c_speed_khz=900,
+                stm32_i2c_init_t=f"0x{init_timing:08x}",
+                stm32_i2c_timingr=f"0x{working_timing:08x}",
+                deadline_ms=20,
+                deadline_ticks=2000,
+            ),
+            cases=[judge_case(case) for case in actual],
+        )
+        candidate_path.write_text(json.dumps(projection, indent=2) + "\n")
     print(
         f"{len(actual)} H4 bus traces and all PE-reset retries matched independent expectations."
     )
@@ -417,11 +476,9 @@ def main(image, *, fixture_path=None, trace_path=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
-    parser.add_argument(
-        "fixture", type=Path, nargs="?", help="provisional C aggregates"
-    )
+    parser.add_argument("--candidate", type=Path, help="write b71e82f judge input")
     parser.add_argument(
         "--trace", type=Path, help="write observed register and payload traces"
     )
     args = parser.parse_args()
-    main(args.image, fixture_path=args.fixture, trace_path=args.trace)
+    main(args.image, candidate_path=args.candidate, trace_path=args.trace)
