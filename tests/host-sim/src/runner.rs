@@ -542,6 +542,10 @@ fn run_worker(
         Rc::clone(&si5351),
         audio_sink,
     )));
+    // Board startup (rust/backend/board_glue.c:82-89) waits 100 ms with USB
+    // disconnected before starting USB + I2S DMA (`initI2S`) and entering
+    // `vna_rust_main`. Keep audio DMA disabled until that 100 ms wait completes.
+    audio_src.borrow_mut().set_enabled(false, 0);
     scheduler.borrow_mut().add_source(audio_src.clone());
 
     let bridge = Rc::new(WorkerBridge {
@@ -569,7 +573,13 @@ fn run_worker(
         let mut graph = Box::new(vna_app::Graph::<plot::H, H_POINTS>::zeroed());
         let mut workspace = Box::new(HWorkspace::new());
 
+        // Hardware .init_array runs load_config before USB/I2S startup.
         vna_app::load_config::<plot::H, H_POINTS>(&mut app, &flash);
+
+        // Retained board startup (rust/backend/board_glue.c:82-89): 100 ms USB
+        // disconnect/reconnect wait before initI2S and vna_rust_main.
+        clock.delay(Ticks::from_ms(100));
+        audio_src.borrow_mut().set_enabled(true, clock.now_us());
 
         let raw_spi = SimDisplaySpi::new(Rc::clone(&lcd), Rc::clone(&clock));
         let spi = match spi_timing {
@@ -610,6 +620,8 @@ fn run_worker(
                 console: &mut console_slot,
             },
         );
+        // P3 (58405c5): board wrapper calls port.draw once after vna_app::boot returns.
+        port.draw(&mut app);
 
         loop {
             clock.check_deadline();
