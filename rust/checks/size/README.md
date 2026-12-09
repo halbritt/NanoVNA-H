@@ -289,10 +289,11 @@ the other order's map is refused.
 
 ## Stack bound
 
-`stack/bound.py` bounds the stacks of a linked ARMv6-M image statically, from
-its disassembly: the process stack of the main thread and the main stack of
-the interrupt handlers. It is the gate for blocker f072-ram. The method,
-the assumption file format and the exit status are in the module docstring.
+`stack/bound.py` bounds the stacks of a linked ARMv6-M (Thumb) or ARMv7E-M
+(Thumb-2 + FPU) image statically, from its disassembly: the process stack of
+the main thread and the main stack of the interrupt handlers. It is the gate
+for blockers f072-ram (H) and h4-stack-bound (H4). The method, the assumption
+file format and the exit status are in the module docstring.
 
 ```sh
 # The H instrument image, built with full DWARF:
@@ -322,19 +323,45 @@ the analysis cannot finish (an unresolved call or jump, a stale assumption,
 recursion, a failure of the tool), 3 for a what-if. It prints one line per
 stack, for example
 `psp Reset_Handler: bound 1940 B of 1792 B (deepest 1872, interruptible 1872 + 68): OVER by 148 B`.
-The process stack bound is the larger of the deepest chain and the deepest
-chain on which an interrupt can be taken plus the interrupt allowance (68 B:
-the exception frame with its alignment word, and the frame that ChibiOS's
-interrupt epilogue pushes). Inside a chSysLock section no frame can be stacked,
-so that chain carries no allowance. The main stack bound adds the deepest
-handler of each preempting priority level and the nested frame.
+The process stack bound is the larger of the deepest chain (plus `locked_interrupt`,
+default 0 on ARMv6-M `cpsid i`, or the frame of an interrupt above `BASEPRI` on
+ARMv7-M when configured) and the deepest chain on which an interrupt can be taken
+plus the interrupt allowance (`interrupt`, or `interrupt_fpu` when the root reaches
+FPU instructions; on H, 68 B for the exception frame with its alignment word and
+the frame that ChibiOS's interrupt epilogue pushes). Inside a `chSysLock` section
+on ARMv6-M no frame can be stacked, so that chain carries no allowance; on ARMv7-M
+`locked_interrupt` (and optional `locked_interrupt_fpu`) bounds interrupts whose
+priority sits above `BASEPRI`. The main stack bound adds the deepest handler of
+each priority level plus the nested exception frame on each preemptable level
+(`nest`, or `nest_fpu` when configured and that handler reaches FPU instructions).
 
 How it reads the code (details in the docstring):
-- It reads Thumb-1 code only: an image whose Arm attributes do not name
-  ARMv6-M (`Tag_CPU_arch` v6-M or v6S-M; the H4's is v7E-M) stops it.
+- It reads ARMv6-M (`Tag_CPU_arch` v6-M or v6S-M), ARMv7-M (`v7-M` with
+  profile `'M'`) and ARMv7E-M (`v7E-M`) images only; any other architecture
+  or an image without Arm attributes stops it.
 - Frames come from each function's control flow graph: the depth at an
   instruction is the deepest over every path from the entry, so a block that
-  a branch skips past an early `add sp` is counted at its own depth.
+  a branch skips past an early `add sp` is counted at its own depth. Thumb-2
+  `it[te]{0,3}` blocks split into condition-matched T and E paths (and open
+  both continuations after any flag-setting or call slot), so conditional
+  returns and tail-call epilogues preserve exact stack depth on the
+  fall-through path. Frame adjustments cover `push`/`pop`, `stmdb sp!`,
+  `ldmia sp!`, `vpush`/`vpop` (4 B per `s` register, 8 B per `d` register),
+  pre/post-indexed `str`/`ldr`/`strd`/`ldrd` writeback on `sp` (including
+  `ldr pc, [sp], #4` returns), and narrow/wide `add`/`sub`/`addw`/`subw` on
+  `sp`.
+- `tbb [pc, rI]` and `tbh [pc, rI, lsl #1]` inline jump tables are read from
+  `addr + 4` up to the next instruction or pc-relative literal (`ldr`, `vldr`,
+  `add`/`addw`/`subw`/`adr`), trimming alignment padding that jumps into the
+  table itself (and capped to `entries` when a `[jump]` entry names the site).
+- `ldrd`/`strd`, shifted-index loads/stores, negative offsets, and pre/post
+  writeback on non-`sp` registers are decoded with full R46c spill-kill and
+  vtable-provenance rules. Instructions without an explicit rule fall to a
+  conservative default (1-dest ALU/DSP/bitfield and 2-dest long multiply clear
+  every destination register and propagate stack-address taint; `vmov`
+  propagates taint across FP registers; any unmodeled store counts as a stack
+  write). Any instruction the tool cannot classify, or any unmodeled write of
+  `sp` or `pc`, stops the tool with exit 2.
 - `mov sp, rN` is accepted only where rN holds a value derived from the stack
   pointer on every path (LLVM's frame pointer epilogue) or at a `[switch]`
   site (ChibiOS's `_port_switch`); any other stops the tool.
@@ -540,7 +567,13 @@ The self-test covers:
 - the interrupt mask, the context rules (including excluded calls and their
   stale case, and `direct` rules, which act only on the direct callees of
   their `inside`), the callers of a site with exceptions, what-ifs, `--through`
-  (also below a recursion), the main stack sum and recursion.
+  (also below a recursion), the main stack sum and recursion;
+- the twelve R46d-a Thumb-2 and FPU controls (`control_it_block`,
+  `control_tb_jump`, `control_t2_frames`, `control_fpu_frame`,
+  `control_ldrd_strd`, `control_t2_mem_wb`, `control_t2_wide_ops`,
+  `control_conservative_default`, `control_fpu_ext_frame`,
+  `control_basepri_lock`, `control_t2_writeback`, `control_t2_quiet_callee`),
+  each passing on the current tool and failing on `91d052b`.
 
 Limits:
 - The bound is as good as `h.toml`: a wrong target set, table size, interrupt
