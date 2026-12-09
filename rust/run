@@ -86,11 +86,12 @@ PYMAP
         "${BOOT_PYTHON:-python3}" -B checks/transport.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
     negative) checks/storage-boundary ;;
+    instrument) checks/instrument-images ;;
     boot)
         build "$h" nanovna-h
         build "$h4" nanovna-h4
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
-    check) checks/c-source-guard; host_test; size_probes; sizes ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|boot|check}" >&2; exit 2 ;;
+    check) checks/c-source-guard; host_test; size_probes; sizes; checks/instrument-images ;;
+    *) echo "usage: rust/run {test|build-h|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|boot|instrument|check}" >&2; exit 2 ;;
 esac

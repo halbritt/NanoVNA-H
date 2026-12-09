@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""Link both production instrument configurations and run the Cortex-M scenarios."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic
+
+ROOT = Path(__file__).resolve().parents[1]
+H = 'thumbv6m-none-eabi'
+H4 = 'thumbv7em-none-eabihf'
+SCENARIOS = ('version', 'capture', 'queue-full', 'sd-list', 'script-busy', 'save-wait',
+             'script-display', 'script-display-uart')
+
+
+def build(board, target, directory, *, overflow=False, env=None):
+    cmd = ['cargo', 'build', '--locked', '--release', '--target', target, '-p', board,
+           '--features', 'instrument', '--target-dir', directory, '--message-format=json']
+    result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
+    messages = [json.loads(line) for line in result.stdout.splitlines()]
+    errors = [m['message'] for m in messages if m['reason'] == 'compiler-message'
+              and m['message']['level'] == 'error']
+    if overflow and result.returncode == 0:
+        sys.exit('nanovna-h instrument linked. Close f072-flash-fit and make this a required successful link.')
+    if overflow and len(errors) == 1 and errors[0]['message'].startswith('linking with `'):
+        link_errors = []
+        for child in errors[0]['children']:
+            for line in child['message'].splitlines():
+                # Linker invocation notes start with a quoted executable. Match actual
+                # diagnostics, including errors emitted by a wrapper around rust-lld.
+                match = re.match(r'^\s*(?:[^:\s]+: )?(?:fatal )?error: (.+)$', line)
+                if match:
+                    link_errors.append(match[1])
+            if child['level'] == 'error':
+                link_errors.append(child['message'])
+        remaining = [line for line in link_errors if line != 'firmware overlaps saved data']
+        sizes = [re.fullmatch(r"section '[^']+' will not fit in region 'flash0': overflowed by ([1-9][0-9]*) bytes", line)
+                 for line in remaining]
+        if 'firmware overlaps saved data' in link_errors and sizes and all(sizes):
+            print(f'nanovna-h instrument exceeds its application flash by {max(int(m[1]) for m in sizes)} bytes', flush=True)
+            return None
+    if result.returncode or overflow:
+        for error in errors:
+            print(error['rendered'], file=sys.stderr)
+        sys.exit(f'{board} instrument failed its link check (cargo {result.returncode})')
+    return Path(directory) / target / 'release' / board
+
+
+def unicorn_python():
+    if interpreter := os.environ.get('BOOT_PYTHON'):
+        choices = [interpreter]
+    else:
+        cache = Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache'))
+        choices = [sys.executable, cache / 'nanovna-rust-feasibility/link-probe/venv/bin/python']
+    for interpreter in choices:
+        try:
+            probe = subprocess.run([interpreter, '-c', 'import unicorn'], stderr=subprocess.DEVNULL)
+        except FileNotFoundError:
+            continue
+        if probe.returncode == 0:
+            return interpreter
+    sys.exit('Set BOOT_PYTHON to a Python interpreter with Unicorn 2.1.4 installed.')
+
+
+def main():
+    start = monotonic()
+    cache = Path(os.environ['CARGO_TARGET_DIR']).resolve() / 'instrument-check'
+    cache.mkdir(parents=True, exist_ok=True)
+    h4 = build('nanovna-h4', H4, cache)
+    build('nanovna-h', H, cache, overflow=True)
+    python = unicorn_python()
+    with TemporaryDirectory(prefix='h-emulator-', dir=cache) as scratch:
+        # Only the temporary model link can place code in the H storage window.
+        # The production link above used every original region and assertion.
+        env = dict(os.environ, VNA_H_ANALYSIS_DIR=scratch,
+                   CARGO_TARGET_THUMBV6M_NONE_EABI_LINKER=str(ROOT / 'checks/h-analysis-link'))
+        h = build('nanovna-h', H, scratch, env=env)
+        for scenario in SCENARIOS:
+            for elf, flags in ((h, []), (h4, ['--h4'])):
+                subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', elf,
+                                '--scenario', scenario, *flags], check=True)
+    print(f'Instrument links and 16 linked scenarios passed in {monotonic()-start:.1f} s')
+
+
+if __name__ == '__main__':
+    main()
