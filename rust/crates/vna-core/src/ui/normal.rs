@@ -204,8 +204,11 @@ pub fn lever<const POINTS: usize, H: Host<POINTS>>(host: &mut H, status: u8) {
 /// `touch_pickup_marker`, ui.c:3900: take the marker nearest to the touch,
 /// on any enabled trace, and drag it along that trace until the release.
 fn touch_pickup_marker<const POINTS: usize, H: Host<POINTS>>(host: &mut H, x: i16, y: i16) -> bool {
-    let offset = H::BOARD.offset_x as i16;
+    // C subtracts `OFFSETX` in `int` (ui.c:3901, 3938). `distance_to_index`
+    // takes the result as `int16_t`; `search_nearest_index` takes it as `int`.
+    let offset = H::BOARD.offset_x as i32;
     let pickup = H::BOARD.marker_pickup as u32;
+    let plot_x = (x as i32 - offset) as i16;
     // Each marker of each trace, the traces in the outer loop as in C. One
     // word holds the least distance so far above the number of its pair, so
     // an equal distance later does not replace it.
@@ -226,7 +229,7 @@ fn touch_pickup_marker<const POINTS: usize, H: Host<POINTS>>(host: &mut H, x: i1
         if !enabled {
             continue;
         }
-        let distance = host.distance_to_index(trace as u8, index, x - offset, y) as u32;
+        let distance = host.distance_to_index(trace as u8, index, plot_x, y) as u32;
         if distance < best / pairs {
             best = distance * pairs + pair;
         }
@@ -247,7 +250,7 @@ fn touch_pickup_marker<const POINTS: usize, H: Host<POINTS>>(host: &mut H, x: i1
     loop {
         let (x, y) = input::touch_position(host);
         let trace = host.app().props.current_trace;
-        let index = host.search_nearest_index(x - offset, y, trace);
+        let index = host.search_nearest_index(x as i32 - offset, y as i32, trace);
         let (app, plot) = host.app_plot();
         let marker = app.props.active_marker;
         let slot = app.props.markers.get(marker as usize);

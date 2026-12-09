@@ -88,6 +88,10 @@ enum Input {
     Touch(u16, u16),
     Untouch,
     Remote(u8, i16, i16),
+    /// The console command `marker off` (main.c:2550) while the UI is in a
+    /// loop. Only for the tests of the port alone: the oracle has no such
+    /// command.
+    MarkersOff,
 }
 
 /// Deliberate faults for the negative controls.
@@ -312,6 +316,13 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
                     assert!(state == 1 || state == 2, "remote {state}");
                     self.requests |= ui::remote_touch(self, state == 1, x, y);
                 }
+                Some(Input::MarkersOff) => {
+                    let props = &mut self.app.props;
+                    props.active_marker = -1;
+                    for marker in &mut props.markers {
+                        marker.enabled = 0;
+                    }
+                }
                 None => {}
             }
         }
@@ -488,8 +499,9 @@ impl<const POINTS: usize, const H4: bool> TestHost<POINTS, H4> {
                 .1
         };
         match words[0] {
-            "buttons" | "touch" | "untouch" | "remote" => {
+            "buttons" | "touch" | "untouch" | "remote" | "markers_off" => {
                 let input = match words[0] {
+                    "markers_off" => Input::MarkersOff,
                     "buttons" => Input::Buttons(number(1) as u8),
                     "touch" => Input::Touch(number(1) as u16, number(2) as u16),
                     "remote" => Input::Remote(number(1) as u8, number(2) as i16, number(3) as i16),
@@ -829,11 +841,12 @@ impl<const POINTS: usize, const H4: bool> Host<POINTS> for TestHost<POINTS, H4> 
         self.record(format!("distance {trace} {index} {x} {y} {distance}"));
         distance
     }
-    fn search_nearest_index(&mut self, x: i16, y: i16, trace: i8) -> i32 {
+    fn search_nearest_index(&mut self, x: i32, y: i32, trace: i8) -> i32 {
         let mut nearest = -1;
         let mut least = Self::BOARD.marker_pickup as i32 * Self::BOARD.marker_pickup as i32;
         for index in 0..self.app.props.sweep_points as i32 {
-            let distance = plot_model(trace as i32, index, x as i32, y as i32);
+            // plot.c:1063 gives the point to a function of `int16_t`.
+            let distance = plot_model(trace as i32, index, x as i16 as i32, y as i16 as i32);
             if distance < least {
                 least = distance;
                 nearest = index;
@@ -1723,6 +1736,33 @@ fn normal_touch_matches_c() {
             ox + 60,
             ox + 7
         );
+        // The extremes of the console's `touch` (`int16_t`, ui.c:401). C
+        // subtracts `OFFSETX` in `int`. The pickup gives the result to a
+        // parameter of `int16_t` (nanovna.h:1123), so it wraps there; the
+        // drag gives it to `search_nearest_index` as `int` (plot.c:1058).
+        // One axis at a time: with both at an extreme, the sum of
+        // plot.c:1055 overflows `int`, which has no defined result.
+        for (x, y) in [
+            (-32768, 61),
+            (ox - 32769, 61),
+            (ox - 32768, 61),
+            (32767, 61),
+            (ox + 40, -32768),
+            (ox + 40, 32767),
+        ] {
+            script += setup;
+            tap(&mut script, x, y);
+            script += "process 2\nmode_normal\n";
+        }
+        script += &format!(
+            "{setup}remote 1 {} 63\nat 120 remote 1 -32768 61\nat 240 remote 1 32767 61\n\
+             at 360 remote 1 {} -32768\nat 480 remote 1 {} 32767\nat 600 remote 1 {} 61\n\
+             at 800 remote 2 -1 -1\nprocess 2\nprocess 2\n",
+            ox + 42,
+            ox + 60,
+            ox + 60,
+            ox + 60
+        );
         // The nearest marker is another one, on the second trace.
         script += &format!(
             "{setup}remote 1 {} 103\nat 150 remote 1 {} 99\nat 400 remote 2 -1 -1\nprocess 2\nprocess 2\n",
@@ -2046,19 +2086,24 @@ fn screens_match_c() {
 }
 
 /// The one place where the port leaves ui.c on purpose (lead, 2026-12-08):
-/// the step loop of the brightness item ends on the click event of
-/// `btn_wait_release` too, and the item closes with the value last shown.
+/// the step loop of the brightness item also ends on the click event of
+/// `btn_wait_release` when the stored lever state has the push, and the item
+/// then closes with the value last shown.
 ///
 /// In C the loop ends only when `btn_wait_release` gives zero. That function
 /// gives the click event when the push differs from the stored lever state
-/// and stores nothing then (ui.c:298-301). After a lever sample with the push
-/// and a direction both new, its result is the click event at every sample
-/// after the release of the push, so C repeats the pass until a reset.
+/// and stores nothing then (ui.c:298-301). With the push in the stored state,
+/// which a lever sample with the push and a direction both new leaves there,
+/// its result is the click event at every sample after the release of the
+/// push, so C repeats the pass until a reset.
 ///
-/// A case runs C and the port up to the sample where they part, with a way
-/// out for C where C has none, and then the port alone.
+/// The test runs C and the port up to the sample where they part, with a way
+/// out for C that the port does not need, and then the port alone. Every
+/// other path of the item is compared with C to its end.
 fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, usize)) {
     let (menu, position) = item;
+    // The click on the menu item opens the screen; its push is released
+    // after 200 ms, and `inputs` come while the screen is open.
     let script = |inputs: &str| {
         let mut script = format!(
             "poke brightness 50\nmode_normal\nset {menu}\nmode_menu\npoke selection {position}\n\
@@ -2086,28 +2131,6 @@ fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, 
         assert!(last.starts_with("state mode=0 "), "{target}: {last}");
         assert!(last.contains(&format!(" br={value} ")), "{target}: {last}");
     };
-    // Where the two records part: directly after the first sample of
-    // `btn_wait_release` that follows a step (the 200 ms wait of the step
-    // and the 10 ms wait of the sample). C shows the same value again there,
-    // which is one more pass of the step loop; the port shows nothing more.
-    let parts = |c: &[String], rust: &[String]| {
-        let leave = first_difference(c, rust).expect("the port leaves C in this script");
-        assert_eq!(
-            [c[leave - 2].as_str(), c[leave - 1].as_str()],
-            ["sleep 200", "sleep 10"],
-            "{target}"
-        );
-        let step = leave - 3;
-        assert!(c[step].starts_with("backlight "), "{target}: {}", c[step]);
-        assert!(c[leave].starts_with("text "), "{target}: {}", c[leave]);
-        assert_eq!(c[leave + 1], c[step], "{target}");
-        assert!(
-            !rust[leave].starts_with("text "),
-            "{target}: {}",
-            rust[leave]
-        );
-        c[step].clone()
-    };
 
     // Push and down in one sample, both released 60 ms later. C enters the
     // state without an end at the sample 210 ms after the lever sample; the
@@ -2118,10 +2141,28 @@ fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, 
     let inputs = "at 300 buttons 3\nat 360 buttons 0\n";
     let way_out = "at 700 buttons 6\nat 760 buttons 0\nat 1100 buttons 2\nat 1200 buttons 0\n";
     let (c, rust) = both(&format!("{inputs}{way_out}"));
-    let step = parts(&c, &rust);
+    // The two records part directly after the first sample of
+    // `btn_wait_release` that follows the step: the 200 ms wait of the step
+    // and the 10 ms wait of the sample. C shows the same value again there,
+    // which is one more pass of the step loop; the port shows nothing more.
+    let leave = first_difference(&c, &rust).expect("the port leaves C in this script");
+    assert_eq!(
+        [c[leave - 2].as_str(), c[leave - 1].as_str()],
+        ["sleep 200", "sleep 10"],
+        "{target}"
+    );
+    let step = leave - 3;
+    assert!(c[step].starts_with("backlight "), "{target}: {}", c[step]);
+    assert!(c[leave].starts_with("text "), "{target}: {}", c[leave]);
+    assert_eq!(c[leave + 1], c[step], "{target}");
+    assert!(
+        !rust[leave].starts_with("text "),
+        "{target}: {}",
+        rust[leave]
+    );
     let rust = port(inputs);
     assert_eq!(shown(&rust), 1, "{target}");
-    assert!(rust.contains(&step), "{target}: the step to 45");
+    assert!(rust.contains(&c[step]), "{target}: the step to 45");
     closed(&rust, 45);
 
     // Push and up stay down for more than 500 ms. The long-push event is no
@@ -2132,15 +2173,18 @@ fn brightness_click_ends_the_steps(bench: &Bench, target: &str, item: &(String, 
     assert!(shown(&rust) > 1, "{target}: passes while the push is down");
     closed(&rust, 55);
 
-    // The same rule changes one path that has an end in C: a push that comes
-    // while a direction is held. C takes no click from it and stays in the
-    // item; the port closes the item.
-    let inputs = "at 300 buttons 1\nat 400 buttons 3\nat 600 buttons 0\n";
-    let (c, rust) = both(&format!("{inputs}at 1100 buttons 2\nat 1200 buttons 0\n"));
-    parts(&c, &rust);
-    let rust = port(inputs);
-    assert_eq!(shown(&rust), 1, "{target}");
-    closed(&rust, 45);
+    // A push that comes while a direction is held leaves no push in the
+    // stored state, and this path is as in C to its end: passes without a
+    // step while the push is down, then the steps of the held direction go
+    // on, and the item is open until the click at the end.
+    let (c, rust) = both(
+        "at 300 buttons 1\nat 400 buttons 3\nat 600 buttons 1\nat 1500 buttons 0\n\
+         at 1900 buttons 2\nat 2000 buttons 0\n",
+    );
+    assert_eq!(first_difference(&c, &rust), None, "{target}");
+    assert!(shown(&rust) > 4, "{target}: the steps go on after the push");
+    let last = rust.last().unwrap();
+    assert!(last.starts_with("state mode=0 "), "{target}: {last}");
 }
 
 /// The lever in a menu: steps, held repeat, leaving past either end, a long
@@ -2486,6 +2530,7 @@ fn message_box_and_modes_match_c() {
 /// fixed result where C reads memory that is not part of the object.
 #[test]
 fn inputs_without_a_defined_c_result() {
+    use vna_core::app::{LM_EDELAY, LM_MARKER};
     fn run<const POINTS: usize, const H4: bool>(config: &Config) {
         let tables = PlotTables::default();
         let board = TestHost::<POINTS, H4>::BOARD;
@@ -2568,6 +2613,139 @@ fn inputs_without_a_defined_c_result() {
             index = menu::next_item(board.h4, at);
         }
         assert_eq!(searches, 2, "h4 {H4}");
+
+        // The console switches the markers off (`marker off`, main.c:2550)
+        // while the lever moves the active marker. On its next pass C reads
+        // `markers[-1].index` (ui.c:3817). The port steps from point 0 for
+        // the marker that is not there: `set_marker_index` ignores it, the
+        // host is asked to redraw marker -1, which plot.c:1642 ignores, and
+        // the loop ends at the release of the lever.
+        let markers = |host: &TestHost<POINTS, H4>| -> Vec<(u8, u16, u32)> {
+            let markers = host.app.props.markers.iter();
+            markers.map(|m| (m.enabled, m.index, m.frequency)).collect()
+        };
+        let count = |host: &TestHost<POINTS, H4>, line: &str| {
+            host.log.iter().filter(|entry| *entry == line).count()
+        };
+        let setup = [
+            "mode_normal",
+            "trace 0 enabled 1",
+            "trace 1 enabled 0",
+            "trace 2 enabled 0",
+            "trace 3 enabled 0",
+            "marker 0 enabled 1",
+            "marker 0 index 20",
+            "marker 1 enabled 0",
+            "marker 2 enabled 0",
+            "marker 3 enabled 0",
+            "poke active_marker 0",
+            "poke current_trace 0",
+        ];
+        let mut host = new();
+        for line in setup {
+            host.command(line);
+        }
+        host.command(&format!("poke lever_mode {LM_MARKER}"));
+        let before = markers(&host);
+        for line in [
+            "buttons 4",
+            "at 300 markers_off",
+            "at 1500 buttons 0",
+            "process 1",
+        ] {
+            host.command(line);
+        }
+        let after = markers(&host);
+        assert_eq!(host.app.props.active_marker, -1, "h4 {H4}");
+        // One step before the console command, none after it.
+        assert_eq!((after[0].0, after[0].1), (0, 21), "h4 {H4}");
+        assert_eq!(after[1..], before[1..], "h4 {H4}");
+        assert_eq!(count(&host, "redraw_marker 0"), 1, "h4 {H4}");
+        // The held lever repeats from 500 ms to its release at 1500 ms.
+        assert!(count(&host, "redraw_marker -1") > 5, "h4 {H4}");
+        assert_eq!(host.ui.mode(), ui::mode::NORMAL, "h4 {H4}");
+
+        // The same during a drag (ui.c:3939): C compares `markers[-1].index`
+        // with the point under the touch. The port takes that point as new
+        // on each pass. Nothing changes, and the pass waits `IDLE_WAIT`,
+        // 1 ms, where a pass without a new point waits 50 ms.
+        let ox = board.offset_x as i32;
+        let mut host = new();
+        for line in setup {
+            host.command(line);
+        }
+        for line in [
+            format!("remote 1 {} 63", ox + 42),
+            format!("at 120 remote 1 {} 61", ox + 60),
+            "at 300 markers_off".to_owned(),
+            "at 500 remote 2 -1 -1".to_owned(),
+            "process 2".to_owned(),
+        ] {
+            host.command(&line);
+        }
+        let after = markers(&host);
+        assert_eq!(host.app.props.active_marker, -1, "h4 {H4}");
+        // Picked up at point 21, dragged to point 30, then switched off.
+        assert_eq!((after[0].0, after[0].1), (0, 30), "h4 {H4}");
+        assert_eq!(after[1..], before[1..], "h4 {H4}");
+        assert_eq!(count(&host, "redraw_marker 0"), 2, "h4 {H4}");
+        let off = host
+            .log
+            .iter()
+            .position(|line| line == "redraw_marker -1")
+            .unwrap();
+        let passes = host.log[off..]
+            .iter()
+            .filter(|line| *line == "redraw_marker -1")
+            .count();
+        assert!(passes > 100, "h4 {H4}: {passes}");
+        assert!(count(&host, "sleep 50") > 0, "h4 {H4}");
+        assert!(!host.log[off..].contains(&"sleep 50".to_owned()), "h4 {H4}");
+        assert_eq!(host.ui.mode(), ui::mode::NORMAL, "h4 {H4}");
+
+        // `lever_edelay` with the current trace on a channel above 1
+        // (ui.c:3886-3896): C reads `_electrical_delay[ch]` past the two
+        // delays, and `set_electrical_delay` writes there. The port reads
+        // the delay of `channel & 1`; `set_electrical_delay` ignores the
+        // channel. No delay changes, nothing is requested, and no other
+        // module is called.
+        for channel in [2, 3, 255] {
+            for jog in [0.0, 1.0e-10] {
+                for buttons in [1, 4] {
+                    let mut host = new();
+                    for line in setup {
+                        host.command(line);
+                    }
+                    host.command(&format!("trace 0 channel {channel}"));
+                    host.command(&format!("poke lever_mode {LM_EDELAY}"));
+                    let delays = [1.0e-9f32, -2.0e-9];
+                    host.app.props.electrical_delay = delays;
+                    host.app.props.delay_step = jog;
+                    host.app.take_redraw_requests();
+                    host.log.clear();
+                    host.command(&format!("buttons {buttons}"));
+                    host.command("at 60 buttons 0");
+                    host.command("process 1");
+                    let name = format!("h4 {H4} channel {channel} jog {jog} buttons {buttons}");
+                    assert_eq!(host.app.props.electrical_delay, delays, "{name}");
+                    assert_eq!(host.app.redraw_requests(), 0, "{name}");
+                    let other: Vec<&String> = host
+                        .log
+                        .iter()
+                        .filter(|line| {
+                            // The record of the script line, the waits for
+                            // the release, the touch watchdog that every
+                            // `ui_process` starts again, and the state.
+                            !["> ", "sleep ", "wdg ", "state "]
+                                .iter()
+                                .any(|prefix| line.starts_with(prefix))
+                        })
+                        .collect();
+                    assert!(other.is_empty(), "{name}: {other:?}");
+                    assert_eq!(host.ui.mode(), ui::mode::NORMAL, "{name}");
+                }
+            }
+        }
 
         // `1 << selection` without a selection (ui.c:3092): the shift count
         // is -1, and the Thumb shift of both images gives zero. A lever step
