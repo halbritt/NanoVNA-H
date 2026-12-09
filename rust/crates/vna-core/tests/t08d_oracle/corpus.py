@@ -150,6 +150,28 @@ def constant(s11, s21):
     return lambda f: (s11, s21)
 
 
+def no_crossing_interior_dip(r=55.0, x_min=-12.0, x_edge=-95.0, f_min=15e6, half_span=5e6):
+    """Negative reactance with no zero crossing and |X| minimized strictly inside."""
+    def model(f):
+        x = x_min + (x_edge - x_min) * ((f - f_min) / half_span) ** 2
+        z = complex(r, x)
+        return (z - 50) / (z + 50), 0j
+    return model
+
+
+def alternating_reactance(r=50.0, x=0.5):
+    """Reactance that alternates sign at every sample (for CW f0 == f1 sweeps)."""
+    sign = 1
+
+    def model(_f):
+        nonlocal sign
+        z = complex(r, sign * x)
+        sign = -sign
+        return (z - 50) / (z + 50), 0.05 + 0j
+
+    return model
+
+
 def sampled(model, f0, f1, points):
     out = [[], []]
     for i in range(points):
@@ -324,10 +346,14 @@ def golden():
     add(shape("cable_h4_no_marker", cable(length=3.0, z0=50.0), start, stop, [6], points=401, cells=h4_cells, active=-1))
     add(shape("cable_h4_short_no_zero", cable(length=0.05), start, 100 * mhz, [6], points=401, cells=h4_cells))
 
-    # MEAS-RESONANCE (mode 7): H4 degenerate cases (off-band no X=0, flat no peak/crossing, cw f0==f1).
+    # MEAS-RESONANCE (mode 7): three H4 cases reaching no-crossing with min |X| at index 0
+    # ("Not found"), one interior-min |X| fallback (reports 1 entry), and f0==f1 crossings
+    # rejected by sample_at's span == 0 check ("Not found" after 400 marker moves).
     add(shape("resonance_h4_off_band", antenna(), 30 * mhz, 40 * mhz, [7], points=401, cells=h4_cells))
     add(shape("resonance_h4_flat", constant(0.3 + 0.2j, 0.05 + 0j), mhz, 30 * mhz, [7], points=401, cells=h4_cells))
     add(shape("resonance_h4_cw", antenna(), 14 * mhz, 14 * mhz, [7], points=401, cells=h4_cells))
+    add(shape("resonance_h4_no_crossing_interior", no_crossing_interior_dip(), 10 * mhz, 22 * mhz, [7], points=401, cells=h4_cells))
+    add(shape("resonance_h4_cw_crossings", alternating_reactance(), 14 * mhz, 14 * mhz, [7], points=401, cells=h4_cells))
     return cases
 
 
