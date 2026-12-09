@@ -333,19 +333,33 @@ pub(super) fn msg(
     _cmd: Command,
     args: &[&[u8]],
 ) -> Result<(), Error> {
-    if show_message(context.backend, args) {
+    if let Some(message) = Message::parse(args) {
+        message.show(context.backend);
         Ok(())
     } else {
         context.wire.write(b"usage: msg delay [text] [header]\r\n")
     }
 }
 
-pub(super) fn show_message(backend: &mut dyn Backend, args: &[&[u8]]) -> bool {
-    let [delay, rest @ ..] = args else {
-        return false;
-    };
-    backend.message(unsigned(delay), rest.first().copied(), rest.get(1).copied());
-    true
+pub(super) struct Message<'a> {
+    delay: u32,
+    text: Option<&'a [u8]>,
+    header: Option<&'a [u8]>,
+}
+
+impl<'a> Message<'a> {
+    pub(super) fn parse(args: &[&'a [u8]]) -> Option<Self> {
+        let (delay, rest) = args.split_first()?;
+        Some(Self {
+            delay: unsigned(delay),
+            text: rest.first().copied(),
+            header: rest.get(1).copied(),
+        })
+    }
+
+    pub(super) fn show(self, backend: &mut dyn Backend) {
+        backend.message(self.delay, self.text, self.header);
+    }
 }
 
 pub(super) fn cal(

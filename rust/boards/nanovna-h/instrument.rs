@@ -98,13 +98,20 @@ extern "C" fn load_config() {
     vna_app::load_config::<Geometry, POINTS>(unsafe { &mut *(&raw mut T13_APP) }, &flash);
 }
 
-#[unsafe(no_mangle)]
-extern "C" fn vna_rust_main() -> ! {
+type Transports = (crate::BoardClock, peripherals::Usb, peripherals::Serial);
+
+/// The board handles are moved once. Boot-only arguments and their spill
+/// slots can then unwind before any UI, file or console service runs.
+#[inline(never)]
+fn start_instrument<'a>(
+    app: &mut State,
+    transports: &'a mut Option<Transports>,
+    console: &'a mut Option<(vna_core::console::Console, vna_core::console::wire::Wire<'a>)>,
+) -> vna_app::Port<'a, TargetHal, POINTS> {
     let mut board = Board::take().unwrap();
     audio::install(&mut board);
-    let app = unsafe { &mut *(&raw mut T13_APP) };
-    let mut console = None;
-    let mut port = vna_app::boot(
+    let (clock, cdc, uart) = transports.insert((board.clock, board.cdc, board.uart));
+    vna_app::boot(
         app,
         vna_app::Hardware::<TargetHal, POINTS> {
             // The main thread exclusively owns these caches.
@@ -126,13 +133,21 @@ extern "C" fn vna_rust_main() -> ! {
             dac: board.dac,
             system: board.system,
             inputs: board.inputs,
-            clock: &board.clock,
+            clock,
             audio: audio::BoardAudio,
-            cdc: &mut board.cdc,
-            uart: &mut board.uart,
-            console: &mut console,
+            cdc,
+            uart,
+            console,
         },
-    );
+    )
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn vna_rust_main() -> ! {
+    let app = unsafe { &mut *(&raw mut T13_APP) };
+    let mut transports = None;
+    let mut console = None;
+    let mut port = start_instrument(app, &mut transports, &mut console);
     port.draw(app);
     let mut passes = 0_u32;
     loop {

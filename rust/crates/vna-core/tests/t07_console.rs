@@ -1392,3 +1392,153 @@ fn usb_reconfiguration_during_a_read_discards_the_old_line() {
         b"\r\nNanoVNA Shell\r\nch> version\r\n1.2.50\r\nch> "
     );
 }
+
+#[test]
+fn nested_service_admits_only_input_for_every_command_and_activity() {
+    use vna_core::console::dispatch::Command;
+    for caps in [&H, &H4] {
+        for state in [
+            Activity::default(),
+            Activity::UI,
+            Activity::UI | Activity::WORKSPACE_BUSY,
+            Activity::UI | Activity::REMOTE_MODAL,
+            Activity::MEASUREMENT_IO,
+        ] {
+            for spec in COMMANDS {
+                let mut fixture = Fixture::new(0, false);
+                fixture.activity = state;
+                let clock = TestClock::default();
+                let host = UsbHost::new();
+                let mut usb = TimedCdc(&host, &clock);
+                let mut serial = SerialPort::default();
+                let wire = Wire::new(&mut usb, &mut serial, &clock, Connection::Usb);
+                let console = console::Console::default();
+                console
+                    .poll(&mut fixture, &wire, caps)
+                    .ok()
+                    .expect("console transfer");
+                host.output.borrow_mut().clear();
+                let mut line = spec.name().to_vec();
+                if spec.command == Command::Touch {
+                    line.extend_from_slice(b" 12 14");
+                }
+                host.input.borrow_mut().extend(&line);
+                host.input.borrow_mut().push_back(b'\r');
+                console
+                    .poll_nested(&mut fixture, &wire, caps)
+                    .ok()
+                    .expect("console transfer");
+                let mut expected = line;
+                expected.extend_from_slice(b"\r\n");
+                let denied = state.intersects(Activity::MEASUREMENT_IO)
+                    || spec.admission(state) == Admission::Busy;
+                let input = matches!(spec.command, Command::Touch | Command::Release) && !denied;
+                let busy = !input
+                    && (denied
+                        || state.intersects(Activity::WORKSPACE_BUSY | Activity::REMOTE_MODAL));
+                if busy {
+                    expected.extend_from_slice(b"err: busy\r\n");
+                }
+                if busy || input {
+                    expected.extend_from_slice(b"ch> ");
+                }
+                assert_eq!(
+                    console.has_pending(),
+                    !busy && !input,
+                    "{}",
+                    String::from_utf8_lossy(spec.name())
+                );
+                assert_eq!(&*host.output.borrow(), &expected);
+                assert_eq!(fixture.mutations.get(), u32::from(input));
+                if input {
+                    assert_eq!(fixture.remote_events, [spec.command == Command::Touch]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_service_preserves_split_input_and_cancels_a_waiter_on_reconnect() {
+    for caps in [&H, &H4] {
+        let mut fixture = Fixture::new(0, false);
+        let clock = TestClock::default();
+        let host = UsbHost::new();
+        let mut usb = TimedCdc(&host, &clock);
+        let mut serial = SerialPort::default();
+        let wire = Wire::new(&mut usb, &mut serial, &clock, Connection::Usb);
+        let console = console::Console::default();
+        console
+            .poll(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        host.output.borrow_mut().clear();
+        host.input.borrow_mut().extend(b"ver");
+        console
+            .poll(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        fixture.activity = Activity::UI;
+        host.input.borrow_mut().extend(b"sion\r");
+        console
+            .poll_nested(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert_eq!(&*host.output.borrow(), b"version\r\n");
+        assert!(console.has_pending());
+        fixture.activity = Activity::default();
+        console
+            .dispatch(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert!(host.output.borrow().ends_with(b"1.2.50\r\nch> "));
+
+        host.output.borrow_mut().clear();
+        fixture.activity = Activity::UI;
+        host.input.borrow_mut().extend(b"pow");
+        console
+            .poll_nested(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        fixture.activity = Activity::default();
+        host.input.borrow_mut().extend(b"er 2\r");
+        console
+            .poll(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert_eq!(fixture.mutations.get(), 1);
+
+        fixture.activity = Activity::UI;
+        host.input.borrow_mut().extend(b"power 3\r");
+        console
+            .poll_nested(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        host.generation.set(1);
+        console
+            .poll_nested(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        fixture.activity = Activity::default();
+        console
+            .dispatch(&mut fixture, &wire, caps)
+            .ok()
+            .expect("console transfer");
+        assert_eq!(fixture.mutations.get(), 1);
+        assert!(!console.has_pending());
+
+        fixture.activity = Activity::UI | Activity::WORKSPACE_BUSY;
+        host.input
+            .borrow_mut()
+            .extend(b"trace\rtouch 3 4\rrelease\rtouch 7 8\rrelease\r");
+        host.output.borrow_mut().clear();
+        for _ in 0..5 {
+            console
+                .poll_nested(&mut fixture, &wire, caps)
+                .ok()
+                .expect("console transfer");
+        }
+        assert_eq!(fixture.remote_events, [true, false, true, false]);
+        assert_eq!(&*host.output.borrow(), b"trace\r\nerr: busy\r\nch> touch 3 4\r\nch> release\r\nch> touch 7 8\r\nch> release\r\nch> ");
+    }
+}

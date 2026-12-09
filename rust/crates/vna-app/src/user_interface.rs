@@ -51,7 +51,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         self.port.clock.now().0
     }
     fn wait(&mut self, ticks: u32) {
-        self.port.service(self.state, false);
+        self.port.service_nested(self.state);
         self.port.clock.delay(Ticks(ticks));
         self.port.latch_inputs();
     }
@@ -365,7 +365,7 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         System::update_serial_speed(self, baud);
     }
     fn reset_console(&mut self) {
-        self.port.service(self.state, false);
+        self.port.service_nested(self.state);
     }
     fn system_reset(&mut self) {
         System::request_reset(self, false);
