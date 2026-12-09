@@ -58,7 +58,13 @@ pinned `vna-app` revisions (`HOST_SIM_HAL_PIN=5cd5427`, etc.):
   `>= 1` payload byte), `lcd.trace` RAMWR/MADCTL invariants on both sides,
   exact board save-area extent `flash.bin` (`32768 B` for `F072`, `116736 B`
   for `F303`), exact board-sized `*.rgb565` frames verified bit-exact against
-  their companion `*.ppm` files, strict numeric-tick-stripped `i2c.trace`, and
+  their companion `*.ppm` files, strict numeric-tick-stripped `i2c.trace` with
+  one narrow `COMPAT.md` Group 1 initial boot console-wait 4 ms sweep-phasing
+  rule (exact `+400`-tick pre-send boot window shift in `events.log`, `1..=16`
+  extra free-running sweep-register writes / `<= 4` codec input selects
+  strictly in `(t_c_win, t_r_win]`, exact prefix and suffix equality around
+  `t_c_win`, and byte-exact continuation of every earlier occurrence of the
+  preceding sweep point inside C's free-running sweep), and
   wire-format-framed console replies — decoding firmware terminal backspace
   (`\x08 \x08\0`), high-bit (`0x80..0xff`) echo, quoted arguments, and `uint16`
   point narrowing, rejecting bare interior CR and leading `+` on scenario
@@ -171,7 +177,12 @@ assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
   annotations, at most one `| page=<u8>` per transfer at `reg == 0`, exact
   `| p1r37=<XX> input=<-1|0|1>` when `codec_page == 1` and `reg == 0x37`), plus
   two comparator-level NanoVNA transfer bounds not enforced by `i2c_bus.c`
-  itself (7-bit address `00..7F` and `>= 1` payload byte); per-side `lcd.trace`
+  itself (7-bit address `00..7F` and `>= 1` payload byte), plus the narrow
+  `COMPAT.md` Group 1 initial boot console-wait 4 ms sweep-phasing rule when
+  `events.log` shows the exact `+400`-tick pre-send boot window shift and the
+  extra `1..=16` sweep-register writes (`<= 4` codec input selects) strictly in
+  `(t_c_win, t_r_win]` continue every prior free-running C sweep cycle
+  byte-for-byte with exact prefix and suffix equality; per-side `lcd.trace`
   RAMWR (`2C`) and MADCTL (`36 == 28`) invariants; and clean JSON `ok: false`
   errors on invalid UTF-8 in text traces/logs.
 - **Not proved by a PASS**:
@@ -179,7 +190,9 @@ assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
     and Rust (only per-side RAMWR/MADCTL invariants and snapshot pixels are
     checked).
   - **No boot or bus timing equality**: virtual timestamps are stripped from
-    `i2c.trace`/`flash.trace` and `events.log` ticks are not compared.
+    `i2c.trace`/`flash.trace` and `events.log` ticks are not compared globally
+    (only the narrow Group 1 pre-send `+400`-tick boot window checks timestamps
+    when accepting the extra free-running sweep points in `(t_c_win, t_r_win]`).
   - **No untaken-command or untaken-board equivalence**: only exercised
     directives on the scenario's board are checked (slice-1 Rust runner wires
     `F072` only).
@@ -243,8 +256,10 @@ with frozen time or converting trace caps into bus faults:
   non-empty numeric-tick-stripped exact checks apply to `i2c.trace` (replaying
   the exact `i2c_bus.c:58-75` codec-decode state machine on both sides, plus
   7-bit address `00..7F` and `>= 1` payload byte, which `i2c_bus.c` itself does
-  not restrict) and `flash.trace` (invalid UTF-8 and non-numeric tick prefixes
-  fail cleanly with JSON `ok: false`).
+  not restrict, and allowing only the `COMPAT.md` Group 1 pre-send `+400`-tick
+  boot sweep-phasing continuation inside `(t_c_win, t_r_win]`) and `flash.trace`
+  (invalid UTF-8 and non-numeric tick prefixes fail cleanly with JSON
+  `ok: false`).
   Agreed Option B with T12a: `tests/sim-models/flash.c` counts programmed
   halfwords (`f->programs += done`, matching RM0091 16-bit flash writes
   regardless of call chunking) so `flash_programs` stays in `FLASH_KEYS`.

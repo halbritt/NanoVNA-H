@@ -79,7 +79,7 @@ def _run_mut_cases(code_obj, pos_cases: list[tuple], neg_cases: list[tuple]) -> 
     exec(code_obj, ns)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
-        return int(ns["run_self_check_cases"](pos_cases, neg_cases, None, run_cap_control=False))
+        return int(ns["run_self_check_cases"](pos_cases, neg_cases, None, run_cap_control=False, fail_fast=True))
 
 
 def main(argv: list[str]) -> int:
@@ -360,6 +360,87 @@ def main(argv: list[str]) -> int:
             "final flash checks Rust only (R53f-2)",
             'for label, img, passes, r_csums in (\n                    ("C", cb, c_passes, c_checksums),\n                    ("Rust", rb, r_passes, r_checksums),\n                ):',
             'for label, img, passes, r_csums in (\n                    ("Rust", rb, r_passes, r_checksums),\n                ):',
+        ),
+        # Group 1 (COMPAT.md initial boot console-wait 4 ms sweep phasing) logic mutants:
+        (
+            "Group 1 boot-phasing rule removed (must turn positive control RED)",
+            "group1_extra = _match_group1_boot_phasing(c_dir, r_dir, c_ticked, r_ticked)",
+            "group1_extra = None",
+        ),
+        (
+            "Group 1 boot shift check bypassed",
+            "if t_r_boot - t_c_boot != GROUP1_BOOT_SHIFT_TICKS:",
+            "if False:",
+        ),
+        (
+            "Group 1 window shift check bypassed",
+            "if t_r_win - t_c_win != GROUP1_BOOT_SHIFT_TICKS:",
+            "if False:",
+        ),
+        (
+            "Group 1 pre-send events.log stop bypassed",
+            'if rest.split(None, 1)[0] == "send":',
+            "if False:",
+        ),
+        (
+            "Group 1 extra lower tick bound weakened (<= -> <)",
+            "if any(tick <= t_c_win or tick > t_r_win for tick, _ in r_extra):",
+            "if any(tick < t_c_win or tick > t_r_win for tick, _ in r_extra):",
+        ),
+        (
+            "Group 1 extra upper tick bound bypassed",
+            "if any(tick <= t_c_win or tick > t_r_win for tick, _ in r_extra):",
+            "if any(tick <= t_c_win for tick, _ in r_extra):",
+        ),
+        (
+            "Group 1 extra tick monotonicity check bypassed",
+            "if any(r_extra[i][0] > r_extra[i + 1][0] for i in range(extra - 1)):",
+            "if False:",
+        ),
+        (
+            "Group 1 suffix lower tick bound bypassed",
+            "if any(tick < t_r_win for tick, _ in r_ticked[k + extra :]):",
+            "if False:",
+        ),
+        (
+            "Group 1 exact prefix equality bypassed",
+            "if c_events[:k] != r_events[:k]:",
+            "if False:",
+        ),
+        (
+            "Group 1 exact suffix equality bypassed",
+            "if c_events[k:] != r_events[k + extra :]:",
+            "if False:",
+        ),
+        (
+            "Group 1 extra event count cap bypassed",
+            "if extra < 1 or extra > GROUP1_MAX_EXTRA_EVENTS:",
+            "if extra < 1:",
+        ),
+        (
+            "Group 1 channel-select cap bypassed",
+            "if chan_selects > GROUP1_MAX_EXTRA_CHANNEL_SELECTS:",
+            "if False:",
+        ),
+        (
+            "Group 1 sweep-only register allowlist bypassed",
+            "if ar not in GROUP1_SWEEP_REGS:",
+            "if False:",
+        ),
+        (
+            "Group 1 pre-boot anchor tick guard bypassed",
+            "if c_ticked[m][0] >= t_c_boot",
+            "if True",
+        ),
+        (
+            "Group 1 prior sweep cycle existence check bypassed",
+            "if not earlier:",
+            "if False:",
+        ),
+        (
+            "Group 1 C sweep-cycle continuation match bypassed",
+            "if any(c_events[m + alen : m + alen + extra] != extra_events for m in earlier):",
+            "if False:",
         ),
     ]
     extra_killed = 0
