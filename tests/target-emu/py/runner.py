@@ -25,9 +25,9 @@ from subjects import (
     write_candidate,
 )  # noqa: E402
 
-DEFAULT_FIXTURES_REV = "9c1b704"
-DEFAULT_STORAGE_REV = "5178cf9"
-DEFAULT_MATH_REV = "e24b4b9"
+DEFAULT_FIXTURES_REV = "fa85aba"
+DEFAULT_STORAGE_REV = "fa85aba"
+DEFAULT_MATH_REV = "fa85aba"
 
 
 def _load_fixture_mod(fixture_py):
