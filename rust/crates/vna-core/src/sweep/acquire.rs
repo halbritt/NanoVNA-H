@@ -9,7 +9,8 @@
 //! [`Acquisition::gamma`]. Times are system ticks (`chVTGetSystemTimeX`, 10 us).
 
 use core::cell::Cell;
-use core::sync::atomic::{AtomicU16, AtomicU32, Ordering::Relaxed};
+use core::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use core::sync::atomic::{AtomicU16, AtomicU32, compiler_fence};
 
 use critical_section::Mutex;
 use vna_hal::AudioBlock;
@@ -30,6 +31,12 @@ pub trait Accumulator: Copy {
 /// The counters are single words that each side reads and writes whole, as the
 /// C variables are. The sweep writes them only to start an acquisition; the
 /// interrupt counts `wait` down and does nothing while it is zero.
+///
+/// `wait` is what publishes the rest. The sweep stores it after the ready time
+/// and the reset count; the interrupt stores zero after the sums. C gets this
+/// order from `volatile` (main.c:1190). Here a compiler fence at each store
+/// and load of `wait` keeps the order in the generated code; both sides run on
+/// one core, so no processor barrier is needed and none is emitted.
 pub struct Acquisition<A> {
     /// `ready_time`: a block that ends before it is not used.
     ready: AtomicU32,
@@ -62,6 +69,7 @@ impl<A: Accumulator> Acquisition<A> {
     /// blocks (`duplicate_buffer_to_dump`, main.c:1206).
     pub fn block(&self, accumulator: &mut A, now: u32, block: &AudioBlock) -> bool {
         let wait = self.wait.load(Relaxed);
+        compiler_fence(Acquire);
         if wait == 0 || (now.wrapping_sub(self.ready.load(Relaxed)) as i32) < 0 {
             return false;
         }
@@ -71,9 +79,9 @@ impl<A: Accumulator> Acquisition<A> {
             accumulator.process(block);
         }
         if wait == 1 {
-            let sums = *accumulator;
-            critical_section::with(|cs| self.result.borrow(cs).set(sums));
+            critical_section::with(|cs| self.result.borrow(cs).set(*accumulator));
         }
+        compiler_fence(Release);
         self.wait.store(wait - 1, Relaxed);
         true
     }
@@ -82,19 +90,26 @@ impl<A: Accumulator> Acquisition<A> {
     /// after `now`. The first is discarded, so `bandwidth + 1` are accumulated.
     pub fn start(&self, now: u32, delay: u32, bandwidth: u16) {
         let count = bandwidth.wrapping_add(2);
+        self.start_blocks(now, delay, count, count);
+    }
+
+    /// Take `blocks` blocks from `delay` ticks after `now`; the block taken at
+    /// the count `reset_at` or above clears the accumulators. `cmd_dump`
+    /// (main.c:1396–1398) starts with `reset_at` of `bandwidth + 2` and its own
+    /// block count. C writes `wait_count` twice there. Here the count is
+    /// published once, after the values that the interrupt reads with it.
+    pub fn start_blocks(&self, now: u32, delay: u32, reset_at: u16, blocks: u16) {
         self.ready.store(now.wrapping_add(delay), Relaxed);
-        self.reset_at.store(count, Relaxed);
-        self.wait.store(count, Relaxed);
+        self.reset_at.store(reset_at, Relaxed);
+        compiler_fence(Release);
+        self.wait.store(blocks, Relaxed);
     }
 
     /// `wait_count`: `DSP_WAIT` (main.c:1223) waits until it is zero.
     pub fn pending(&self) -> u16 {
-        self.wait.load(Relaxed)
-    }
-
-    /// `wait_count = blocks` after a start, as `cmd_dump` does (main.c:1398).
-    pub fn set_pending(&self, blocks: u16) {
-        self.wait.store(blocks, Relaxed);
+        let wait = self.wait.load(Relaxed);
+        compiler_fence(Acquire);
+        wait
     }
 
     /// `calculate_gamma` on the sums of the last acquisition. C reads the

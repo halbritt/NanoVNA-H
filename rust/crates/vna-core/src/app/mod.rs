@@ -108,8 +108,8 @@ pub struct AppState<const POINTS: usize> {
 
 // The retained C board support reads `config._vna_mode` (usbcfg.c:255) and
 // `config._vbat_offset` (the ADC drivers) through the C symbol `config`. The
-// board crate places that symbol at `AppState::CONFIG_OFFSET`, so the field
-// must have the layout of `config_t` (nanovna.h:1039–1057).
+// board crate must place that symbol at `AppState::CONFIG_OFFSET`, so the
+// field must have the layout of `config_t` (nanovna.h:1039–1057).
 const _: () = {
     assert!(core::mem::size_of::<Config>() == 116);
     assert!(core::mem::offset_of!(Config, magic) == 0);

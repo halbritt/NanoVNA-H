@@ -14,9 +14,14 @@
 //!   complete sweep, and `FROZEN` for a host scan grid or an imported file.
 //!   Starting a sweep clears them. A frozen capture is exported as it is and is
 //!   never measured again without the user's request (main.c:1547–1574).
-//! * Every sleep goes through [`wait`], which is where console input is read.
-//!   A command that needs the sweep thread in C (`CMD_WAIT_MUTEX`) runs in
+//! * Console input is read at the service points only: each pass of the audio
+//!   wait of [`sweep`], [`wait`] and the paused branch of [`loop_step`]. A
+//!   command that needs the sweep thread in C (`CMD_WAIT_MUTEX`) runs in
 //!   [`loop_step`] after the sweep returned, never inside it.
+//! * No wait can lose an input. The audio wait sleeps only while blocks are
+//!   pending, and the audio interrupt is periodic. Every other wait is a thread
+//!   sleep that ends on the kernel timer, followed by a poll (docs/rust-port/
+//!   DECISION.md, "Waits" and "Idle wait").
 //! * The sweep itself does not use the display/SD workspace. Its progress line
 //!   is a display fill, so a caller that holds the SD card selected must not
 //!   start a sweep; C has the same rule through `SWEEP_UI_BUSY` (main.c:3482).
@@ -66,23 +71,46 @@ pub trait Instrument<const POINTS: usize> {
     /// Select `LCD_GRID_COLOR` as the background, then
     /// `lcd_fill(OFFSETX + CELLOFFSETX, OFFSETY, width, 1)`, main.c:1371.
     fn erase_progress(&mut self, width: u16);
-    /// Service the console without blocking: line assembly and echo. It does
-    /// nothing while a console command is stored or executing. See [`wait`].
-    fn poll_console(&mut self, app: &mut AppState<POINTS>);
-    /// `__WFI`: sleep until the next interrupt.
+    /// The console service point: read the input without blocking, echo, and
+    /// dispatch a complete line as `VNAShell_executeLine` does (main.c:3471).
+    /// A command that C runs in the console thread (one without
+    /// `CMD_WAIT_MUTEX`, main.c:3497) runs inside this call, so a caller must
+    /// read again whatever it took from the state before. A command that C
+    /// hands to the sweep thread is stored for
+    /// [`Frontend::run_console_commands`]. While a command is stored the call
+    /// reads nothing.
+    ///
+    /// Returns true while a command is stored.
+    fn poll_console(&mut self, app: &mut AppState<POINTS>) -> bool;
+    /// `__WFI` of `DSP_WAIT`, main.c:1223: stop until the next interrupt, with
+    /// interrupts enabled. Only the audio wait calls it, after it found blocks
+    /// pending.
+    ///
+    /// The test and this call are not one masked step, as in C. A last block
+    /// that completes between them does not end this wait; the next audio
+    /// interrupt does. That interrupt comes once per block (250 us), whether
+    /// or not an acquisition is pending (main.c:1194–1198), so an acquisition
+    /// is seen complete at most one block late, as in C. An implementation
+    /// must return at every interrupt and must keep the audio interrupt
+    /// running while an acquisition is pending.
     fn wait_for_interrupt(&mut self);
+    /// The idle wait, `SystemControl::idle`: a thread sleep of `IDLE_WAIT`
+    /// (1 ms). It ends on the kernel timer and never on an event, so it needs
+    /// no interrupt and cannot lose one.
+    fn idle(&mut self);
 }
 
-/// The one wait of the core. C sleeps in `__WFI` and its console thread reads
-/// the input meanwhile; here the same thread reads the input first.
+/// The wait of the core for everything but the audio wait: a thread sleep of
+/// `IDLE_WAIT`, then the console service point. An input that arrives during
+/// the sleep is latched in its queue and found by the poll.
 ///
-/// The console gets the state. It may run a command that C runs in the console
-/// thread at once (one without `CMD_WAIT_MUTEX`, main.c:3497), so a caller must
-/// read again whatever it took from the state before the wait. A command that
-/// C queues for the sweep thread must wait for [`Frontend::run_console_commands`].
-pub fn wait<const POINTS: usize, P: Instrument<POINTS>>(app: &mut AppState<POINTS>, port: &mut P) {
-    port.poll_console(app);
-    port.wait_for_interrupt();
+/// Returns true while a console command is stored.
+pub fn wait<const POINTS: usize, P: Instrument<POINTS>>(
+    app: &mut AppState<POINTS>,
+    port: &mut P,
+) -> bool {
+    port.idle();
+    port.poll_console(app)
 }
 
 impl<const POINTS: usize> AppState<POINTS> {
@@ -199,7 +227,12 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
     // A channel that is not measured stays zero, also as the S11 input of the
     // enhanced-response correction.
     let mut data: [Sample; 2] = [[0.0; 2]; 2];
+    // The error terms of an ideal instrument: reflection and transmission
+    // tracking (`ETERM_ER` and `ETERM_ET`, nanovna.h:308–309) are 1. They are
+    // replaced at each point, unless the calibration grid is invalid.
     let mut terms: ErrorTerms = [[0.0; 2]; TERM_COUNT];
+    terms[2][0] = 1.0;
+    terms[3][0] = 1.0;
     let calibrate = mask & sweep_mask::APPLY_CALIBRATION != 0;
     port.scanning(true);
     // The first acquisition waits longer, for stable power.
@@ -225,8 +258,10 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
             if calibrate && (channel == 0 || mask & sweep_mask::CH0_MEASURE == 0) {
                 if mask & sweep_mask::USE_INTERPOLATION != 0 {
                     // C has no grid check here. With an invalid calibration
-                    // grid it reads outside the arrays; here the terms of the
-                    // point before stay.
+                    // grid it reads outside the arrays (main.c:2208). Here
+                    // nothing is read and the terms stay: the sweep is stored
+                    // without correction. Returning the failure instead costs
+                    // 80 bytes on thumbv6m.
                     let level = |hz| port.harmonic_level(hz);
                     let _ = app.props.interpolate(frequency, &level, &mut terms);
                 } else {
@@ -239,8 +274,17 @@ pub fn sweep<const POINTS: usize, P: Instrument<POINTS>>(
                     }
                 }
             }
-            while port.acquisition().pending() != 0 {
-                wait(app, port);
+            // `DSP_WAIT`, main.c:1223, with the console service point in each
+            // pass. The order is poll, test, sleep. A command that runs in
+            // the poll while the last block arrives is not followed by a
+            // sleep. The last step before the loop ends is a poll, so the
+            // request test below sees a command that came with the last block.
+            loop {
+                port.poll_console(app);
+                if port.acquisition().pending() == 0 {
+                    break;
+                }
+                port.wait_for_interrupt();
             }
             let mut sample = port.acquisition().gamma();
             if calibrate {
@@ -369,8 +413,8 @@ pub fn scan<const POINTS: usize, P: Instrument<POINTS>>(
 /// sweep and the data after it. Here `Properties::collect` writes them all
 /// after the sweep; the power is the one from before the sweep, as in C. The
 /// sweep does not read the grid or the status. Only a console command that
-/// runs during this sweep and reads the calibration status could see the
-/// difference.
+/// runs during this sweep and reads or saves the calibration state could see
+/// the difference.
 pub fn cal_collect<const POINTS: usize, P: Instrument<POINTS> + PlotHooks>(
     app: &mut AppState<POINTS>,
     port: &mut P,
@@ -385,12 +429,17 @@ pub fn cal_collect<const POINTS: usize, P: Instrument<POINTS> + PlotHooks>(
     let channel = usize::from(standard as u8 >= Standard::Thru as u8);
     let power = app.props.power;
     sweep(app, port, false, sweep_mask::CH0_MEASURE << channel);
-    // The setters keep the sweep grid valid, so the collection cannot fail.
-    let _ = app
+    // The setters keep the sweep grid valid. With an invalid grid nothing of
+    // the calibration changes.
+    let grid = app.props.sweep();
+    if app
         .props
-        .collect(app.props.sweep(), standard, &app.measured[channel]);
-    // A `power` command may have run during the sweep (main.c:2104).
-    app.props.calibration_power = power;
+        .collect(grid, standard, &app.measured[channel])
+        .is_ok()
+    {
+        // A `power` command may have run during the sweep (main.c:2104).
+        app.props.calibration_power = power;
+    }
     // A calibration standard is not a measurement of the device under test.
     app.invalidate_sweep_capture();
     app.config.bandwidth = bandwidth;
@@ -414,6 +463,13 @@ pub trait Frontend<const POINTS: usize>: Instrument<POINTS> {
 /// `thread1_loop_step`, main.c:286: one sweep or one wait, the queued console
 /// commands, the UI, then the display of a completed sweep.
 ///
+/// With no sweep due, C waits for one interrupt (main.c:293–295) and relies on
+/// the audio interrupt to end the wait. Here the paused pass polls the
+/// console. With no command stored and no operation requested it sleeps for
+/// `IDLE_WAIT` and polls again. An input is therefore dispatched no later
+/// than `IDLE_WAIT` plus one pass after it arrives, and the pass needs no
+/// interrupt.
+///
 /// A single sweep is `sweep_mode::ONCE`: it runs while the sweep is paused and
 /// the bit is cleared after one call. Smoothing and the time-domain transform
 /// of a completed sweep (main.c:316–323) are not here yet: they need
@@ -428,7 +484,7 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
             app.set_capture_flags(app.capture_flags() | capture::PENDING_DISPLAY);
         }
         app.clear_sweep_mode(sweep_mode::ONCE);
-    } else {
+    } else if !(port.poll_console(app) || port.operation_requested()) {
         wait(app, port);
     }
     port.run_console_commands(app);

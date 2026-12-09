@@ -3,7 +3,9 @@
 # functions it replaces in the baseline images. Usage: measure [--symbols]
 #
 # Two groups. The state group is everything of vna_core::app. The sweep group
-# is printed row by row: C symbols, then the Rust symbols that do their work.
+# is printed row by row: C symbols, then the Rust sections that do their work.
+# The Rust side is counted by section (one per function or constant), so that
+# constants without a symbol count too: anonymous tables and switch tables.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -23,20 +25,22 @@ try_begin_measurement_io def_trace restore_sweep_grid set_sweep_points set_power
 getFrequency set_marker_index def_markers set_frequencies set_trace_enable set_trace_type
 load_default_properties update_frequencies set_sweep_frequency config'
 
-# Sweep rows: label; C symbols (regex); Rust symbols (regex on the mangled name).
-# The C sweep() contains the error-term arithmetic inline and calls
-# cal_interpolate; the Rust sweep contains both inline. cmd_scan and Thread1
-# hold more than the Rust function does (arguments and output; thread setup,
-# smoothing and transform calls), so those two rows are not a comparison.
+# Sweep rows: label; C symbols (regex); Rust sections (regex on the section name,
+# which ends with the mangled name). The C sweep() contains the error-term
+# arithmetic inline and calls cal_interpolate; the Rust sweep contains both
+# inline, and the audio wait. cmd_scan and Thread1 hold more than the Rust
+# function does (arguments and output; thread setup, smoothing and transform
+# calls), so those two rows are not a comparison. The switch table of
+# cal_collect is in its row.
 sweep_rows='sweep + cal_interpolate;^(sweep|cal_interpolate)$;8vna_core5sweep5sweepK|8vna_core5sweep4waitK
-i2s_lld_serve_rx_interrupt;^i2s_lld_serve_rx_interrupt$;^t06_audio_block$
+i2s_lld_serve_rx_interrupt;^i2s_lld_serve_rx_interrupt$;[.]t06_audio_block$
 get_sweep_mask;^get_sweep_mask$;10sweep_mask
 reacquire_sweep;^reacquire_sweep$;15reacquire_sweepK|14reacquire_mask
-prepare_touchstone_export;^prepare_touchstone_export$;^t06_prepare_touchstone_export$
-cal_collect + calibration_set;^(cal_collect|calibration_set[.][0-9]+)$;^t06_cal_collect$|11cal_collectK
-(part of cmd_scan);^cmd_scan$;^t06_scan$|8vna_core5sweep4scanK|9scan_mask
-(part of Thread1);^Thread1$;^t06_loop_step$|9loop_stepK'
-sweep_rust='^t06_(audio_block|sweep|sweep_mask|reacquire_sweep|prepare_touchstone_export|scan|cal_collect|loop_step)$|8vna_core5sweep'
+prepare_touchstone_export;^prepare_touchstone_export$;[.]t06_prepare_touchstone_export$
+cal_collect + calibration_set;^(cal_collect|calibration_set[.][0-9]+)$;[.]t06_cal_collect$|11cal_collectK
+(part of cmd_scan);^cmd_scan$;[.]t06_scan$|8vna_core5sweep4scanK|9scan_mask
+(part of Thread1);^Thread1$;[.]t06_loop_step$|9loop_stepK'
+sweep_rust='[.]t06_(audio_block|sweep|sweep_mask|reacquire_sweep|prepare_touchstone_export|scan|cal_collect|loop_step|dump_start)$|8vna_core5sweep'
 
 probe() { # board target [feature]
     cargo build --locked --release --target "$2" ${3:+--features "$3"} >&2
@@ -48,10 +52,15 @@ probe() { # board target [feature]
         $1 ~ /^\.text/ { text += $2 } $1 ~ /^\.rodata/ { rodata += $2 }
         $1 ~ /^\.data/ { data += $2 } $1 ~ /^\.bss/ { bss += $2 }
         END { printf "%s Rust probe: text %d, rodata %d, total %d, .data %d, .bss %d (with the zeroed state)\n", board, text, rodata, text + rodata, data, bss }'
-    "$arm_bin/arm-none-eabi-nm" --print-size "$work/$object" |
-        awk -v board="$1" -v sweep="$sweep_rust" 'NF == 4 && $3 ~ /^[tTrR]$/ {
-            size = strtonum("0x" $2); if ($4 ~ sweep) s += size; else a += size }
-            END { printf "%s Rust symbols: state group %d, sweep group %d\n", board, a, s }'
+    "$arm_bin/arm-none-eabi-size" -A "$work/$object" |
+        awk '$1 ~ /^[.](text|rodata)/ { print $1, $2 }' > "$CARGO_TARGET_DIR/$1.rust.sections"
+    awk -v board="$1" -v sweep="$sweep_rust" '{ if ($1 ~ sweep) s += $2; else a += $2 }
+        END { printf "%s Rust code and constants: state group %d, sweep group %d\n", board, a, s }' \
+        "$CARGO_TARGET_DIR/$1.rust.sections"
+    # Every static of more than 64 bytes, by section: flash constants and RAM.
+    "$arm_bin/arm-none-eabi-size" -A "$work/$object" |
+        awk -v board="$1" '$1 ~ /^[.](rodata|data|bss)/ && $2 > 64 { list = list sprintf("\n  %6d %s", $2, $1) }
+            END { printf "%s statics above 64 B:%s\n", board, list }'
     # A zeroed state must be in .bss: it needs no initializer in flash.
     "$arm_bin/arm-none-eabi-nm" --print-size "$work/$object" |
         awk -v board="$1" '$4 == "T06_ZERO_STATE" { found = 1; size = strtonum("0x" $2)
@@ -62,7 +71,6 @@ probe() { # board target [feature]
         echo "$1 Rust probe contains panic or formatting code" >&2
         exit 1
     fi
-    "$arm_bin/arm-none-eabi-nm" --print-size "$work/$object" > "$CARGO_TARGET_DIR/$1.rust.nm"
     "$arm_bin/arm-none-eabi-nm" -u "$work/$object" | awk -v board="$1" '$2 ~ /^__aeabi/ { list = list " " $2 }
         END { printf "%s Rust helpers:%s\n", board, list }'
     if [ "${symbols:-}" ]; then
@@ -77,10 +85,10 @@ sweep_table() { # board elf
     printf '%s sweep group, bytes:\n  %-32s %6s %6s\n' "$1" "C symbols" C Rust
     while IFS=';' read -r label c_pattern rust_pattern; do
         c=$(awk -v p="$c_pattern" 'NF == 4 && $4 ~ p { n += strtonum("0x" $2) } END { print n + 0 }' "$CARGO_TARGET_DIR/$1.c.nm")
-        rust=$(awk -v p="$rust_pattern" 'NF == 4 && $4 ~ p { n += strtonum("0x" $2) } END { print n + 0 }' "$CARGO_TARGET_DIR/$1.rust.nm")
+        rust=$(awk -v p="$rust_pattern" '$1 ~ p { n += $2 } END { print n + 0 }' "$CARGO_TARGET_DIR/$1.rust.sections")
         printf '  %-32s %6d %6d\n' "$label" "$c" "$rust"
     done <<< "$sweep_rows"
-    rm "$CARGO_TARGET_DIR/$1.c.nm" "$CARGO_TARGET_DIR/$1.rust.nm"
+    rm "$CARGO_TARGET_DIR/$1.c.nm" "$CARGO_TARGET_DIR/$1.rust.sections"
 }
 
 baseline() { # board elf

@@ -6,20 +6,37 @@
  *
  * The model, which tests/t06_sweep.rs repeats for the Rust side:
  * - Time is host_systime in system ticks. An audio half buffer completes at
- *   each multiple of 25 ticks (250 us).
- * - __WFI returns at the next audio block, which the interrupt handler of
- *   main.c then receives. Every `spurious`-th return is another interrupt
- *   instead: 7 ticks pass and no block arrives.
- * - A sample depends on the block number, the selected input and the last
+ *   each multiple of 25 ticks (250 us). The interrupt handler of main.c
+ *   receives it at that time, whatever the thread does: each model action
+ *   that takes time delivers the blocks of its interval.
+ * - __WFI returns at the next audio block. Every `spurious`-th return of an
+ *   operation is another interrupt instead, 7 ticks later.
+ * - A sample depends on the time of its block, the selected input and the last
  *   frequency. The DSP is a sum over the accumulated blocks, so a result shows
  *   which blocks were accumulated.
  * - A driver call takes time and is recorded.
- * - An injected action runs at a given __WFI of the next operation, as a
- *   command of the C console thread can while the sweep thread sleeps. */
+ * - An input arrives with the interrupt that ends a given __WFI of the next
+ *   operation: the n-th one, or the one that takes the last block of the
+ *   n-th acquisition. The lever or touch interrupt sets its request bit. The
+ *   C console thread runs a console command there and then, before the sweep
+ *   thread continues. A command can take time.
+ * - No input arrives in the wait of a paused loop step while a request or a
+ *   stored command waits for that step. The Rust loop does not sleep then, so
+ *   it has no wait in which the input could arrive.
+ * - The script sends no console command while a command can be stored for the
+ *   loop: the C console thread is blocked then (main.c:3489), and this model
+ *   has no such thread.
+ * - ui_process records the request bits that it finds, then clears them.
+ * - The markers stay outside every grid (`nomarkers`). The index of a marker
+ *   on a new grid depends on the order of the float operations, and a changed
+ *   index requests a redraw. The state oracle covers the markers, with the
+ *   float options of the firmware build. */
 #define ORACLE_SWEEP
 #include "../app/oracle.c"
 
 #define BLOCK_TICKS 25u
+/* More waits than any operation of the script needs. */
+#define WAIT_LIMIT 2000000u
 
 static char trace_text[1 << 18];
 static size_t trace_length;
@@ -34,13 +51,15 @@ static void event(const char *format, ...) {
   va_end(ap);
 }
 
+/* An `at` with this bit counts acquisitions, not waits. */
+#define AT_LAST_BLOCK 0x80000000u
+
 static uint32_t model_set_frequency_ticks = 30;
 static uint32_t model_spurious;
 static uint32_t model_frequency;
 static uint32_t model_channel;
-static uint32_t block_serial;
 static uint32_t wakes;       /* in this operation */
-static uint32_t wakes_total;
+static uint32_t acquisitions; /* completed in a wait of this operation */
 
 static struct {
   uint32_t at;
@@ -63,12 +82,38 @@ void calculate_gamma(float *gamma) {
   gamma[1] = (float)sum_reference * (1.0f / 65536.0f);
 }
 
+/* The audio interrupt for the half buffer that completes now. */
+static void deliver_block(void) {
+  uint32_t serial = host_systime / BLOCK_TICKS;
+  uint32_t flags = (serial & 1) ? STM32_DMA_ISR_TCIF : STM32_DMA_ISR_HTIF;
+  audio_sample_t *half = (serial & 1) ? rx_buffer + AUDIO_BUFFER_LEN : rx_buffer;
+  for (uint32_t i = 0; i < AUDIO_BUFFER_LEN / 2; i++) {
+    half[2 * i] = (audio_sample_t)(512u + ((serial * 5u + i * 3u) & 0x3ffu));
+    half[2 * i + 1] = (audio_sample_t)(
+        (int32_t)(((model_frequency >> 4) + model_channel * 977u + serial * 13u + i * 7u) & 0x7ffu) - 1024);
+  }
+  i2s_lld_serve_rx_interrupt(flags);
+}
+
+static uint32_t ticks_to_block(void) {
+  return (host_systime / BLOCK_TICKS + 1) * BLOCK_TICKS - host_systime;
+}
+
+/* Let time pass. The tick counter wraps, so intervals are compared, not times. */
+static void advance(uint32_t ticks) {
+  for (uint32_t step; (step = ticks_to_block()) <= ticks; ticks -= step) {
+    host_systime += step;
+    deliver_block();
+  }
+  host_systime += ticks;
+}
+
 static void oracle_pad(int level) { event("l%d", level); }
 void lcd_set_background(uint16_t color) { event("b%u", color); }
 void lcd_fill(int x, int y, int w, int h) { event("r%d,%d,%d,%d", x, y, w, h); }
 int si5351_set_frequency(uint32_t frequency, uint8_t drive_strength) {
   event("f%u,%u", frequency, drive_strength);
-  host_systime += model_set_frequency_ticks + frequency % 7u;
+  advance(model_set_frequency_ticks + frequency % 7u);
   int delay = frequency == model_frequency ? 20 : 10 + (int)((frequency >> 7) % 400u);
   model_frequency = frequency;
   return delay;
@@ -76,11 +121,11 @@ int si5351_set_frequency(uint32_t frequency, uint8_t drive_strength) {
 uint32_t si5351_get_harmonic_lvl(uint32_t frequency) { return frequency / 250000000u; }
 void tlv320aic3204_select(uint8_t channel) {
   event("c%u", channel);
-  host_systime += 3;
+  advance(3);
   model_channel = channel;
 }
 void ui_process(void) {
-  event("U%u", sweep_mode);
+  event("U%u,%u", sweep_mode, operation_requested);
   operation_requested = 0;
 }
 void request_battery_redraw(void) { event("B"); }
@@ -98,7 +143,9 @@ static void queued_command(int argc, char *argv[]) {
 /* What can happen while the sweep thread sleeps: an input interrupt requests an
  * operation, or the console thread runs a command without CMD_WAIT_MUTEX
  * (bandwidth, pause, power; main.c:3168-3230) or queues one that has it.
- * VNAShell_executeLine requests OP_CONSOLE for CMD_BREAK_SWEEP (main.c:3492). */
+ * VNAShell_executeLine requests OP_CONSOLE for CMD_BREAK_SWEEP (main.c:3486).
+ * Code 7 is a direct command that takes time, as one with much output does.
+ * Code 8 is a queued command without CMD_BREAK_SWEEP (data, offset, gain). */
 static void run_injected(uint32_t code, uint32_t argument) {
   switch (code) {
     case 0: operation_requested |= (uint8_t)argument; break;
@@ -106,29 +153,25 @@ static void run_injected(uint32_t code, uint32_t argument) {
     case 3: operation_requested |= OP_CONSOLE; pause_sweep(); break;
     case 5: set_power((uint8_t)argument); break;
     case 6: operation_requested |= OP_CONSOLE; shell_nargs = 1; shell_function = queued_command; break;
+    case 7: advance(argument); break;
+    case 8: shell_nargs = 1; shell_function = queued_command; break;
     default: exit(3);
   }
 }
 
 void host_wfi_hook(void) {
-  wakes++;
-  wakes_total++;
-  for (unsigned i = 0; i < injected_count; i++)
-    if (injected[i].at == wakes) run_injected(injected[i].code, injected[i].argument);
-  if (model_spurious && wakes_total % model_spurious == 0) {
-    host_systime += 7;
-    return;
+  /* Only the wait of the paused loop step has no block pending (main.c:293). */
+  bool pending = wait_count != 0;
+  bool input = pending || !(operation_requested || shell_function);
+  if (++wakes >= WAIT_LIMIT) exit(5); /* a wait that does not end */
+  advance(model_spurious && wakes % model_spurious == 0 ? 7 : ticks_to_block());
+  bool last_block = pending && wait_count == 0;
+  if (last_block) acquisitions++;
+  for (unsigned i = 0; input && i < injected_count; i++) {
+    uint32_t at = injected[i].at;
+    if (at & AT_LAST_BLOCK ? last_block && at == (AT_LAST_BLOCK | acquisitions) : at == wakes)
+      run_injected(injected[i].code, injected[i].argument);
   }
-  host_systime = (host_systime / BLOCK_TICKS + 1) * BLOCK_TICKS;
-  uint32_t serial = block_serial++;
-  uint32_t flags = (serial & 1) ? STM32_DMA_ISR_TCIF : STM32_DMA_ISR_HTIF;
-  audio_sample_t *half = (serial & 1) ? rx_buffer + AUDIO_BUFFER_LEN : rx_buffer;
-  for (uint32_t i = 0; i < AUDIO_BUFFER_LEN / 2; i++) {
-    half[2 * i] = (audio_sample_t)(512u + ((serial * 5u + i * 3u) & 0x3ffu));
-    half[2 * i + 1] = (audio_sample_t)(
-        (int32_t)(((model_frequency >> 4) + model_channel * 977u + serial * 13u + i * 7u) & 0x7ffu) - 1024);
-  }
-  i2s_lld_serve_rx_interrupt(flags);
 }
 
 /* Calibration terms from a seed. Reflection and transmission tracking stay
@@ -163,10 +206,11 @@ static float shadow_measured[2][SWEEP_POINTS_MAX][2];
 static float shadow_cal_data[CAL_TYPE_COUNT][SWEEP_POINTS_MAX][2];
 
 static void sweep_digest(long result) {
-  printf("%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u,%u,%u,%u %u,%u %ld |%s|",
+  printf("%u %u %u %u %u %u %u %u %u %u %u %u %u %u %u %u,%u,%u,%u %u,%u %ld |%s|",
          sweep_mode, capture_flags, p_sweep, sweep_points, frequency0, frequency1,
          config._bandwidth, current_props._power, cal_status, redraw_request,
          (unsigned)host_systime, wakes, operation_requested, (unsigned)wait_count,
+         shell_function != NULL,
          cal_frequency0, cal_frequency1, cal_sweep_points, cal_power,
          power_calls, power_value, result, trace_text);
   print_array("S11", measured[0], shadow_measured[0], sizeof measured[0]);
@@ -185,7 +229,18 @@ int main(void) {
     trace_length = 0;
     trace_text[0] = 0;
     wakes = 0;
-    if (!strcmp(name, "model")) {
+    acquisitions = 0;
+    if (!strcmp(name, "settime")) {
+      /* Both sides continue from one time after a step that they time differently. */
+      host_systime = (systime_t)a;
+      measured_operation = false;
+    } else if (!strcmp(name, "nomarkers")) {
+      for (int m = 0; m < MARKERS_MAX; m++) {
+        markers[m].index = 1000; /* above every point count: set_marker_index returns (main.c:1685) */
+        markers[m].frequency = 0;
+      }
+      measured_operation = false;
+    } else if (!strcmp(name, "model")) {
       model_set_frequency_ticks = (uint32_t)a;
       model_spurious = (uint32_t)b;
       measured_operation = false;

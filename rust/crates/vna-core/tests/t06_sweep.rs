@@ -1,7 +1,14 @@
 //! Author differential check of the sweep against main.c, compiled for the host
 //! (`src/sweep/oracle.c`) from the pinned copy of the C baseline that
 //! `rust/checks/c-baseline` prints. Expected values come from the C program. Both sides run the same script under the same model of time,
-//! audio blocks and driver calls; the model is described in the oracle.
+//! audio blocks, driver calls and inputs; the model is described in the oracle.
+//!
+//! One difference from C is by design (docs/rust-port/DECISION.md, "Idle
+//! wait"). A paused pass of the C loop waits for one interrupt. The Rust pass
+//! sleeps for `IDLE_WAIT`, or does not sleep when a request or a command waits.
+//! For such a pass the time and the number of waits are not compared with C.
+//! They are checked against that rule, and the script then sets one time on
+//! both sides (`settime`).
 //!
 //! Electrical delay, the S21 offset, smoothing and the time-domain transform
 //! are not in the Rust sweep yet, so the script leaves them off.
@@ -23,6 +30,20 @@ const GRID_COLOR: u16 = 2;
 const SWEEP_LINE_COLOR: u16 = 17;
 /// An audio half buffer completes every 250 us (48 frames at 192 kHz).
 const BLOCK_TICKS: u32 = 25;
+/// `IDLE_WAIT`, 1 ms (DECISION.md, "Idle wait").
+const IDLE_WAIT: u32 = 100;
+/// An input with this bit in its `at` arrives with the last block of the n-th
+/// acquisition that completes in a wait. Without it, with the n-th wait.
+const AT_LAST_BLOCK: u32 = 0x8000_0000;
+/// The most waits and the longest call trace of one operation. The largest
+/// operation of the script has about 220,000 waits and a trace of 12 KiB (both
+/// on F303). A sweep that does not end fails here.
+const WAIT_LIMIT: u32 = 2_000_000;
+const TRACE_LIMIT: usize = 1 << 20;
+/// `OP_CONSOLE`, nanovna.h:1473.
+const OP_CONSOLE: u8 = 4;
+/// `SWEEP_ENABLE | SWEEP_ONCE`, nanovna.h:414–415: the loop starts a sweep.
+const SWEEP_DUE: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {
@@ -37,6 +58,15 @@ enum Fault {
     PlotWidth,
     /// The synthesizer reports band 0 for every frequency.
     Harmonic,
+    /// An input that arrives during the idle wait of a paused pass is not
+    /// served by that pass.
+    IdleInputLate,
+    /// An input that arrives with the last block of an acquisition is seen
+    /// one wait later.
+    FinalBlockInputLate,
+    /// The audio wait reads the console after its test for pending blocks: it
+    /// sleeps although the last block arrived while a command ran.
+    SleepAfterPoll,
 }
 
 /// The DSP of the oracle: sums over the accumulated blocks.
@@ -77,22 +107,40 @@ struct Port<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGI
     acquisition: Acquisition<Sums>,
     /// The accumulators of the audio interrupt.
     sums: Sums,
+    /// False for a board whose audio interrupt does not run: no block arrives.
+    audio: bool,
     now: u32,
     set_frequency_ticks: u32,
     spurious: u32,
     frequency: u32,
     channel: u32,
-    block_serial: u32,
+    /// Counted in the current operation: waits for an interrupt, idle waits,
+    /// acquisitions that completed in a wait, and ticks that direct commands took.
     wakes: u32,
-    wakes_total: u32,
-    polls: u32,
+    idles: u32,
+    acquisitions: u32,
+    busy_ticks: u32,
     operation: u8,
     late_operation: u8,
+    /// A command waits for the loop (`shell_function`, main.c:297).
     queued: bool,
+    /// The input queue of the console: commands as (code, argument).
+    inbox: Vec<(u32, u32)>,
+    /// Inputs that a seeded fault holds back until the next wait starts.
+    held: Vec<(u32, u32)>,
+    /// A wait has ended and the console was not read since.
+    unpolled: bool,
     injected: Vec<(u32, u32, u32)>,
     power_calls: u32,
     power_value: u8,
     trace: String,
+    /// What the run exercised: inputs that arrived in an idle wait, and polls
+    /// of the audio wait in which the last block arrived.
+    idle_inputs: u32,
+    completed_in_poll: u32,
+    /// A console command with a break request arrived with the last block of
+    /// an acquisition, and no driver call followed.
+    final_block_break: bool,
 }
 
 impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
@@ -109,22 +157,29 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
                 measured: 0,
                 reference: 0,
             },
+            audio: true,
             now: 0xffff_f000,
             set_frequency_ticks: 30,
             spurious: 0,
             frequency: 0,
             channel: 0,
-            block_serial: 0,
             wakes: 0,
-            wakes_total: 0,
-            polls: 0,
+            idles: 0,
+            acquisitions: 0,
+            busy_ticks: 0,
             operation: 0,
             late_operation: 0,
             queued: false,
+            inbox: Vec::new(),
+            held: Vec::new(),
+            unpolled: false,
             injected: Vec::new(),
             power_calls: 0,
             power_value: 0,
             trace: String::new(),
+            idle_inputs: 0,
+            completed_in_poll: 0,
+            final_block_break: false,
         }
     }
 
@@ -143,25 +198,121 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         }
     }
 
-    /// What can happen in C while the sweep thread sleeps: an input interrupt
-    /// requests an operation, or the console thread runs a command that does
-    /// not need the sweep thread (`bandwidth`, `pause`, `power`; main.c:3168–3230)
-    /// or queues one that does.
-    fn run_injected(&mut self, app: &mut AppState<POINTS>, code: u32, argument: u32) {
+    /// The tick counter wraps, so intervals are computed, not times compared.
+    fn ticks_to_block(&self) -> u32 {
+        (self.now / BLOCK_TICKS + 1)
+            .wrapping_mul(BLOCK_TICKS)
+            .wrapping_sub(self.now)
+    }
+
+    /// The audio interrupt for the half buffer that completes now.
+    fn deliver_block(&mut self) {
+        // As the C handler: nothing to do while no acquisition is armed.
+        if !self.audio || self.acquisition.pending() == 0 {
+            return;
+        }
+        let serial = self.now / BLOCK_TICKS;
+        let mut block: AudioBlock = [[0; 2]; 48];
+        for (i, frame) in block.iter_mut().enumerate() {
+            let i = i as u32;
+            let reference = 512 + ((serial.wrapping_mul(5) + i * 3) & 0x3ff);
+            let measured = ((self.frequency >> 4)
+                .wrapping_add(self.channel * 977)
+                .wrapping_add(serial.wrapping_mul(13))
+                .wrapping_add(i * 7))
+                & 0x7ff;
+            *frame = [reference as i16, (measured as i32 - 1024) as i16];
+        }
+        if self.fault == Fault::LostBlock && serial % 4_000 == 3_999 {
+            return;
+        }
+        self.acquisition.block(&mut self.sums, self.now, &block);
+    }
+
+    /// Let time pass. Each block of the interval reaches the gate at its time.
+    fn advance(&mut self, mut ticks: u32) {
+        loop {
+            let step = self.ticks_to_block();
+            if step > ticks {
+                break;
+            }
+            self.now = self.now.wrapping_add(step);
+            self.deliver_block();
+            ticks -= step;
+        }
+        self.now = self.now.wrapping_add(ticks);
+    }
+
+    /// An input interrupt sets its request bit at once (ui.c:66). A console
+    /// command waits in the input queue for the next service point.
+    fn input(&mut self, code: u32, argument: u32) {
+        if code == 0 {
+            self.request(argument as u8);
+        } else {
+            self.inbox.push((code, argument));
+        }
+    }
+
+    /// What a seeded fault held back reaches the instrument when the next wait starts.
+    fn release(&mut self) {
+        self.operation |= core::mem::take(&mut self.late_operation);
+        for (code, argument) in core::mem::take(&mut self.held) {
+            self.input(code, argument);
+        }
+    }
+
+    /// The inputs of the script that arrive with the interrupt that ends the
+    /// current wait. Returns their number.
+    fn arrive(&mut self, last_block: bool, hold: bool) -> u32 {
+        let ordinal = self.wakes + self.idles;
+        let mut count = 0;
+        for index in 0..self.injected.len() {
+            let (at, code, argument) = self.injected[index];
+            let due = if at & AT_LAST_BLOCK != 0 {
+                last_block && at == AT_LAST_BLOCK | self.acquisitions
+            } else {
+                at == ordinal
+            };
+            if !due {
+                continue;
+            }
+            count += 1;
+            if last_block && (code == 3 || code == 6) {
+                self.final_block_break = true;
+            }
+            if hold {
+                self.held.push((code, argument));
+            } else {
+                self.input(code, argument);
+            }
+        }
+        count
+    }
+
+    /// What the C console thread does with a line (main.c:3471). It runs a
+    /// command without `CMD_WAIT_MUTEX` itself (`bandwidth`, `pause`, `power`;
+    /// main.c:3168–3230) and stores one that has it for the loop, with
+    /// `OP_CONSOLE` for `CMD_BREAK_SWEEP` (main.c:3486). Code 7 is a direct
+    /// command that takes time, as one with much output does. Code 8 is a
+    /// stored command without `CMD_BREAK_SWEEP` (`data`, `offset`, `gain`).
+    fn run_command(&mut self, app: &mut AppState<POINTS>, code: u32, argument: u32) {
         match code {
-            0 => self.request(argument as u8),
             2 => app.set_bandwidth(argument as u16),
-            // `pause` has CMD_BREAK_SWEEP: OP_CONSOLE is requested first (main.c:3492).
             3 => {
-                self.request(4);
+                self.request(OP_CONSOLE);
                 app.pause_sweep();
             }
             5 => self.set_power(app, argument as u8),
             6 => {
-                self.request(4);
+                self.request(OP_CONSOLE);
                 self.queued = true;
             }
-            other => panic!("unknown injected action {other}"),
+            7 => {
+                self.busy_ticks += argument;
+                self.advance(argument);
+            }
+            8 => self.queued = true,
+            other => panic!("unknown input {other}"),
         }
     }
 }
@@ -193,12 +344,15 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
     }
 
     fn operation_requested(&mut self) -> bool {
+        assert!(!self.unpolled, "a request test that does not follow a poll");
         self.operation != 0
     }
 
     fn set_frequency(&mut self, hz: u32, power: u8) -> u32 {
+        assert!(self.trace.len() < TRACE_LIMIT, "a sweep that does not end");
         write!(self.trace, " f{hz},{power}").unwrap();
-        self.now = self.now.wrapping_add(self.set_frequency_ticks + hz % 7);
+        self.final_block_break = false;
+        self.advance(self.set_frequency_ticks + hz % 7);
         let delay = if hz == self.frequency {
             20
         } else {
@@ -218,7 +372,8 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
 
     fn select_channel(&mut self, channel: u8) {
         write!(self.trace, " c{channel}").unwrap();
-        self.now = self.now.wrapping_add(3);
+        self.final_block_break = false;
+        self.advance(3);
         self.channel = u32::from(channel);
     }
 
@@ -238,43 +393,55 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         write!(self.trace, " b{GRID_COLOR} r{ORIGIN},0,{width},1").unwrap();
     }
 
-    fn poll_console(&mut self, app: &mut AppState<POINTS>) {
-        self.polls += 1;
-        self.operation |= core::mem::take(&mut self.late_operation);
-        let wake = self.wakes + 1;
-        for index in 0..self.injected.len() {
-            let (at, code, argument) = self.injected[index];
-            if at == wake {
-                self.run_injected(app, code, argument);
+    fn poll_console(&mut self, app: &mut AppState<POINTS>) -> bool {
+        self.unpolled = false;
+        let pending = self.acquisition.pending() != 0;
+        // While a command waits for the loop the console reads nothing.
+        while !self.queued && !self.inbox.is_empty() {
+            let (code, argument) = self.inbox.remove(0);
+            self.run_command(app, code, argument);
+        }
+        if pending && self.acquisition.pending() == 0 {
+            self.completed_in_poll += 1;
+            if self.fault == Fault::SleepAfterPoll {
+                self.wakes += 1;
+                self.advance(self.ticks_to_block());
             }
         }
+        self.queued
     }
 
     fn wait_for_interrupt(&mut self) {
+        assert!(self.audio, "a wait for an interrupt that never comes");
+        assert!(
+            self.acquisition.pending() != 0,
+            "a wait for an interrupt with no block pending"
+        );
+        self.release();
+        self.unpolled = true;
         self.wakes += 1;
-        self.wakes_total += 1;
-        if self.spurious != 0 && self.wakes_total.is_multiple_of(self.spurious) {
-            self.now = self.now.wrapping_add(7);
-            return;
+        assert!(self.wakes < WAIT_LIMIT, "an audio wait that does not end");
+        // Every `spurious`-th return is for another interrupt, 7 ticks later.
+        let ticks = if self.spurious != 0 && self.wakes.is_multiple_of(self.spurious) {
+            7
+        } else {
+            self.ticks_to_block()
+        };
+        self.advance(ticks);
+        let last_block = self.acquisition.pending() == 0;
+        if last_block {
+            self.acquisitions += 1;
         }
-        self.now = (self.now / BLOCK_TICKS + 1).wrapping_mul(BLOCK_TICKS);
-        let serial = self.block_serial;
-        self.block_serial += 1;
-        let mut block: AudioBlock = [[0; 2]; 48];
-        for (i, frame) in block.iter_mut().enumerate() {
-            let i = i as u32;
-            let reference = 512 + ((serial.wrapping_mul(5) + i * 3) & 0x3ff);
-            let measured = ((self.frequency >> 4)
-                .wrapping_add(self.channel * 977)
-                .wrapping_add(serial.wrapping_mul(13))
-                .wrapping_add(i * 7))
-                & 0x7ff;
-            *frame = [reference as i16, (measured as i32 - 1024) as i16];
-        }
-        if self.fault == Fault::LostBlock && serial % 4_000 == 3_999 {
-            return;
-        }
-        self.acquisition.block(&mut self.sums, self.now, &block);
+        let hold = last_block && self.fault == Fault::FinalBlockInputLate;
+        self.arrive(last_block, hold);
+    }
+
+    fn idle(&mut self) {
+        self.release();
+        self.unpolled = true;
+        self.idles += 1;
+        self.advance(IDLE_WAIT);
+        self.idle_inputs += self.arrive(false, self.fault == Fault::IdleInputLate);
     }
 }
 
@@ -282,13 +449,17 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
     for Port<POINTS, START, WIDTH, ORIGIN>
 {
     fn run_console_commands(&mut self, app: &mut AppState<POINTS>) {
+        assert!(
+            !self.unpolled,
+            "the queued commands run after a wait without a poll"
+        );
         if core::mem::take(&mut self.queued) {
             write!(self.trace, " K{}", app.sweep_mode()).unwrap();
         }
     }
 
     fn ui_process(&mut self, app: &mut AppState<POINTS>) {
-        write!(self.trace, " U{}", app.sweep_mode()).unwrap();
+        write!(self.trace, " U{},{}", app.sweep_mode(), self.operation).unwrap();
         self.operation = 0;
     }
 
@@ -328,6 +499,83 @@ impl Rng {
 const CALSTAT_APPLY: u32 = 1 << 8;
 const CALSTAT_ENHANCED_RESPONSE: u32 = 1 << 10;
 
+/// Whether the model can take one more input in an operation. An input
+/// interrupt (code 0) can always arrive. While a command waits for the loop the
+/// C console thread is blocked (main.c:3489), so no console command follows a
+/// stored one; the oracle has no such thread and would run it. `stored` says
+/// that a command can wait since an earlier operation.
+fn admissible(inputs: &[(u32, u32, u32)], stored: bool, at: u32, code: u32) -> bool {
+    if code == 0 {
+        return true;
+    }
+    if stored {
+        return false;
+    }
+    let stores = |code: u32| code == 6 || code == 8;
+    // Only waits of one kind have an order that the script knows.
+    let before = |early: u32, late: u32| (early | late) & AT_LAST_BLOCK == 0 && early < late;
+    inputs.iter().all(|&(other_at, other, _)| {
+        if other == 0 {
+            true
+        } else if stores(code) {
+            !stores(other) && before(other_at, at)
+        } else {
+            !stores(other) || before(at, other_at)
+        }
+    })
+}
+
+/// The cases that review R14 asked for, each compared with C like the rest.
+fn targeted() -> Vec<Op> {
+    let last = |acquisition: u32| AT_LAST_BLOCK | acquisition;
+    let mut ops: Vec<Op> = vec![
+        ("boot", 0, 0, 0),
+        ("nomarkers", 0, 0, 0),
+        ("points", 21, 0, 0),
+        ("pause", 0, 0, 0),
+    ];
+    let mut time = 0;
+    let mut pass = |ops: &mut Vec<Op>, before: &[Op]| {
+        ops.extend_from_slice(before);
+        ops.push(("loop", 0, 0, 0));
+        time += 10_007;
+        ops.push(("settime", time, 0, 0));
+    };
+    // 1. A paused pass. Its input arrives during the wait, not before it: the
+    // lever, a command for the loop with and without a break request, the
+    // direct commands `power`, `bandwidth` and `pause`, and one that takes time.
+    pass(&mut ops, &[]);
+    for (code, argument) in [(0, 1), (6, 0), (8, 0), (5, 3), (2, 9), (3, 0), (7, 130)] {
+        pass(&mut ops, &[("inject", 1, code, argument)]);
+    }
+    // A request or a stored command from before the pass: it does not sleep.
+    pass(&mut ops, &[("inject", 1, 0, 2), ("sweep", 0, 3, 0)]);
+    pass(&mut ops, &[("inject", 1, 8, 0), ("sweep", 0, 1, 0)]);
+    // 2. A direct command takes the time in which the last block arrives
+    // (7 blocks for each acquisition), early in an acquisition and late.
+    ops.push(("rawbw", 5, 0, 0));
+    pass(&mut ops, &[("inject", 2, 7, 1_000), ("once", 0, 0, 0)]);
+    pass(
+        &mut ops,
+        &[
+            ("inject", 3, 7, 60),
+            ("inject", 30, 7, 49),
+            ("inject", last(5), 7, 30),
+            ("once", 0, 0, 0),
+        ],
+    );
+    // 3. A break request arrives with the last block of a point: a command for
+    // the loop, `pause` and the lever. The second acquisition ends point 0.
+    ops.push(("rawbw", 0, 0, 0));
+    pass(&mut ops, &[("inject", last(2), 6, 0), ("once", 0, 0, 0)]);
+    pass(&mut ops, &[("inject", last(2), 3, 0), ("once", 0, 0, 0)]);
+    pass(&mut ops, &[("inject", last(4), 0, 1), ("once", 0, 0, 0)]);
+    // With the last block of the first channel: the point is completed first.
+    pass(&mut ops, &[("inject", last(1), 6, 0), ("once", 0, 0, 0)]);
+    pass(&mut ops, &[("resume", 0, 0, 0), ("inject", last(6), 6, 0)]);
+    ops
+}
+
 fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
     let mut rng = Rng(seed);
     let grids = [
@@ -336,7 +584,13 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
         (100_000_000, 1_200_000_000, 21),
         (240_000_000, 260_000_000, points),
     ];
-    let mut ops: Vec<Op> = vec![("boot", 0, 0, 0), ("points", 31, 0, 0)];
+    let mut ops: Vec<Op> = vec![
+        ("boot", 0, 0, 0),
+        ("nomarkers", 0, 0, 0),
+        ("points", 31, 0, 0),
+    ];
+    // A command can wait for the loop since an earlier operation.
+    let mut stored = false;
     for _ in 0..rounds {
         // Setup.
         for _ in 0..rng.below(3) {
@@ -389,26 +643,44 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
             };
             ops.push(op);
         }
-        // Console activity during the next measurement.
-        for _ in 0..rng.pick(&[0, 0, 1, 1, 2]) {
-            let at = match rng.below(4) {
-                0 => 1 + rng.below(4),
-                1 => 1 + rng.below(40),
-                _ => 1 + rng.below(1_500),
-            };
-            let (code, argument) = match rng.below(12) {
-                0..=5 => (0, rng.pick(&[1, 2, 4])),
-                6..=7 => (2, rng.pick(&[0, 3, 39, 60])),
-                8 => (3, 0),
-                9 => (5, rng.pick(&[0, 2, 255])),
-                _ => (6, 0),
-            };
-            ops.push(("inject", at, code, argument));
-        }
-        // Measurement. Half of the loop steps start from a running sweep.
+        // The measurement, and the inputs that arrive during it. Choice 19 measures nothing.
         let choice = rng.below(20);
-        if choice < 8 && rng.below(2) == 0 {
-            ops.push(("resume", 0, 0, 0));
+        let mut inputs: Vec<(u32, u32, u32)> = Vec::new();
+        for _ in 0..rng.pick(&[0, 1, 1, 2, 2, 3]) {
+            let (code, argument) = match rng.below(16) {
+                0..=4 => (0, rng.pick(&[1, 2, 4])),
+                5..=6 => (2, rng.pick(&[0, 3, 39, 60])),
+                7 => (3, 0),
+                8 => (5, rng.pick(&[0, 2, 255])),
+                9..=10 => (6, 0),
+                11 => (8, 0),
+                _ => (7, rng.pick(&[1, 10, 24, 25, 60, 300, 2_000])),
+            };
+            // A paused pass has one wait. A break command often comes with
+            // the last block of an early acquisition.
+            let at = match rng.below(8) {
+                _ if choice < 8 && rng.below(3) == 0 => 1,
+                _ if (code == 3 || code == 6) && rng.below(2) == 0 => {
+                    AT_LAST_BLOCK | (1 + rng.below(12))
+                }
+                0..=1 => 1 + rng.below(4),
+                2 => 1 + rng.below(40),
+                3..=4 => 1 + rng.below(1_500),
+                5..=6 => AT_LAST_BLOCK | (1 + rng.below(8)),
+                _ => AT_LAST_BLOCK | (1 + rng.below(200)),
+            };
+            if choice != 19 && admissible(&inputs, stored, at, code) {
+                inputs.push((at, code, argument));
+                ops.push(("inject", at, code, argument));
+            }
+        }
+        // Half of the loop steps start from a running sweep, a quarter from a paused one.
+        if choice < 8 {
+            match rng.below(4) {
+                0..=1 => ops.push(("resume", 0, 0, 0)),
+                2 => ops.push(("pause", 0, 0, 0)),
+                _ => {}
+            }
         }
         let op: Op = match choice {
             0..=7 => ("loop", 0, 0, 0),
@@ -454,6 +726,20 @@ fn script(points: u32, seed: u64, rounds: usize) -> Vec<Op> {
             }
         };
         ops.push(op);
+        if choice < 8 {
+            // The loop ran the stored command. A paused pass takes a different
+            // time on each side, so both continue from one time, now and then
+            // shortly before the tick counter wraps.
+            stored = false;
+            let time = if rng.below(8) == 0 {
+                0u32.wrapping_sub(1 + rng.below(3_000))
+            } else {
+                rng.next()
+            };
+            ops.push(("settime", time, 0, 0));
+        } else if inputs.iter().any(|&(_, code, _)| code == 6 || code == 8) {
+            stored = true;
+        }
     }
     ops
 }
@@ -499,7 +785,10 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         let Self { app, port } = self;
         port.trace.clear();
         port.wakes = 0;
-        port.polls = 0;
+        port.idles = 0;
+        port.acquisitions = 0;
+        port.busy_ticks = 0;
+        port.final_block_break = false;
         let mut result = 0;
         let mut measurement = true;
         match name {
@@ -538,14 +827,25 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         }
         if measurement {
             port.injected.clear();
-            // Every sleep of the sweep goes through the one wait function.
-            assert_eq!(
-                port.polls, port.wakes,
-                "{name}: a sleep bypassed the console"
+            // Each console command that arrived was read at a service point
+            // of the same operation. A seeded fault can hold one back.
+            assert!(
+                port.inbox.is_empty() || port.fault != Fault::None,
+                "{name}: a console command was not read"
             );
             return result;
         }
         match name {
+            "settime" => port.now = a,
+            // The index of a marker on a new grid depends on the order of the
+            // float operations, which t06_state covers with the float options
+            // of the firmware build. Here the markers stay outside every grid.
+            "nomarkers" => {
+                for marker in &mut app.props.markers {
+                    marker.index = 1_000;
+                    marker.frequency = 0;
+                }
+            }
             "model" => {
                 port.set_frequency_ticks = a;
                 port.spurious = b;
@@ -606,7 +906,7 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
         let props = &app.props;
         let calibration = props.calibration_grid();
         format!(
-            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {},{},{},{} {},{} {} |{}|",
+            "{} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {},{},{},{} {},{} {} |{}|",
             app.sweep_mode(),
             app.capture_flags(),
             app.sweep_point(),
@@ -621,6 +921,7 @@ impl<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN: u16>
             port.wakes,
             port.operation,
             port.acquisition.pending(),
+            u8::from(port.queued),
             calibration.start,
             calibration.stop,
             calibration.points,
@@ -706,18 +1007,41 @@ fn run_oracle(target: &str, ops: &[Op]) -> Vec<String> {
     lines
 }
 
-/// What a run exercised, counted from the C lines.
+/// What a run exercised.
 #[derive(Default)]
 struct Coverage {
     interrupted: usize,
     completed: usize,
     progress: usize,
     wakes: u64,
+    /// Paused passes of the loop, and those that found a request or a command waiting.
+    paused: usize,
+    paused_waiting: usize,
+    /// Inputs that arrived during the idle wait of a paused pass.
+    idle_inputs: u32,
+    /// Polls of the audio wait in which the last block arrived.
+    completed_in_poll: u32,
+    /// Sweeps that stopped at a point whose last block came with a console
+    /// command that asks for the break.
+    final_block_breaks: usize,
     /// Values that had to equal C bit for bit, and values compared with the tolerance.
     exact: u64,
     near: u64,
     /// The largest difference found, relative to the size of the sample.
     worst: f32,
+}
+
+/// A number of the state part of a line, by position.
+fn field(line: &str, index: usize) -> u32 {
+    line.split(' ').nth(index).unwrap().parse().unwrap()
+}
+
+/// A state line without the time (position 10) and the number of waits (11).
+fn without_time(line: &str) -> String {
+    let mut fields: Vec<&str> = line.splitn(13, ' ').collect();
+    fields[10] = "-";
+    fields[11] = "-";
+    fields.join(" ")
 }
 
 /// The calibration arithmetic belongs to `vna_core::cal`, which follows the
@@ -805,25 +1129,56 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
     config: &Config,
     fault: Fault,
     ops: &[Op],
-    expected: &[String],
+    lines: &[String],
 ) -> Result<Coverage, String> {
     let mut bench = Bench::<POINTS, START, WIDTH, ORIGIN>::new(config, fault);
     let mut coverage = Coverage::default();
     let mut s11 = Shadow::new(2 * POINTS);
     let mut s21 = Shadow::new(2 * POINTS);
     let mut terms = Shadow::new(10 * POINTS);
-    for (step, (op, expected)) in ops.iter().zip(expected).enumerate() {
+    for (step, (op, expected)) in ops.iter().zip(lines).enumerate() {
         // Whether this operation can write a corrected sample.
         let apply = bench.app.props.calibration_status & CALSTAT_APPLY as u16 != 0;
         let corrected = match op.0 {
             "sweep" => op.2 & 0x20 != 0,
             "calc" => false,
+            // `SCAN_MASK_NO_CALIBRATION`, main.c:1579 and 1622.
+            "scan4" => apply && (op.3 >> 16) & 8 == 0,
             _ => apply,
         };
+        // The C state before the operation says whether the loop makes a
+        // paused pass (main.c:289) and whether a request (position 12) or a
+        // stored command (position 14) waits for it.
+        let previous = step.checked_sub(1).map(|step| lines[step].as_str());
+        let paused = op.0 == "loop" && previous.is_some_and(|line| field(line, 0) & SWEEP_DUE == 0);
+        let waiting = previous.is_some_and(|line| field(line, 12) != 0 || field(line, 14) != 0);
+        let start = bench.port.now;
         let result = bench.apply(*op);
-        let actual = bench.digest(result);
+        let mut actual = bench.digest(result);
         let (state, arrays) = expected.split_at(expected.rfind('|').unwrap() + 1);
+        let mut state = state.to_owned();
         let context = |difference: String| format!("step {step} {op:?}\n  {difference}");
+        if paused {
+            // DECISION.md, "Idle wait": no wait for an interrupt; one sleep of
+            // IDLE_WAIT, or none when an input waited already. A direct
+            // command that arrived during the sleep adds its own time.
+            let port = &bench.port;
+            let sleeps = u32::from(!waiting);
+            let elapsed = port.now.wrapping_sub(start);
+            if port.wakes != 0
+                || port.idles != sleeps
+                || elapsed != sleeps * IDLE_WAIT + port.busy_ticks
+            {
+                return Err(context(format!(
+                    "a paused pass, input waiting: {waiting}: {} waits for an interrupt, {} idle waits, {elapsed} ticks",
+                    port.wakes, port.idles
+                )));
+            }
+            coverage.paused += 1;
+            coverage.paused_waiting += usize::from(waiting);
+            state = without_time(&state);
+            actual = without_time(&actual);
+        }
         if actual != state {
             let common = state
                 .bytes()
@@ -840,7 +1195,7 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
             };
             return Err(context(format!(
                 "C:    {}\n  Rust: {}",
-                shorten(state),
+                shorten(&state),
                 shorten(&actual)
             )));
         }
@@ -854,42 +1209,38 @@ fn compare<const POINTS: usize, const START: u32, const WIDTH: u16, const ORIGIN
         s21.check("S21", &app.measured[1], !corrected, &mut coverage)
             .map_err(context)?;
         // A collected standard is a copy of a measured array, with its classes.
-        let copied_exact = match op.0 {
-            "calc" => {
-                let source = if op.1 < 3 { &s11 } else { &s21 };
-                let row = op.1 as usize * 2 * POINTS;
-                terms.exact[row..row + 2 * POINTS].copy_from_slice(&source.exact);
-                let rust = app.props.calibration_data.as_flattened().as_flattened();
-                for (before, value) in terms.rust_before.iter_mut().zip(rust) {
-                    *before = value.to_bits();
-                }
-                true
+        if op.0 == "calc" {
+            let source = if op.1 < 3 { &s11 } else { &s21 };
+            let row = op.1 as usize * 2 * POINTS;
+            terms.exact[row..row + 2 * POINTS].copy_from_slice(&source.exact);
+            let rust = app.props.calibration_data.as_flattened().as_flattened();
+            for (before, value) in terms.rust_before.iter_mut().zip(rust) {
+                *before = value.to_bits();
             }
-            _ => true,
-        };
+        }
         terms
             .check(
                 "CAL",
                 app.props.calibration_data.as_flattened(),
-                copied_exact,
+                true,
                 &mut coverage,
             )
             .map_err(context)?;
 
-        if op.0 == "loop" || op.0 == "sweep" {
-            // capture_flags hold a channel only after a complete sweep.
-            if state.contains(" l0 ") {
-                let capture: u8 = state.split(' ').nth(1).unwrap().parse().unwrap();
-                if capture & 3 != 0 {
-                    coverage.completed += 1;
-                } else {
-                    coverage.interrupted += 1;
-                }
+        // capture_flags hold a channel only after a complete sweep.
+        if (op.0 == "loop" || op.0 == "sweep") && state.contains(" l0 ") {
+            if field(&state, 1) & 3 != 0 {
+                coverage.completed += 1;
+            } else {
+                coverage.interrupted += 1;
+                coverage.final_block_breaks += usize::from(bench.port.final_block_break);
             }
         }
         coverage.progress += usize::from(state.contains(&format!(" b{GRID_COLOR} r")));
         coverage.wakes += u64::from(bench.port.wakes);
     }
+    coverage.idle_inputs = bench.port.idle_inputs;
+    coverage.completed_in_poll = bench.port.completed_in_poll;
     Ok(coverage)
 }
 
@@ -906,13 +1257,17 @@ fn check_board<
     config: &Config,
     seed: u64,
 ) {
-    let ops = script(POINTS as u32, seed, 700);
+    let mut ops = targeted();
+    let cases = ops.len();
+    ops.extend(script(POINTS as u32, seed, 1_000));
     let expected = run_oracle(target, &ops);
-    let coverage =
-        match compare::<POINTS, START, WIDTH, ORIGIN>(config, Fault::None, &ops, &expected) {
-            Ok(coverage) => coverage,
-            Err(difference) => panic!("{target}: {difference}"),
-        };
+    let run = |fault, ops: &[Op]| {
+        compare::<POINTS, START, WIDTH, ORIGIN>(config, fault, ops, &expected[..ops.len()])
+    };
+    let coverage = match run(Fault::None, &ops) {
+        Ok(coverage) => coverage,
+        Err(difference) => panic!("{target}: {difference}"),
+    };
     println!(
         "{target}: {} operations equal to C; {} sweeps completed, {} interrupted, {} with a progress line, {} waits; {} values bit-identical, {} corrected values within {TOLERANCE:e} (largest difference {:e})",
         ops.len(),
@@ -924,30 +1279,52 @@ fn check_board<
         coverage.near,
         coverage.worst
     );
+    println!(
+        "{target}: {} paused passes, {} of them with an input waiting, {} inputs during the idle wait; {} polls in which the last block arrived; {} breaks on a command that came with the last block of a point",
+        coverage.paused,
+        coverage.paused_waiting,
+        coverage.idle_inputs,
+        coverage.completed_in_poll,
+        coverage.final_block_breaks
+    );
     assert!(coverage.completed > 100 && coverage.interrupted > 100 && coverage.progress > 100);
     assert!(coverage.near > 100_000 && coverage.exact > 1_000_000);
+    assert!(coverage.paused > 100 && coverage.paused_waiting > 30 && coverage.idle_inputs > 30);
+    assert!(coverage.completed_in_poll > 10 && coverage.final_block_breaks > 8);
+
+    // The cases of review R14 alone, so that each count below is theirs.
+    let Ok(alone) = run(Fault::None, &ops[..cases]) else {
+        unreachable!()
+    };
+    assert!(alone.paused == 10 && alone.paused_waiting == 2 && alone.idle_inputs == 7);
+    assert!(alone.completed_in_poll >= 1 && alone.final_block_breaks == 3);
 
     // Negative controls: each seeded fault must be reported as a difference.
-    for fault in [
-        Fault::StartDelay,
-        Fault::LostBlock,
-        Fault::LateRequest,
-        Fault::Harmonic,
-    ] {
-        let seeded = if fault == Fault::StartDelay {
-            compare::<POINTS, LATE, WIDTH, ORIGIN>(config, fault, &ops, &expected)
-        } else {
-            compare::<POINTS, START, WIDTH, ORIGIN>(config, fault, &ops, &expected)
-        };
+    for fault in [Fault::LostBlock, Fault::LateRequest, Fault::Harmonic] {
         assert!(
-            seeded.is_err(),
+            run(fault, &ops).is_err(),
             "{target}: a seeded fault passed the comparison"
         );
     }
     assert!(
+        compare::<POINTS, LATE, WIDTH, ORIGIN>(config, Fault::StartDelay, &ops, &expected).is_err(),
+        "{target}: a late start passed the comparison"
+    );
+    assert!(
         compare::<POINTS, START, WIDE, ORIGIN>(config, Fault::PlotWidth, &ops, &expected).is_err(),
         "{target}: a wrong plot width passed the comparison"
     );
+    // The faults of the wait order must show in the cases that were made for them.
+    for fault in [
+        Fault::IdleInputLate,
+        Fault::FinalBlockInputLate,
+        Fault::SleepAfterPoll,
+    ] {
+        assert!(
+            run(fault, &ops[..cases]).is_err(),
+            "{target}: a fault of the wait order passed the comparison"
+        );
+    }
 }
 
 /// NanoVNA-H: `DELAY_SWEEP_START` is 500 us (nanovna.h:450), `WIDTH` 300 and
@@ -966,4 +1343,84 @@ fn h4_sweep_matches_c() {
         &H4_DEFAULT_CONFIG,
         0x5eed_3030_2468_ace1,
     );
+}
+
+/// A paused pass must not depend on an interrupt (DECISION.md, "Idle wait").
+/// On this board no interrupt ever comes: no audio block arrives, and the port
+/// fails in a wait for an interrupt. Each pass sleeps once for `IDLE_WAIT` and
+/// serves the input that arrived during the sleep. The expected values are
+/// written by hand from that rule and from main.c:296–309.
+#[test]
+fn paused_pass_needs_no_interrupt() {
+    let mut bench = Bench::<H_POINTS, 50, 300, 15>::new(&H_DEFAULT_CONFIG, Fault::None);
+    bench.port.audio = false;
+    bench.apply(("boot", 0, 0, 0));
+    bench.apply(("pause", 0, 0, 0));
+    // The input, the ticks that its command takes, the request bits that the
+    // UI finds, and whether a command runs in the loop.
+    let passes = [
+        ((0, 1), 0, 1, false),
+        ((0, 2), 0, 2, false),
+        ((6, 0), 0, OP_CONSOLE, true),
+        ((8, 0), 0, 0, true),
+        ((3, 0), 0, OP_CONSOLE, false),
+        ((7, 130), 130, 0, false),
+    ];
+    let request = |trace: &str| -> u8 {
+        let event = trace.split(' ').find(|event| event.starts_with('U'));
+        event.unwrap().split_once(',').unwrap().1.parse().unwrap()
+    };
+    for ((code, argument), busy, requested, command) in passes {
+        let start = bench.port.now;
+        bench.apply(("inject", 1, code, argument));
+        bench.apply(("loop", 0, 0, 0));
+        let port = &bench.port;
+        assert_eq!(port.now.wrapping_sub(start), IDLE_WAIT + busy);
+        assert_eq!((port.wakes, port.idles), (0, 1));
+        assert_eq!(port.trace.contains(" K"), command, "{}", port.trace);
+        assert_eq!(request(&port.trace), requested, "{}", port.trace);
+    }
+    // A request from before the pass is served without a sleep.
+    bench.port.request(1);
+    let start = bench.port.now;
+    bench.apply(("loop", 0, 0, 0));
+    assert_eq!((bench.port.now, bench.port.idles), (start, 0));
+    assert_eq!(request(&bench.port.trace), 1);
+    // A pass without input sleeps once and finds nothing.
+    bench.apply(("loop", 0, 0, 0));
+    assert_eq!(bench.port.now.wrapping_sub(start), IDLE_WAIT);
+    assert_eq!(request(&bench.port.trace), 0);
+}
+
+/// C has no check of the calibration grid in `cal_interpolate` and reads
+/// outside its arrays with an invalid one (main.c:2208), so there is no C value
+/// for this case. The Rust sweep reads nothing and corrects with the terms of
+/// an ideal instrument. Its samples must equal those of the sweep with the
+/// correction off, which the comparison with C covers (a zero may differ in
+/// its sign). A valid grid is the control: its sweep is corrected.
+#[test]
+fn invalid_calibration_grid_measures_uncorrected() {
+    let run = |mask: u32, grid: Op| {
+        let mut bench = Bench::<H_POINTS, 50, 300, 15>::new(&H_DEFAULT_CONFIG, Fault::None);
+        for op in [
+            ("boot", 0, 0, 0),
+            ("points", 21, 0, 0),
+            ("calfill", 7, CALSTAT_APPLY, 0),
+        ] {
+            bench.apply(op);
+        }
+        bench.apply(grid);
+        let complete = bench.apply(("sweep", 0, mask, 0));
+        let measured = bench.app.measured.as_flattened().as_flattened().to_vec();
+        assert!(measured.iter().all(|value| value.is_finite()));
+        (complete, bench.port.now, bench.port.trace.clone(), measured)
+    };
+    // `SWEEP_APPLY_CALIBRATION | SWEEP_USE_INTERPOLATION`, main.c:1230–1231.
+    let interpolated = 3 | 0x20 | 0x40;
+    let backwards = ("calgrid", 900_000_000, 50_000, 21);
+    let plain = run(3, backwards);
+    assert_eq!(plain.0, 1);
+    assert!(run(interpolated, backwards) == plain);
+    assert!(run(interpolated, ("calgrid", 0, 0, 0)) == plain);
+    assert!(run(interpolated, ("calgrid", 50_000, 900_000_000, 21)).3 != plain.3);
 }

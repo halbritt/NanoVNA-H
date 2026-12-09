@@ -110,10 +110,20 @@ pub extern "C" fn t06_bandwidth_frequency(count: u16) -> u32 {
 // reacquire_sweep, prepare_touchstone_export, cal_collect, the measurement part
 // of cmd_scan and thread1_loop_step (main.c).
 
-/// The four accumulators of dsp.c. The F072 build keeps them as 64-bit sums.
+/// The four accumulators of dsp.c: `float` on F072 (dsp.c:137), `int64_t` with
+/// the DSP instructions on F303 (dsp.c:170, nanovna.h:87–89).
+#[cfg(not(feature = "h4"))]
+type Sum = f32;
+#[cfg(feature = "h4")]
+type Sum = i64;
+#[cfg(not(feature = "h4"))]
+const NO_SUM: Sum = 0.0;
+#[cfg(feature = "h4")]
+const NO_SUM: Sum = 0;
+
 #[derive(Clone, Copy)]
 #[repr(C)]
-pub struct Sums([i64; 4]);
+pub struct Sums([Sum; 4]);
 
 unsafe extern "C" {
     fn reset_dsp_accumerator(sums: *mut Sums);
@@ -127,8 +137,9 @@ unsafe extern "C" {
     fn sweep_led(active: bool);
     fn lcd_progress(from: u16, width: u16);
     fn lcd_progress_erase(width: u16);
-    fn console_poll(app: *mut core::ffi::c_void);
+    fn console_poll(app: *mut core::ffi::c_void) -> bool;
     fn wait_for_interrupt();
+    fn system_idle();
     fn console_run(app: *mut core::ffi::c_void);
     fn ui_process(app: *mut core::ffi::c_void);
     fn request_battery_redraw(app: *mut core::ffi::c_void);
@@ -149,7 +160,7 @@ impl Accumulator for Sums {
     }
 }
 
-static GATE: Acquisition<Sums> = Acquisition::new(Sums([0; 4]));
+static GATE: Acquisition<Sums> = Acquisition::new(Sums([NO_SUM; 4]));
 
 impl Instrument<POINTS> for Board {
     type Accumulator = Sums;
@@ -190,11 +201,14 @@ impl Instrument<POINTS> for Board {
     fn erase_progress(&mut self, width: u16) {
         unsafe { lcd_progress_erase(width) }
     }
-    fn poll_console(&mut self, app: &mut App) {
+    fn poll_console(&mut self, app: &mut App) -> bool {
         unsafe { console_poll(core::ptr::from_mut(app).cast()) }
     }
     fn wait_for_interrupt(&mut self) {
         unsafe { wait_for_interrupt() }
+    }
+    fn idle(&mut self) {
+        unsafe { system_idle() }
     }
 }
 
@@ -217,6 +231,12 @@ impl Frontend<POINTS> for Board {
 #[unsafe(no_mangle)]
 pub extern "C" fn t06_audio_block(sums: &mut Sums, now: u32, block: &AudioBlock) -> bool {
     GATE.block(sums, now, block)
+}
+
+/// The start of `cmd_dump`, main.c:1396–1398.
+#[unsafe(no_mangle)]
+pub extern "C" fn t06_dump_start(now: u32, delay: u32, reset_at: u16, blocks: u16) {
+    GATE.start_blocks(now, delay, reset_at, blocks)
 }
 
 export! {
