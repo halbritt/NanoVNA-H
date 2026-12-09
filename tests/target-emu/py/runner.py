@@ -25,9 +25,9 @@ from subjects import (
     write_candidate,
 )  # noqa: E402
 
-DEFAULT_FIXTURES_REV = "9c1b704"
-DEFAULT_STORAGE_REV = "5178cf9"
-DEFAULT_MATH_REV = "e24b4b9"
+DEFAULT_FIXTURES_REV = "fa85aba"
+DEFAULT_STORAGE_REV = "fa85aba"
+DEFAULT_MATH_REV = "fa85aba"
 
 
 def _load_fixture_mod(fixture_py):
@@ -217,7 +217,7 @@ def _execute_once(args, repo, arm_bin, out_dir):
         except RuntimeError as exc:
             raise SystemExit(f"linked-elf check failed: {exc}") from None
         shared_emu = TargetEmu(
-            elf_path, target, measure_metrics=args.metrics, symbol_map=symbol_map
+            elf_path, target, measure_metrics=args.metrics, symbol_map=symbol_map, is_linked_elf=True
         )
         for group, t in needed_builds:
             builds[(group, t)] = {
@@ -318,9 +318,12 @@ def _execute_once(args, repo, arm_bin, out_dir):
                 }
             )
 
-    # Snapshot per-call stack/instruction metrics before running negative controls.
+    # Snapshot per-call stack/instruction metrics and verified callee counts before controls.
     metrics_snapshot = {
         (g, t): emus[(g, t)].metrics_summary() for (g, t) in builds
+    }
+    callees_snapshot = {
+        (g, t): emus[(g, t)].verified_callees_summary() for (g, t) in builds
     }
     if args.metrics:
         print(
@@ -412,6 +415,29 @@ def _execute_once(args, repo, arm_bin, out_dir):
                     )
                 )
         if not args.linked_elf:
+            for target in ("F072", "F303"):
+                if ("storage.checksum", target) in candidate_paths:
+                    control_results.append(
+                        ctrls.control_callee_entry_count_rejected(
+                            emus[("storage", target)],
+                            "emu_checksum_step",
+                            [("u32", 0), ("ptr", 4), ("u32", 0)],
+                            "u32",
+                            {"8vna_core7storage13checksum_step": 2},
+                            f"storage.checksum-{target}",
+                        )
+                    )
+                if ("math.sincos", target) in candidate_paths:
+                    control_results.append(
+                        ctrls.control_callee_entry_count_rejected(
+                            emus[("math-dsp", target)],
+                            "emu_sincosf",
+                            [("f32", 0)],
+                            "f32x2",
+                            {"8vna_core4math4trig7sincosf": 2},
+                            f"math.sincos-{target}",
+                        )
+                    )
             for (subj, target) in sorted(ctrls.ELF_CODE_MUTATIONS):
                 if (subj, target) in candidate_paths:
                     fx_path, _, base_out = candidate_paths[(subj, target)]
@@ -473,6 +499,7 @@ def _execute_once(args, repo, arm_bin, out_dir):
                 "float_runtime": info["float_runtime"],
                 "abi_disassembly": info["abi_disassembly"],
                 "metrics": metrics_snapshot[(g, t)],
+                "verified_callees": callees_snapshot[(g, t)],
             }
             for (g, t), info in sorted(builds.items())
         },

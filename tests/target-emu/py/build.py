@@ -23,6 +23,12 @@ PINNED_MANIFEST_SHA256 = {
     "9c1b7047de552a834709cf7b3e630ea667aca7c4": (
         "acfb1ecb493038d442d62fdef7fecab31e930c90fa264eae373cd08245090a8e"
     ),
+    "800d6c09d37047c18b9db40dca6fb5787c86da24": (
+        "2bfa7fa6318908138ab9640e7d2b91c1db590af724a26df6fe89146feb64e074"
+    ),
+    "fa85aba154255e1ef9b5c14a7b306970e6384d89": (
+        "2bfa7fa6318908138ab9640e7d2b91c1db590af724a26df6fe89146feb64e074"
+    ),
 }
 
 TARGETS = {
@@ -113,7 +119,12 @@ def extract_fixtures_and_judge(repo, fixtures_rev, out_dir):
     manifest = root / "rust/fixtures/MANIFEST.json"
     manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
     expected_sha = PINNED_MANIFEST_SHA256.get(sha)
-    if expected_sha is not None and manifest_sha != expected_sha:
+    if expected_sha is None:
+        raise RuntimeError(
+            f"unpinned fixtures revision {sha} (MANIFEST.json sha256={manifest_sha}); "
+            f"add it to PINNED_MANIFEST_SHA256 in tests/target-emu/py/build.py"
+        )
+    if manifest_sha != expected_sha:
         raise RuntimeError(
             f"MANIFEST.json sha256 mismatch at {sha}: got {manifest_sha}, expected {expected_sha}"
         )

@@ -124,17 +124,34 @@ class Elf32:
             raise KeyError(f"function symbol {name!r} missing or ambiguous: {entries}")
         return entries[0][0] & ~1
 
+    def resolve_func(self, spec):
+        """Resolve an exact STT_FUNC name or unique substring to (symbol_name, addr)."""
+        exact = [e for e in self.symbols.get(spec, ()) if e[2] == 2]
+        if len(exact) == 1:
+            return spec, exact[0][0] & ~1
+        matches = [
+            (sym, e[0] & ~1)
+            for sym, elist in self.symbols.items()
+            if spec in sym
+            for e in elist
+            if e[2] == 2
+        ]
+        if len(matches) != 1:
+            raise KeyError(f"callee spec {spec!r} matched {len(matches)} function(s): {matches[:4]}")
+        return matches[0]
+
 
 class TargetEmu:
     """One loaded ARM ELF running under Unicorn with strict ABI and memory checks."""
 
-    def __init__(self, elf_path, target, measure_metrics=False, symbol_map=None):
+    def __init__(self, elf_path, target, measure_metrics=False, symbol_map=None, is_linked_elf=False):
         if target not in ("F072", "F303"):
             raise ValueError(f"unsupported target: {target}")
         self.target = target
         self.hard_float = target == "F303"
         self.measure_metrics = measure_metrics
         self.symbol_map = dict(symbol_map or {})
+        self.is_linked_elf = is_linked_elf
         self.elf = Elf32(elf_path)
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         self.uc.ctl_set_cpu_model(
@@ -173,6 +190,7 @@ class TargetEmu:
         self._call_seq = 0
         self._entry_hooks = {}
         self._entry_hits = {}
+        self._verified_callees = {}
 
         # Persistent write-range guard active on every emulated store.
         self.uc.hook_add(UC_HOOK_MEM_WRITE, self._on_write)
@@ -251,6 +269,12 @@ class TargetEmu:
     def write(self, addr, data):
         self.uc.mem_write(addr, bytes(data))
 
+    def verified_callees_summary(self):
+        return {
+            caller: dict(sorted(callees.items()))
+            for caller, callees in sorted(self._verified_callees.items())
+        }
+
     def metrics_summary(self):
         out = {}
         for name, m in sorted(self._metrics_log.items()):
@@ -300,6 +324,7 @@ class TargetEmu:
         writable=(),
         outputs=(),
         abi_override=None,
+        entries=None,
     ):
         """Invoke `name` under the target's explicit ABI.
 
@@ -312,6 +337,9 @@ class TargetEmu:
                  per-call varying poison and checked that every byte is written.
         abi_override: None (strict target ABI) or a negative-control override:
                       'f303_float_arg_in_r0', 'f303_read_result_from_r0'.
+        entries: optional {symbol_or_substr: expected_count} mapping; each named
+                 callee is hooked via ranged UC_HOOK_CODE and must be entered
+                 exact expected_count times during this call (VERIFICATION.md §6).
         """
         actual_name = self.symbol_map.get(name, name)
         func = self.elf.func_addr(actual_name)
@@ -402,8 +430,14 @@ class TargetEmu:
         self._min_sp = sp_entry
         self._insn_count = 0
         self._counting = self.measure_metrics
-        self._ensure_entry_hook(func)
-        self._entry_hits[func] = 0
+        want_entries = {func: (actual_name, 1, False)}
+        if entries:
+            for spec, expected in entries.items():
+                sym_name, sym_addr = self.elf.resolve_func(spec)
+                want_entries[sym_addr] = (sym_name, expected, True)
+        for addr in want_entries:
+            self._ensure_entry_hook(addr)
+            self._entry_hits[addr] = 0
 
         try:
             uc.emu_start(func | 1, RETURN_ADDR, count=INSN_LIMIT)
@@ -421,11 +455,16 @@ class TargetEmu:
             raise RuntimeError(
                 f"{self.target} {name}: did not return to sentinel (pc=0x{pc:08x})"
             )
-        hits = self._entry_hits[func]
-        if hits != 1:
-            raise RuntimeError(
-                f"{self.target} {name}: entry point 0x{func:08x} executed {hits} time(s), expected 1"
-            )
+        for addr, (sym_name, expected, is_callee) in want_entries.items():
+            hits = self._entry_hits[addr]
+            if hits != expected:
+                kind = "callee" if is_callee else "entry point"
+                raise RuntimeError(
+                    f"{self.target} {name}: {kind} {sym_name} @0x{addr:08x} executed {hits} time(s), expected {expected}"
+                )
+            if is_callee:
+                rec = self._verified_callees.setdefault(name, {})
+                rec[sym_name] = rec.get(sym_name, 0) + hits
         if uc.reg_read(A.UC_ARM_REG_SP) != sp_entry:
             raise RuntimeError(
                 f"{self.target} {name}: SP mismatch (got 0x{uc.reg_read(A.UC_ARM_REG_SP):08x}, want 0x{sp_entry:08x})"

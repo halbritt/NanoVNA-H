@@ -227,6 +227,10 @@ def _storage_sizes(emu):
     return struct.unpack("<3I", emu.read(out_addr, 12))
 
 
+def _shim_entries(emu, mapping):
+    return None if emu.is_linked_elf else mapping
+
+
 def run_storage_checksum(emu, columns, raw_rows, split_row_fn, **_kw):
     results = []
     for raw_row in raw_rows:
@@ -243,6 +247,7 @@ def run_storage_checksum(emu, columns, raw_rows, split_row_fn, **_kw):
             "emu_checksum_step",
             args=[("u32", init), ("ptr", ptr), ("u32", word_count)],
             result="u32",
+            entries=_shim_entries(emu, {"8vna_core7storage13checksum_step": 1}),
         )
         results.append({"checksum": tok_x32(got)})
     return results
@@ -317,6 +322,7 @@ def run_storage_device(emu, columns, raw_rows, split_row_fn, fixtures_dir, **_kw
                 result="u32",
                 writable=[(cfg_addr, cfg_sz)],
                 outputs=[(ck_addr, 4)],
+                entries=_shim_entries(emu, {"8vna_core7storage6recall": 1, "region_payload_checksum": 1}),
             )
         elif region.startswith("slot"):
             slot = int(region[4:], 10)
@@ -333,6 +339,7 @@ def run_storage_device(emu, columns, raw_rows, split_row_fn, fixtures_dir, **_kw
                 result="u32",
                 writable=[(props_addr, props_sz)],
                 outputs=[(ck_addr, 4)],
+                entries=_shim_entries(emu, {"8vna_core7storage6recall": 1, "region_payload_checksum": 1}),
             )
         else:
             raise ValueError(f"unknown device region: {region}")
@@ -354,12 +361,28 @@ def run_storage_device_fields(emu, columns, raw_rows, split_row_fn, fixtures_dir
         args=[("ptr", img_addr), ("u32", len(flash_bytes)), ("u32", 0), ("ptr", props_addr), ("ptr", ck_addr)],
         result="u32",
         outputs=[(props_addr, props_sz), (ck_addr, 4)],
+        entries=_shim_entries(
+            emu,
+            {
+                "8vna_core7storage6recall": 1,
+                "region_payload_checksum": 1,
+                "8vna_core7storage13checksum_step": 2,
+            },
+        ),
     )
     stc = emu.call(
         "emu_device_check_config",
         args=[("ptr", img_addr), ("u32", len(flash_bytes)), ("ptr", cfg_addr), ("ptr", ck_addr)],
         result="u32",
         outputs=[(cfg_addr, cfg_sz), (ck_addr, 4)],
+        entries=_shim_entries(
+            emu,
+            {
+                "8vna_core7storage6recall": 1,
+                "region_payload_checksum": 1,
+                "8vna_core7storage13checksum_step": 2,
+            },
+        ),
     )
     if st0 != 0 or stc != 0:
         raise RuntimeError(f"device recall failed: slot0={st0}, config={stc}")
@@ -405,6 +428,7 @@ def run_dsp_table(emu, columns, raw_rows, split_row_fn, **_kw):
             "emu_dsp_table",
             args=[("u32", offset & 0xFFFFFFFF), ("ptr", out_addr)],
             outputs=[(out_addr, 192)],
+            entries=_shim_entries(emu, {"8vna_core4math4trig7sincosf": 48}),
         )
         vals = struct.unpack("<96h", emu.read(out_addr, 192))
         results.append({"table": [str(x) for x in vals]})
@@ -446,11 +470,24 @@ def run_dsp_accumulate(
             "emu_dsp_table",
             args=[("u32", offset & 0xFFFFFFFF), ("ptr", table_addr)],
             outputs=[(table_addr, 192)],
+            entries=_shim_entries(emu, {"8vna_core4math4trig7sincosf": 48}),
         )
         emu.call(
             reset_sym,
             args=[("ptr", acc_addr)],
             outputs=[(acc_addr, acc_size)],
+        )
+        proc_entries = (
+            None
+            if use_f303
+            else _shim_entries(
+                emu,
+                {
+                    "8vna_core3dsp11accumulator14correlate_f072": 2,
+                    "__aeabi_i2f": 4,
+                    "__aeabi_fadd": 4,
+                },
+            )
         )
         for _ in range(repeat):
             for blk_addr in block_addrs:
@@ -458,6 +495,7 @@ def run_dsp_accumulate(
                     proc_sym,
                     args=[("ptr", acc_addr), ("ptr", table_addr), ("ptr", blk_addr)],
                     writable=[(acc_addr, acc_size)],
+                    entries=proc_entries,
                 )
         emu.call(
             read_sym,
@@ -485,6 +523,7 @@ def run_dsp_gamma(emu, columns, raw_rows, split_row_fn, target, **_kw):
                 "emu_gamma_f072",
                 args=[("f32", a[0]), ("f32", a[1]), ("f32", a[2]), ("f32", a[3])],
                 result="f32x2",
+                entries=_shim_entries(emu, {"8vna_core3dsp11accumulator5gamma": 1}),
             )
         else:
             a = [int(x, 10) for x in v["acc"]]
@@ -493,6 +532,13 @@ def run_dsp_gamma(emu, columns, raw_rows, split_row_fn, target, **_kw):
                 "emu_gamma_f303",
                 args=[("ptr", sums_addr)],
                 result="f32x2",
+                entries=_shim_entries(
+                    emu,
+                    {
+                        "__aeabi_l2f": 4,
+                        "8vna_core3dsp11accumulator5gamma": 1,
+                    },
+                ),
             )
         results.append({"gamma": [tok_f32(re_bits), tok_f32(im_bits)]})
     return results
@@ -509,6 +555,7 @@ def run_math_sincos(emu, columns, raw_rows, split_row_fn, abi_override=None, **_
             args=[("f32", angle_bits)],
             result="f32x2",
             abi_override=abi_override,
+            entries=_shim_entries(emu, {"8vna_core4math4trig7sincosf": 1}),
         )
         results.append({"sin": tok_f32(s_bits), "cos": tok_f32(c_bits)})
     return results
