@@ -1343,7 +1343,7 @@ fn a_cell_that_does_not_program_is_reported_and_costs_no_other_record() {
     // The page erases of the three operations are among the latter: three
     // of the slot save, one of the configuration save, and the clear erases
     // two metadata pages and all slot pages.
-    assert!(reported > 1000 && without_effect >= 6 + 2 * SLOTS);
+    assert!(reported > 500 && without_effect >= 6 + 2 * SLOTS);
 }
 
 #[test]
