@@ -393,13 +393,21 @@ def index_rust_functions(
                     i = nm.end()
                     start_line, end_line = lineno, lineno
                     fn_inner_attrs: list[str] = []
-                    sig_paren = sig_bracket = 0
+                    sig_paren = sig_bracket = sig_angle = sig_brace = 0
                     b_start = decl_end = -1
                     k = i
                     while k < n:
+                        if sig_brace == 0 and cleaned[k : k + 2] in ("->", "=>"):
+                            k += 2
+                            continue
                         ck = cleaned[k]
                         if ck == "\n":
                             start_line += 1
+                        elif sig_brace > 0:
+                            if ck == "{":
+                                sig_brace += 1
+                            elif ck == "}":
+                                sig_brace -= 1
                         elif ck == "(":
                             sig_paren += 1
                         elif ck == ")":
@@ -408,10 +416,16 @@ def index_rust_functions(
                             sig_bracket += 1
                         elif ck == "]":
                             sig_bracket = max(0, sig_bracket - 1)
-                        elif ck == "{" and sig_paren == 0 and sig_bracket == 0:
-                            b_start = k
-                            break
-                        elif ck == ";" and sig_paren == 0 and sig_bracket == 0:
+                        elif ck == "<" and sig_paren == 0 and sig_bracket == 0:
+                            sig_angle += 1
+                        elif ck == ">" and sig_angle > 0 and sig_paren == 0 and sig_bracket == 0:
+                            sig_angle -= 1
+                        elif ck == "{":
+                            if sig_paren == 0 and sig_bracket == 0 and sig_angle == 0:
+                                b_start = k
+                                break
+                            sig_brace += 1
+                        elif ck == ";" and sig_paren == 0 and sig_bracket == 0 and sig_angle == 0:
                             decl_end = k
                             break
                         k += 1
@@ -1227,6 +1241,10 @@ def run_self_test(verbose: bool = False) -> list[str]:
             rust_v2 = (
                 "#[test]\nfn body_target() {}\n"
                 "fn array_sig_helper(\n    _x: [u8; 2],\n) -> Result<[u32; 2], ()> {\n    Ok([0, 0])\n}\n"
+                "#[derive(Debug)]\nstruct CheckError<const N: usize>;\n"
+                "#[test]\nfn const_sig_body_test() -> Result<(), CheckError<{ 2 }>> {\n"
+                "    // matrix: CMD-scan H [usage]\n"
+                "    Ok(())\n}\n"
                 "#[test]\nfn real_scan() {\n    // matrix: CMD-scan H [usage]\n}\n"
                 "#[test]\nfn real_dump() {\n    // matrix: CMD-dump H,H4 [query,effect]\n}\n"
                 "#[test]\nfn dump_h_only() {\n    // matrix: CMD-dump H [query,effect]\n}\n"
@@ -1588,6 +1606,26 @@ def run_self_test(verbose: bool = False) -> list[str]:
                 reports.append(f"PASS orphan-matrix-tag -> [{err.code}] {err.detail}")
             else:
                 sys.exit("matrix: self-test orphan-matrix-tag unexpectedly succeeded")
+
+            # Tags inside const-generic signature expressions must not count as body tags (A2).
+            assert run_git(root, "reset", "--hard", head_hash).returncode == 0
+            assert run_git(root, "clean", "-fd", "--", "rust").returncode == 0
+            (root / orphan_rel).write_text(
+                "#[derive(Debug)]\nstruct CheckError<const N: usize>;\n"
+                "#[test]\nfn signature_tag() -> Result<(), CheckError<{ // matrix: UI-DISP H [query]\n    2 }>> {\n    Ok(())\n}\n",
+                encoding="utf-8",
+            )
+            assert run_git(root, "add", orphan_rel).returncode == 0
+            assert run_git(root, "commit", "-m", "orphan-tag-const-signature").returncode == 0
+            write_files()
+            try:
+                verify_matrix(root)
+            except MatrixError as err:
+                assert err.code == "orphan-matrix-tag" and err.row_id == "UI-DISP" and err.board == "H", err
+                seen_codes.add(err.code)
+                reports.append(f"PASS orphan-matrix-tag-const-signature -> [{err.code}] {err.detail}")
+            else:
+                sys.exit("matrix: self-test orphan-matrix-tag-const-signature unexpectedly succeeded")
 
             # Single-board Console rows pass on in-scope board and refuse invalid states there (A6).
             assert run_git(root, "reset", "--hard", head_hash).returncode == 0
