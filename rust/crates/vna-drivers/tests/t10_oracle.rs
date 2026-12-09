@@ -255,8 +255,13 @@ fn run_c_oracle(target: &str, commands: &[u8]) -> Vec<u8> {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(commands).unwrap();
-    let out = child.wait_with_output().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let out = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || stdin.write_all(commands).unwrap());
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap();
+        out
+    });
     assert!(
         out.status.success(),
         "C oracle ({target}) failed: {}",
