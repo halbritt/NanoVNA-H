@@ -23,7 +23,7 @@ say() { echo "host-sim/run: $*"; }
 # Never silently swapped for working-tree files: pass --use-tree or HOST_SIM_USE_TREE=1
 # to explicitly build against the working tree instead of the pinned revisions (R33 F10).
 HAL_PIN=${HOST_SIM_HAL_PIN:-80f18a9}
-T12A_PIN=${HOST_SIM_T12A_PIN:-1b7af092}
+T12A_PIN=${HOST_SIM_T12A_PIN:-9a54b7edc358705d785622bccba15eaa39f822ef}
 USE_TREE=${HOST_SIM_USE_TREE:-0}
 if [ "${1:-}" = "--use-tree" ]; then
     USE_TREE=1

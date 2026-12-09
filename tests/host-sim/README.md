@@ -30,7 +30,7 @@ Built and verified before `rust/crates/vna-app` lands from T13:
   and `delay`). `rust/crates/vna-sim` keeps `#![forbid(unsafe_code)]`; all FFI
   stays in `tests/host-sim/` with `// SAFETY:` comments and dynamic frame sizing.
 - `scenarios/S0_m1.scn` + `expected/S0_m1.SHA256SUMS`: verified C-side record
-  from T12a (`1b7af092` on pinned baseline `cb6427c`), deterministic across
+  from T12a (`9a54b7e` on pinned baseline `cb6427c`), deterministic across
   `O2` twice, `O0`, and ASan/UBSan (`data 0` 101 rows, max dev `3.536e-05`).
 - `py/compare.py`: mechanical three-tier comparator with 30 isolated per-rule
   negative controls (`--self-check`), each asserting its own distinct message.
@@ -43,7 +43,7 @@ systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
 ```
 
 By default `run` builds strictly against pinned commits (`HOST_SIM_HAL_PIN=80f18a9`,
-`HOST_SIM_T12A_PIN=1b7af092`) and never silently swaps in working-tree files.
+`HOST_SIM_T12A_PIN=9a54b7edc358705d785622bccba15eaa39f822ef`) and never silently swaps in working-tree files.
 Pass `--use-tree` (or `HOST_SIM_USE_TREE=1`) to explicitly build against the
 working tree; full 40-char provenance is always logged and written to
 `$HOST_SIM_OUT/provenance.json`. Because `rust/Cargo.toml` sets `panic = "abort"`,
