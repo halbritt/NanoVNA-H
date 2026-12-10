@@ -235,16 +235,21 @@ point, or probe and the scope it covers:
   two x86-64 host-sim scenarios have no whole-app F303 C host oracle and
   provide no whole-app or I²C C-vs-Rust comparison (`S0_h4` checks Rust
   `i2c.trace` against `si5351_decode` only; `S0_h4_rle8` leaves `i2c.trace`
-  unchecked). Separately, [h4_i2c.py](../../rust/checks/h4_i2c.py) performs
-  transaction-level linked ARM comparison of production `vna_i2c_transfer` bus
-  traces against the checked-in later-C `4837afc` I²Cv2 oracle
-  ([tests/reference-c-h4-4837afc](../../tests/reference-c-h4-4837afc); see
-  [Reproduce the linked checks](#reproduce-the-linked-checks) and
-  `BRD-I2C`/`RET-I2C` in [Observations by row](#observations-by-row)), with the
-  documented length exception that Rust rejects empty transfers and supports
-  256/257-byte reload across both phases
-  ([h4_i2c.py](../../rust/checks/h4_i2c.py#L468-L486)) whereas the C
-  invalid-length case also rejects lengths above 255.
+  unchecked). Separately, for transaction-level linked ARM I²C checking,
+  [h4_i2c.py](../../rust/checks/h4_i2c.py) captures production
+  `vna_i2c_transfer` bus traces from the linked ELF, checks them against its
+  internal expectations, and exports the 20 observed cases via `--candidate`,
+  while the strict differential judge
+  [verify.py](../../tests/reference-c-h4-4837afc/py/verify.py) compares that
+  exported candidate against the checked-in later-C `4837afc` I²Cv2 fixture
+  ([h4-4837afc-i2c-v2.json](../../tests/reference-c-h4-4837afc/fixtures/h4-4837afc-i2c-v2.json);
+  see [Reproduce the linked checks](#reproduce-the-linked-checks) and
+  `BRD-I2C`/`RET-I2C` in [Observations by row](#observations-by-row)). For the
+  documented length difference, the shared `invalid_len_rejected` case compares
+  empty-transfer rejection (whereas the C oracle also rejects lengths above
+  255), and a separate standalone check in
+  [h4_i2c.py](../../rust/checks/h4_i2c.py#L468-L486) exercises Rust's 256-byte
+  write and 257-byte read reload across both phases.
 - **Compiled stock C capture-handler comparison.**
   [verify_f303_capture_c.py](../../tests/host-sim/py/verify_f303_capture_c.py)
   (invoked via `tests/host-sim/run --use-tree verify-f303-capture-c` or
