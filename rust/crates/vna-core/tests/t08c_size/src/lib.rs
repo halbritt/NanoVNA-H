@@ -496,7 +496,7 @@ export! {
     // `ui_message_box` (:3139) and, on the H4, `lcd_setBrightness` (:3640).
     // Every other ported function is called inside ui.o only, and is reached
     // here through `ui::process` as it is in the image.
-    t08c_ui_process(image) { ui::process(image) }
+    t08c_ui_process(image) { ui::process(image); }
     t08c_remote_touch(image, pressed: bool, x: i16, y: i16) -> u8 { ui::remote_touch(image, pressed, x, y) }
     t08c_apply_vna_mode(image, index: u16, operation: u8) { ui::callbacks::apply_vna_mode(image, index, operation) }
     t08c_touch_position(image, out: &mut [i16; 2]) { let (x, y) = ui::input::touch_position(image); *out = [x, y]; }

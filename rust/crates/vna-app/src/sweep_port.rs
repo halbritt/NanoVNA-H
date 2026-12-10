@@ -153,6 +153,11 @@ impl<H: Hal<N>, const N: usize> sweep::Frontend<N> for Port<'_, H, N> {
             .is_some_and(|(console, _)| console.break_pending())
     }
 
+    fn console_wait_break_pending(&self) -> bool {
+        self.idle_console()
+            .is_some_and(|(console, _)| console.wait_break_pending())
+    }
+
     fn run_console_commands(&mut self, app: &mut AppState<N>) {
         self.service_top(app);
     }

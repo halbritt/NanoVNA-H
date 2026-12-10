@@ -7,6 +7,7 @@ mod fixture;
 mod image_spi;
 mod oracle;
 mod sd_read;
+mod ui_admission;
 use crate::commands::Device;
 use fixture::*;
 use vna_core::{

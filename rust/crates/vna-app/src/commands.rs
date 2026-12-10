@@ -43,6 +43,7 @@ impl<H: Hal<N>, const N: usize> DispatchControl for Device<'_, '_, H, N> {
             self.state.direct_command_active(),
         );
         activity.set(Activity::INPUT_WAIT, self.port.ui.waiting_for_input());
+        activity.set(Activity::HANDLING_INPUT, self.port.ui.handling_input());
         activity
     }
     fn break_sweep(&mut self) {
