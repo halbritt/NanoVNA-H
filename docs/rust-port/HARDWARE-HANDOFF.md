@@ -437,33 +437,52 @@ printf '%s  %s\n' \
 Adapt §2.2/§2.3 to `STM32F072xB` (`128 KiB`), separating internal-flash recovery from F072 backup-domain state:
 1. **Bind physical F072 runtime state, active calibration slot & SWD RTC policy (before reset, redraw, `recall`, or DFU write):**
    - Attach only the target `NanoVNA-H`, record OS USB port topology, open CDC (`0483:5740`), and capture **non-mutating** runtime identity & calibration state **first** (note `cmd_recall` mutates `current_props` and `draw_all()` overwrites `RTC->BKP0R..4R`):
-     * Capture full `version` (note §7 serial-400 archive shows `1.2.50` while later C `4837afc` on F072 recorded `1.2.50-h1`), full unmodified multiline `info` banner into `"$runtime_info_file"` (containing `STM32F072xB`, `p:101, IF:12k, ADC:192k, Lcd:320x240`), `sweep`, `cal`, `bandwidth`, and `time` (`20YY/MM/DD HH:MM:SS`).
-   - **Pre-reset SWD `RTC->BKP0R..4R` + calendar capture gate (`rtc_policy`):** Internal DFU transfers do **not** read or write `RTC->BKP0R..4R` (`20 B` at `0x40002850..0x40002860`) or calendar `RTC->TR`/`RTC->DR` (`0x40002800`, `0x40002804`), and `auto_backup_domain_init()` resets the backup domain (`RCC_BDCR_BDRST`, `rtc_v2.c:97-119`) if clock source changes. Therefore, before any `recall`, reset, or DFU transfer:
-     * Under **`rtc_policy="swd-rtc-bkp"`** (full backup-domain preservation): connect ST-Link (`PA13` SWDIO / `PA14` SWCLK / `GND` / `VTref`), capture **`20 B`** from `0x40002850..0x40002860` (`BKP0R..4R`) into `"$f072_bak_dir/rtc-bkp.bin"`, and capture **`8 B`** (`RTC->TR` `0x40002800` read **first** to latch synchronized `RTC->DR` `0x40002804` second, `rtc_v2.c:21-33`, `board_glue.c:305-309`) into `"$f072_bak_dir/rtc-cal.bin"` (alongside the stock `time` reply).
+     * Capture `version` (`runtime_version`, e.g. `1.2.50` per §7 `arch-bench-3602` or `1.2.50-h1` per later C `4837afc`), full unmodified multiline `info` banner into `"$runtime_info_file"` (must contain `Board: NanoVNA-H`, `Version: <runtime_version> [p:101, IF:12k, ADC:192k, Lcd:320x240]`, `STM32F072xB`, and no `NanoVNA-H 4` / `STM32F303` / `p:401`), `sweep`, `cal`, `bandwidth`, and `time` (`20YY/MM/DD HH:MM:SS`).
+   - **Pre-reset SWD `RTC->BKP0R..4R` + calendar capture gate (`rtc_policy`):** Internal DFU transfers do **not** read or write `RTC->BKP0R..4R` (`20 B` at `0x40002850..0x40002860`) or calendar `RTC->TR`/`RTC->DR` (`0x40002800`, `0x40002804`), and `auto_backup_domain_init()` resets the backup domain (`RCC_BDCR_BDRST`, `rtc_v2.c:97-119`) if clock source changes. Initialize `$f072_unit_dir="$HOME/nanovna-backups/$f072_serial"`, then before any `recall`, reset, or DFU transfer:
+     * Under **`rtc_policy="swd-rtc-bkp"`** (full backup-domain preservation): connect ST-Link (`PA13` SWDIO / `PA14` SWCLK / `GND` / `VTref`), capture **`20 B`** from `0x40002850..0x40002860` (`BKP0R..4R`) into `"$f072_unit_dir/rtc-bkp.bin"`, and capture **`8 B`** (`RTC->TR` `0x40002800` read **first** to latch synchronized `RTC->DR` `0x40002804` second, `rtc_v2.c:21-33`, `board_glue.c:305-309`) into `"$f072_unit_dir/rtc-cal.bin"` (alongside stock `time`).
      * Under **`rtc_policy="f072-flash-only"`** (no SWD available): either STOP (`pending-pre-write`) or require explicit owner authorization for internal-flash-only recovery (`rtc_bkp_bytes=0`, `rtc_cal_bytes=0`, re-applying remembered settings and `time b 0xYYMMDD 0xHHMMSS` after stock restore).
-   - **Non-mutating stock C & headless active-slot determination (`main.c:1225-1250,2418-2429`, `settings.rs:108-159`, `storage/format.rs:7-134`):** Stock C `cal` prints calibration flags (`load open ... cal'ed`) without a slot index and C exposes no non-mutating `lastsaveid` reader. Both C (`load_settings`) and `headless` (`boot()`, `headless.rs:285-288`) resolve startup slot from flash + `BKP0R`: recall `config` at `0x0801F800` (`116 B`, `magic 0x434F4E56`, rotated-u32 checksum); iff `config` recalls cleanly, `vna_mode::BACKUP` (`1 << 6`, `consts.rs:66`, `nanovna.h:978`) is set, and `BKP0R != 0`, extract `slot = (BKP0R >> 18) & 0xF` (`settings.rs:56-57`); if `slot < 5` and flash slot `0x08018000 + slot * 0x1800` (`4,252 B`, `magic 0x434F4E54`, valid checksum & `cal_sweep_points`) recalls cleanly, startup uses `slot`, else falls back to **slot `0`**, or **`none`** (`NO_SAVE_SLOT`) if slot `0` is invalid. Using the captured `131,072 B` DFU backup (plus `rtc-bkp.bin` under `swd-rtc-bkp`) and C `cal`/`sweep` output, record `active_slot` as `0..4`, `0-fallback`, `none`, or explicitly **`unknown`** when `BKP0R` was unavailable (`f072-flash-only`) or a post-boot `recall`/multiple matching slots leave ambiguity. After headless reboot, confirm headless selection via the same rule (`config` + `BKP0R` + valid slots `0..4`, comparing calibrated `headless` `sweep` points against stock `sweep`, or noting `0-fallback` / `unknown` if `f072-flash-only` cleared `BKP0R`).
+   - **Non-mutating stock C & headless active-slot derivation (`main.c:1225-1250,2418-2429`, `settings.rs:56-57,108-159`, `storage/format.rs:7-134`, `storage/raw.rs:84-125`):** Stock C `cal` prints calibration flags (`load open ... cal'ed`) without a slot index and C exposes no non-mutating `lastsaveid` reader. Both C (`load_settings`) and `headless` (`boot()`, `headless.rs:285-288`) resolve startup slot from flash + `BKP0R`: recall `config` at `0x0801F800` (`116 B`, `magic 0x434F4E56`, rotated-u32 checksum); iff `config` recalls cleanly, `vna_mode::BACKUP` (`1 << 6`, `consts.rs:66`, `nanovna.h:978`) is set, and `BKP0R != 0`, extract `slot = (BKP0R >> 18) & 0xF` (`settings.rs:56-57`); if `slot < 5` and flash slot `0x08018000 + slot * 0x1800` (`4,252 B`, `magic 0x434F4E54`, valid checksum, `21 <= sweep_points <= 101`, `2 <= cal_points <= 101`) recalls cleanly, startup selects `slot`, else falls back to **slot `0`** (`0-fallback`), or **`none`** (`NO_SAVE_SLOT`) if slot `0` is invalid. Step 2 derives `active_slot` and `valid_flash_slots` **after** both flash reads agree and **before** sealing `.unit`: under `swd-rtc-bkp`, it applies `BKP0R` + flash directly; under `f072-flash-only`, `0-fallback`/`none` follow when `BACKUP` is disabled or `valid_flash_slots` holds at most slot `0`, and **`unknown`** is recorded when `BACKUP` is active across non-zero/multiple valid slots (note post-boot `recall` without redraw backup, or `unknown`, requires follow-up empirical `cal`/`sweep` comparison). After headless reboot, confirm headless selection via the same rule (or empirical `headless` vs stock `sweep` comparison).
    - Enter DFU (`reset dfu`) and verify `dfu-util -l` on `path="$dfu_port"` lists **one** `alt=0` `@Internal Flash` entry at base **`0x08000000`** with numeric layout **`64` pages × `2048 B`** (`131,072 B`) and DfuSe access **`g`** (read+erase+write; rejects `32*04Kg`, `128*02Kg`, and `64*02Ka`, since `-D` rejects read-only `a` with exit `64`). Archived logs (`arch-bench-3602/backup-dfu.log`) confirm `alt=0`, `"Internal Flash  "`, and `2,048`-byte transfers without preserving raw `64*02Kg` vs `64*2Kg` formatting; offline file fixtures verify numeric layout (`064`/`02K`), access letter, port/serial uniqueness, and pre-download recheck logic, while real hardware ROM strings, Option Byte write protection, and flash endurance stay physically `UNQUALIFIED`.
-2. **Validate `rtc_policy` BEFORE upload, capture two reads in a fresh `$capture_dir`, and seal immutable `.unit` + SWD digests:**
+2. **Validate policy & full banner BEFORE upload, capture two reads, derive `active_slot`, stage all files, and publish atomically:**
 ```bash
 set -euo pipefail
 f072_serial="f072-<serial>"
 dfu_port="<usb-bus-port>"            # from dfu-util -l path="..." on bound F072
 runtime_version="<version-reply>"    # exact pre-flash C `version` output (e.g. 1.2.50 or 1.2.50-h1)
-runtime_info_file="<info-txt-path>"  # file holding full pre-flash C `info` banner (must contain STM32F072xB)
-active_slot="<0..4|0-fallback|none|unknown>"  # established non-mutatingly in step 1
+runtime_info_file="<info-txt-path>"  # file holding full pre-flash C `info` banner
 rtc_policy="<swd-rtc-bkp|f072-flash-only>"
 case "$rtc_policy" in swd-rtc-bkp|f072-flash-only) ;; *) echo "invalid rtc_policy: $rtc_policy" >&2; exit 1 ;; esac
-test -s "$runtime_info_file" && grep -q "STM32F072xB" "$runtime_info_file"
 
-f072_bak_dir="$HOME/nanovna-backups/$f072_serial"
+python3 - "$runtime_version" "$runtime_info_file" <<'PY'
+import pathlib, sys
+ver, p = sys.argv[1], pathlib.Path(sys.argv[2])
+if not p.is_file():
+    sys.exit(f"Missing runtime_info_file: {p}")
+raw = p.read_bytes()
+if not raw or b"\x00" in raw:
+    sys.exit(f"Empty or binary runtime_info_file: {p}")
+txt = raw.decode("utf-8")
+for bad in ("NanoVNA-H 4", "STM32F303", "p:401"):
+    if bad in txt:
+        sys.exit(f"Wrong target in runtime_info_file ({bad!r}): {p}")
+want_ver = f"Version: {ver} [p:101, IF:12k, ADC:192k, Lcd:320x240]"
+for req in ("Board: NanoVNA-H", want_ver, "STM32F072xB"):
+    if req not in txt:
+        sys.exit(f"Missing required stock banner text {req!r} in {p}")
+PY
+
+f072_unit_dir="$HOME/nanovna-backups/$f072_serial"
+# Keep prior sealed archives or partial directories untouched; override f072_bak_dir on recovery retries if needed.
+f072_bak_dir="${f072_bak_dir:-$f072_unit_dir/archive-$(date +%F)}"
 f072_bak_name="F072-$f072_serial-prerust-full-$(date +%F).bin"
-mkdir -p "$f072_bak_dir"
-for p in "$f072_bak_name" "$f072_bak_name.sha256" "$f072_bak_name.info" "$f072_bak_name.unit"; do
-  test ! -e "$f072_bak_dir/$p"
-done
+mkdir -p "$f072_unit_dir"
+if [[ -e "$f072_bak_dir" ]]; then
+  echo "Refusing to overwrite existing $f072_bak_dir; retry with a fresh f072_bak_dir under $f072_unit_dir" >&2
+  exit 1
+fi
 if [[ "$rtc_policy" == "swd-rtc-bkp" ]]; then
-  test "$(wc -c < "$f072_bak_dir/rtc-bkp.bin")" -eq 20
-  test "$(wc -c < "$f072_bak_dir/rtc-cal.bin")" -eq 8
+  test "$(wc -c < "$f072_unit_dir/rtc-bkp.bin")" -eq 20
+  test "$(wc -c < "$f072_unit_dir/rtc-cal.bin")" -eq 8
 fi
 
 dfu_serial=$(python3 - "$dfu_port" <<'PY'
@@ -485,20 +504,66 @@ print(ms.group(1))
 PY
 )
 
-capture_dir=$(mktemp -d "$f072_bak_dir/capture.XXXXXXXX")
+capture_dir=$(mktemp -d "$f072_unit_dir/capture.XXXXXXXX")
 dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000:131072 -U "$capture_dir/read1.bin"
 dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000:131072 -U "$capture_dir/read2.bin"
 cmp "$capture_dir/read1.bin" "$capture_dir/read2.bin"
 test "$(wc -c < "$capture_dir/read1.bin")" -eq 131072
-cp "$runtime_info_file" "$f072_bak_dir/$f072_bak_name.info"
-mv -n "$capture_dir/read1.bin" "$f072_bak_dir/$f072_bak_name"
-rm -rf "$capture_dir"
+
+stage_dir="$capture_dir/stage"
+mkdir -p "$stage_dir"
+cp "$runtime_info_file" "$stage_dir/$f072_bak_name.info"
+mv -n "$capture_dir/read1.bin" "$stage_dir/$f072_bak_name"
+if [[ "$rtc_policy" == "swd-rtc-bkp" ]]; then
+  cp "$f072_unit_dir/rtc-bkp.bin" "$stage_dir/rtc-bkp.bin"
+  cp "$f072_unit_dir/rtc-cal.bin" "$stage_dir/rtc-cal.bin"
+fi
 (
-  cd "$f072_bak_dir"
+  cd "$stage_dir"
   sha256sum -- "$f072_bak_name" > "$f072_bak_name.sha256"
   bak_sha=$(awk '{print $1}' "$f072_bak_name.sha256")
   stg_sha=$(dd if="$f072_bak_name" bs=1 skip=$((0x18000)) count=32768 status=none | sha256sum | awk '{print $1}')
   info_sha=$(sha256sum -- "$f072_bak_name.info" | awk '{print $1}')
+  read -r active_slot valid_slots vna_mode_bkp < <(python3 - "$f072_bak_name" "$rtc_policy" <<'PY'
+import pathlib, struct, sys
+raw = pathlib.Path(sys.argv[1]).read_bytes()
+policy = sys.argv[2]
+def c_ok(blob, magic):
+    words = [struct.unpack_from("<I", blob, i)[0] for i in range(0, len(blob) - 4, 4)]
+    s = 0
+    for w in words:
+        s = (((s << 1) | (s >> 31)) & 0xFFFFFFFF) + w
+        s &= 0xFFFFFFFF
+    return struct.unpack_from("<I", blob, 0)[0] == magic and s == struct.unpack_from("<I", blob, len(blob) - 4)[0]
+cfg = raw[0x1F800:0x1F800 + 116]
+cfg_ok = c_ok(cfg, 0x434F4E56)
+backup_on = 1 if (cfg_ok and (struct.unpack_from("<H", cfg, 20)[0] & (1 << 6))) else 0
+valid = []
+for k in range(5):
+    sl = raw[0x18000 + k * 0x1800 : 0x18000 + k * 0x1800 + 4252]
+    if c_ok(sl, 0x434F4E54):
+        sw_pts, cal_pts = struct.unpack_from("<H", sl, 26)[0], struct.unpack_from("<H", sl, 34)[0]
+        if 21 <= sw_pts <= 101 and 2 <= cal_pts <= 101:
+            valid.append(k)
+if policy == "swd-rtc-bkp":
+    bkp0 = struct.unpack_from("<I", pathlib.Path("rtc-bkp.bin").read_bytes(), 0)[0]
+    cand = (bkp0 >> 18) & 0xF
+    if backup_on and bkp0 != 0 and cand in valid:
+        slot = str(cand)
+    else:
+        slot = "0-fallback" if 0 in valid else "none"
+else:
+    if not backup_on:
+        slot = "0-fallback" if 0 in valid else "none"
+    elif not valid:
+        slot = "none"
+    elif valid == [0]:
+        slot = "0-fallback"
+    else:
+        slot = "unknown"
+print(slot, ",".join(map(str, valid)) if valid else "none", backup_on)
+PY
+)
   if [[ "$rtc_policy" == "swd-rtc-bkp" ]]; then
     bkp_file="rtc-bkp.bin"; bkp_bytes=20; bkp_sha=$(sha256sum -- rtc-bkp.bin | awk '{print $1}')
     cal_file="rtc-cal.bin"; cal_bytes=8;  cal_sha=$(sha256sum -- rtc-cal.bin | awk '{print $1}')
@@ -522,6 +587,8 @@ rm -rf "$capture_dir"
     printf 'runtime_info_file=%s\n' "$f072_bak_name.info"
     printf 'runtime_info_sha256=%s\n' "$info_sha"
     printf 'active_slot=%s\n' "$active_slot"
+    printf 'valid_flash_slots=%s\n' "$valid_slots"
+    printf 'vna_mode_backup=%s\n' "$vna_mode_bkp"
     printf 'rtc_policy=%s\n' "$rtc_policy"
     printf 'rtc_bkp_file=%s\n' "$bkp_file"
     printf 'rtc_bkp_bytes=%s\n' "$bkp_bytes"
@@ -533,8 +600,12 @@ rm -rf "$capture_dir"
   chmod a-w "$f072_bak_name" "$f072_bak_name.sha256" "$f072_bak_name.info" "$f072_bak_name.unit"
   sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
   sha256sum --strict -c "$f072_bak_name.sha256"
-  printf '%s  %s[0x18000..0x20000]\n' "$stg_sha" "$f072_bak_name" | tee baseline-storage.sha256
+  printf '%s  %s[0x18000..0x20000]\n' "$stg_sha" "$f072_bak_name" > baseline-storage.sha256
+  chmod a-w baseline-storage.sha256
 )
+# Atomic directory publish: any failure before mv -T leaves $f072_bak_dir absent for collision-free same-day retry.
+mv -T "$stage_dir" "$f072_bak_dir"
+rm -rf "$capture_dir"
 ```
 3. **Authorized write (`27,160 B` app window) — verifies `.unit`, SWD captures (when `swd-rtc-bkp`), DFU layout before & immediately after live pre-write `cmp`, then reads back app & storage:**
 ```bash
@@ -554,7 +625,13 @@ import hashlib, pathlib, sys
 bak_dir, want_u, port, want_name, want_rtc = pathlib.Path(sys.argv[1]), *sys.argv[2:6]
 kv = dict(line.split("=", 1) for line in (bak_dir / f"{want_name}.unit").read_text().splitlines() if "=" in line)
 actual_sha = hashlib.sha256((bak_dir / want_name).read_bytes()).hexdigest()
-info_sha = hashlib.sha256((bak_dir / f"{want_name}.info").read_bytes()).hexdigest()
+info_raw = (bak_dir / f"{want_name}.info").read_bytes()
+info_txt = info_raw.decode("utf-8") if info_raw and b"\x00" not in info_raw else ""
+want_ver = kv.get("runtime_version", "")
+if not info_txt or any(b in info_txt for b in ("NanoVNA-H 4", "STM32F303", "p:401")) \
+   or any(r not in info_txt for r in ("Board: NanoVNA-H", f"Version: {want_ver} [p:101, IF:12k, ADC:192k, Lcd:320x240]", "STM32F072xB")):
+    sys.exit("Invalid or wrong-target .info banner in archive")
+info_sha = hashlib.sha256(info_raw).hexdigest()
 for k, v in [("unit", want_u), ("dfu_port", port), ("geometry_bytes", "131072"), ("page_count", "64"), ("page_bytes", "2048"),
              ("dfu_access", "g"), ("backup_name", want_name), ("backup_sha256", actual_sha),
              ("runtime_info_file", f"{want_name}.info"), ("runtime_info_sha256", info_sha), ("rtc_policy", want_rtc)]:
@@ -625,7 +702,7 @@ Because `LinkedF072` emulates USB CDC queues, ADC/I2S codec tones, I2C ACK/NACKs
    - **Bricked / pre-`__early_init` hardware path (`BOOT0`):** For images that fail before `__early_init`, bridge inspected PCB **`BOOT0`** to **`VDD`** through power-on/reset so STM32 hardware boots directly into `0x1FFFC800` (`0483:df11`), then clear the strap after restore.
 
 ### 8.5 F072 full `131,072 B` internal-flash restore plan & SWD RTC recovery boundary
-Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`), reporting **internal-flash recovery** separately from **`swd-rtc-bkp` backup-domain recovery**: **pre-write abort** leaves flash untouched; **corrupt/mismatched backup or SWD capture, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong `0x08000000 / 64*2048 B / g` layout, or wrong basename/size** aborts before erase/write; **any interrupted write, failed `postflash` app/storage check, failed bench check, or end of session** requires full `131,072 B` restore (`H.bin` `87858bc2...` restores app `0x08000000..0x08017FFF` only, not `0x08018000..` storage):
+Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`), keeping **emergency internal-flash recovery** unblocked by missing/corrupt RTC sidecars and reporting flash vs RTC outcomes separately: **pre-write abort** leaves flash untouched; **corrupt/mismatched flash archive, `.info`, `.unit`, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong `0x08000000 / 64*2048 B / g` layout, or wrong basename/size** aborts before erase/write; under `swd-rtc-bkp`, missing or corrupt `rtc-bkp.bin` / `rtc-cal.bin` emits **`RTC_RECOVERY=pending-or-failed`** and **still executes** the verified `131,072 B` internal-flash restore (`H.bin` `87858bc2...` restores app only, not `0x08018000..` storage):
 ```bash
 set -euo pipefail
 [[ -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
@@ -644,18 +721,24 @@ page = int(mg.group(3)) * {"": 1, "B": 1, "K": 1024, "M": 1048576}[mg.group(4) o
 if not ms or ms.group(1) != serial or not mg or int(mg.group(1), 16) != 0x08000000 or int(mg.group(2)) != 64 or page != 2048 or mg.group(5) != "g":
     sys.exit(f"refusing restore: want serial={serial!r} 0x08000000 64*2048B g, got {l!r}")
 PY
-(
+rtc_evidence_state=$(
   cd "$f072_bak_dir"
   test -f "$f072_bak_name" && test -f "$f072_bak_name.sha256" && test -f "$f072_bak_name.info" && test -f "$f072_bak_name.unit"
   test "$(wc -c < "$f072_bak_name")" -eq 131072
   sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
-  sha256sum --strict -c "$f072_bak_name.sha256"
+  sha256sum --strict --status -c "$f072_bak_name.sha256"
   python3 - "$f072_serial" "$dfu_port" "$dfu_serial" "$f072_bak_name" "$rtc_policy" <<'PY'
 import hashlib, pathlib, sys
 want_u, port, serial, name, want_rtc = sys.argv[1:6]
 kv = dict(line.split("=", 1) for line in open(name + ".unit").read().splitlines() if "=" in line)
 bak_sha = hashlib.sha256(pathlib.Path(name).read_bytes()).hexdigest()
-info_sha = hashlib.sha256(pathlib.Path(name + ".info").read_bytes()).hexdigest()
+info_raw = pathlib.Path(name + ".info").read_bytes()
+info_txt = info_raw.decode("utf-8") if info_raw and b"\x00" not in info_raw else ""
+want_ver = kv.get("runtime_version", "")
+if not info_txt or any(b in info_txt for b in ("NanoVNA-H 4", "STM32F303", "p:401")) \
+   or any(r not in info_txt for r in ("Board: NanoVNA-H", f"Version: {want_ver} [p:101, IF:12k, ADC:192k, Lcd:320x240]", "STM32F072xB")):
+    sys.exit("Invalid or wrong-target .info banner in archive")
+info_sha = hashlib.sha256(info_raw).hexdigest()
 for k, v in [("unit", want_u), ("dfu_port", port), ("dfu_serial", serial), ("geometry_bytes", "131072"),
              ("page_count", "64"), ("page_bytes", "2048"), ("dfu_access", "g"),
              ("backup_name", name), ("backup_sha256", bak_sha),
@@ -664,30 +747,52 @@ for k, v in [("unit", want_u), ("dfu_port", port), ("dfu_serial", serial), ("geo
         sys.exit(f".unit mismatch on {k}: {kv.get(k)!r} != {v!r}")
 if want_rtc not in ("swd-rtc-bkp", "f072-flash-only"):
     sys.exit(f"invalid rtc_policy: {want_rtc!r}")
-if want_rtc == "swd-rtc-bkp":
+if want_rtc == "f072-flash-only":
+    if kv.get("rtc_bkp_sha256") != "none" or kv.get("rtc_cal_sha256") != "none":
+        sys.exit("Unexpected SWD entries under f072-flash-only manifest")
+    print("flash-only")
+else:
+    ok = True
     for key, fname, nbytes in [("rtc_bkp", "rtc-bkp.bin", 20), ("rtc_cal", "rtc-cal.bin", 8)]:
-        raw = pathlib.Path(fname).read_bytes()
+        p = pathlib.Path(fname)
+        if not p.is_file():
+            ok = False; break
+        raw = p.read_bytes()
         if kv.get(f"{key}_file") != fname or len(raw) != nbytes or kv.get(f"{key}_bytes") != str(nbytes) \
            or kv.get(f"{key}_sha256") != hashlib.sha256(raw).hexdigest():
-            sys.exit(f"SWD {fname} manifest/size/digest check failed")
-elif kv.get("rtc_bkp_sha256") != "none" or kv.get("rtc_cal_sha256") != "none":
-    sys.exit("Unexpected SWD entries under f072-flash-only manifest")
+            ok = False; break
+    if not ok:
+        print("WARNING: SWD RTC evidence missing/corrupt; proceeding with emergency internal-flash-only restore", file=sys.stderr)
+        print("pending-or-failed")
+    else:
+        print("ok")
 PY
 )
 restore_dir=$(mktemp -d "$f072_bak_dir/restore.XXXXXXXX")
 dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000 -D "$f072_bak_dir/$f072_bak_name"
 dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000:131072 -U "$restore_dir/restored-full.bin"
 cmp "$f072_bak_dir/$f072_bak_name" "$restore_dir/restored-full.bin"
+echo "INTERNAL_FLASH_RECOVERY=restored"
+if [[ "$rtc_policy" == "swd-rtc-bkp" ]]; then
+  if [[ "$rtc_evidence_state" == "ok" ]]; then
+    echo "RTC_RECOVERY=ready-for-swd-write-and-readback"
+  else
+    echo "RTC_RECOVERY=pending-or-failed"
+  fi
+else
+  echo "RTC_RECOVERY=flash-only"
+fi
 # Hold in DFU on cmp mismatch and retry into a fresh $restore_dir (and retry aborted installs only AFTER full restore passes).
-# Passing `cmp` above establishes ONLY `internal-flash-restored` (0x08000000..0x0801FFFF); report RTC status separately:
-# - If `rtc_policy == "swd-rtc-bkp"` (UNQUALIFIED offline; requires physical SWD bench execution): while halted before boot,
-#   unlock backup access (PWR->CR |= PWR_CR_DBP @ 0x40007000; RTC->WPR = 0xCA, 0x53), write `rtc-bkp.bin` (20 B ->
-#   0x40002850..0x40002860), enter RTC_ISR_INIT (`rtc_v2.c:54-68`), write `RTC->TR` (`0x40002800`) and `RTC->DR` (`0x40002804`)
-#   from `rtc-cal.bin` (or elapsed-adjusted wall time anchored to `rtc-cal.bin`), clear INIT, re-lock WPR, and independently
-#   read back `0x40002850..0x40002860` (`cmp` == `rtc-bkp.bin`) and `TR`+`DR` (`0x40002800`/`0x40002804`). If SWD restore/readback
-#   cannot complete, report `internal-flash-restored / rtc-recovery-pending-or-failed` (emergency flash-only, NOT full SWD completion).
-# - Only AFTER flash `cmp` (and SWD readback when `swd-rtc-bkp`) pass: power cycle OFF/ON (BOOT0 normal / PA2 lever released),
-#   confirm stock C `version` matches `runtime_version` and full `info` matches `$f072_bak_name.info`
-#   (archived `arch-bench-3602` original reports `1.2.50`; later physical C `4837afc` reported `1.2.50-h1`), active LCD,
-#   `cal`/`sweep` & storage match; if `f072-flash-only`, re-apply remembered settings and `time b 0xYYMMDD 0xHHMMSS`.
+# Full SWD path (`rtc_policy == "swd-rtc-bkp"` and `RTC_RECOVERY=ready-for-swd-write-and-readback`; physically UNQUALIFIED offline):
+# while halted before boot, enable backup write access (PWR->CR |= PWR_CR_DBP @ 0x40007000; RTC->WPR = 0xCA, 0x53),
+# write `rtc-bkp.bin` (20 B -> 0x40002850..0x40002860), set RTC_ISR_INIT (`RTC->ISR @ 0x4000280C`), poll
+# `while (!(RTC->ISR & RTC_ISR_INITF))` per `NANOVNA_STM32_F072/rtc_v2.c:54-68`, write `RTC->TR` (`0x40002800`) and
+# `RTC->DR` (`0x40002804`) from `rtc-cal.bin` (or elapsed-adjusted wall time anchored to `rtc-cal.bin`), clear INIT,
+# re-lock `RTC->WPR`, and independently read back `0x40002850..0x40002860` (`cmp == rtc-bkp.bin`) and `TR`+`DR`. If
+# `RTC_RECOVERY=pending-or-failed`, omit SWD writes and report emergency `INTERNAL_FLASH_RECOVERY=restored` separately.
+# Only AFTER flash `cmp` (and SWD write/readback when applicable) pass: power cycle OFF/ON (BOOT0 normal / PA2 lever released),
+# confirm stock C `version` == `runtime_version`, full `info` == `$f072_bak_name.info`, active LCD, `cal`/`sweep` & storage
+# match, AND verify post-stock-boot retained state (`auto_backup_domain_init()` can issue `RCC_BDCR_BDRST` on clock-source
+# change and `load_settings()` reads `BKP0R..4R`, `main.c:1225-1250`, `rtc_v2.c:97-119`; re-apply remembered settings and
+# `time b 0xYYMMDD 0xHHMMSS` when `f072-flash-only` or `RTC_RECOVERY=pending-or-failed`).
 ```
