@@ -35,6 +35,7 @@ impl hal::SystemControl for System {
         cortex_m::peripheral::SCB::sys_reset()
     }
 
+    #[inline(never)] // cold path; keeps a harness-callable symbol like retained vna_dfu
     fn enter_dfu(&mut self) -> ! {
         // USB: FRES + PDWN (CNTR at 0x4000_5C40 bits 0/1).
         wr(0x4000_5C40, 0b11);

@@ -61,12 +61,15 @@ Retained behaviour **not reproduced**, and where it must come back:
    so the draft aliases them (PSP = 0) until L1/L9 teach it
    `__stack_base__`/`__stack_end__` plus provenance.
 3. Entry is still ChibiOS `Reset_Handler` with `--wrap=Vector78`
-   (`rust/boards/build.rs:178-183`) in the retained build. The draft
-   emits a vector table whose first word is `__stack_end__` and expects
-   cortex-m-rt sections, but the names are unverified against the
-   pinned cortex-m-rt 0.7.7 and there is no `__pre_init` yet (stack
-   paint `0x55555555`, CCM zero). That is L4/M1, and until it lands the
-   FEASIBILITY P6 clause "GRAPH reads zero after pre_init" is unproven.
+   (`rust/boards/build.rs:178-183`) in the retained build. Here the
+   section names were verified against the pinned cortex-m-rt 0.7.7
+   `link.x.in` by L4/M1 (the draft lacked KEEP on the exceptions
+   block, hiding missing exception aliases behind `--gc-sections`,
+   plus the `.Reset`/`.HardFault` placement; all fixed in
+   `link_f303.x`), and the stackless assembly `__pre_init` in
+   `src/lib.rs` paints the stack and zeroes CCM. The FEASIBILITY P6
+   clause "GRAPH reads zero after pre_init" is now covered by
+   `checks/boot.py --embassy` (CCM zeroed from a nonzero seed).
 4. `.stack` size is the 4 KiB placeholder from plan §3.3
    (`PROVIDE(__stack_size__ = 0x1000)`), not the P4 `bound.py` result.
 5. The F072-only A24 budget assert (`rust/boards/build.rs:157`) has no
@@ -144,10 +147,10 @@ overflow remained. Case (b) is caught first by the retained
 `spi_buffer` SRAM assert (the GRAPH-only assert would also fire).
 Case (d) is the red-team addition: a rogue symbol in GRAPH's own
 `.ccmram.graph` section passes the case (c) equality but breaks the
-exact 8,062 B span assert. Not yet covered: the Unicorn half of
-FEASIBILITY P6 (GRAPH zero after `pre_init`) — blocked on L4's
-`__pre_init`, item 3 above. The retained `checks/storage-boundary` is
-unchanged and still covers both retained boards.
+exact 8,062 B span assert. The Unicorn half of FEASIBILITY P6
+(GRAPH zero after `pre_init`) is covered since L4/M1 by
+`checks/boot.py --embassy`. The retained `checks/storage-boundary`
+is unchanged and still covers both retained boards.
 
 ## P3 readiness: what is still missing
 
@@ -198,19 +201,28 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 | SPI1+DMA (L7) | 2,000 | — | 2,000 |
 | I2S/audio (L6) | 700 | — | 700 |
 | ADC/DAC/GPIO/EXTI (L7) | 1,400 | — | 1,400 |
-| RTC (L4) | 1,000 | — | 1,000 |
-| Flash port (L4) | 500 | — | 500 |
-| Clock/system/DFU (L4) | 800 | — | 800 |
+| RTC (L4) | 1,000 | see combined | 0 |
+| Flash port (L4) | 500 | see combined | 0 |
+| Clock/system/DFU (L4) | 800 | see combined | 0 |
 | Unassigned margin | 1,616 | — | 1,616 |
-| **Total** | **9,216** | | **9,216** |
+| **Total** | **9,216** | | **6,916** |
 
 | Line | Value (B) |
 |---|---:|
-| Linked slice flash (P3 ELF, `size-report`) | 120,528 |
-| + remaining allowances | 9,216 |
-| = projection | 129,744 |
+| Linked slice flash (P3 ELF, `size-report`) | 122,904 |
+| + remaining allowances | 6,916 |
+| = projection | 129,820 |
 | Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 125,952 while 9,216 outstanding) | arithmetic passes; P3 not yet passed (see below) |
+| Verdict (projection <= ceiling, slice <= 128,252 while 6,916 outstanding) | arithmetic passes; P3 not yet passed (see below) |
+
+L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
+combined) are replaced by one measured release-link delta, because
+the rows landed in shared commits with the `__pre_init`/linker work
+and cannot be split honestly per row: 122,904 − 120,528 (the W1
+slice below) = **+2,376 B measured**, 76 B over the combined 2,300 B
+allowance. The projection absorbs it from the unassigned margin and
+stays 5,348 B under the ceiling. `rust/run check-embassy` carries
+the same 6,916 B remaining figure.
 
 #### P3 slice result (W1, 2026-12-10)
 
@@ -241,16 +253,16 @@ the TIM7 `InterruptExecutor` with one spawned task, the patched
 endpoint read/write futures, and `BufferedUart` construction at the
 production buffer sizes.
 
-Missing call shapes, exactly: the L5 pump tasks that own the USB and
-UART futures (this slice polls each future once and leaks the
-objects); the `BufferedUart` async read/write futures; PAC register
-touches inside the stub drivers (covered by the allowances above,
-except the real TIM2 counter read, factory UID read and flash views);
-the assembly `__pre_init` (stack paint and CCM zero, L4 — the link
-uses cortex-m-rt's `DefaultPreInit`); and the P4 stack size.  Because
-the pump-task futures and `__pre_init` are missing, **P3 is not
-claimed passed**; the arithmetic above is the slice evidence the next
-lane re-runs as those shapes land.
+Missing call shapes, exactly (updated L4/M1): the L5 pump tasks
+that own the USB and UART futures (this slice polls each future once
+and leaks the objects); the `BufferedUart` async read/write futures;
+PAC register touches inside the remaining stub drivers (I2C, SPI,
+ADC/DAC/EXTI, audio, CDC/UART — covered by the allowances above; the
+M1 platform types clock/flash/RTC/system are real since L4); and
+the P4 stack size. The assembly `__pre_init` landed with L4.
+Because the pump-task futures are still missing, **P3 is not
+claimed passed**; the arithmetic above is the slice evidence the
+next lane re-runs as those shapes land.
 
 Each driver landing replaces its allowance with the measured
 release-link delta (same ELF before/after, map attached); the

@@ -97,18 +97,21 @@ check_embassy() {
             echo "$p1_out" | tail -20
         fi
         # P3 slice: release link, then the plan M0 arithmetic on the
-        # size-report numbers (slice + 9,216 B allowances <= 135,168 B;
-        # at least 2,048 B main SRAM free after the stack placeholder).
+        # size-report numbers. L4/M1 landed its drivers, so its three
+        # allowances (RTC 1,000 + flash 500 + clock/system 800 = 2,300 B)
+        # are replaced by the measured link delta in the figure below;
+        # 6,916 B of allowances remain for L5-L8 (board README table).
+        # At least 2,048 B main SRAM free after the stack placeholder.
         local elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy" size_out flash free
         if cargo build --locked --release --target "$h4" -p nanovna-h4-embassy --features instrument >/dev/null 2>&1 && [[ -f $elf ]]; then
             size_out=$(checks/size-report "$elf" "$arm_bin" --package nanovna-h4-embassy --target "$h4" --features instrument --linker-kind retained-lld)
             echo "check-embassy: $size_out"
             flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
             free=$(echo "$size_out" | sed -n 's/.*free below DFU \([0-9]*\) B.*/\1/p' | head -1)
-            if [[ -n $flash && -n $free ]] && (( flash + 9216 <= 135168 && flash <= 125952 && free >= 2048 )); then
-                embassy_pass p3-slice-arithmetic "linked flash $flash B + 9,216 B allowances = $((flash + 9216)) B <= 135,168 B; $free B main SRAM free (P3 not fully passed: missing call shapes are named in the board README)"
+            if [[ -n $flash && -n $free ]] && (( flash + 6916 <= 135168 && flash <= 128252 && free >= 2048 )); then
+                embassy_pass p3-slice-arithmetic "linked flash $flash B + 6,916 B remaining allowances = $((flash + 6916)) B <= 135,168 B; $free B main SRAM free (P3 not fully passed: missing call shapes are named in the board README)"
             else
-                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 125,952 B with 9,216 B outstanding, >= 2,048 B free)"
+                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 128,252 B with 6,916 B outstanding, >= 2,048 B free)"
             fi
             embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound and Unicorn re-pointing still fail below by name)"
         else
@@ -120,8 +123,15 @@ check_embassy() {
     fi
     embassy_fail p4-stack-bound "h4-embassy.toml is a draft with planned symbol names; P4 needs the Embassy release ELF + full-DWARF pair (see profile header)"
 
+    # M1 boot harness: re-pointed and run on the Embassy ELF above
+    # (checks/boot.py --embassy). It prints its own NOT-RUN items.
+    if [[ -n ${elf:-} && -f ${elf:-} ]] && "${BOOT_PYTHON:-python3}" -B checks/boot.py --embassy "$elf"; then
+        embassy_pass repoint-boot "boot.py --embassy ran on the Embassy ELF (reset/pre_init, platform bits, warm/fresh RTC, DIRECT flash/DFU)"
+    else
+        embassy_fail repoint-boot "boot.py --embassy failed or no Embassy ELF (needs BOOT_PYTHON with unicorn, as other Unicorn verbs)"
+    fi
     # Linked Unicorn harnesses: still hooked to ChibiOS symbols today.
-    for harness in boot transport boundary stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch h4_i2c; do
+    for harness in transport boundary stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch h4_i2c; do
         if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]] && grep -qi embassy "checks/$harness.py"; then
             embassy_fail "repoint-$harness" "checks/$harness.py mentions Embassy but this verb does not yet run it on the Embassy ELF; wire it (L9 queued item)"
         else

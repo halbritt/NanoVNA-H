@@ -73,6 +73,7 @@ impl hal::Flash for FlashPort {
         view(&SAVED, address, len)
     }
 
+    #[inline(never)] // cold path; keeps a harness-callable symbol like retained vna_flash_program
     fn erase_page(&mut self, page_address: u32) -> Result<(), ()> {
         if !page_address.is_multiple_of(PAGE) {
             return Err(());
@@ -92,6 +93,7 @@ impl hal::Flash for FlashPort {
         if sr & SR_ERRORS != 0 { Err(()) } else { Ok(()) }
     }
 
+    #[inline(never)] // cold path; keeps a harness-callable symbol like retained vna_flash_program
     fn program(&mut self, address: u32, halfwords: &[u16]) -> Result<(), ()> {
         if !address.is_multiple_of(2) {
             return Err(());

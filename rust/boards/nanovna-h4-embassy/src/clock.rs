@@ -329,6 +329,10 @@ pub fn after_init() {
 
 /// Named stop point for the Unicorn boot harness: reached once, in
 /// `main`, after the platform above is fully set up and before any
-/// later lane (USB, ADC) starts. It does nothing on hardware.
+/// later lane (USB, ADC) starts. `inline(never)` plus the fence keep
+/// the symbol in the release link for the harness to stop on.
 #[unsafe(no_mangle)]
-pub extern "C" fn vna_embassy_platform_ready() {}
+#[inline(never)]
+pub extern "C" fn vna_embassy_platform_ready() {
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
