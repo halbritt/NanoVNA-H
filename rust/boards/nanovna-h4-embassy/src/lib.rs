@@ -27,6 +27,10 @@ pub mod usart;
 #[cfg(target_arch = "arm")]
 pub mod clock;
 #[cfg(target_arch = "arm")]
+pub mod gpio;
+#[cfg(target_arch = "arm")]
+pub mod spi;
+#[cfg(target_arch = "arm")]
 pub mod flash;
 #[cfg(target_arch = "arm")]
 pub mod i2c;
