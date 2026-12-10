@@ -180,6 +180,45 @@ assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
   `send`); those intermediate states rely on the runners' `events.log`
   receipts.
 
+### Per-scenario coverage (F303 / H4)
+
+- **`S0_h4`** (`scenarios/S0_h4.scn`, via `tests/host-sim/run verify-f303` and
+  `check`): 401-point sweep (`10..12 MHz`, `dut tone refl=0.5 trans=0.8`),
+  480×320 ST7796S framebuffer (`boot`, `main`, with non-zero H4-only pixels at
+  `x >= 320` and `y >= 240`), 307,200-byte raw `capture`, `scan`/`data 0`/`data 1`
+  against analytical tone expectations, and 116,736-byte F303 flash (`save 0`,
+  `saveconfig`, `P-CHECKSUM`). Verified by `py/verify_f303.py` (default
+  `--mode s0-h4`) plus live F072 substitution rejection and 10 mutation controls.
+- **`S0_h4_rle8`** (`scenarios/S0_h4_rle8.scn`, via `tests/host-sim/run verify-f303`
+  and `check`): F303 compressed capture (`capture 1` and non-numeric alias
+  `capture rle`, matching stock `__CAPTURE_RLE8__`) alongside raw `capture` on
+  three states: default palette (`default.rgb565`), custom colliding `color`
+  edits before redraw (`unmapped.rgb565`, exercising real off-palette pixels
+  falling back to index `0` and black `0x0000` matching first-match index `4`),
+  and post-redraw custom palette (`custom.rgb565`, exercising colliding index
+  selection `6 -> 2` and `saveconfig` `Config.palette` persistence). Verified by
+  `py/verify_f303.py --mode rle8` (1,600 ordered `RAMRD` rows, wire framing,
+  palette bytes/indices, PackBits decode, `color` reply check, flash palette
+  reconciliation, live F072 rejection, and 7 mutation controls).
+- **Compiled stock C H4 capture comparison** (`py/verify_f303_capture_c.py` and
+  `tests/host-sim/run verify-f303-capture-c`): runs compiled, pinned stock F303
+  `H4.elf` (`cb6427c9`, verified by raw image SHA-256 via `arm-none-eabi-objcopy`)
+  in Unicorn over `tests/reference-c/arm_emu.py` on the exact matched
+  framebuffer and effective palette (`cmd_capture(0, 0)` for raw `capture`;
+  `cmd_color` + `cmd_capture(1, argv)` -> `capture_rle8()` for `capture 1` and
+  `capture rle` on `default`, `unmapped`, and `custom`), checking framing,
+  palette bytes/indices, row lengths, PackBits content, complete wire stream,
+  ordered `RAMRD` row CRCs, and discriminating controls (raw `row-swap` and
+  `pixel-byte-swap`; RLE8 `rle8-row-swap`, `rle8-pixel-byte-swap`,
+  `rle8-palette-entry-change`, `rle8-palette-duplicate-order`,
+  `rle8-packbits-reencode-equivalent`, and 5 `rle8-framing` rejections).
+  Preserves any first mismatch without canonicalization (`rle8-mismatch-*.json`
+  and raw dumps). **Model scope limits**: executes the compiled C command
+  handlers from post-init `config` with immediate SPI1/DMA1 completion and an
+  accepting `shell_write` sink; does not cover C shell line parsing, USB CDC
+  packetization, ChibiOS interrupts/concurrency, or physical ST7796S panel
+  timing.
+
 ### Common coverage and non-claims
 
 - **Checked across all scenarios**: scenario SHA-256 digest and integer
@@ -213,8 +252,9 @@ assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
     (only the narrow Group 1 pre-send `+400`-tick boot window checks timestamps
     when accepting the extra free-running sweep points in `(t_c_win, t_r_win]`).
   - **No untaken-command or untaken-board equivalence**: only exercised
-    directives on the scenario's board are checked (slice-1 Rust runner wires
-    `F072` only).
+    directives on the scenario's board are checked (`compare.py` compares F072
+    against T12a C host oracle; F303 / H4 uses `verify_f303.py` and compiled
+    stock C `verify_f303_capture_c.py`).
   - **No ARM or physical-device behavior**: host x86-64 runs do not prove ARM
     codegen/ABI/soft-float/FPU (T12 Unicorn) or retained hardware/ISR behavior
     (T16 hardware).

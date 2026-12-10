@@ -1,0 +1,61 @@
+nanovna-scenario 1
+scenario S0_h4_rle8
+board F303
+dut tone refl=0.5 trans=0.8
+
+run until console-wait
+run for 1s
+
+send "sweep 10000000 12000000 401\r"
+run until console-wait
+
+send "scan 10000000 12000000 401 7\r"
+run until console-wait
+
+run for 500ms
+frame default
+
+send "capture\r"
+run until console-wait
+expect-capture
+
+send "capture 1\r"
+run until console-wait
+
+send "capture rle\r"
+run until console-wait
+
+send "pause\r"
+run until console-wait
+expect-reply ""
+
+send "color 0 0x081018\r"
+run until console-wait
+expect-reply ""
+
+send "color 6 0x808080\r"
+run until console-wait
+expect-reply ""
+
+send "color 27 0xabcdef\r"
+run until console-wait
+expect-reply ""
+
+frame unmapped
+send "capture 1\r"
+run until console-wait
+
+run for 500ms
+frame custom
+send "capture 1\r"
+run until console-wait
+
+send "color\r"
+run until console-wait
+
+send "saveconfig\r"
+run until console-wait
+expect-reply "Config saved\r\n"
+expect-flash record at=0x0803f800 size=116 magic=0x434f4e56
+
+end

@@ -48,6 +48,82 @@ S0_H4_COMMANDS = [
     b"save 6",
     b"saveconfig",
 ]
+RLE8_MAGIC = 0x4D42
+RLE8_BPP = 8
+RLE8_COMPRESSION = 1
+RLE8_PALETTE_ENTRIES = 32
+RLE8_PALETTE_BYTES = RLE8_PALETTE_ENTRIES * 2
+RLE8_HEADER_BYTES = 10
+H4_CONFIG_PALETTE_OFFSET = 30
+
+S0_H4_RLE8_COMMANDS = [
+    b"sweep 10000000 12000000 401",
+    b"scan 10000000 12000000 401 7",
+    b"capture",
+    b"capture 1",
+    b"capture rle",
+    b"pause",
+    b"color 0 0x081018",
+    b"color 6 0x808080",
+    b"color 27 0xabcdef",
+    b"capture 1",
+    b"capture 1",
+    b"color",
+    b"saveconfig",
+]
+S0_H4_RLE8_COLOR_CMDS = [
+    ("0", "0x081018"),
+    ("6", "0x808080"),
+    ("27", "0xabcdef"),
+]
+
+
+def c_rgb565(r: int, g: int, b: int) -> int:
+    return (((g & 0x1C) << 11) | ((b & 0xF8) << 5) | (r & 0xF8) | ((g & 0xE0) >> 5)) & 0xFFFF
+
+
+def c_rgbhex(rgb24: int) -> int:
+    return (
+        (((rgb24 & 0x001C00) << 3)
+         | ((rgb24 & 0x0000F8) << 5)
+         | ((rgb24 & 0xF80000) >> 16)
+         | ((rgb24 & 0x00E000) >> 13))
+        & 0xFFFF
+    )
+
+
+def c_hexrgb(pixel: int) -> int:
+    return (
+        (((pixel >> 3) & 0x001C00)
+         | ((pixel >> 5) & 0x0000F8)
+         | ((pixel << 16) & 0xF80000)
+         | ((pixel << 13) & 0x00E000))
+        & 0xFFFFFF
+    )
+
+
+# cb6427c:nanovna.h:1259-1287 LCD_DEFAULT_PALETTE (entries 27..31 are 0).
+H4_DEFAULT_PALETTE = tuple(
+    [
+        c_rgb565(r, g, b)
+        for r, g, b in (
+            (0, 0, 0), (255, 255, 255), (128, 128, 128), (230, 230, 230),
+            (0, 0, 0), (210, 210, 210), (255, 255, 0), (0, 255, 255),
+            (0, 255, 0), (255, 0, 255), (255, 0, 0), (0, 0, 255),
+            (31, 227, 0), (255, 0, 0), (128, 255, 128), (255, 255, 255),
+            (128, 128, 128), (0, 0, 255), (196, 196, 196), (0, 0, 0),
+            (255, 255, 255), (255, 255, 255), (96, 96, 96), (31, 227, 0),
+            (255, 0, 0), (0, 0, 192), (0, 0, 0),
+        )
+    ]
+    + [0] * 5
+)
+H4_DEFAULT_PALETTE_BYTES = struct.pack(f"<{RLE8_PALETTE_ENTRIES}H", *H4_DEFAULT_PALETTE)
+_custom_pal = list(H4_DEFAULT_PALETTE)
+for _idx_s, _rgb_s in S0_H4_RLE8_COLOR_CMDS:
+    _custom_pal[int(_idx_s, 0)] = c_rgbhex(int(_rgb_s, 0))
+H4_CUSTOM_PALETTE = tuple(_custom_pal)
+H4_CUSTOM_PALETTE_BYTES = struct.pack(f"<{RLE8_PALETTE_ENTRIES}H", *H4_CUSTOM_PALETTE)
 H4_FLASH_START = 0x0802_3800
 H4_FLASH_SIZE = 116_736  # 7 * 0x4000 + 0x0800
 H4_SLOT_SIZE = 0x4000
@@ -189,6 +265,193 @@ def parse_console_replies(raw: bytes, cmds: list[bytes], capture_len: int, error
             pos += capture_len
             if not raw.startswith(PROMPT, pos):
                 errors.append(f"console.bin: capture not followed by 'ch> ' at byte {pos}")
+                return replies
+            pos += len(PROMPT)
+        else:
+            nxt = raw.find(PROMPT, pos)
+            if nxt < 0:
+                errors.append(f"console.bin: cmd[{cidx}] {cmd!r} missing terminating 'ch> ' prompt")
+                return replies
+            replies[cidx] = raw[pos:nxt]
+            pos = nxt + len(PROMPT)
+    if pos != len(raw):
+        errors.append(f"console.bin: {len(raw) - pos} trailing bytes after last prompt")
+    return replies
+
+
+def parse_rle8_stream(
+    raw: bytes,
+    start: int = 0,
+    *,
+    expected_w: int = H4_WIDTH,
+    expected_h: int = H4_HEIGHT,
+) -> tuple[dict[str, object], int]:
+    """Strictly parse one `capture <arg>` RLE8 stream starting at `start`."""
+    if start + RLE8_HEADER_BYTES > len(raw):
+        raise ValueError(f"RLE8 header truncated at byte {start} (len={len(raw)})")
+    sig, w, h, bpp, comp, pal_bytes = struct.unpack_from("<HHHBBH", raw, start)
+    if sig != RLE8_MAGIC:
+        raise ValueError(f"RLE8 header signature 0x{sig:04x} != 0x{RLE8_MAGIC:04x}")
+    if (w, h) != (expected_w, expected_h):
+        raise ValueError(f"RLE8 dimensions {w}x{h} != expected {expected_w}x{expected_h}")
+    if bpp != RLE8_BPP or comp != RLE8_COMPRESSION:
+        raise ValueError(f"RLE8 format bpp={bpp} comp={comp} != ({RLE8_BPP}, {RLE8_COMPRESSION})")
+    if pal_bytes != RLE8_PALETTE_BYTES:
+        raise ValueError(f"RLE8 palette byte count {pal_bytes} != {RLE8_PALETTE_BYTES}")
+    pos = start + RLE8_HEADER_BYTES
+    if pos + pal_bytes > len(raw):
+        raise ValueError(f"RLE8 palette truncated at byte {pos}")
+    palette_bytes = raw[pos : pos + pal_bytes]
+    palette_u16 = struct.unpack(f"<{RLE8_PALETTE_ENTRIES}H", palette_bytes)
+    pos += pal_bytes
+
+    row_offsets: list[int] = []
+    row_lengths: list[int] = []
+    row_payloads: list[bytes] = []
+    row_indices: list[bytes] = []
+    lit_pkts = 0
+    rle_pkts = 0
+    max_lit = 0
+    min_rle = 999
+    max_rle = 0
+    for y in range(h):
+        if pos + 2 > len(raw):
+            raise ValueError(f"RLE8 row {y} length prefix truncated at byte {pos}")
+        row_offsets.append(pos - start)
+        (rlen,) = struct.unpack_from("<H", raw, pos)
+        pos += 2
+        if rlen == 0 or pos + rlen > len(raw):
+            raise ValueError(f"RLE8 row {y} invalid/truncated length {rlen} at byte {pos}")
+        row_data = raw[pos : pos + rlen]
+        pos += rlen
+        rp = 0
+        decoded = bytearray()
+        while rp < rlen:
+            hdr = struct.unpack_from("<b", row_data, rp)[0]
+            rp += 1
+            if hdr == -128:
+                raise ValueError(f"RLE8 row {y} emitted PackBits -128 NOP at row byte {rp - 1}")
+            if hdr >= 0:
+                n = hdr + 1
+                if rp + n > rlen:
+                    raise ValueError(f"RLE8 row {y} literal packet overruns row ({rp}+{n} > {rlen})")
+                lit_pkts += 1
+                if n > max_lit:
+                    max_lit = n
+                decoded.extend(row_data[rp : rp + n])
+                rp += n
+            else:
+                n = 1 - hdr
+                if rp >= rlen:
+                    raise ValueError(f"RLE8 row {y} RLE packet missing repeat byte at row byte {rp}")
+                rle_pkts += 1
+                if n < min_rle:
+                    min_rle = n
+                if n > max_rle:
+                    max_rle = n
+                decoded.extend(bytes([row_data[rp]]) * n)
+                rp += 1
+        if len(decoded) != w:
+            raise ValueError(f"RLE8 row {y} decoded {len(decoded)} pixels != {w}")
+        if any(idx >= RLE8_PALETTE_ENTRIES for idx in decoded):
+            bad = next(idx for idx in decoded if idx >= RLE8_PALETTE_ENTRIES)
+            raise ValueError(f"RLE8 row {y} palette index {bad} >= {RLE8_PALETTE_ENTRIES}")
+        row_lengths.append(rlen)
+        row_payloads.append(row_data)
+        row_indices.append(bytes(decoded))
+
+    parsed: dict[str, object] = {
+        "header": {"signature": sig, "width": w, "height": h, "bpp": bpp, "compression": comp, "palette_bytes": pal_bytes},
+        "palette_bytes": palette_bytes,
+        "palette_u16": palette_u16,
+        "row_offsets": row_offsets,
+        "row_lengths": row_lengths,
+        "row_payloads": row_payloads,
+        "row_indices": row_indices,
+        "stream_bytes": raw[start:pos],
+        "lit_packets": lit_pkts,
+        "rle_packets": rle_pkts,
+        "max_lit": max_lit,
+        "min_rle": min_rle if rle_pkts else 0,
+        "max_rle": max_rle,
+    }
+    return parsed, pos
+
+
+def frame_to_palette_indices(frame: bytes, palette_u16: tuple[int, ...], width: int = H4_WIDTH, height: int = H4_HEIGHT) -> tuple[list[bytes], int]:
+    """Map an RGB565 framebuffer to first-matching palette indices (unmapped -> 0)."""
+    first_idx: dict[int, int] = {}
+    for idx, color in enumerate(palette_u16):
+        first_idx.setdefault(color, idx)
+    row_stride = width * 2
+    rows: list[bytes] = []
+    unmapped = 0
+    for y in range(height):
+        row = bytearray(width)
+        base = y * row_stride
+        for x in range(width):
+            (px,) = struct.unpack_from("<H", frame, base + x * 2)
+            idx = first_idx.get(px)
+            if idx is None:
+                unmapped += 1
+                idx = 0
+            row[x] = idx
+        rows.append(bytes(row))
+    return rows, unmapped
+
+
+def decode_rle8_to_rgb565(parsed: dict[str, object]) -> bytes:
+    palette_u16 = parsed["palette_u16"]
+    out = bytearray()
+    for row in parsed["row_indices"]:
+        for idx in row:
+            out.extend(struct.pack("<H", palette_u16[idx]))
+    return bytes(out)
+
+
+def parse_console_replies_rle8(
+    raw: bytes,
+    cmds: list[bytes],
+    raw_capture_len: int,
+    errors: list[str],
+    *,
+    expected_w: int = H4_WIDTH,
+    expected_h: int = H4_HEIGHT,
+) -> dict[int, bytes]:
+    idx = raw.find(PROMPT)
+    if idx < 0:
+        errors.append("console.bin: missing initial 'ch> ' prompt")
+        return {}
+    pos = idx + len(PROMPT)
+    replies: dict[int, bytes] = {}
+    for cidx, cmd in enumerate(cmds):
+        echo = cmd + b"\r\n"
+        if not raw.startswith(echo, pos):
+            errors.append(
+                f"console.bin: cmd[{cidx}] {cmd!r} echo mismatch at byte {pos}: got {raw[pos:pos+40]!r}"
+            )
+            return replies
+        pos += len(echo)
+        if cmd == b"capture":
+            if pos + raw_capture_len + len(PROMPT) > len(raw):
+                errors.append(f"console.bin: raw capture truncated at byte {pos}")
+                return replies
+            replies[cidx] = raw[pos : pos + raw_capture_len]
+            pos += raw_capture_len
+            if not raw.startswith(PROMPT, pos):
+                errors.append(f"console.bin: raw capture not followed by 'ch> ' at byte {pos}")
+                return replies
+            pos += len(PROMPT)
+        elif cmd.startswith(b"capture "):
+            try:
+                parsed, end_pos = parse_rle8_stream(raw, pos, expected_w=expected_w, expected_h=expected_h)
+            except ValueError as exc:
+                errors.append(f"console.bin: cmd[{cidx}] {cmd!r} {exc}")
+                return replies
+            replies[cidx] = parsed["stream_bytes"]
+            pos = end_pos
+            if not raw.startswith(PROMPT, pos):
+                errors.append(f"console.bin: cmd[{cidx}] {cmd!r} RLE8 stream not followed by 'ch> ' at byte {pos}")
                 return replies
             pos += len(PROMPT)
         else:
@@ -811,11 +1074,318 @@ def run_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, work_d
     )
 
 
+def verify_rle8_bundle(
+    bundle: Path,
+    scenario_path: Path,
+    expected_spi_timing: str | None = None,
+) -> tuple[list[str], dict[str, object]]:
+    """Verify an `S0_h4_rle8.scn` host-sim bundle against the independent H4 RLE8 contract."""
+    errors: list[str] = []
+    stats: dict[str, object] = {}
+
+    verify_sha256sums(bundle, errors)
+
+    man_path = bundle / "manifest.json"
+    if not man_path.is_file():
+        errors.append("missing manifest.json")
+        return errors, stats
+    man = json.loads(man_path.read_text("utf-8"))
+    scn_sha = hashlib.sha256(scenario_path.read_bytes()).hexdigest()
+    if man.get("schema") != "nanovna-host-sim/1":
+        errors.append(f"manifest schema {man.get('schema')!r} != 'nanovna-host-sim/1'")
+    if man.get("board") != "F303":
+        errors.append(f"manifest board {man.get('board')!r} != 'F303'")
+    if type(man.get("exit_status")) is not int or man.get("exit_status") != 0:
+        errors.append(f"manifest exit_status {man.get('exit_status')!r} != 0")
+    if man.get("scenario_sha256") != scn_sha:
+        errors.append(f"manifest scenario_sha256 {man.get('scenario_sha256')!r} != {scn_sha}")
+    if expected_spi_timing is not None and man.get("spi_timing") != expected_spi_timing:
+        errors.append(f"manifest spi_timing {man.get('spi_timing')!r} != {expected_spi_timing!r}")
+
+    ev_lines = (bundle / "events.log").read_text("utf-8").splitlines()
+    if not any(l == "0 board F303" for l in ev_lines):
+        errors.append("events.log missing '0 board F303'")
+    flash_receipts: list[tuple[int, int, int, int]] = []
+    saw_capture_pass = False
+    for idx, line in enumerate(ev_lines, 1):
+        if not re.match(r"^\d+ ", line):
+            errors.append(f"events.log:{idx}: missing numeric tick prefix")
+        if " FAIL " in line or line.endswith(" FAIL") or "-> FAIL" in line:
+            errors.append(f"events.log:{idx}: failure recorded: {line}")
+        if " expect-flash " in line:
+            fm = FLASH_RECEIPT_RE.fullmatch(line)
+            if not fm:
+                errors.append(f"events.log:{idx}: malformed expect-flash receipt: {line}")
+            else:
+                flash_receipts.append(
+                    (int(fm.group(1), 16), int(fm.group(2), 10), int(fm.group(3), 16), int(fm.group(4), 16))
+                )
+        if f"expect-capture -> pass {H4_FRAME_BYTES} bytes equal the framebuffer" in line:
+            saw_capture_pass = True
+    if not saw_capture_pass:
+        errors.append(f"events.log missing 'expect-capture -> pass {H4_FRAME_BYTES} bytes equal the framebuffer'")
+
+    frames: dict[str, bytes] = {}
+    for fname in ("default", "unmapped", "custom"):
+        rgb = (bundle / f"{fname}.rgb565").read_bytes()
+        ppm = (bundle / f"{fname}.ppm").read_bytes()
+        frames[fname] = rgb
+        if len(rgb) != H4_FRAME_BYTES:
+            errors.append(f"{fname}.rgb565 size {len(rgb)} != {H4_FRAME_BYTES}")
+        elif not rgb565_matches_ppm(rgb, ppm, H4_WIDTH, H4_HEIGHT):
+            errors.append(f"{fname}.ppm does not match {fname}.rgb565 (480x320)")
+    if len(frames["default"]) == H4_FRAME_BYTES and frames["default"] != frames["unmapped"]:
+        errors.append("unmapped.rgb565 unexpectedly changed before redraw")
+    if len(frames["custom"]) == H4_FRAME_BYTES and frames["custom"] == frames["unmapped"]:
+        errors.append("custom.rgb565 did not redraw after custom color change")
+
+    # Verify lcd.trace: 5 * 320 ordered single-row RAMRD windows CRC-matched to their frames.
+    lcd_lines = (bundle / "lcd.trace").read_text("utf-8").splitlines()
+    ramrd_windows: list[tuple[int, int, int, int, int, int]] = []
+    for line in lcd_lines:
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            errors.append(f"lcd.trace malformed line: {line!r}")
+            break
+        body = parts[1]
+        if body.startswith("36 ") and body != "36 28":
+            errors.append(f"lcd.trace unexpected MADCTL: {body!r}")
+        elif body == "2E" or body.startswith("2E "):
+            rm = RAMRD_RE.fullmatch(body)
+            if not rm:
+                errors.append(f"lcd.trace malformed RAMRD line: {body!r}")
+            else:
+                ramrd_windows.append(
+                    (int(rm.group(1)), int(rm.group(2)), int(rm.group(3)),
+                     int(rm.group(4)), int(rm.group(5)), int(rm.group(6), 16))
+                )
+    expected_frame_seq = ["default", "default", "default", "unmapped", "custom"]
+    want_ramrd = len(expected_frame_seq) * H4_HEIGHT
+    if len(ramrd_windows) != want_ramrd:
+        errors.append(f"lcd.trace RAMRD count mismatch: expected {want_ramrd} ordered rows, got {len(ramrd_windows)}")
+    elif all(len(frames[k]) == H4_FRAME_BYTES for k in ("default", "unmapped", "custom")):
+        row_stride = H4_WIDTH * 2
+        verified_rows = 0
+        for cap_idx, fname in enumerate(expected_frame_seq):
+            fb = frames[fname]
+            for row_idx in range(H4_HEIGHT):
+                x0, x1, y0, y1, px, crc = ramrd_windows[cap_idx * H4_HEIGHT + row_idx]
+                if (x0, x1, y0, y1, px) != (0, H4_WIDTH - 1, row_idx, row_idx, H4_WIDTH):
+                    errors.append(
+                        f"lcd.trace capture#{cap_idx} RAMRD row {row_idx} geometry/order mismatch: "
+                        f"got x={x0}..{x1} y={y0}..{y1} px={px}"
+                    )
+                    break
+                want_crc = zlib.crc32(fb[row_idx * row_stride : (row_idx + 1) * row_stride]) & 0xFFFFFFFF
+                if crc != want_crc:
+                    errors.append(
+                        f"lcd.trace capture#{cap_idx} ({fname}) RAMRD row {row_idx} CRC 0x{crc:08x} != 0x{want_crc:08x}"
+                    )
+                    break
+                verified_rows += 1
+            if errors:
+                break
+        stats["lcd_ramrd_verified_rows"] = verified_rows
+
+    # Verify flash.bin effective Config.palette and checksum receipt.
+    flash = (bundle / "flash.bin").read_bytes()
+    flash_pal_bytes: bytes | None = None
+    if len(flash) != H4_FLASH_SIZE:
+        errors.append(f"flash.bin size {len(flash)} != {H4_FLASH_SIZE}")
+    else:
+        cfg_off = H4_CONFIG_ADDR - H4_FLASH_START
+        cfg = flash[cfg_off : cfg_off + H4_CONFIG_SIZE]
+        (c_magic,) = struct.unpack_from("<I", cfg, 0)
+        (c_stored,) = struct.unpack_from("<I", cfg, H4_CONFIG_SIZE - 4)
+        c_calc = p_checksum(cfg[:-4])
+        flash_pal_bytes = cfg[H4_CONFIG_PALETTE_OFFSET : H4_CONFIG_PALETTE_OFFSET + RLE8_PALETTE_BYTES]
+        if c_magic != H4_CONFIG_MAGIC:
+            errors.append(f"flash config magic 0x{c_magic:08x} != 0x{H4_CONFIG_MAGIC:08x}")
+        if c_stored != c_calc:
+            errors.append(f"flash config checksum 0x{c_stored:08x} != P-CHECKSUM 0x{c_calc:08x}")
+        if flash_pal_bytes != H4_CUSTOM_PALETTE_BYTES:
+            errors.append("flash config palette bytes != expected custom H4 palette")
+        if len(flash_receipts) != 1 or flash_receipts[0] != (H4_CONFIG_ADDR, H4_CONFIG_SIZE, H4_CONFIG_MAGIC, c_stored):
+            errors.append(f"events.log config flash receipt mismatch: {flash_receipts!r}")
+        stats["config_checksum"] = f"0x{c_stored:08x}"
+
+    # Verify wire-framed console replies (raw capture + 4 compressed captures + color dump).
+    console_raw = (bundle / "console.bin").read_bytes()
+    replies = parse_console_replies_rle8(console_raw, S0_H4_RLE8_COMMANDS, H4_FRAME_BYTES, errors)
+    if 2 in replies and replies[2] != frames["default"]:
+        errors.append("raw capture reply != default.rgb565")
+    if 3 in replies and 4 in replies and replies[3] != replies[4]:
+        errors.append("capture rle reply differs from capture 1 reply on identical default frame")
+
+    capture_specs = [
+        (3, "default", frames["default"], H4_DEFAULT_PALETTE_BYTES, False),
+        (9, "unmapped", frames["unmapped"], H4_CUSTOM_PALETTE_BYTES, True),
+        (10, "custom", frames["custom"], H4_CUSTOM_PALETTE_BYTES, False),
+    ]
+    rle_stats: dict[str, object] = {}
+    for cmd_idx, label, fb, want_pal_bytes, expect_unmapped in capture_specs:
+        if cmd_idx not in replies or len(fb) != H4_FRAME_BYTES:
+            continue
+        parsed, _ = parse_rle8_stream(replies[cmd_idx], 0)
+        if parsed["palette_bytes"] != want_pal_bytes:
+            errors.append(f"{label} RLE8 palette bytes != expected effective palette")
+        if label in ("unmapped", "custom") and flash_pal_bytes is not None and parsed["palette_bytes"] != flash_pal_bytes:
+            errors.append(f"{label} RLE8 palette bytes != flash.bin Config.palette")
+        want_rows, unmapped_px = frame_to_palette_indices(fb, parsed["palette_u16"])
+        if expect_unmapped and unmapped_px == 0:
+            errors.append(f"{label} framebuffer unexpectedly has 0 off-palette pixels")
+        if not expect_unmapped and unmapped_px != 0:
+            errors.append(f"{label} framebuffer unexpectedly has {unmapped_px} off-palette pixels")
+        for y, (got_row, want_row) in enumerate(zip(parsed["row_indices"], want_rows)):
+            if got_row != want_row:
+                x = next(i for i, (a, b) in enumerate(zip(got_row, want_row)) if a != b)
+                errors.append(
+                    f"{label} RLE8 decoded palette index mismatch at row {y} col {x}: got {got_row[x]}, want {want_row[x]}"
+                )
+                break
+        if not expect_unmapped and decode_rle8_to_rgb565(parsed) != fb:
+            errors.append(f"{label} RLE8 lossless RGB565 decode != {label}.rgb565")
+        used = sorted({b for row in parsed["row_indices"] for b in row})
+        if label == "custom" and 6 in used:
+            errors.append("custom colliding palette unexpectedly emitted index 6 instead of first-match index 2")
+        rle_stats[label] = {
+            "bytes": len(replies[cmd_idx]),
+            "unmapped_pixels": unmapped_px,
+            "used_indices": used,
+            "lit_packets": parsed["lit_packets"],
+            "rle_packets": parsed["rle_packets"],
+        }
+    stats["rle8"] = rle_stats
+
+    if 11 in replies:
+        want_color_lines = [b"usage: color {id} {rgb24}"] + [
+            f" {i:2d}: 0x{c_hexrgb(c):06X}".encode("ascii") for i, c in enumerate(H4_CUSTOM_PALETTE)
+        ]
+        want_color = b"\r\n".join(want_color_lines) + b"\r\n"
+        if replies[11] != want_color:
+            errors.append("color command reply does not match expected custom 32-entry RGB24 palette")
+    if 12 in replies and replies[12] != b"Config saved\r\n":
+        errors.append(f"saveconfig reply {replies[12]!r} != b'Config saved\\r\\n'")
+    return errors, stats
+
+
+def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, work_dir: Path) -> None:
+    shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    base_errs, _ = verify_rle8_bundle(bundle, scenario_path)
+    if base_errs:
+        raise SystemExit(f"verify_f303 rle8 self-check: baseline bundle failed: {base_errs}")
+
+    # Live F072 substitution control on S0_h4_rle8.scn.
+    scn_text = scenario_path.read_text("utf-8")
+    f072_scn = work_dir / "S0_h4_rle8_on_F072.scn"
+    f072_text = scn_text.replace("board F303\n", "board F072\n", 1)
+    assert f072_text != scn_text
+    f072_scn.write_text(f072_text, "utf-8")
+    f072_dir = work_dir / "f072_ctrl_out"
+    proc = subprocess.run(
+        [str(host_sim_bin), "run", "--spi-timing", "zero-tick", str(f072_scn), str(f072_dir)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 1:
+        raise SystemExit(f"RLE8 F072 substitution control expected exit 1, got {proc.returncode}")
+    f072_errs, _ = verify_rle8_bundle(f072_dir, f072_scn)
+    if len(f072_errs) < 4:
+        raise SystemExit(f"RLE8 F072 substitution bundle produced too few verifier errors: {f072_errs}")
+
+    # Re-hashed mutation controls targeting RLE8 framing, palette, PackBits indices, and RAMRD.
+    def check_mut(name: str, fn, needle: str) -> None:
+        mdir = work_dir / f"mut_{name}"
+        shutil.copytree(bundle, mdir)
+        fn(mdir)
+        rehash_bundle(mdir)
+        errs, _ = verify_rle8_bundle(mdir, scenario_path)
+        if not errs or not any(needle in e for e in errs):
+            raise SystemExit(f"verify_f303 rle8 mutant {name!r} missed {needle!r}; got {errs}")
+
+    def locate_capture_rle(raw: bytes, marker: bytes, occurrence: int = 0) -> int:
+        pos = -1
+        for _ in range(occurrence + 1):
+            pos = raw.index(marker, pos + 1)
+        return pos + len(marker)
+
+    def mut_bad_magic(d: Path) -> None:
+        raw = bytearray((d / "console.bin").read_bytes())
+        off = locate_capture_rle(bytes(raw), b"ch> capture 1\r\n", 0)
+        raw[off] ^= 1
+        (d / "console.bin").write_bytes(bytes(raw))
+
+    def mut_bad_pal_size(d: Path) -> None:
+        raw = bytearray((d / "console.bin").read_bytes())
+        off = locate_capture_rle(bytes(raw), b"ch> capture 1\r\n", 0)
+        raw[off + 8] = 62
+        (d / "console.bin").write_bytes(bytes(raw))
+
+    def mut_pal_byte(d: Path) -> None:
+        raw = bytearray((d / "console.bin").read_bytes())
+        off = locate_capture_rle(bytes(raw), b"ch> capture 1\r\n", 0)
+        raw[off + 10 + 12] ^= 0xFF
+        (d / "console.bin").write_bytes(bytes(raw))
+
+    def mut_capture_rle_diff(d: Path) -> None:
+        raw = bytearray((d / "console.bin").read_bytes())
+        off = locate_capture_rle(bytes(raw), b"ch> capture rle\r\n", 0)
+        raw[off + 10 + 54] ^= 1
+        (d / "console.bin").write_bytes(bytes(raw))
+
+    def mut_row_len_corrupt(d: Path) -> None:
+        raw = bytearray((d / "console.bin").read_bytes())
+        off = locate_capture_rle(bytes(raw), b"ch> capture 1\r\n", 0)
+        (rlen,) = struct.unpack_from("<H", raw, off + 74)
+        struct.pack_into("<H", raw, off + 74, rlen + 1)
+        (d / "console.bin").write_bytes(bytes(raw))
+
+    def mut_packbits_idx(d: Path) -> None:
+        raw = bytearray((d / "console.bin").read_bytes())
+        off = locate_capture_rle(bytes(raw), b"ch> capture 1\r\n", 2)
+        # Flip first encoded pixel value byte in row 0 (offset 74=len, 76=hdr, 77=pixel idx).
+        raw[off + 77] ^= 1
+        (d / "console.bin").write_bytes(bytes(raw))
+
+    def mut_ramrd_crc(d: Path) -> None:
+        lines = (d / "lcd.trace").read_text("utf-8").splitlines(keepends=True)
+        seen = 0
+        for idx, line in enumerate(lines):
+            if " 2E x=0..479 y=0..0 px=480 crc=" in line:
+                seen += 1
+                if seen == 5:
+                    m = re.search(r"crc=([0-9a-f]{8})", line)
+                    assert m
+                    bad = f"{int(m.group(1), 16) ^ 1:08x}"
+                    lines[idx] = line[: m.start(1)] + bad + line[m.end(1) :]
+                    break
+        assert seen == 5
+        (d / "lcd.trace").write_text("".join(lines), "utf-8")
+
+    check_mut("bad_rle8_magic", mut_bad_magic, "RLE8 header signature")
+    check_mut("bad_palette_size", mut_bad_pal_size, "RLE8 palette byte count")
+    check_mut("palette_byte_flip", mut_pal_byte, "default RLE8 palette bytes")
+    check_mut("capture_rle_arg_diff", mut_capture_rle_diff, "capture rle reply differs")
+    check_mut("row_len_corrupt", mut_row_len_corrupt, "RLE8")
+    check_mut("packbits_index_flip", mut_packbits_idx, "custom RLE8 decoded palette index mismatch")
+    check_mut("ramrd_crc_mismatch", mut_ramrd_crc, "capture#4 (custom) RAMRD row 0 CRC")
+
+    print(
+        "verify_f303 rle8 self-check: PASS (baseline F303 RLE8 + live F072 substitution rejection "
+        "+ 7/7 re-hashed RLE8 verifier mutation controls)"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bundle", required=True, type=Path)
     ap.add_argument("--scenario", required=True, type=Path)
     ap.add_argument("--host-sim-bin", required=True, type=Path)
+    ap.add_argument("--mode", choices=("s0-h4", "rle8"), default="s0-h4")
     ap.add_argument("--expected-spi-timing", default=None)
     ap.add_argument("--json-out", type=Path, default=None)
     ap.add_argument("--self-check", action="store_true")
@@ -825,35 +1395,56 @@ def main() -> int:
     if args.self_check:
         if args.work_dir is None:
             raise SystemExit("--self-check requires --work-dir")
-        run_self_check(args.bundle, args.scenario, args.host_sim_bin, args.work_dir)
+        if args.mode == "rle8":
+            run_rle8_self_check(args.bundle, args.scenario, args.host_sim_bin, args.work_dir)
+        else:
+            run_self_check(args.bundle, args.scenario, args.host_sim_bin, args.work_dir)
         return 0
 
-    errors, stats = verify_bundle(
-        args.bundle,
-        args.scenario,
-        args.host_sim_bin,
-        expected_spi_timing=args.expected_spi_timing,
-    )
+    if args.mode == "rle8":
+        errors, stats = verify_rle8_bundle(
+            args.bundle,
+            args.scenario,
+            expected_spi_timing=args.expected_spi_timing,
+        )
+    else:
+        errors, stats = verify_bundle(
+            args.bundle,
+            args.scenario,
+            args.host_sim_bin,
+            expected_spi_timing=args.expected_spi_timing,
+        )
     report = {"ok": not errors, "errors": errors, "stats": stats}
     if args.json_out is not None:
         args.json_out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", "utf-8")
     if errors:
-        print(f"verify_f303: FAIL ({len(errors)} error(s)):", file=sys.stderr)
+        print(f"verify_f303 ({args.mode}): FAIL ({len(errors)} error(s)):", file=sys.stderr)
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
         return 1
-    print(
-        "verify_f303: PASS ("
-        f"si5351={stats.get('si5351_matched_401_grid')}/401, "
-        f"scan_err={stats.get('scan_max_complex_err', 0.0):.3e}, "
-        f"data0_err={stats.get('data0_max_complex_err', 0.0):.3e}, "
-        f"data1_err={stats.get('data1_max_complex_err', 0.0):.3e}, "
-        f"lcd_max={stats.get('lcd_max_window')}, "
-        f"ramrd_rows={stats.get('lcd_ramrd_verified_rows')}/{H4_HEIGHT}, "
-        f"flash_receipts={stats.get('flash_receipts_reconciled')}, "
-        f"h4_px_right={stats.get('h4_only_right_nonzero_px')}, "
-        f"h4_px_bottom={stats.get('h4_only_bottom_nonzero_px')})"
-    )
+    if args.mode == "rle8":
+        rle = stats.get("rle8", {})
+        print(
+            "verify_f303 (rle8): PASS ("
+            f"ramrd_rows={stats.get('lcd_ramrd_verified_rows')}/{5 * H4_HEIGHT}, "
+            f"config={stats.get('config_checksum')}, "
+            f"default_B={rle.get('default', {}).get('bytes')}, "
+            f"unmapped_B={rle.get('unmapped', {}).get('bytes')}[unmapped_px={rle.get('unmapped', {}).get('unmapped_pixels')}], "
+            f"custom_B={rle.get('custom', {}).get('bytes')})"
+        )
+    else:
+        print(
+            "verify_f303: PASS ("
+            f"si5351={stats.get('si5351_matched_401_grid')}/401, "
+            f"scan_err={stats.get('scan_max_complex_err', 0.0):.3e}, "
+            f"data0_err={stats.get('data0_max_complex_err', 0.0):.3e}, "
+            f"data1_err={stats.get('data1_max_complex_err', 0.0):.3e}, "
+            f"lcd_max={stats.get('lcd_max_window')}, "
+            f"ramrd_rows={stats.get('lcd_ramrd_verified_rows')}/{H4_HEIGHT}, "
+            f"flash_receipts={stats.get('flash_receipts_reconciled')}, "
+            f"h4_px_right={stats.get('h4_only_right_nonzero_px')}, "
+            f"h4_px_bottom={stats.get('h4_only_bottom_nonzero_px')})"
+        )
     return 0
 
 
