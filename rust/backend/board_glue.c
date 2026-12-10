@@ -118,6 +118,10 @@ void vna_start_audio(void) {
 }
 
 /* The instrument calls this once its codec setup and I2S startup have finished. */
+#ifdef NANOVNA_F303
+void vna_i2c_initial_timing(void) { i2c_set_timings(STM32_I2C_INIT_T); }
+#endif
+
 void vna_i2c_working_timing(void) { i2c_set_timings(STM32_I2C_TIMINGR); }
 
 bool vna_cdc_connected(void) { return USBD1.state == USB_ACTIVE; }

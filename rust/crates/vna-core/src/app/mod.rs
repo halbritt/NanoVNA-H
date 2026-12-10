@@ -293,6 +293,18 @@ impl<const POINTS: usize> AppState<POINTS> {
         self.request_to_redraw(redraw::AREA | redraw::PLOT);
     }
 
+    /// Block measurements until the RF devices and their DMA clock have recovered.
+    pub fn prepare_rf_recovery(&mut self) {
+        if self.dma_recovery() == DmaRecovery::Idle {
+            if self.sweep_mode & sweep_mode::ENABLE == 0 || self.sweep_capture_is_frozen() {
+                self.dma_recovery = DmaRecovery::Verify;
+                self.request_to_redraw(redraw::AREA | redraw::PLOT);
+            } else {
+                self.defer_grid(false);
+            }
+        }
+    }
+
     /// A failed auxiliary acquisition leaves a previously complete frame intact.
     pub fn dma_capture_timed_out(&mut self) {
         if POINTS == H4_POINTS {

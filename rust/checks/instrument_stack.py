@@ -11,6 +11,7 @@ from unicorn import arm_const as reg
 from boot import FLASH, RTC, TIMER, elapse_sleep, run
 from boundary import I2c
 from instrument_modal import ModalConsole, VERSION
+from instrument_rf import RfBus, RfPower, RfRecovery
 from instrument_display import DisplayRecords
 from spi_model import SdCard, SpiDma
 from stack import disk_image
@@ -141,7 +142,10 @@ def experiment(
     path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
 ):
     dma_test = scenario == "dma-recovery"
-    assert h4 or not dma_test
+    rf_recovery_test = scenario == "rf-recovery"
+    rf_power_test = scenario.startswith("rf-power-")
+    rf_test = rf_recovery_test or rf_power_test
+    assert h4 or not (dma_test or rf_test)
     uc, symbols = run(path, h4, stop_at_instrument=True)
     modal = ModalConsole(h4, scenario) if scenario in ("script-busy", "save-wait", "script-display", "script-display-uart") else None
     saved_baud = None
@@ -269,7 +273,12 @@ def experiment(
     spi = SpiDma(uc, exchange)
     records = DisplayRecords(uc, symbols, spi) if modal and modal.display else None
     spi.submissions = deque(maxlen=256)
-    bus = I2c(uc, 0, addresses=(0x18, 0x60))
+    bus = RfBus(uc, boot_nack=rf_recovery_test) if rf_test else I2c(uc, 0, addresses=(0x18, 0x60))
+    rf = None
+    if rf_recovery_test:
+        rf = RfRecovery(bus, symbols, card)
+    elif rf_power_test:
+        rf = RfPower(bus, symbols, scenario)
 
     def stack_write(machine, access, addr, size, value, arg):
         nonlocal scheduling
@@ -329,6 +338,9 @@ def experiment(
         "chSysHalt",
     ]
     ports = {symbols[n]: n for n in names}
+    if rf_recovery_test:
+        notice, = (addr for name, addr in symbols.items() if "saved_notice" in name)
+        ports[notice] = "rf save notice"
     if scenario == "version":
         ports[symbols["vna_start_console"]] = "console start"
     if modal:
@@ -361,6 +373,9 @@ def experiment(
         nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
         nonlocal button_pass, dma_phase, late_wait_ticks, dump_start_waits, freq_start_writes
         name = ports[pc]
+        if name == "rf save notice":
+            rf.save_notices += 1
+            return
         if name == "output queue":
             modal.queue = machine.reg_read(reg.UC_ARM_REG_R0)
             return
@@ -381,6 +396,8 @@ def experiment(
         elif name in ("sduStart", "usbStart", "initI2S"):
             if name == "sduStart":
                 assert len(boot_colors) == 2, "USB started before both boot text colors"
+            if rf and name == "initI2S":
+                rf.audio_started()
             startup.append(name)
         elif name == "chThdSleep":
             ticks = machine.reg_read(reg.UC_ARM_REG_R0)
@@ -389,7 +406,12 @@ def experiment(
             if modal:
                 modal.on_delay(ticks, usb_input)
             elapse_sleep(machine)
-            if dma_test and 0 < ticks <= 25:
+            if rf:
+                bus.sleeps.append(ticks)
+                if rf.audio and 0 < ticks <= 25:
+                    scheduling = "sleep audio"
+                    machine.emu_stop()
+            elif dma_test and 0 < ticks <= 25:
                 if dma_phase == 4:
                     late_wait_ticks += ticks
                 elif dma_phase == 6:
@@ -477,7 +499,8 @@ def experiment(
             remaining = (deadline - word(TIMER + 0x24)) & 0xffffffff
             if waits == 0:
                 assert 0 < remaining <= 100
-            if dma_test or waits == 0 or remaining <= 25 or remaining > 0x7fffffff:
+            force_timer = dma_test or (not rf and waits == 0) or (rf and not rf.audio)
+            if force_timer or remaining <= 25 or remaining > 0x7fffffff:
                 # Deliver no audio. TIM2 becomes pending before WFI, including
                 # the first call which has no other wake source.
                 if remaining <= 100:
@@ -508,6 +531,11 @@ def experiment(
                     machine.emu_stop()
                 return
             passes = word(symbols["BOOT_HEARTBEAT"])
+            if rf:
+                if passes > rf.pass_number:
+                    scheduling = rf.next_pass(passes, wakeups, usb_input, output) or "rf next pass"
+                    machine.emu_stop()
+                return
             if dma_test:
                 if passes <= dma_phase:
                     return
@@ -609,6 +637,8 @@ def experiment(
             finally:
                 irq = False
             continue
+        if scheduling == "rf next pass":
+            continue
         if scheduling == "overflow":
             break
         if scheduling == "done":
@@ -618,13 +648,15 @@ def experiment(
             assert not armed
             write(TIMER + 0x10, word(TIMER + 0x10) & ~2)
         elif scheduling in ("audio", "idle audio", "sleep audio"):
+            if rf:
+                rf.before_audio_interrupt()
             wakeups += 1
             half = wakeups & 1
             write(0x40020048, 192 if half else 96)
             if scheduling != "sleep audio":
                 write(TIMER + 0x24, word(TIMER + 0x24) + 25)
             interrupt("i2s_lld_serve_rx_interrupt", 2 if half else 4, 14 if h4 else 11)
-            if not modal and not dma_test and scenario != "version" and not command_sent:
+            if not modal and not (dma_test or rf_test) and scenario != "version" and not command_sent:
                 # The WFI was reached inside the instrument's audio acquisition wait.
                 if scenario == "queue-full":
                     filling_queue = True
@@ -651,8 +683,8 @@ def experiment(
             )
     else:
         raise AssertionError("interrupt budget expired")
-    assert timeouts and arms in (timeouts, timeouts + 1)
-    assert dma_test or arms < waits
+    assert (rf or timeouts) and arms in (timeouts, timeouts + 1)
+    assert rf or dma_test or arms < waits
     print(f"Audio wait: {waits} waits, {arms} one-shots, {timeouts} timer IRQs")
     if saved_baud is not None:
         assert seen_bauds == [saved_baud], seen_bauds
@@ -689,6 +721,9 @@ def experiment(
         f"(stack low-water plus aligned exception {deepest_entry}, observed exception {observed_entry})"
     )
     print(f"PSP with exception: {required}/1744 B")
+    if rf:
+        assert scheduling == "done" and not usb_input
+        return
     if dma_test:
         assert scheduling == "done" and not usb_input and wakeups > 2 and display_cells
         print(f"H4 missing DMA bounded; late retry waited {late_wait_ticks} ticks; restored DMA published 21 points")
@@ -759,7 +794,7 @@ if __name__ == "__main__":
     args.add_argument("--h4", action="store_true", help="use the STM32F303 board model")
     args.add_argument(
         "--scenario",
-        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait", "script-display", "script-display-uart", "dma-recovery"),
+        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait", "script-display", "script-display-uart", "dma-recovery", "rf-recovery", "rf-power-auto", "rf-power-stale"),
         default="version",
     )
     args.add_argument(
