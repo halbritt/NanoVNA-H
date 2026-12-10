@@ -78,36 +78,14 @@ impl<const N: usize> Ring<N> {
     /// Producer end: copy as much of `src` as fits and return the
     /// count. Bytes are stored before the release store to `head`,
     /// so a consumer that acquires the new `head` sees the bytes.
-    #[inline(never)]
     pub fn push_slice(&self, src: &[u8]) -> usize {
-        let head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
-        let free = N - head.wrapping_sub(tail) as usize;
-        let count = src.len().min(free).min(MAX_COPY_CHUNK);
-        for (i, byte) in src[..count].iter().enumerate() {
-            self.bytes[Self::mask(head.wrapping_add(i as u32))]
-                .store(*byte, Ordering::Relaxed);
-        }
-        self.head
-            .store(head.wrapping_add(count as u32), Ordering::Release);
-        count
+        push_into(&self.bytes, &self.head, &self.tail, src)
     }
 
     /// Consumer end: copy out as much as is available and return the
     /// count. The release store to `tail` publishes the freed slots.
-    #[inline(never)]
     pub fn pop_slice(&self, dst: &mut [u8]) -> usize {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
-        let avail = head.wrapping_sub(tail) as usize;
-        let count = dst.len().min(avail).min(MAX_COPY_CHUNK);
-        for (i, slot) in dst[..count].iter_mut().enumerate() {
-            *slot = self.bytes[Self::mask(tail.wrapping_add(i as u32))]
-                .load(Ordering::Relaxed);
-        }
-        self.tail
-            .store(tail.wrapping_add(count as u32), Ordering::Release);
-        count
+        pop_from(&self.bytes, &self.head, &self.tail, dst)
     }
 
     /// Producer end: store one byte if a slot is free.
@@ -154,6 +132,40 @@ impl<const N: usize> Ring<N> {
             self.tail.load(Ordering::Acquire),
         )
     }
+}
+
+/// The slice ends shared by every ring size, so the 64 B and
+/// 128 B instantiations do not duplicate the copy loops in the
+/// link. `bytes.len()` is the capacity and, by the `Ring::new`
+/// const assert, a nonzero power of two, so the mask is exact.
+#[inline(never)]
+fn push_into(bytes: &[AtomicU8], head: &AtomicU32, tail: &AtomicU32, src: &[u8]) -> usize {
+    let capacity = bytes.len();
+    let head_pos = head.load(Ordering::Relaxed);
+    let tail_pos = tail.load(Ordering::Acquire);
+    let free = capacity - head_pos.wrapping_sub(tail_pos) as usize;
+    let count = src.len().min(free).min(MAX_COPY_CHUNK);
+    for (i, byte) in src[..count].iter().enumerate() {
+        bytes[(head_pos.wrapping_add(i as u32) as usize) & (capacity - 1)]
+            .store(*byte, Ordering::Relaxed);
+    }
+    head.store(head_pos.wrapping_add(count as u32), Ordering::Release);
+    count
+}
+
+#[inline(never)]
+fn pop_from(bytes: &[AtomicU8], head: &AtomicU32, tail: &AtomicU32, dst: &mut [u8]) -> usize {
+    let capacity = bytes.len();
+    let tail_pos = tail.load(Ordering::Relaxed);
+    let head_pos = head.load(Ordering::Acquire);
+    let avail = head_pos.wrapping_sub(tail_pos) as usize;
+    let count = dst.len().min(avail).min(MAX_COPY_CHUNK);
+    for (i, slot) in dst[..count].iter_mut().enumerate() {
+        *slot = bytes[(tail_pos.wrapping_add(i as u32) as usize) & (capacity - 1)]
+            .load(Ordering::Relaxed);
+    }
+    tail.store(tail_pos.wrapping_add(count as u32), Ordering::Release);
+    count
 }
 
 /// USB foreground receive ring, TIM7 producer (64 B, plan line 224).
