@@ -888,3 +888,247 @@ Observed results (all exit 0; modeled Cortex-M0 emulation plus host tests,
 
 Nothing in this subsection marks any §8.4 bench row passed. The remaining
 physical row needs the runbook in §8.7 and a new named authorization.
+
+### 8.7 Repeatable-bench runbook for the remaining bench row — prepared offline 2026-12-10, **NOT run**
+
+This turns the remaining bench row (`SWARM-PROMPT.md:69`,
+`EMBASSY-PORT-PLAN.md:41`) into a copy-paste operator checklist. It was
+prepared offline by lane L10. No step below has been executed on hardware
+by this lane, and no step may start until 8.7.1 is satisfied in writing.
+
+#### 8.7.1 Authorization and hardware blockers (all must be named before the run)
+
+The completed 2026-12-10 authorization covered Archon unit serial `400`
+and `.bin` digest `71a94e8c...` only (8.4). It is spent. A new run needs
+a new owner authorization naming, at minimum:
+
+| # | Item that must be named | Known value / what is missing |
+|---|---|---|
+| 1 | Physical unit | `NanoVNA-H` (`STM32F072xB`) serial `400` on Archon is the only unit with prior evidence; any other unit needs its serial plus a fresh 8.3 binding and backup |
+| 2 | Host and USB path | Archon; serial 400 was on USB path `3-5.4` (8.4) — re-bind on the day, do not assume the path |
+| 3 | Headless image digest | `71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311` (27,160 B; reproduced at `ae6f6e50`, 8.6). Any different digest needs its own authorization |
+| 4 | Every flash write in the run | Which writes are allowed: (a) none (unit already runs the authorized headless image; non-flash steps only), (b) headless install per 8.3, (c) stock restore per 8.5 for the A/B agreement capture; and which image the unit is left running |
+| 5 | Stock image for A/B | The sealed unit backup (`131,072 B`, SHA-256 `5e02e0b5...`, under `~/nanovna-backups/f072-400/headless.Q2273jTj/` on Archon, 8.4) or explicitly the `cb6427c` app-only rollback (`87858bc2...`, 8.1). Record the stock `version` reply (`1.2.50-h1` on serial 400) |
+| 6 | RTC policy | `f072-flash-only` (USB-only, as used on Archon) or `swd-rtc-bkp` with an ST-Link physically present (8.3 step 1); the SWD write path is physically unqualified (8.5) |
+| 7 | RF load and standards identification | The exact DUT/load on CH0/CH1 for agreement captures, plus identified SMA OSLT/check standards (kit, serials, cable set) if any absolute-accuracy statement is wanted. Agreement (`<= 2e-4`) needs only an unchanged setup; absolute accuracy is separate (`EMBASSY-PORT-PLAN.md:41`) |
+| 8 | Calibration state | Active slot prediction from 8.3 (serial 400: slots 0 and 1 valid, slot 0 selected with RTC restore disabled, 8.4) and its calibrated range (`50 kHz..900 MHz` per 8.4 item 1) |
+| 9 | Physical actions by a present operator | Power OFF/ON, `PA2` center-lever hold/release, `BOOT0`-to-`VDD` strap (only if the bricked path is in scope), mid-sweep cable pull — none can be done over SSH alone |
+| 10 | Host exclusivity | CDC port free of `ModemManager` and other clients for the whole run (8.4 item 2) |
+
+#### 8.7.2 Setup (once per run; record every value in the run record)
+
+```bash
+set -euo pipefail
+run_dir="$HOME/nanovna-backups/f072-400/bench-$(date +%F-%H%M%S)"; mkdir -p "$run_dir"
+cdc_port="/dev/ttyACM0"            # replace with the bound 0483:5740 port on the day
+python3 -m venv "$run_dir/venv"
+"$run_dir/venv/bin/python" -m pip install ./tools/nanovna-serial
+"$run_dir/venv/bin/nanovna-serial" --port "$cdc_port" version | tee "$run_dir/version.txt"
+```
+Expected: `version.txt` contains exactly `1.2.50-h1`. Also record
+`git rev-parse HEAD`, the on-unit `.bin` digest (8.3 readback), client
+version (`pip show nanovna-serial` -> `0.1.0`), unit serial, USB path,
+DUT/load description, and predicted active slot. Stop if `lsusb` does
+not show exactly one `0483:5740`.
+
+#### 8.7.3 B1 fresh-boot first-point (run FIRST, before any other sweep)
+
+What is known (8.4): the first one-point sweep after installation read
+`S21` about `0.00079 + 0.02436j` at 1 MHz; repeated one-point readings
+then clustered near zero, consistent with stock and the 101-point
+capture. That is a single post-install observation. No fresh-boot
+reproduction has been attempted and no cause is attributed. The bench
+row does **not** count as passed until this step reproduces the anomaly
+(row fails; diagnosis starts) or clears it under the bound below.
+
+For each of 3 cold boots: power OFF, wait at least 10 s, power ON with
+`BOOT0` normal, wait for `0483:5740`, then make the 1-point sweep the
+first request (no `version` first; `NanoVNA.sweep` issues its own
+`HELLO` at `client.py:161`, which is part of the recorded first
+traffic). If the run includes a reflash, also capture the very first
+sweep after that flash and label it `post-install`, separately from the
+3 cold boots. The operator writes the boot index (1, 2, 3) into
+`$run_dir/boot-index` before each run of:
+
+```bash
+"$run_dir/venv/bin/python" - "$cdc_port" "$run_dir" <<'PY'
+import json, statistics, sys
+from nanovna_serial import NanoVNA
+port, out = sys.argv[1], sys.argv[2]
+boot = int(open(f"{out}/boot-index").read())
+with NanoVNA.open(port, timeout=10) as dev:
+    first = dev.sweep(1_000_000, 1_000_000, 1)[0]
+    reps = [dev.sweep(1_000_000, 1_000_000, 1)[0] for _ in range(10)]
+    wide_first = dev.sweep(1_000_000, 5_000_000, 101)[0]
+med = lambda vals: complex(statistics.median(v.real for v in vals),
+                           statistics.median(v.imag for v in vals))
+rec = {"boot": boot, "first_s21": [first.s21.real, first.s21.imag],
+       "first_s11": [first.s11.real, first.s11.imag],
+       "d_s21_vs_median": abs(first.s21 - med([r.s21 for r in reps])),
+       "d_s11_vs_median": abs(first.s11 - med([r.s11 for r in reps])),
+       "d_s21_vs_101pt_first": abs(first.s21 - wide_first.s21),
+       "d_s11_vs_101pt_first": abs(first.s11 - wide_first.s11)}
+print(json.dumps(rec, indent=1))
+open(f"{out}/first-point-boot{boot}.json", "w").write(json.dumps(rec, indent=1))
+PY
+```
+Pass (cleared): on all 3 cold boots every `d_*` value `<= 2e-4` (the
+8.7.6 agreement bound; the anomaly was about `0.024`, roughly 100x the
+bound, so this cannot pass by noise). Any boot above the bound
+reproduces the anomaly: mark the bench row **not passed**, keep the
+JSON records, and stop for diagnosis before claiming any later step
+closes the row.
+
+#### 8.7.4 B2 sweep range and invalid arguments
+
+```bash
+ns="$run_dir/venv/bin/nanovna-serial --port $cdc_port --timeout 10"
+$ns sweep 1000000 5000000 1   > "$run_dir/sweep-1pt.csv"
+$ns sweep 1000000 5000000 9   > "$run_dir/sweep-9pt.csv"
+$ns sweep 1000000 5000000 101 > "$run_dir/sweep-101pt.csv"
+$ns sweep 50000 900000000 101 > "$run_dir/sweep-cal-range.csv"   # calibrated range, 8.4 item 1
+$ns sweep 600 600 1           > "$run_dir/sweep-600hz.csv"      # v1 lower bound, 8.1
+$ns sweep 2000000000 2000000000 1 > "$run_dir/sweep-2ghz.csv"   # v1 upper bound, 8.1
+$ns sweep 1000000 5000000 0   ; echo "count0 exit=$?"           # expect exit 1, no CSV
+$ns sweep 1000000 5000000 102 ; echo "count102 exit=$?"         # expect exit 1, no CSV
+$ns sweep 5000000 1000000 9   ; echo "reversed exit=$?"         # expect exit 1, no CSV
+"$run_dir/venv/bin/python" - "$run_dir" <<'PY'
+import csv, math, sys
+out = sys.argv[1]
+for name, n in [("sweep-1pt",1),("sweep-9pt",9),("sweep-101pt",101),
+                ("sweep-cal-range",101),("sweep-600hz",1),("sweep-2ghz",1)]:
+    rows = list(csv.reader(open(f"{out}/{name}.csv")))
+    assert rows[0] == ["frequency_hz","s11_real","s11_imag","s21_real","s21_imag"], rows[0]
+    body = rows[1:]
+    assert len(body) == n, (name, len(body))
+    vals = [[float(x) for x in r] for r in body]
+    assert all(math.isfinite(v) for r in vals for v in r), name
+    freqs = [int(r[0]) for r in body]
+    assert freqs == sorted(freqs) and len(set(freqs)) == (1 if n == 1 else n), name
+    print(name, "ok", freqs[0], freqs[-1])
+PY
+```
+Pass: validator prints `ok` for all six files (header exact per
+`__main__.py:29`, row counts exact, all values finite, frequencies
+distinct and increasing); the three invalid calls each exit `1` with a
+`nanovna-serial:` message on stderr and no partial CSV on stdout
+(local validation at `client.py:156-159` or `DeviceError(2)`).
+
+#### 8.7.5 B3 USB disconnect/reopen and interrupted requests
+
+1. **Cable pull mid-sweep.** Start `$ns sweep 50000 900000000 101` and
+   pull the USB cable while it runs. Expected: the CLI exits `1` with a
+   transport or timeout error and prints **no** partial CSV (a sweep is
+   returned only complete, `client.py:169-175`; the client never
+   auto-resends, `tools/nanovna-serial/README.md:44-45`). Reconnect,
+   wait for `0483:5740`, then `$ns version` prints `1.2.50-h1` and
+   `$ns sweep 1000000 5000000 9` returns 9 rows. Pass requires the
+   reopen sequence to work with no power cycle; record if a power
+   cycle was needed instead (that is a fail for this step, not a pass).
+2. **Interrupted request (timeout, then reuse).** With the Python API,
+   open with `timeout=0.2`, call `hello()` (expect success), then
+   `sweep(50_000, 900_000_000, 101)` and record the exception type.
+   Expected: `ResponseTimeout` and no partial result
+   (`client.py:41-42`, `242-250`). Close, reopen with `timeout=10`,
+   `hello()` and a 9-point sweep succeed. If the 0.2 s sweep completes
+   instead, the interruption was not exercised: repeat with a smaller
+   timeout and record the value that actually interrupted.
+3. **Pipelined BUSY (raw stream, per 8.4 item 2).** On one raw
+   `serial.Serial` (not `NanoVNA`, which serializes on its lock,
+   `client.py:86-95`), write `encode(Message.SWEEP, 41001, SWEEP_ARGS.pack(1_000_000, 5_000_000, 101))`
+   immediately followed by `encode(Message.HELLO, 41002, b"")` (from
+   `nanovna_serial.protocol`), then read and `decode` frames split on
+   `b"\0"` for up to 10 s. Pass: a `Frame(kind=0xFF, request_id=41002,
+   payload=b"\x03")` arrives (`Error::Busy`, `headless.rs:119`) and
+   request 41001 still finishes with `DATA (0x82)` frames plus
+   `DONE (0x83)` covering 101 points.
+
+#### 8.7.6 B4 storage preservation and B5 agreement vs stock C (`<= 2e-4`)
+
+Storage preservation is checked around every flash write, not once:
+before the first write and after the last write, read the saved-data
+area in DFU mode and compare digests. Reuse the sealed 8.3 variables
+(`dfu_port`, `dfu_serial`) and the `check_f072_dfu` guard from 8.3
+step 3 before each transfer:
+
+```bash
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08018000:32768 -U "$run_dir/storage-after.bin"
+dd if="$f072_bak_dir/$f072_bak_name" bs=1 skip=$((0x18000)) count=32768 status=none | cmp - "$run_dir/storage-after.bin"
+```
+Pass: `cmp` silent (all 32,768 saved-data bytes identical), matching
+the offline preservation result in 8.6. Any difference fails the row;
+do not proceed to restore experiments on the same run.
+
+Agreement A/B on the unchanged setup from 8.7.1 item 7, same unit,
+same active slot, no cable or load change between captures:
+
+1. With stock C running (after a 8.5 restore if the run authorized
+   one), capture over the stock shell: `scan 1000000 5000000 101 7`
+   into `$run_dir/stock-scan.txt` (mask `7` = frequency + S11 + S21
+   per `main.c:1745-1747` in this checkout; confirm the mask against
+   the unit's actual stock build before trusting column order), plus
+   `version`, `info`, `cal`, and `sweep` replies into the run record.
+2. Install the authorized headless image per 8.3 step 3 (digest check
+   and readbacks included), then
+   `$ns sweep 1000000 5000000 101 > "$run_dir/headless-101pt.csv"`.
+3. Compare (frequencies must be exactly equal; complex bound per
+   `EMBASSY-PORT-PLAN.md:41`):
+
+```bash
+"$run_dir/venv/bin/python" - "$run_dir" <<'PY'
+import csv, sys
+out = sys.argv[1]
+stock = []
+for line in open(f"{out}/stock-scan.txt"):
+    p = line.split()
+    if len(p) == 5:
+        stock.append((int(p[0]), complex(float(p[1]), float(p[2])),
+                      complex(float(p[3]), float(p[4]))))
+rows = list(csv.reader(open(f"{out}/headless-101pt.csv")))[1:]
+head = [(int(r[0]), complex(float(r[1]), float(r[2])),
+         complex(float(r[3]), float(r[4]))) for r in rows]
+assert len(stock) == len(head) == 101, (len(stock), len(head))
+assert [s[0] for s in stock] == [h[0] for h in head], "frequency grids differ"
+d11 = max(abs(s[1] - h[1]) for s, h in zip(stock, head))
+d21 = max(abs(s[2] - h[2]) for s, h in zip(stock, head))
+print(f"max |dS11| = {d11:.3e}   max |dS21| = {d21:.3e}   bound = 2e-4")
+assert d11 <= 2e-4 and d21 <= 2e-4, "agreement bound exceeded"
+print("AGREEMENT PASS")
+PY
+```
+Pass: `AGREEMENT PASS` printed. For scale, Archon observed S11
+`0.0000454` and S21 `0.0000431` (8.4). Note the stock `%f` text format
+(`main.c:1830-1831`) rounds to about 5e-7, far below the bound. This
+is an agreement bound only; it says nothing about absolute RF accuracy,
+which still needs identified standards (8.4 item 3).
+
+#### 8.7.7 B6 ROM DFU recovery (last; needs the present operator)
+
+Wire v1 has no `reset dfu` (8.4 item 4), so prove both physical paths
+and record `dfu-util -l` output for each:
+
+1. **PA2 lever path.** Hold the center lever through power-on, release
+   it so `needDFU()` jumps to `0x1FFFC800`
+   (`NANOVNA_STM32_F072/board.c:65-82,95-108`). Pass: `0483:df11`
+   enumerates and `dfu-util -l` shows one `alt=0` `@Internal Flash`
+   at `0x08000000`, `64` pages of `2048 B`, access `g` (the 8.3 check).
+2. **BOOT0 path** (only if authorized in 8.7.1 item 9). Strap `BOOT0`
+   to `VDD`, power on, expect the same `0483:df11` enumeration, then
+   remove the strap.
+3. Exit DFU only by physical power OFF/ON (never `:leave`, per the
+   8.3 step 3 note on `dfuMANIFEST` state), BOOT0 normal, lever
+   released. Pass: `0483:5740` re-enumerates, `$ns version` prints
+   `1.2.50-h1`, a 9-point sweep succeeds, and the 8.7.6 storage `cmp`
+   still passes.
+
+#### 8.7.8 Close-out
+
+The bench row passes only if B1 cleared on all 3 cold boots, B2, B3
+(all three parts), B4, B5, and B6.1 (plus B6.2 if in scope) each met
+their stated bounds in one recorded run. File the run record (8.7.2),
+all CSV/JSON outputs, `dfu-util -l` logs, both image digests, client
+version, active slot, and DUT/load identification under `$run_dir`,
+then summarize into 8.4 with date, unit, and digest — following the
+2026-12-10 Archon entry format. Until such a run exists, the correct
+status remains: offline gate green (8.6), physical row open and
+blocked only on the 8.7.1 items.
