@@ -18,12 +18,20 @@ import shutil
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 PROMPT = b"ch> "
 FIXED_FLOAT_RE = re.compile(rb"^-?(?:0|[1-9]\d*)\.\d+$")
 INT_RE = re.compile(rb"^\d+$")
 BUILD_TIME_RE = re.compile(rb"^Build Time: [A-Z][a-z]{2} [ 0-3]\d \d{4} - \d{2}:\d{2}:\d{2}$")
+RAMRD_RE = re.compile(r"^2E x=(\d+)\.\.(\d+) y=(\d+)\.\.(\d+) px=(\d+) crc=([0-9a-f]{8})$")
+FLASH_RECEIPT_RE = re.compile(
+    r"^\d+ expect-flash record at=(0x[0-9a-f]+) size=(\d+) magic=(0x[0-9a-f]+) -> pass magic, checksum (0x[0-9a-f]+)$"
+)
+SUMMARY_FLASH_RE = re.compile(
+    r"^\d+ summary .* flash_erases=(\d+) flash_programs=(\d+) flash_errors=(\d+)\b"
+)
 
 # Pinned C baseline cb6427c + 4837afc H4 constants (independent of Rust crates).
 H4_WIDTH = 480
@@ -285,11 +293,44 @@ def verify_bundle(
     ev_lines = (bundle / "events.log").read_text("utf-8").splitlines()
     if not any(l == "0 board F303" for l in ev_lines):
         errors.append("events.log missing '0 board F303'")
+    flash_receipts: list[tuple[int, int, int, int]] = []
+    saw_capture_pass = False
+    summary_flash: tuple[int, int, int] | None = None
     for idx, line in enumerate(ev_lines, 1):
         if not re.match(r"^\d+ ", line):
             errors.append(f"events.log:{idx}: missing numeric tick prefix")
         if " FAIL " in line or line.endswith(" FAIL") or "-> FAIL" in line:
             errors.append(f"events.log:{idx}: failure recorded: {line}")
+        if " expect-flash " in line:
+            fm = FLASH_RECEIPT_RE.fullmatch(line)
+            if not fm:
+                errors.append(f"events.log:{idx}: malformed expect-flash receipt: {line}")
+            else:
+                flash_receipts.append(
+                    (
+                        int(fm.group(1), 16),
+                        int(fm.group(2), 10),
+                        int(fm.group(3), 16),
+                        int(fm.group(4), 16),
+                    )
+                )
+        if f"expect-capture -> pass {H4_FRAME_BYTES} bytes equal the framebuffer" in line:
+            saw_capture_pass = True
+        sm = SUMMARY_FLASH_RE.match(line)
+        if sm:
+            summary_flash = (int(sm.group(1)), int(sm.group(2)), int(sm.group(3)))
+    if not saw_capture_pass:
+        errors.append(
+            f"events.log missing 'expect-capture -> pass {H4_FRAME_BYTES} bytes equal the framebuffer'"
+        )
+    if summary_flash is None:
+        errors.append("events.log missing summary flash counters")
+    else:
+        fl_erases, fl_programs, fl_errors = summary_flash
+        if fl_errors != 0 or fl_erases < 9 or fl_programs == 0:
+            errors.append(
+                f"events.log summary flash counters invalid: erases={fl_erases}, programs={fl_programs}, errors={fl_errors}"
+            )
 
     # Frames (480x320 ST7796S) + H4-only canvas coverage (x >= 320 and y >= 240).
     for fname in ("boot", "main"):
@@ -319,11 +360,12 @@ def verify_bundle(
                 f"main.rgb565 did not draw into H4-only region (x>=320: {right_nonzero} px, y>=240: {bottom_nonzero} px)"
             )
 
-    # lcd.trace: ST7796S init sequence, MADCTL=28, RAMWR reaching H4 bounds, RAMRD present.
+    # lcd.trace: ST7796S init sequence, MADCTL=28, RAMWR reaching H4 bounds,
+    # and complete ordered 320-row RAMRD readback with per-row CRC-32 parity.
     lcd_lines = (bundle / "lcd.trace").read_text("utf-8").splitlines()
     cmd_seqs: list[str] = []
     ramwr_count = 0
-    ramrd_count = 0
+    ramrd_windows: list[tuple[int, int, int, int, int, int]] = []
     madctl_count = 0
     max_x = -1
     max_y = -1
@@ -346,11 +388,28 @@ def verify_bundle(
             if m:
                 max_x = max(max_x, int(m.group(2)))
                 max_y = max(max_y, int(m.group(4)))
-        elif body.startswith("2E "):
-            ramrd_count += 1
-    if madctl_count == 0 or ramwr_count == 0 or ramrd_count == 0:
+        elif body == "2E" or body.startswith("2E "):
+            rm = RAMRD_RE.fullmatch(body)
+            if not rm:
+                errors.append(f"lcd.trace malformed RAMRD line: {body!r}")
+            else:
+                ramrd_windows.append(
+                    (
+                        int(rm.group(1)),
+                        int(rm.group(2)),
+                        int(rm.group(3)),
+                        int(rm.group(4)),
+                        int(rm.group(5)),
+                        int(rm.group(6), 16),
+                    )
+                )
+    if madctl_count == 0 or ramwr_count == 0:
         errors.append(
-            f"lcd.trace missing expected traffic (madctl={madctl_count}, ramwr={ramwr_count}, ramrd={ramrd_count})"
+            f"lcd.trace missing expected traffic (madctl={madctl_count}, ramwr={ramwr_count})"
+        )
+    if len(ramrd_windows) != H4_HEIGHT:
+        errors.append(
+            f"lcd.trace RAMRD count mismatch: expected {H4_HEIGHT} ordered rows, got {len(ramrd_windows)}"
         )
     if max_x < 320 or max_y < 240:
         errors.append(f"lcd.trace RAMWR window stayed within F072 bounds (max_x={max_x}, max_y={max_y})")
@@ -364,7 +423,7 @@ def verify_bundle(
         )
     stats["lcd_max_window"] = [max_x, max_y]
     stats["lcd_ramwr_ops"] = ramwr_count
-    stats["lcd_ramrd_ops"] = ramrd_count
+    stats["lcd_ramrd_ops"] = len(ramrd_windows)
 
     # Console framing and replies against pinned C contract.
     cmds = [
@@ -424,6 +483,35 @@ def verify_bundle(
         )
     if 6 in replies and replies[6] != main_rgb:
         errors.append("capture reply bytes != main.rgb565 (480x320 ST7796S readback)")
+    # Reconcile every ordered RAMRD window and per-row CRC-32 against main.rgb565 & capture reply.
+    if len(ramrd_windows) == H4_HEIGHT and len(main_rgb) == H4_FRAME_BYTES:
+        row_stride = H4_WIDTH * 2
+        cap_bytes = replies.get(6)
+        ramrd_verified = 0
+        for row_idx, (x0, x1, y0, y1, px, crc) in enumerate(ramrd_windows):
+            if (x0, x1, y0, y1, px) != (0, H4_WIDTH - 1, row_idx, row_idx, H4_WIDTH):
+                errors.append(
+                    f"lcd.trace RAMRD row {row_idx} geometry/order mismatch: "
+                    f"got x={x0}..{x1} y={y0}..{y1} px={px}, expected x=0..{H4_WIDTH - 1} y={row_idx}..{row_idx} px={H4_WIDTH}"
+                )
+                break
+            row_bytes = main_rgb[row_idx * row_stride : (row_idx + 1) * row_stride]
+            want_crc = zlib.crc32(row_bytes) & 0xFFFFFFFF
+            if crc != want_crc:
+                errors.append(
+                    f"lcd.trace RAMRD row {row_idx} CRC 0x{crc:08x} != main.rgb565 row CRC 0x{want_crc:08x}"
+                )
+                break
+            if cap_bytes is not None and len(cap_bytes) == H4_FRAME_BYTES:
+                cap_row = cap_bytes[row_idx * row_stride : (row_idx + 1) * row_stride]
+                cap_crc = zlib.crc32(cap_row) & 0xFFFFFFFF
+                if crc != cap_crc:
+                    errors.append(
+                        f"lcd.trace RAMRD row {row_idx} CRC 0x{crc:08x} != capture row CRC 0x{cap_crc:08x}"
+                    )
+                    break
+            ramrd_verified += 1
+        stats["lcd_ramrd_verified_rows"] = ramrd_verified
     if 7 in replies and replies[7] != b"":
         errors.append(f"save 6 reply {replies[7]!r} != b''")
     if 8 in replies and replies[8] != b"Config saved\r\n":
@@ -493,6 +581,35 @@ def verify_bundle(
             errors.append(f"flash config brightness {brightness} != {H4_DEFAULT_BRIGHTNESS}")
         if c_stored != c_calc:
             errors.append(f"flash config checksum 0x{c_stored:08x} != P-CHECKSUM 0x{c_calc:08x}")
+
+        # Reconcile runner's successful expect-flash receipts in events.log with final flash.bin records.
+        want_receipts = [
+            ("slot 6", H4_FLASH_START + slot6_off, H4_PROPS_SIZE, H4_PROPS_MAGIC, stored_csum, calc_csum),
+            ("config", H4_CONFIG_ADDR, H4_CONFIG_SIZE, H4_CONFIG_MAGIC, c_stored, c_calc),
+        ]
+        if len(flash_receipts) != len(want_receipts):
+            errors.append(
+                f"events.log expect-flash record receipts count {len(flash_receipts)} != expected {len(want_receipts)}"
+            )
+        else:
+            for (r_label, w_addr, w_size, w_magic, f_stored, f_calc), (r_addr, r_size, r_magic, r_csum) in zip(
+                want_receipts, flash_receipts
+            ):
+                if (r_addr, r_size, r_magic) != (w_addr, w_size, w_magic):
+                    errors.append(
+                        f"events.log {r_label} expect-flash receipt metadata "
+                        f"(at=0x{r_addr:08x}, size={r_size}, magic=0x{r_magic:08x}) != "
+                        f"(at=0x{w_addr:08x}, size={w_size}, magic=0x{w_magic:08x})"
+                    )
+                elif r_csum != f_stored or r_csum != f_calc:
+                    errors.append(
+                        f"events.log {r_label} receipt checksum 0x{r_csum:08x} contradicts "
+                        f"final flash.bin (stored=0x{f_stored:08x}, P-CHECKSUM=0x{f_calc:08x})"
+                    )
+            stats["flash_receipts_reconciled"] = {
+                "slot6": f"0x{stored_csum:08x}",
+                "config": f"0x{c_stored:08x}",
+            }
 
     return errors, stats
 
@@ -585,11 +702,21 @@ def run_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, work_d
     def mut_f072_touch_cal(d: Path) -> None:
         fb = bytearray((d / "flash.bin").read_bytes())
         cfg_off = H4_CONFIG_ADDR - H4_FLASH_START
-        # Replace H4 touch cal (380,665,3600,3450) with F072 (530,795,3460,3350) and re-seal checksum.
+        # Replace H4 touch cal (380,665,3600,3450) with F072 (530,795,3460,3350), re-seal checksum,
+        # and update events.log receipt so only the touch_calibration contract check rejects it.
         struct.pack_into("<hhhh", fb, cfg_off + 12, 530, 795, 3460, 3350)
         new_csum = p_checksum(bytes(fb[cfg_off : cfg_off + H4_CONFIG_SIZE - 4]))
         struct.pack_into("<I", fb, cfg_off + H4_CONFIG_SIZE - 4, new_csum)
         (d / "flash.bin").write_bytes(bytes(fb))
+        ev = (d / "events.log").read_text("utf-8")
+        ev2, n = re.subn(
+            r"(expect-flash record at=0x0803f800[^\n]+checksum )0x[0-9a-f]{8}",
+            rf"\g<1>0x{new_csum:08x}",
+            ev,
+            count=1,
+        )
+        assert n == 1
+        (d / "events.log").write_text(ev2, "utf-8")
 
     def mut_scan_phase_flip(d: Path) -> None:
         # Flip the imaginary sign on row 0 (10000000 Hz) while keeping |S11| == 0.5 unchanged!
@@ -606,14 +733,81 @@ def run_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, work_d
         assert c2 != c
         (d / "console.bin").write_bytes(c2)
 
+    def mut_missing_last_ramrd(d: Path) -> None:
+        txt = (d / "lcd.trace").read_text("utf-8")
+        txt2, n = re.subn(
+            r"^\d+ 2E x=0\.\.479 y=319\.\.319 px=480 crc=[0-9a-f]{8}\n",
+            "",
+            txt,
+            count=1,
+            flags=re.M,
+        )
+        assert n == 1
+        (d / "lcd.trace").write_text(txt2, "utf-8")
+
+    def mut_ramrd_row_order_swap(d: Path) -> None:
+        lines = (d / "lcd.trace").read_text("utf-8").splitlines(keepends=True)
+        i0 = next(i for i, l in enumerate(lines) if " 2E x=0..479 y=0..0 px=480 " in l)
+        i1 = next(i for i, l in enumerate(lines) if " 2E x=0..479 y=1..1 px=480 " in l)
+        lines[i0], lines[i1] = lines[i1], lines[i0]
+        (d / "lcd.trace").write_text("".join(lines), "utf-8")
+
+    def mut_ramrd_crc_mismatch(d: Path) -> None:
+        txt = (d / "lcd.trace").read_text("utf-8")
+        m = re.search(r"(\d+ 2E x=0\.\.479 y=0\.\.0 px=480 crc=)([0-9a-f]{8})", txt)
+        assert m
+        bad_crc = f"{int(m.group(2), 16) ^ 1:08x}"
+        txt2 = txt[: m.start(2)] + bad_crc + txt[m.end(2) :]
+        (d / "lcd.trace").write_text(txt2, "utf-8")
+
+    def mut_slot6_receipt_mismatch(d: Path) -> None:
+        ev = (d / "events.log").read_text("utf-8")
+        ev2, n = re.subn(
+            r"(expect-flash record at=0x0803b800[^\n]+checksum )0x[0-9a-f]{8}",
+            r"\g<1>0x00000000",
+            ev,
+            count=1,
+        )
+        assert n == 1
+        (d / "events.log").write_text(ev2, "utf-8")
+
+    def mut_config_receipt_mismatch(d: Path) -> None:
+        ev = (d / "events.log").read_text("utf-8")
+        ev2, n = re.subn(
+            r"(expect-flash record at=0x0803f800[^\n]+checksum )0x[0-9a-f]{8}",
+            r"\g<1>0x00000000",
+            ev,
+            count=1,
+        )
+        assert n == 1
+        (d / "events.log").write_text(ev2, "utf-8")
+
+    def mut_missing_flash_receipt(d: Path) -> None:
+        ev = (d / "events.log").read_text("utf-8")
+        ev2, n = re.subn(
+            r"^\d+ expect-flash record at=0x0803b800[^\n]+\n",
+            "",
+            ev,
+            count=1,
+            flags=re.M,
+        )
+        assert n == 1
+        (d / "events.log").write_text(ev2, "utf-8")
+
     check_mutant("f072_frame_size", mut_f072_frame, "main.rgb565 size")
     check_mutant("f072_touch_cal", mut_f072_touch_cal, "touch_calibration")
     check_mutant("scan_phase_flip", mut_scan_phase_flip, "complex error")
     check_mutant("f072_info", mut_f072_info, "info reply does not match pinned C H4 contract")
+    check_mutant("missing_last_ramrd", mut_missing_last_ramrd, "RAMRD count mismatch")
+    check_mutant("ramrd_row_order_swap", mut_ramrd_row_order_swap, "RAMRD row 0 geometry/order mismatch")
+    check_mutant("ramrd_crc_mismatch", mut_ramrd_crc_mismatch, "RAMRD row 0 CRC")
+    check_mutant("slot6_receipt_mismatch", mut_slot6_receipt_mismatch, "slot 6 receipt checksum")
+    check_mutant("config_receipt_mismatch", mut_config_receipt_mismatch, "config receipt checksum")
+    check_mutant("missing_flash_receipt", mut_missing_flash_receipt, "expect-flash record receipts count")
 
     print(
         "verify_f303 self-check: PASS (baseline F303 + live F072 substitution rejection "
-        "+ bad-mag F303 control + 4/4 re-hashed verifier mutation controls)"
+        "+ bad-mag F303 control + 10/10 re-hashed verifier mutation controls)"
     )
 
 
@@ -655,6 +849,8 @@ def main() -> int:
         f"data0_err={stats.get('data0_max_complex_err', 0.0):.3e}, "
         f"data1_err={stats.get('data1_max_complex_err', 0.0):.3e}, "
         f"lcd_max={stats.get('lcd_max_window')}, "
+        f"ramrd_rows={stats.get('lcd_ramrd_verified_rows')}/{H4_HEIGHT}, "
+        f"flash_receipts={stats.get('flash_receipts_reconciled')}, "
         f"h4_px_right={stats.get('h4_only_right_nonzero_px')}, "
         f"h4_px_bottom={stats.get('h4_only_bottom_nonzero_px')})"
     )

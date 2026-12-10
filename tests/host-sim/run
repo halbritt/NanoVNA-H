@@ -18,10 +18,14 @@
 #   HOST_SIM_HAL_PIN                 git commit/ref for rust/ workspace (default: 80f18a9)
 #   HOST_SIM_T12A_PIN                git commit/ref for tests/reference-app & sim-models
 #   HOST_SIM_VNA_APP_ABI             explicit vna-app interface ABI when crates/vna-app is
-#                                    present: "integration" (default, --features instrument;
-#                                    requires Audio::start, Hal::start_console, byte capture)
-#                                    or "legacy" (--features legacy-vna-app; pre-boot-hooks
-#                                    i16 capture, fails compilation if boot hooks exist)
+#                                    present: "integration-dma" (default, --features
+#                                    fallible-capture; requires Audio::start,
+#                                    Hal::start_console, bounded DMA helpers, and fallible
+#                                    bool byte capture), "integration" (--features
+#                                    instrument; pre-DMA boot hooks + infallible byte
+#                                    capture, e.g. b4c28ab), or "legacy" (--features
+#                                    legacy-vna-app; pre-boot-hooks i16 capture, fails
+#                                    compilation if boot hooks exist)
 #   NANOVNA_C_BASELINE_REPOSITORY    git repo containing C baseline commit cb6427c9
 #                                    (exported automatically from the enclosing repo for
 #                                     staged archive builds; override only if needed)
@@ -63,19 +67,19 @@ else
     git -C "$repo" cat-file -e "${HAL_SHA}:rust/crates/vna-app" 2>/dev/null && HAS_VNA_APP=1
 fi
 if [ "$HAS_VNA_APP" = "1" ]; then
-    VNA_APP_ABI=${HOST_SIM_VNA_APP_ABI:-integration}
+    VNA_APP_ABI=${HOST_SIM_VNA_APP_ABI:-integration-dma}
     case "$VNA_APP_ABI" in
-        integration|legacy) ;;
-        *) die "invalid HOST_SIM_VNA_APP_ABI=$VNA_APP_ABI (expected integration or legacy)" ;;
+        integration-dma|integration|legacy) ;;
+        *) die "invalid HOST_SIM_VNA_APP_ABI=$VNA_APP_ABI (expected integration-dma, integration, or legacy)" ;;
     esac
 else
     if [ -n "${HOST_SIM_VNA_APP_ABI:-}" ]; then
         case "$HOST_SIM_VNA_APP_ABI" in
-            integration|legacy)
+            integration-dma|integration|legacy)
                 die "HOST_SIM_VNA_APP_ABI=$HOST_SIM_VNA_APP_ABI set, but pinned rust/ workspace has no crates/vna-app"
                 ;;
             *)
-                die "invalid HOST_SIM_VNA_APP_ABI=$HOST_SIM_VNA_APP_ABI (expected integration or legacy)"
+                die "invalid HOST_SIM_VNA_APP_ABI=$HOST_SIM_VNA_APP_ABI (expected integration-dma, integration, or legacy)"
                 ;;
         esac
     fi
@@ -199,9 +203,12 @@ PY
         if [ "$VNA_APP_ABI" = "legacy" ]; then
             feat_args=(--features legacy-vna-app)
             say "detected crates/vna-app: building nanovna-host-sim with --features legacy-vna-app (HOST_SIM_VNA_APP_ABI=legacy)"
-        else
+        elif [ "$VNA_APP_ABI" = "integration" ]; then
             feat_args=(--features instrument)
             say "detected crates/vna-app: building nanovna-host-sim with --features instrument (HOST_SIM_VNA_APP_ABI=integration)"
+        else
+            feat_args=(--features fallible-capture)
+            say "detected crates/vna-app: building nanovna-host-sim with --features fallible-capture (HOST_SIM_VNA_APP_ABI=integration-dma)"
         fi
     fi
     CARGO_TARGET_DIR="$target_dir" \
@@ -406,17 +413,27 @@ def expect_pass(name, args):
         raise SystemExit(f"vna-app ABI control {name!r} failed unexpectedly:\n{out[-1200:]}")
 
 try:
-    if abi == "integration":
+    if abi in ("integration-dma", "integration"):
+        active_feat = "fallible-capture" if abi == "integration-dma" else "instrument"
+        other_feat = "instrument" if abi == "integration-dma" else "fallible-capture"
+        other_label = "wrong-feature-pre-dma-integration" if abi == "integration-dma" else "wrong-feature-integration-dma"
+        other_needles = ["E0053"] if abi == "integration-dma" else ["E0053", "E0425", "E0599"]
+
         expect_fail(
             "wrong-feature-legacy",
             ["check", "-p", "nanovna-host-sim", "--features", "legacy-vna-app"],
             ["E0034", "E0053"],
         )
+        expect_fail(
+            other_label,
+            ["check", "-p", "nanovna-host-sim", "--features", other_feat],
+            other_needles,
+        )
 
         # R53e repro: adding a space in `fn start_console (` must keep boot hooks active.
         spaced = orig.replace("fn start_console(", "fn start_console (", 1)
         if spaced == orig:
-            raise SystemExit("integration vna-app/src/lib.rs missing 'fn start_console('")
+            raise SystemExit(f"{abi} vna-app/src/lib.rs missing 'fn start_console('")
         lib_rs.write_text(spaced, "utf-8")
         expect_pass(
             "spaced-start-console-keeps-boot-hooks",
@@ -427,7 +444,7 @@ try:
                 "-p",
                 "nanovna-host-sim",
                 "--features",
-                "instrument",
+                active_feat,
                 "s0_m1_runs_deterministically_in_timed_and_zero_tick_modes",
             ],
         )
@@ -442,7 +459,7 @@ try:
         expect_pass("vna-app-compiles-without-start-console", ["check", "-p", "vna-app"])
         expect_fail(
             "missing-start-console-fails-compile",
-            ["check", "-p", "nanovna-host-sim", "--features", "instrument"],
+            ["check", "-p", "nanovna-host-sim", "--features", active_feat],
             ["E0407"],
         )
 
@@ -456,15 +473,23 @@ try:
         expect_pass("vna-app-compiles-without-audio-start", ["check", "-p", "vna-app"])
         expect_fail(
             "missing-audio-start-fails-compile",
-            ["check", "-p", "nanovna-host-sim", "--features", "instrument"],
+            ["check", "-p", "nanovna-host-sim", "--features", active_feat],
             ["E0407"],
         )
-        print("vna-app ABI controls (integration): PASS (4/4: wrong-feature, spaced-start-console, missing-start-console E0407, missing-audio-start E0407)")
+        print(
+            f"vna-app ABI controls ({abi}): PASS (5/5: wrong-feature-legacy, {other_label}, "
+            "spaced-start-console, missing-start-console E0407, missing-audio-start E0407)"
+        )
     else:
         expect_fail(
             "wrong-feature-integration",
             ["check", "-p", "nanovna-host-sim", "--features", "instrument"],
             ["E0407", "E0053"],
+        )
+        expect_fail(
+            "wrong-feature-integration-dma",
+            ["check", "-p", "nanovna-host-sim", "--features", "fallible-capture"],
+            ["E0407", "E0053", "E0425", "E0599"],
         )
 
         # Legacy ABI must fail compile (E0034) if a pinned crate exposes Hal::start_console
@@ -507,7 +532,10 @@ PY
 
 verify_f303_scenario() {
     [ "$HAS_VNA_APP" = "1" ] || die "verify-f303 requires crates/vna-app (pass --use-tree or HOST_SIM_HAL_PIN with vna-app)"
-    [ "$VNA_APP_ABI" = "integration" ] || die "verify-f303 requires HOST_SIM_VNA_APP_ABI=integration (got $VNA_APP_ABI)"
+    case "$VNA_APP_ABI" in
+        integration-dma|integration) ;;
+        *) die "verify-f303 requires HOST_SIM_VNA_APP_ABI=integration-dma or integration (got $VNA_APP_ABI)" ;;
+    esac
     local bin
     bin=$(cat "$OUT/host-sim-bin.path")
     local scn="$here/scenarios/S0_h4.scn"
@@ -619,7 +647,7 @@ case "${1:-}" in
             --scenario "$here/scenarios/S0_m1.scn" \
             --work-dir "$OUT/mutant-check" \
             --host-sim-bin "$bin"
-        if [ "$HAS_VNA_APP" = "1" ] && [ "$VNA_APP_ABI" = "integration" ]; then
+        if [ "$HAS_VNA_APP" = "1" ] && { [ "$VNA_APP_ABI" = "integration-dma" ] || [ "$VNA_APP_ABI" = "integration" ]; }; then
             verify_f303_scenario
         fi
         say "ALL HOST-SIM CHECKS PASSED"

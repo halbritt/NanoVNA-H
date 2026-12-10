@@ -9,6 +9,7 @@ publish = false
 default = []
 instrument = []
 legacy-vna-app = ["instrument"]
+fallible-capture = ["instrument"]
 
 [dependencies]
 vna-hal = { path = "../../rust/crates/vna-hal" }

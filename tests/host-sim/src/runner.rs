@@ -38,6 +38,9 @@ use crate::limits::{
 use crate::record::{RecordBundle, sha256_hex};
 use crate::scenario::{BoardKind, Directive, Scenario, parse_scenario};
 
+#[cfg(all(feature = "legacy-vna-app", feature = "fallible-capture"))]
+compile_error!("features `legacy-vna-app` and `fallible-capture` are mutually exclusive");
+
 thread_local! {
     static REFERENCE_TABLE: RefCell<SinCosTable> = const { RefCell::new(SinCosTable::ZERO) };
     #[cfg(not(feature = "legacy-vna-app"))]
@@ -79,7 +82,7 @@ struct SimAudio<A: Accumulate + Copy> {
     clock: Rc<SimClock>,
     #[cfg(not(feature = "legacy-vna-app"))]
     start_calls: Rc<Cell<u32>>,
-    #[cfg(not(feature = "legacy-vna-app"))]
+    #[cfg(feature = "fallible-capture")]
     bound_dma: bool,
 }
 
@@ -103,10 +106,10 @@ impl<A: Accumulate + Copy> SimAudio<A> {
         }
         let blocks = (count / AUDIO_FRAMES) as u16;
         self.state.gate.start_blocks(now, delay, bandwidth.wrapping_add(2), blocks);
-        #[cfg(not(feature = "legacy-vna-app"))]
+        #[cfg(feature = "fallible-capture")]
         let deadline = if self.bound_dma { sweep::dma_deadline(now, delay, blocks) } else { 0 };
         while self.state.dump.borrow().remaining != 0 {
-            #[cfg(not(feature = "legacy-vna-app"))]
+            #[cfg(feature = "fallible-capture")]
             if self.bound_dma {
                 let cur = self.clock.now().0;
                 if sweep::deadline_reached(cur, deadline) {
@@ -148,11 +151,16 @@ impl<A: Accumulate + Copy> vna_app::Audio for SimAudio<A> {
         REFERENCE_TABLE.with(|t| *t.borrow_mut() = table);
     }
     // Explicit ABI selection via Cargo features (no build.rs text probing):
-    // default `--features instrument` requires `Audio::start`, `Hal::start_console`,
-    // and fallible byte-slice `Audio::capture(&mut [[u8; 2]; 192]) -> bool`;
-    // `--features legacy-vna-app` selects the pre-boot-hooks `i16` capture ABI
-    // and fails compilation (E0034) if the pinned `vna-app` crate defines either hook.
-    #[cfg(not(feature = "legacy-vna-app"))]
+    // - `--features fallible-capture` (`HOST_SIM_VNA_APP_ABI=integration-dma`, default):
+    //   requires `Audio::start`, `Hal::start_console`, bounded-DMA helpers, and
+    //   fallible `Audio::capture(&mut [[u8; 2]; 192]) -> bool`.
+    // - `--features instrument` (`HOST_SIM_VNA_APP_ABI=integration`, e.g. b4c28ab):
+    //   requires `Audio::start`, `Hal::start_console`, and infallible
+    //   `Audio::capture(&mut [[u8; 2]; 192]) -> ()`.
+    // - `--features legacy-vna-app` (`HOST_SIM_VNA_APP_ABI=legacy`):
+    //   pre-boot-hooks `i16` capture ABI; fails compilation (E0034) if either
+    //   boot hook exists.
+    #[cfg(feature = "fallible-capture")]
     fn capture(
         &mut self,
         now: u32,
@@ -170,6 +178,22 @@ impl<A: Accumulate + Copy> vna_app::Audio for SimAudio<A> {
             *dst = sample.to_le_bytes();
         }
         true
+    }
+    #[cfg(all(not(feature = "legacy-vna-app"), not(feature = "fallible-capture")))]
+    fn capture(
+        &mut self,
+        now: u32,
+        delay: u32,
+        bandwidth: u16,
+        lane: Option<bool>,
+        samples: &mut [[u8; 2]; 192],
+        system: &mut impl SystemControl,
+    ) {
+        let _ = self.capture_into_dump(now, delay, bandwidth, lane, samples.len(), system);
+        let d = self.state.dump.borrow();
+        for (dst, &sample) in samples.iter_mut().zip(&d.buf[..192]) {
+            *dst = sample.to_le_bytes();
+        }
     }
     #[cfg(feature = "legacy-vna-app")]
     fn capture(
@@ -189,13 +213,13 @@ impl<A: Accumulate + Copy> vna_app::Audio for SimAudio<A> {
 struct SimAudioSink<A: Accumulate + Copy> {
     state: Rc<SimAudioState<A>>,
     clock: Rc<SimClock>,
-    #[cfg(not(feature = "legacy-vna-app"))]
+    #[cfg(feature = "fallible-capture")]
     bound_dma: bool,
 }
 
 impl<A: Accumulate + Copy> AudioBlockSink for SimAudioSink<A> {
     fn samples(&mut self, _seq: u32, _disc: bool, block: &AudioBlock) {
-        #[cfg(not(feature = "legacy-vna-app"))]
+        #[cfg(feature = "fallible-capture")]
         if self.bound_dma && self.state.gate.pending() == 0 {
             self.state.gate.note_idle_callback();
             return;
@@ -708,7 +732,7 @@ where
     A: Accumulate + Copy + 'static,
 {
     let _close_guard = WorkerCloseGuard(Arc::clone(&ch));
-    #[cfg(feature = "legacy-vna-app")]
+    #[cfg(not(feature = "fallible-capture"))]
     let _ = bound_dma;
     REFERENCE_TABLE.with(|t| *t.borrow_mut() = SinCosTable::ZERO);
     #[cfg(not(feature = "legacy-vna-app"))]
@@ -733,7 +757,7 @@ where
     let audio_sink = SimAudioSink {
         state: Rc::clone(&audio_state),
         clock: Rc::clone(&clock),
-        #[cfg(not(feature = "legacy-vna-app"))]
+        #[cfg(feature = "fallible-capture")]
         bound_dma,
     };
     let audio_src = Rc::new(RefCell::new(SimAudioSource::new(
@@ -813,7 +837,7 @@ where
             clock: Rc::clone(&clock),
             #[cfg(not(feature = "legacy-vna-app"))]
             start_calls: Rc::clone(&audio_start_calls),
-            #[cfg(not(feature = "legacy-vna-app"))]
+            #[cfg(feature = "fallible-capture")]
             bound_dma,
         };
 
