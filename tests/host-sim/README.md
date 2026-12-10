@@ -98,31 +98,42 @@ so `vna-fatfs`'s `checks/c-baseline` resolves cleanly without manual environment
 setup (override `NANOVNA_C_BASELINE_REPOSITORY` if invoking staged Cargo builds
 directly outside a Git checkout).
 
-Interface selection against `crates/vna-app` is explicit and compile-checked
-(with zero `build.rs` text/substring probing):
+Interface selection against `crates/vna-app` is compile-checked (with zero
+`build.rs` text/substring probing):
 
-- Default when `crates/vna-app` is present: if `HOST_SIM_VNA_APP_ABI` is unset
-  or empty (an empty value `HOST_SIM_VNA_APP_ABI=""` is treated identically to
-  unset), `run` defaults to `integration` (`--features instrument`) and records
-  `"vna_app_abi": "integration"` in `$HOST_SIM_OUT/provenance.json`. This mode
-  unconditionally implements `vna_app::Audio::start`,
-  `vna_app::Audio::capture(&mut [[u8; 2]; 192])`, and `vna_app::Hal::start_console`
-  (used by `5cd5427` and later pins). Building a legacy pre-boot-hooks pin
-  (such as `58405c5`) under this default fails compilation with `E0407`
-  (`Audio::start` and `Hal::start_console` are not members of those traits) and
-  `E0053` (`Audio::capture` signature mismatch); the runner also asserts at
-  runtime that `vna_app::boot` invokes both hooks once before returning.
+- Default when `crates/vna-app` is present (`HOST_SIM_VNA_APP_ABI` unset or
+  empty `""`): `run` compile-probes the staged workspace with `cargo check`
+  against `--features fallible-capture` first (`integration-dma`: bounded DMA
+  helpers + fallible `Audio::capture(&mut [[u8; 2]; 192]) -> bool`, used by the
+  current tree) and falls back only to `--features instrument` (pre-DMA
+  `integration`: infallible `Audio::capture(&mut [[u8; 2]; 192]) -> ()`, e.g.
+  `b4c28ab`) if `fallible-capture` does not type-check and `instrument` does.
+  Both modes unconditionally require `vna_app::Audio::start` and
+  `vna_app::Hal::start_console` (and assert at runtime that `vna_app::boot`
+  invokes both hooks once before returning). The resolved ABI
+  (`"integration-dma"` or `"integration"`) is recorded in
+  `$HOST_SIM_OUT/provenance.json`. Unset/empty selection never falls back to
+  `legacy`: a legacy pre-boot-hooks pin or any workspace missing either boot
+  hook fails compilation closed (`E0407`/`E0053`).
+- Explicit `HOST_SIM_VNA_APP_ABI=integration-dma` (`--features fallible-capture`)
+  or `HOST_SIM_VNA_APP_ABI=integration` (`--features instrument`) skips the
+  auto-probe and strictly requires that exact `vna-app` ABI, failing at compile
+  time on cross-era mismatches (`E0053`/`E0425`/`E0599`) or missing boot hooks
+  (`E0407`).
 - Explicit `HOST_SIM_VNA_APP_ABI=legacy` builds `--features legacy-vna-app`,
-  selecting the historical pre-boot-hooks `i16` capture ABI (e.g. `58405c5`).
-  A compile-time negative trait guard fails compilation (`E0034`) if the pinned
+  selecting the historical pre-boot-hooks `i16` capture ABI (e.g. `58405c5`,
+  subject to the baseline typed-RTC adapter requirement on `vna-hal`). A
+  compile-time negative trait guard fails compilation (`E0034`) if the pinned
   `vna-app` crate defines either `Audio::start` or `Hal::start_console`, so an
   existing boot hook can never silently fall back to a default no-op.
-- Unknown `HOST_SIM_VNA_APP_ABI` values, or setting a non-empty value on a pin
-  without `crates/vna-app`, fail immediately (when unset or empty on a pin
-  without `crates/vna-app`, `provenance.json` records `"vna_app_abi": "none"`).
-  `tests/host-sim/run check` exercises live compile-time and boot-behavior
-  regression controls (including whitespace-reformatted `fn start_console (`,
-  wrong-feature builds, missing hooks, and injected hooks).
+- Unknown `HOST_SIM_VNA_APP_ABI` values (including `"auto"`), or setting a
+  non-empty value on a pin without `crates/vna-app`, fail immediately (when
+  unset or empty on a pin without `crates/vna-app`, `provenance.json` records
+  `"vna_app_abi": "none"`). `tests/host-sim/run check` exercises live
+  compile-time and boot-behavior regression controls (whitespace-reformatted
+  `fn start_console (`, wrong-feature builds across eras, missing hooks failing
+  both integration features, and live unset/empty ABI entry points on both the
+  active target and pre-DMA `b4c28ab`).
 
 ## Meaning of a PASS
 

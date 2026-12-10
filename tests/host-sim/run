@@ -18,14 +18,16 @@
 #   HOST_SIM_HAL_PIN                 git commit/ref for rust/ workspace (default: 80f18a9)
 #   HOST_SIM_T12A_PIN                git commit/ref for tests/reference-app & sim-models
 #   HOST_SIM_VNA_APP_ABI             explicit vna-app interface ABI when crates/vna-app is
-#                                    present: "integration-dma" (default, --features
-#                                    fallible-capture; requires Audio::start,
-#                                    Hal::start_console, bounded DMA helpers, and fallible
-#                                    bool byte capture), "integration" (--features
-#                                    instrument; pre-DMA boot hooks + infallible byte
-#                                    capture, e.g. b4c28ab), or "legacy" (--features
+#                                    present: "integration-dma" (--features fallible-capture;
+#                                    requires Audio::start, Hal::start_console, bounded DMA
+#                                    helpers, and fallible bool byte capture), "integration"
+#                                    (--features instrument; pre-DMA boot hooks + infallible
+#                                    byte capture, e.g. b4c28ab), or "legacy" (--features
 #                                    legacy-vna-app; pre-boot-hooks i16 capture, fails
-#                                    compilation if boot hooks exist)
+#                                    compilation if boot hooks exist). When unset or empty,
+#                                    selects integration-dma if compile-checked against the
+#                                    workspace, else pre-DMA integration if compile-checked
+#                                    (never falls back to legacy; fails closed otherwise).
 #   NANOVNA_C_BASELINE_REPOSITORY    git repo containing C baseline commit cb6427c9
 #                                    (exported automatically from the enclosing repo for
 #                                     staged archive builds; override only if needed)
@@ -66,12 +68,18 @@ if [ "$USE_TREE" = "1" ]; then
 else
     git -C "$repo" cat-file -e "${HAL_SHA}:rust/crates/vna-app" 2>/dev/null && HAS_VNA_APP=1
 fi
+ABI_EXPLICIT=0
 if [ "$HAS_VNA_APP" = "1" ]; then
-    VNA_APP_ABI=${HOST_SIM_VNA_APP_ABI:-integration-dma}
-    case "$VNA_APP_ABI" in
-        integration-dma|integration|legacy) ;;
-        *) die "invalid HOST_SIM_VNA_APP_ABI=$VNA_APP_ABI (expected integration-dma, integration, or legacy)" ;;
-    esac
+    if [ -n "${HOST_SIM_VNA_APP_ABI:-}" ]; then
+        VNA_APP_ABI="$HOST_SIM_VNA_APP_ABI"
+        ABI_EXPLICIT=1
+        case "$VNA_APP_ABI" in
+            integration-dma|integration|legacy) ;;
+            *) die "invalid HOST_SIM_VNA_APP_ABI=$VNA_APP_ABI (expected integration-dma, integration, or legacy)" ;;
+        esac
+    else
+        VNA_APP_ABI="auto"
+    fi
 else
     if [ -n "${HOST_SIM_VNA_APP_ABI:-}" ]; then
         case "$HOST_SIM_VNA_APP_ABI" in
@@ -200,6 +208,36 @@ if 'name = "nanovna-host-sim"' not in lk.read_text("utf-8"):
 PY
     local feat_args=()
     if [ "$has_vna_app" = "1" ]; then
+        if [ "$ABI_EXPLICIT" = "0" ]; then
+            local probe_dma_log="$OUT/abi-probe-integration-dma.log"
+            local probe_pre_log="$OUT/abi-probe-integration.log"
+            if CARGO_TARGET_DIR="$target_dir" \
+               NANOVNA_C_BASELINE_REPOSITORY="${NANOVNA_C_BASELINE_REPOSITORY:-$repo}" \
+               SIM_MODELS_CANONICAL_DIR="$sim_models" \
+               SIM_MODELS_DIR="$models_dir" \
+                   cargo check --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' \
+                   -p nanovna-host-sim --features fallible-capture >"$probe_dma_log" 2>&1; then
+                VNA_APP_ABI="integration-dma"
+                say "auto-selected vna-app ABI: integration-dma (compile-checked --features fallible-capture)"
+            elif CARGO_TARGET_DIR="$target_dir" \
+                 NANOVNA_C_BASELINE_REPOSITORY="${NANOVNA_C_BASELINE_REPOSITORY:-$repo}" \
+                 SIM_MODELS_CANONICAL_DIR="$sim_models" \
+                 SIM_MODELS_DIR="$models_dir" \
+                     cargo check --manifest-path "$manifest" --offline --config 'profile.dev.panic="unwind"' \
+                     -p nanovna-host-sim --features instrument >"$probe_pre_log" 2>&1; then
+                VNA_APP_ABI="integration"
+                say "auto-selected vna-app ABI: integration (compile-checked pre-DMA --features instrument)"
+            else
+                record_provenance
+                echo "host-sim/run: neither integration-dma (--features fallible-capture) nor pre-DMA integration (--features instrument) compiled against crates/vna-app." >&2
+                echo "--- integration-dma probe ---" >&2
+                tail -n 30 "$probe_dma_log" >&2
+                echo "--- pre-DMA integration probe ---" >&2
+                tail -n 30 "$probe_pre_log" >&2
+                exit 101
+            fi
+        fi
+        record_provenance
         if [ "$VNA_APP_ABI" = "legacy" ]; then
             feat_args=(--features legacy-vna-app)
             say "detected crates/vna-app: building nanovna-host-sim with --features legacy-vna-app (HOST_SIM_VNA_APP_ABI=legacy)"
@@ -210,6 +248,8 @@ PY
             feat_args=(--features fallible-capture)
             say "detected crates/vna-app: building nanovna-host-sim with --features fallible-capture (HOST_SIM_VNA_APP_ABI=integration-dma)"
         fi
+    else
+        record_provenance
     fi
     CARGO_TARGET_DIR="$target_dir" \
     NANOVNA_C_BASELINE_REPOSITORY="${NANOVNA_C_BASELINE_REPOSITORY:-$repo}" \
@@ -306,7 +346,6 @@ cmd_run_rust() {
         esac
     done
     [ $# -eq 2 ] || die "usage: $0 [--use-tree] run-rust [--spi-timing timed|zero-tick] [--wall-timeout-ms MS] SCENARIO OUTDIR"
-    record_provenance
     build_and_test_rust
     local bin
     bin=$(cat "$OUT/host-sim-bin.path")
@@ -462,6 +501,11 @@ try:
             ["check", "-p", "nanovna-host-sim", "--features", active_feat],
             ["E0407"],
         )
+        expect_fail(
+            "missing-start-console-fails-other-integration-feature",
+            ["check", "-p", "nanovna-host-sim", "--features", other_feat],
+            ["E0407"],
+        )
 
         # Unsupported interface: Audio::start removed while vna-app itself compiles.
         no_as = orig.replace("fn start(&mut self)", "fn start_renamed(&mut self)", 1).replace(
@@ -476,9 +520,14 @@ try:
             ["check", "-p", "nanovna-host-sim", "--features", active_feat],
             ["E0407"],
         )
+        expect_fail(
+            "missing-audio-start-fails-other-integration-feature",
+            ["check", "-p", "nanovna-host-sim", "--features", other_feat],
+            ["E0407"],
+        )
         print(
             f"vna-app ABI controls ({abi}): PASS (5/5: wrong-feature-legacy, {other_label}, "
-            "spaced-start-console, missing-start-console E0407, missing-audio-start E0407)"
+            "spaced-start-console, missing-start-console E0407 [both], missing-audio-start E0407 [both])"
         )
     else:
         expect_fail(
@@ -528,6 +577,42 @@ finally:
     lib_rs.write_text(orig, "utf-8")
 PY
     rm -rf "$abi_stage"
+
+    # Regression controls for normal unset and empty HOST_SIM_VNA_APP_ABI entry points.
+    if [ "$VNA_APP_ABI" = "integration-dma" ] || [ "$VNA_APP_ABI" = "integration" ]; then
+        local rc_auto=0 log_auto="$OUT/abi-auto-val.log"
+        HOST_SIM_VNA_APP_ABI=auto "$here/run" "${tree_flag[@]}" test >"$log_auto" 2>&1 || rc_auto=$?
+        [ "$rc_auto" -ne 0 ] || die "invalid HOST_SIM_VNA_APP_ABI=auto unexpectedly succeeded"
+        grep -q 'invalid HOST_SIM_VNA_APP_ABI=auto' "$log_auto" || die "invalid ABI=auto diagnostic missing"
+
+        local active_out="$OUT/abi-ctrl-active-default"
+        rm -rf "$active_out"
+        env -u HOST_SIM_VNA_APP_ABI HOST_SIM_OUT="$active_out" "$here/run" "${tree_flag[@]}" test >/dev/null
+        grep -q "\"vna_app_abi\": \"$VNA_APP_ABI\"" "$active_out/provenance.json" \
+            || die "unset ABI on active target did not record vna_app_abi=$VNA_APP_ABI"
+        env HOST_SIM_VNA_APP_ABI="" HOST_SIM_OUT="$active_out" "$here/run" "${tree_flag[@]}" test >/dev/null
+        grep -q "\"vna_app_abi\": \"$VNA_APP_ABI\"" "$active_out/provenance.json" \
+            || die "empty ABI on active target did not record vna_app_abi=$VNA_APP_ABI"
+
+        if git -C "$repo" cat-file -e "b4c28ab^{commit}" 2>/dev/null; then
+            local b4_out="$OUT/abi-ctrl-b4-default" b4_wrong="$OUT/abi-ctrl-b4-wrong" b4_wrc=0
+            rm -rf "$b4_out" "$b4_wrong"
+            env -u HOST_SIM_VNA_APP_ABI HOST_SIM_USE_TREE=0 HOST_SIM_HAL_PIN=b4c28ab HOST_SIM_OUT="$b4_out" \
+                "$here/run" test >/dev/null
+            grep -q '"vna_app_abi": "integration"' "$b4_out/provenance.json" \
+                || die "unset ABI on b4c28ab did not auto-select vna_app_abi=integration"
+            env HOST_SIM_VNA_APP_ABI="" HOST_SIM_USE_TREE=0 HOST_SIM_HAL_PIN=b4c28ab HOST_SIM_OUT="$b4_out" \
+                "$here/run" test >/dev/null
+            grep -q '"vna_app_abi": "integration"' "$b4_out/provenance.json" \
+                || die "empty ABI on b4c28ab did not auto-select vna_app_abi=integration"
+            env HOST_SIM_VNA_APP_ABI=integration-dma HOST_SIM_USE_TREE=0 HOST_SIM_HAL_PIN=b4c28ab HOST_SIM_OUT="$b4_wrong" \
+                "$here/run" test >"$OUT/abi-ctrl-b4-wrong.log" 2>&1 || b4_wrc=$?
+            [ "$b4_wrc" -ne 0 ] || die "explicit integration-dma unexpectedly succeeded on pre-DMA b4c28ab"
+            say "vna-app default ABI entry points verified (active=$VNA_APP_ABI unset/empty + b4c28ab unset/empty->integration + b4c28ab explicit integration-dma rejected)"
+        else
+            say "vna-app default ABI entry points verified (active=$VNA_APP_ABI unset/empty)"
+        fi
+    fi
 }
 
 verify_f303_scenario() {
@@ -568,7 +653,6 @@ verify_f303_scenario() {
 
 case "${1:-}" in
     test)
-        record_provenance
         run_si5351_tests
         build_and_test_rust
         ;;
@@ -585,7 +669,6 @@ case "${1:-}" in
         ;;
     compare-rust)
         [ $# -eq 2 ] || die "usage: $0 [--use-tree] compare-rust SCENARIO"
-        record_provenance
         build_and_test_rust
         bin=$(cat "$OUT/host-sim-bin.path")
         scn="$2"
@@ -612,14 +695,16 @@ case "${1:-}" in
         exec python3 -I -B "$here/py/compare.py" "$@"
         ;;
     verify-f303)
-        record_provenance
         build_and_test_rust
         verify_f303_scenario
         ;;
     mutants)
-        record_provenance
         [ -d "$OUT/c-S0_m1-O2-1" ] || run_c_oracle_s0_m1
-        [ -f "$OUT/host-sim-bin.path" ] || build_and_test_rust
+        if [ -f "$OUT/host-sim-bin.path" ]; then
+            record_provenance
+        else
+            build_and_test_rust
+        fi
         bin=$(cat "$OUT/host-sim-bin.path")
         exec python3 -I -B "$here/py/check_mutants.py" \
             --c-dir "$OUT/c-S0_m1-O2-1" \
@@ -628,7 +713,6 @@ case "${1:-}" in
             --host-sim-bin "$bin"
         ;;
     check)
-        record_provenance
         run_si5351_tests
         build_and_test_rust
         verify_vna_app_abi_fail_closed
