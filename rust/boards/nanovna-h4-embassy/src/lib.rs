@@ -40,3 +40,35 @@ pub static mut spi_buffer: [u32; 1024] = [0; 1024];
 /// `rust/backend/board_glue.c:18`.
 #[unsafe(no_mangle)]
 pub static mut audio_dma: [u32; 96] = [0; 96];
+
+// Stackless assembly `__pre_init` (plan M1). cortex-m-rt 0.7.7 `Reset`
+// calls it with `bl` before any RAM init and before anything has used
+// the stack, so SP is still the vector-table value (`__stack_end__`).
+// Registers and linker addresses only: no stack writes, no calls.
+// Paints [__stack_base__, SP) with 0x5555_5555 (the high-water check
+// the retained harness reads, plan section 3.1), then zeroes the
+// linker CCM range (GRAPH is all-zero and .ccmram is NOLOAD, so no
+// flash image exists for it), and returns directly to Reset via LR.
+#[cfg(target_arch = "arm")]
+core::arch::global_asm!(
+    ".section .text.__pre_init,\"ax\"",
+    ".global __pre_init",
+    ".type __pre_init,%function",
+    ".thumb_func",
+    "__pre_init:",
+    "ldr r0, =__stack_base__",
+    "mov r1, sp",
+    "ldr r2, =0x55555555",
+    "0: cmp r0, r1",
+    "bhs 1f",
+    "str r2, [r0], #4",
+    "b 0b",
+    "1: ldr r0, =__ccmram_start__",
+    "ldr r1, =__ccmram_end__",
+    "movs r2, #0",
+    "2: cmp r0, r1",
+    "bhs 3f",
+    "str r2, [r0], #4",
+    "b 2b",
+    "3: bx lr",
+);

@@ -6,10 +6,13 @@
  * kept so the retained invariants port line by line; see invariants.ld in
  * this directory and README.md for the line-by-line diff.
  *
- * Status: DRAFT for P6/P3. Nothing links this in production yet. The
- * cortex-m-rt section names below follow the 0.7.x link.x conventions and
- * must be re-checked against the pinned cortex-m-rt 0.7.7 when L1 pins
- * land (L4 M1 work).
+ * Verified against the pinned cortex-m-rt 0.7.7 (L4 M1): its
+ * link.x.in uses exactly .vector_table.reset_vector /
+ * .vector_table.exceptions / .vector_table.interrupts, KEEP on all
+ * three, a .Reset input section and .HardFaultTrampoline/.HardFault.*
+ * inside .text, and PROVIDE(__pre_init = DefaultPreInit). The names
+ * below now match that file; the draft previously lacked KEEP on the
+ * exceptions block and the .Reset/.HardFault placement.
  */
 MEMORY
 {
@@ -32,6 +35,26 @@ REGION_ALIAS("RAM", ram0);
 REGION_ALIAS("CCM", ram4);
 REGION_ALIAS("CALDATA_FLASH", flash7);
 
+/* Exception aliases, verbatim from cortex-m-rt 0.7.7 link.x.in. The
+   draft relied on --gc-sections dropping .vector_table.exceptions
+   (no KEEP) to hide that these were missing; with the KEEP that
+   0.7.7 specifies, the aliases must exist. The bin's own strong
+   DefaultHandler overrides the PROVIDE below. The EXTERN lines of
+   link.x.in are omitted on purpose: they would force these aliases
+   (and so cortex-m-rt's DefaultHandler_) into the P6 raw-lld probes,
+   which link this script with no cortex-m-rt object present. */
+PROVIDE(NonMaskableInt = DefaultHandler);
+PROVIDE(MemoryManagement = DefaultHandler);
+PROVIDE(BusFault = DefaultHandler);
+PROVIDE(UsageFault = DefaultHandler);
+PROVIDE(SecureFault = DefaultHandler);
+PROVIDE(SVCall = DefaultHandler);
+PROVIDE(DebugMonitor = DefaultHandler);
+PROVIDE(PendSV = DefaultHandler);
+PROVIDE(SysTick = DefaultHandler);
+PROVIDE(DefaultHandler = DefaultHandler_);
+PROVIDE(HardFault = HardFault_);
+
 /* Stack size is a P4 output (bound.py on the Embassy ELF + >= 256 B,
    plan section 3.1). 4 KiB is the generous placeholder from plan
    section 3.3; override with --defsym=__stack_size__=0x.... */
@@ -44,14 +67,24 @@ SECTIONS
         __vector_table = .;
         LONG(__stack_end__);            /* initial MSP = aligned stack end */
         KEEP(*(.vector_table.reset_vector));
-        *(.vector_table.exceptions);
+        __exceptions = .;
+        KEEP(*(.vector_table.exceptions));
+        __eexceptions = .;
         KEEP(*(.vector_table.interrupts));
     } > flash0
 
     .text :
     {
+        __stext = .;
+        *(.Reset);
         *(.text .text.*);
+        /* cortex-m-rt 0.7.7 link.x.in: the trampoline branches to
+           HardFault, so both stay inside .text close together. */
+        *(.HardFaultTrampoline);
+        *(.HardFault.*);
         *(.init .init.* .fini .fini.*);
+        . = ALIGN(4);
+        __etext = .;
     } > flash0
 
     .rodata :
@@ -163,9 +196,10 @@ __process_stack_end__ = __stack_end__;
 __sheap = __ram0_free__;
 __eheap = __ram0_end__;
 
-/* cortex-m-rt 0.7.7 Reset calls __pre_init; its link.x defaults it to
-   DefaultPreInit. L4 replaces this with the assembly stack-paint and
-   CCM zero loop (plan M1); until then the default is the honest stub. */
+/* cortex-m-rt 0.7.7 Reset calls __pre_init before RAM init. The board
+   library defines the real stackless hook (src/lib.rs: stack paint +
+   CCM zero, plan M1); this PROVIDE is cortex-m-rt's own fallback and
+   only takes effect in links without the board library (P6 probes). */
 PROVIDE(__pre_init = DefaultPreInit);
 
 /* The stm32-metapac device.x (weak DefaultHandler aliases for every
