@@ -5,7 +5,7 @@ import struct
 from unicorn import Uc, UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_MODE_MCLASS, UC_MODE_THUMB
 from unicorn import arm_const as reg
 
-from boot import FLASH, RAM, TIMER, elapse_sleep, load_image, run
+from boot import FLASH, RAM, RTC, TIMER, elapse_sleep, load_image, run
 from boundary import I2c
 from instrument_stack import REFLECTION_SELECT, TRANSMISSION_SELECT, SCAN_GAMMAS, scan_tone
 
@@ -43,8 +43,11 @@ def rom_recovery(image):
 class LinkedF072:
     """Execute the instrument between byte-queue transfers, sleeps and IRQs."""
 
-    def __init__(self, image, saved_storage=None):
+    def __init__(self, image, saved_storage=None, *, rtc_backup=None):
         self.uc, self.syms = run(image, False, stop_at_instrument=True, saved_storage=saved_storage)
+        if rtc_backup is not None:
+            # run stopped at vna_rust_main, before startup reads BKP0R through BKP4R.
+            self.uc.mem_write(RTC + 0x50, struct.pack("<5I", *rtc_backup))
         self.bus = I2c(self.uc, 0, addresses=(0x18, 0x60))
         self.rx = bytearray()
         self.tx = bytearray()

@@ -12,6 +12,7 @@ from nanovna_serial import DeviceError, NanoVNA, ProtocolError, ResponseTimeout
 from nanovna_serial.protocol import Message, SWEEP_ARGS, decode, encode
 
 from headless_device import LinkedF072, rom_recovery
+from instrument_flash import checksum
 from instrument_stack import SCAN_GAMMAS, scan_frequencies
 
 
@@ -134,6 +135,75 @@ def wire_checks(dev):
     assert (reply.kind, reply.request_id) == (Message.HELLO_REPLY, 91)
 
 
+def archived_reading(storage, count, index):
+    ed, es, er, et, ex = [
+        complex(*struct.unpack_from("<ff", storage, 208 + 8 * (term * count + index)))
+        for term in range(5)
+    ]
+    reflection = SCAN_GAMMAS[0] - ed
+    return reflection / (er + es * reflection), (SCAN_GAMMAS[1] - ex) * et
+
+
+def check_calibrated_point(row, expected, where):
+    s11_error = abs(row.s11 - expected[0])
+    s21_error = abs(row.s21 - expected[1])
+    assert s11_error < 0.0002 and s21_error < 0.0002, (where, row, s11_error, s21_error)
+    return s11_error, s21_error
+
+
+def rtc_slot_selection(image, archive, start, stop, count):
+    # F072 flash layout from fixtures/storage/{constants,layout}-F072.vec.
+    storage = bytearray(archive)
+    slot_stride = 0x1800
+    slot1 = memoryview(storage)[slot_stride:slot_stride + 4252]
+    config = memoryview(storage)[5 * slot_stride:5 * slot_stride + 116]
+    assert slot1 == archive[:len(slot1)]
+    assert checksum(slot1) == struct.unpack_from("<I", slot1, -4)[0]
+    assert checksum(config) == struct.unpack_from("<I", config, -4)[0]
+
+    # Give slot 1 a different, valid calibration across its entire grid.
+    # Ed, Es and Ex are zero. Er = Et = 2 halves S11 and doubles S21.
+    slot1[208:-4] = b"".join(struct.pack("<ff", term, 0) * count for term in (0, 0, 2, 2, 0))
+    struct.pack_into("<I", slot1, -4, checksum(slot1))
+    disabled = bytes(storage)
+    mode, = struct.unpack_from("<H", config, 20)
+    backup_flag = 1 << 6
+    assert not mode & backup_flag
+    struct.pack_into("<H", config, 20, mode | backup_flag)
+    struct.pack_into("<I", config, -4, checksum(config))
+    enabled = bytes(storage)
+    slot1[-4] ^= 1  # The selected slot keeps its coefficients but fails its checksum.
+    bad_slot1 = bytes(storage)
+
+    bandwidth, lever, brightness = struct.unpack_from("<HBB", config, 26)
+    # The RTC slot field starts at bit 18 of BKP0R.
+    word0 = count | bandwidth << 9 | 1 << 18 | lever << 22 | brightness << 25
+    backup = (word0, start, stop, 0, mode | backup_flag)
+    archived = [archived_reading(archive, count, i) for i in (0, count - 1)]
+    scaled = (SCAN_GAMMAS[0] / 2, SCAN_GAMMAS[1] * 2)
+    for endpoint in archived:
+        for slot0_value, slot1_value, raw in zip(endpoint, scaled, SCAN_GAMMAS, strict=True):
+            assert abs(slot0_value - slot1_value) > 0.01
+            assert abs(slot0_value - raw) > 0.01 and abs(slot1_value - raw) > 0.01
+
+    for case, saved, rtc, expected in (
+        ("RTC selects slot 1", enabled, backup, (scaled, scaled)),
+        ("Bad slot 1 checksum falls back to slot 0", bad_slot1, backup, archived),
+        ("Disabled RTC restore uses slot 0", disabled, backup, archived),
+        ("Absent RTC backup uses slot 0", enabled, None, archived),
+    ):
+        dev = LinkedF072(image, saved, rtc_backup=rtc)
+        with NanoVNA(dev, timeout=30) as client:
+            rows = client.sweep(start, stop, 2)
+        assert [row.frequency_hz for row in rows] == [start, stop], case
+        errors = [check_calibrated_point(row, want, case)
+                  for row, want in zip(rows, expected, strict=True)]
+        assert bytes(dev.uc.mem_read(0x08018000, len(saved))) == saved, case
+        s11_errors, s21_errors = zip(*errors)
+        print(f"{case}. Maximum absolute errors S11 {max(s11_errors):.6g}, S21 {max(s21_errors):.6g}. "
+              f"All {len(saved)} storage bytes preserved.")
+
+
 def saved_calibration(image, version):
     storage = (Path(__file__).resolve().parents[1] /
                "fixtures/device/F072/storage-area.bin").read_bytes()
@@ -155,14 +225,8 @@ def saved_calibration(image, version):
             assert [row.frequency_hz for row in rows] == [frequencies[i] for i in indices]
             max_s11_error = max_s21_error = 0.0
             for index, row in zip(indices, rows, strict=True):
-                ed, es, er, et, ex = [
-                    complex(*struct.unpack_from("<ff", storage, 208 + 8 * (term * count + index)))
-                    for term in range(5)
-                ]
-                reflection = SCAN_GAMMAS[0] - ed
-                s11_error = abs(row.s11 - reflection / (er + es * reflection))
-                s21_error = abs(row.s21 - (SCAN_GAMMAS[1] - ex) * et)
-                assert s11_error < 0.0002 and s21_error < 0.0002, (index, row, s11_error, s21_error)
+                expected = archived_reading(storage, count, index)
+                s11_error, s21_error = check_calibrated_point(row, expected, index)
                 if index in endpoints:
                     assert abs(row.s11 - SCAN_GAMMAS[0]) > 0.01 and abs(row.s21 - SCAN_GAMMAS[1]) > 0.01
                 max_s11_error = max(max_s11_error, s11_error)
@@ -170,6 +234,7 @@ def saved_calibration(image, version):
             assert bytes(dev.uc.mem_read(0x08018000, len(storage))) == storage
             print(f"Saved calibration verified at {len(rows)} points. Maximum absolute errors "
                   f"S11 {max_s11_error:.6g}, S21 {max_s21_error:.6g}. Five-slot storage preserved.")
+    rtc_slot_selection(image, storage, start, stop, count)
 
 
 def run(image, version):
