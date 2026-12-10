@@ -209,11 +209,11 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 
 | Line | Value (B) |
 |---|---:|
-| Linked slice flash (P3 ELF, `size-report`) | 125,768 |
+| Linked slice flash (P3 ELF, `size-report`) | 125,768 (M3-only base; combined M2+M3 re-measured in the size-shrink lane) |
 | + remaining allowances | 5,016 |
-| = projection | 130,784 |
+| = projection | 130,784 (M3-only; combined below) |
 | Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 130,152 while 5,016 outstanding) | arithmetic passes; P3 not yet passed (see below) |
+| Verdict (projection <= ceiling, slice <= 130,152 while 5,016 outstanding) | combined verdict pending the post-rebase measurement; P3 not yet passed (see below) |
 
 L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
 combined) are replaced by one measured release-link delta, because
@@ -234,6 +234,27 @@ free below the DFU word. M3 evidence: `checks/h4_i2c.py --embassy`
 20/20 + PE retries + reload (strict-verified against the pinned
 4837afc fixture), `checks/audio_p5.py` copy/IRQ/PRIMASK accounting;
 both are wired into `rust/run check-embassy`.
+
+L5/M2 re-run (2026-12-10): the linked slice is now **129,884 B**
+(static SRAM 30,260 B, 6,600 B free below DFU after the 4 KiB
+stack placeholder). The measured M2 delta over the M1 link is
+129,884 − 122,904 = **+6,980 B**. The table above has no transport
+allowance row, because the W1 slice already claimed the transport
+construction shapes; against the only uncommitted money in the
+table, the 1,616 B unassigned margin, M2 is 5,364 B over. The
+delta is the real pump code replacing the polled-once shapes:
+one joined TIM7 task (device run loop plus four 1-packet-per-poll
+pumps), the `BufferedUart` async read/write futures and
+`set_baudrate`, the bus-event handler and generation path, and
+the foreground `Cdc`/`Uart` ring ends. On its own (pre-M3) base, with the 6,916 B for L6-L8 then
+still outstanding, the projection was **136,800 B, 1,632 B
+over the 135,168 B ceiling**. `rust/run
+check-embassy` therefore reports `p3-slice-arithmetic` as FAIL
+by name; closing the gap needs a size decision (owner reserve
+in plan Q5, or savings found at integration), not an allowance
+edit in this lane. The `.stack` stays at the 4 KiB placeholder
+per the lead P4 note (bound sites are re-derived once at M6),
+so the SRAM free figure must be re-checked then.
 
 #### P3 slice result (W1, 2026-12-10)
 
@@ -275,19 +296,24 @@ the TIM7 `InterruptExecutor` with one spawned task, the patched
 endpoint read/write futures, and `BufferedUart` construction at the
 production buffer sizes.
 
-Missing call shapes, exactly (updated L6/M3): the L5 pump tasks
-that own the USB and UART futures (this slice polls each future once
-and leaks the objects); the `BufferedUart` async read/write futures;
-PAC register touches inside the remaining stub drivers (SPI,
-ADC/DAC/EXTI, CDC/UART — covered by the allowances above; the
-M1 platform types clock/flash/RTC/system are real since L4, and
-I2C1 plus I2S2/audio are real PAC drivers since L6 in
-`src/i2c.rs`/`src/audio.rs`); and the P4 stack size. The assembly
-`__pre_init` landed with L4.
-Because the pump-task futures are still missing, **P3 is not
-claimed passed**; the arithmetic above is the slice evidence the
-next lane re-runs as those shapes land.
+Updated with L5/M2 and L6/M3: the link now also carries the real
+transport - the joined TIM7 task that owns the USB device future
+and the CDC and USART1 pumps (`src/usb.rs`, `src/usart.rs`), the
+SPSC rings (`src/ring.rs`), the `BufferedUart` async read/write
+futures, the PA12 disconnect pulse, the bus-event handler and
+`usb_generation`, the real foreground `Cdc`/`Uart` impls, and
+the real PAC I2C1 and I2S2/audio drivers (`src/i2c.rs`,
+`src/audio.rs`).
 
+Missing call shapes, exactly (combined M2+M3): PAC register
+touches inside the remaining stub drivers (SPI, ADC/DAC/EXTI -
+covered by the allowances above; the M1 platform types
+clock/flash/RTC/system are real since L4, the M2 transport types
+are real since L5, and I2C1 plus I2S2/audio are real since L6);
+and the P4 stack size. The assembly `__pre_init` landed with
+L4. **P3 is not passed**: the combined projection must be
+re-measured on this rebased link (size-shrink lane), and the
+stack size is still the placeholder.
 Each driver landing replaces its allowance with the measured
 release-link delta (same ELF before/after, map attached); the
 milestone fails if the projection exceeds 135,168 B at any step.

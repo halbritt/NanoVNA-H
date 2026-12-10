@@ -100,9 +100,16 @@ check_embassy() {
         # size-report numbers. L4/M1 landed its drivers, so its three
         # allowances (RTC 1,000 + flash 500 + clock/system 800 = 2,300 B)
         # are replaced by the measured link delta in the figure below.
-        # L6/M3 then landed I2C1 + I2S/audio (allowances 1,200 + 700 =
+        # L6/M3 landed I2C1 + I2S/audio (allowances 1,200 + 700 =
         # 1,900 B, measured combined delta +2,864 B over the 122,904 B
-        # M1 slice); 5,016 B of allowances remain (board README table).
+        # M1 slice on its own base). L5/M2 landed with no allowance row
+        # of its own (the W1 slice claimed the transport shapes were
+        # already in the link): +6,980 B over the same 122,904 B M1
+        # link on its own base. Combined remaining allowances are
+        # 9,216 - 2,300 (L4) - 1,900 (L6) = 5,016 B (SPI 2,000 +
+        # ADC/DAC/GPIO/EXTI 1,400 + unassigned 1,616; board README).
+        # The check below fails loudly if the combined projection is
+        # over the 135,168 B ceiling.
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
@@ -175,15 +182,33 @@ check_embassy() {
     else
         embassy_fail p5-audio "audio_p5.py failed or no Embassy ELF (needs BOOT_PYTHON with unicorn, as other Unicorn verbs)"
     fi
+    # M2 transport harness: re-pointed and run on the Embassy ELF
+    # (checks/transport.py --embassy). It prints its own NOT-RUN items.
+    if [[ -n ${elf:-} && -f ${elf:-} ]] && "${BOOT_PYTHON:-python3}" -B checks/transport.py --embassy "$elf"; then
+        embassy_pass repoint-transport "transport.py --embassy ran on the Embassy ELF (CDC echo via rings, reset flush, full-ring 100 ms timeout + generation recovery, USART timeout + baud validation)"
+    else
+        embassy_fail repoint-transport "transport.py --embassy failed or no Embassy ELF (needs BOOT_PYTHON with unicorn, as other Unicorn verbs)"
+    fi
     # Linked Unicorn harnesses: still hooked to ChibiOS symbols today.
-    for harness in transport boundary stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch; do
+    for harness in boundary stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch; do
         if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]] && grep -qi embassy "checks/$harness.py"; then
             embassy_fail "repoint-$harness" "checks/$harness.py mentions Embassy but this verb does not yet run it on the Embassy ELF; wire it (L9 queued item)"
         else
             embassy_fail "repoint-$harness" "checks/$harness.py has not run on an Embassy ELF; per-hook ChibiOS status in EMBASSY-HARNESS.md"
         fi
     done
-    embassy_fail unintercepted-usb "no endpoint-level un-intercepted USB path exists yet (plan M2 / FEASIBILITY.md §5.3); every USB byte in current checks is forged at the ring/queue seam"
+    # The one un-intercepted endpoint-level USB test (plan M2): bytes
+    # through the real embassy-usb control machine and CDC-ACM data
+    # endpoints over the Driver trait, plus the SPSC ring host tests.
+    local ep_out ep_ok=1
+    ep_out=$(cargo test --locked -p nanovna-h4-embassy --test usb_endpoint --test ring_spsc -- --nocapture --test-threads=1 2>&1) || ep_ok=0
+    echo "$ep_out" | grep -q '^USBEP echo-ok' || ep_ok=0
+    if [[ $ep_ok -eq 1 ]]; then
+        embassy_pass unintercepted-usb "host endpoint test: GET_DESCRIPTOR + SET_CONFIGURATION through UsbDevice, OUT -> read_packet -> write_packet -> IN echo through CdcAcmClass (dummy only below the Driver trait); ring host tests pass"
+    else
+        embassy_fail unintercepted-usb "endpoint-level USB test failed (plan M2 / FEASIBILITY.md §5.3)"
+        echo "$ep_out" | tail -20
+    fi
 
     # Retained prerequisites that exist and run today. `negative` is one of
     # the verbs retained `check` omits; the other omitted verbs (boot,

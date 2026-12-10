@@ -4,11 +4,12 @@
 //! `embassy_stm32::usart::BufferedUart` on PA9 and PA10 at
 //! interrupt priority P2 (`0x20`, plan line 147, set by
 //! src/clock.rs) owns the wire with its own 64 B RX and TX
-//! buffers. Two TIM7 pump tasks in this file move bytes between
-//! the split `BufferedUart` halves and the foreground SPSC
-//! rings, one chunk per pump iteration and then a yield or a
-//! wait, under the same 1 packet per poll bound as USB (plan
-//! lines 145 and 223). The foreground end is [`Serial`], the
+//! buffers. Two TIM7 pump futures in this file (joined into the
+//! one TIM7 task in src/main_arm.rs) move bytes between the
+//! split `BufferedUart` halves and the foreground SPSC rings,
+//! one chunk per pump iteration and then a yield or a wait,
+//! under the same 1 packet per poll bound as USB (plan lines
+//! 145 and 223). The foreground end is [`Serial`], the
 //! `vna_hal::Uart` impl over the rings.
 //!
 //! Baud changes keep the retained contract exactly:
@@ -127,9 +128,10 @@ impl hal::Uart for Serial {
     type Error = ();
 
     /// Flush both queues (retained `vna_uart_reset`,
-    /// board_glue.c:459-466). The TIM7 RX pump also drains the
-    /// `BufferedUart` internal receive buffer on the epoch
-    /// change. Bytes already accepted into the `BufferedUart`
+    /// board_glue.c:459-466). The TIM7 RX pump discards its
+    /// first post-flush chunk, which drops what the
+    /// `BufferedUart` internal receive buffer still held.
+    /// Bytes already accepted into the `BufferedUart`
     /// transmit buffer (at most its 64 B) cannot be recalled
     /// through its public API and may still transmit; the SPSC
     /// rings, which are what the foreground can observe, are

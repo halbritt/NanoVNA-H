@@ -190,7 +190,7 @@ fn transport(p: embassy_stm32::Peripherals, serial: &'static str, baud: u32) {
 
     // Keep the C-ABI harness seam of usb.rs and usart.rs in the
     // link for `rust/checks/transport.py --embassy`.
-    let seam: [usize; 11] = [
+    let seam: [usize; 12] = [
         usb::vna_embassy_usb_bus_event as *const () as usize,
         usb::vna_embassy_cdc_read as *const () as usize,
         usb::vna_embassy_cdc_write as *const () as usize,
@@ -202,6 +202,7 @@ fn transport(p: embassy_stm32::Peripherals, serial: &'static str, baud: u32) {
         usart::vna_embassy_uart_reset as *const () as usize,
         usart::vna_embassy_uart_set_baud as *const () as usize,
         usart::vna_embassy_uart_rx_push as *const () as usize,
+        usart::vna_embassy_uart_tx_pop as *const () as usize,
     ];
     core::hint::black_box(seam);
 

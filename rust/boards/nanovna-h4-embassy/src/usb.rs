@@ -2,14 +2,16 @@
 //! `docs/rust-port/EMBASSY-PORT-PLAN.md:161` and M2 scope at
 //! lines 221-230).
 //!
-//! Structure: the TIM7 `InterruptExecutor` (priority P4, plan
-//! line 147) owns three tasks in this file - the `embassy-usb`
-//! device task, one CDC receive pump and one CDC transmit pump.
-//! Each pump iteration moves at most one 64 B packet and then
-//! yields or awaits, which is the "bounded to 1 packet/poll"
-//! rule of plan lines 145 and 223. The tasks touch only their
-//! endpoint halves and the two SPSC ring ends below; they never
-//! touch `AppState`, `Console` or `Wire` (plan line 145).
+//! Structure: one TIM7 task (priority P4, plan line 147, in
+//! src/main_arm.rs) joins the futures in this file - the
+//! `embassy-usb` device run loop, one CDC receive pump and one
+//! CDC transmit pump - with the USART1 pumps. Each pump
+//! iteration moves at most one 64 B packet and then yields or
+//! awaits, and `join` polls each future once per executor poll,
+//! which is the "bounded to 1 packet/poll" rule of plan lines
+//! 145 and 223. The pumps touch only their endpoint halves and
+//! the two SPSC ring ends below; they never touch `AppState`,
+//! `Console` or `Wire` (plan line 145).
 //!
 //! The foreground end is [`Usb`], the `vna_hal::Cdc` impl over
 //! the same rings. Its waits are TIM2-deadline WFI loops with

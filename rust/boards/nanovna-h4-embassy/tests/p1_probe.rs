@@ -26,7 +26,8 @@ use embassy_usb::driver::{
     Bus, ControlPipe, Direction, Driver, Endpoint, EndpointAddress, EndpointAllocError,
     EndpointError, EndpointIn, EndpointInfo, EndpointOut, EndpointType, Event, Unsupported,
 };
-use embassy_usb::{Builder, Config, UsbVersion};
+use embassy_usb::{Builder, UsbVersion};
+use nanovna_h4_embassy::usb;
 
 #[derive(Default)]
 struct Shared {
@@ -203,18 +204,11 @@ fn run_probe(serial: &'static str, bcd: UsbVersion, setups: Vec<[u8; 8]>) -> Rc<
         setups: setups.into(),
         ..Shared::default()
     }));
-    let mut config = Config::new(0x0483, 0x5740);
+    // Build through the M2 firmware construction (src/usb.rs
+    // `device_config`) so the probe audits what main builds, then
+    // vary only bcdUSB for the gate-threshold runs.
+    let mut config = usb::device_config(serial);
     config.bcd_usb = bcd;
-    config.device_class = 0x02;
-    config.device_sub_class = 0;
-    config.device_protocol = 0;
-    config.composite_with_iads = false;
-    config.device_release = 0x0200;
-    config.self_powered = true;
-    config.max_power = 500;
-    config.manufacturer = Some("nanovna.com");
-    config.product = Some("NanoVNA-H4");
-    config.serial_number = Some(serial);
 
     let driver = DummyDriver { shared: shared.clone(), next_in: 1, next_out: 1 };
     let config_buf: &'static mut [u8] = Box::leak(vec![0u8; 72].into_boxed_slice());
@@ -234,6 +228,11 @@ fn run_probe(serial: &'static str, bcd: UsbVersion, setups: Vec<[u8; 8]>) -> Rc<
     let mut device = builder.build();
     let usage = device.buffer_usage();
     println!("P1USAGE config={} bos={} control={}", usage.config_descriptor_used, usage.bos_descriptor_used, usage.control_buffer_size);
+    // M2 builder buffers are 72/12/64 B (plan M2); the built device
+    // must fit inside them.
+    assert!(usage.config_descriptor_used <= 72, "config descriptor exceeds its 72 B buffer");
+    assert!(usage.bos_descriptor_used <= 12, "BOS exceeds its 12 B buffer");
+    assert_eq!(usage.control_buffer_size, 64, "control buffer is not the 64 B M2 buffer");
     embassy_futures::block_on(device.run_until_suspend());
     shared
 }
@@ -278,6 +277,26 @@ fn p1_descriptors_and_stalls_at_usb_1_1() {
     println!("P1STALL bos");
     assert!(qualifier.2 && qualifier.1.is_empty(), "DEVICE_QUALIFIER must stall at bcdUSB 0x0110");
     println!("P1STALL qualifier");
+}
+
+#[test]
+fn m2_uid_serial_algorithm_matches_usb_p1_vectors() {
+    // Vectors from rust/checks/usb_p1.py:379-383, transcribed from
+    // pinned usbcfg.c:215-232.
+    let mut out = [0u8; 12];
+    usb::uid_serial([0, 0, 0], &mut out);
+    assert_eq!(&out, b"000000000000");
+    usb::uid_serial([1, 2, 3], &mut out);
+    assert_eq!(&out, b"2T0FBD7FGT3S");
+    usb::uid_serial([0x1234_5678, 0x9ABC_DEF0, 0x0BAD_F00D], &mut out);
+    assert_eq!(&out, b"D4OCAO7C8CMA");
+    usb::uid_serial([u32::MAX; 3], &mut out);
+    assert_eq!(&out, b"GKGG3FQIC0NE");
+    // Boot-time selection: fallback without the mode bit. The UID
+    // branch writes a shared boot buffer, so copy it out at once.
+    assert_eq!(usb::select_serial(false, [1, 2, 3]), "400");
+    let chosen = usb::select_serial(true, [0x1234_5678, 0x9ABC_DEF0, 0x0BAD_F00D]).to_owned();
+    assert_eq!(chosen, "D4OCAO7C8CMA");
 }
 
 #[test]

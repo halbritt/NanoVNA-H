@@ -96,6 +96,25 @@ rename.
 | USART1 vector by table index, `rust/checks/transport.py:161` | retained vector layout, IRQ 37 on H4 | same IRQ number, handler owned by `BufferedUart` or board USART1 code at priority P2 (§3.1) | DIRECT |
 | `TIMER+0x24` copy-timing hook, `rust/checks/transport.py:166` | TIM2 `CNT` advances the retained timeout budget | unchanged, because TIM2 stays the application clock (§3.2 time row) | PROD |
 
+Landed with L5/M2: `rust/checks/transport.py --embassy <elf>` boots
+the Embassy ELF to `vna_embassy_platform_ready` and then calls the
+real foreground ends (`vna_embassy_cdc_*`, `vna_embassy_uart_*` in
+`rust/boards/nanovna-h4-embassy/src/{usb.rs,usart.rs}`), driving
+the TIM7 ring ends, bus events (`vna_embassy_usb_bus_event`) and
+TIM2 timeout advance from the harness (SEAM where named in its
+output). It covers CDC echo via the rings, `Cdc::reset` flush,
+the full-ring 100 ms timeout and generation recovery, the
+USART1 unbounded write, and baud validation with exact BRR
+values. NOT-RUN there, by name in its output: the real TIM7
+executor and peripheral IRQs, the serialized BRR update through
+the running TX pump, the PA12 pulse timing, WFI wake delivery,
+and recall of TX bytes already accepted by `BufferedUart`. The
+one un-intercepted endpoint-level USB path is the host test
+`rust/boards/nanovna-h4-embassy/tests/usb_endpoint.rs` (real
+`embassy-usb` control machine and CDC data endpoints over the
+`Driver` trait), wired as `unintercepted-usb` in
+`rust/run check-embassy` alongside `repoint-transport`.
+
 ## boundary.py
 
 `rust/checks/boundary.py:1`
