@@ -10,7 +10,7 @@
 //! (`post`, `Inputs::poll` with overflow reported once, ahead of
 //! queued edges). The ADC touch watchdog posts into the same ring
 //! through [`post`], as retained `handle_touch_interrupt` does.
-use core::cell::RefCell;
+use core::cell::UnsafeCell;
 use critical_section::Mutex;
 use vna_hal as hal;
 use hal::{Edge, EdgeEvent, GpioPin as _, Monotonic as _};
@@ -50,20 +50,30 @@ struct Queue {
     len: usize,
     lost: bool,
 }
-static EDGES: Mutex<RefCell<Queue>> = Mutex::new(RefCell::new(Queue {
+/// The queue is only touched inside critical sections (the EXTI
+/// and ADC handlers post, the foreground polls), so the token is
+/// the whole borrow proof and no RefCell check is needed. The
+/// retained queue makes the same accesses under its Mutex.
+static EDGES: Mutex<UnsafeCell<Queue>> = Mutex::new(UnsafeCell::new(Queue {
     events: [None; 4],
     head: 0,
     len: 0,
     lost: false,
 }));
 
+fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
+    critical_section::with(|cs| {
+        // The critical-section token excludes every other access.
+        f(unsafe { &mut *EDGES.borrow(cs).get() })
+    })
+}
+
 /// Latch one rising edge at the current TIM2 tick. Called only from
 /// the EXTI and ADC1_2 handlers. A full ring drops the new edge and
 /// records overflow, as the retained `post` does.
 pub(crate) fn post(input: Input) {
     let event = (input, Edge::Rising, crate::clock::BoardClock.now());
-    critical_section::with(|cs| {
-        let mut q = EDGES.borrow_ref_mut(cs);
+    with_queue(|q| {
         if q.len == q.events.len() {
             q.lost = true;
             return;
@@ -119,14 +129,10 @@ impl Default for Inputs {
 impl hal::InputEdges for Inputs {
     type Input = Input;
     fn pending(&self) -> bool {
-        critical_section::with(|cs| {
-            let q = EDGES.borrow_ref(cs);
-            q.lost || q.len != 0
-        })
+        with_queue(|q| q.lost || q.len != 0)
     }
     fn poll(&mut self) -> Option<EdgeEvent<Input>> {
-        critical_section::with(|cs| {
-            let mut q = EDGES.borrow_ref_mut(cs);
+        with_queue(|q| {
             if core::mem::take(&mut q.lost) {
                 return Some(EdgeEvent::Overflow);
             }

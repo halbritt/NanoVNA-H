@@ -165,7 +165,6 @@ impl Spi1Dma {
     /// `vna_spi_release` (spi_bus.c:45-50): join unless already
     /// faulted, then raise both chip selects. Error 1 is a timeout,
     /// 2 a latched DMA/overrun error.
-    #[inline(never)] // harness-callable join, like retained vna_spi_wait
     fn release(&mut self, faulted: bool) -> u8 {
         let error = if faulted { 0 } else { self.wait() };
         crate::gpio::set_pad(crate::gpio::GPIOB, LCD_CS, true);

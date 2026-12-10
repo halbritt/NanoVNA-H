@@ -3,7 +3,8 @@
 //! Every `vna-hal` trait gets a production-shaped implementation so the
 //! P3 release link keeps the real `vna-app` call paths live (plan M0 P3).
 //! Bodies are return-default stubs, except the M1 platform types
-//! (clock, flash, RTC, system) re-exported from their real modules.
+//! (clock, flash, RTC, system) and the M4 panel/analog types
+//! (GPIO, SPI1, ADC, DAC, EXTI) re-exported from their real modules.
 //! Each remaining stub names the lane that replaces it with the real
 //! driver; the README P3 arithmetic table carries the byte allowance for
 //! that replacement.  Nothing here has run on hardware.
@@ -12,51 +13,14 @@ use vna_hal as hal;
 /// Board clock: the real M1 TIM2 port (src/clock.rs).
 pub use crate::clock::BoardClock;
 
-/// GPIO pin stub (L7 replaces with the PAC GPIO driver).
-pub struct Pin(pub u8);
-impl hal::GpioPin for Pin {
-    fn configure(&mut self, _mode: hal::PinMode) {}
-    fn set_high(&mut self, _high: bool) {}
-    fn is_high(&self) -> bool {
-        false
-    }
-}
+/// GPIO pin: the real M4 PAC port (src/gpio.rs).
+pub use crate::gpio::Pin;
 
 /// I2C1: the real M3 custom port over `pac::I2C1` (src/i2c.rs).
 pub use crate::i2c::I2c1Port as I2cPort;
 
-/// SPI1 stub (L7 replaces with the polled PAC `Spi1Dma`).  Reads fill
-/// 0xff, matching the faulted-bus contract, so panel/SD call paths keep
-/// their production shapes.
-pub struct Spi;
-pub struct SpiTx;
-impl hal::SpiTransaction for SpiTx {
-    fn faulted(&self) -> bool {
-        true
-    }
-    fn set_display_data(&mut self, _data: bool) {}
-    fn write(&mut self, _data: &[u8]) {}
-    fn read(&mut self, dst: &mut [u8]) {
-        dst.fill(0xff);
-    }
-    fn fill(&mut self, _word: u16, _count: usize) {}
-    fn transfer_in_place(&mut self, data: &mut [u8]) {
-        data.fill(0xff);
-    }
-    fn start_write(&mut self, _data: &[u8], render: &mut dyn FnMut()) {
-        render();
-    }
-}
-impl hal::SpiBus for Spi {
-    type Selected<'a> = SpiTx;
-    fn select(&mut self, _mode: hal::SpiMode) -> SpiTx {
-        SpiTx
-    }
-    fn idle_clocks(&mut self, _bytes: usize, _max_hz: u32) {}
-    fn take_fault(&mut self) -> bool {
-        true
-    }
-}
+/// SPI1: the real M4 polled PAC `Spi1Dma` (src/spi.rs).
+pub use crate::spi::Spi1Dma as Spi;
 
 /// Flash: the real M1 PAC port (src/flash.rs).
 pub use crate::flash::FlashPort;
@@ -64,53 +28,14 @@ pub use crate::flash::FlashPort;
 /// RTC: the real M1 PAC port (src/rtc.rs).
 pub use crate::rtc::RtcPort;
 
-/// ADC stub (L7 replaces with the PAC ADC1/ADC2 port).
-#[derive(Clone, Copy)]
-pub enum AdcChannel {
-    TouchX,
-    TouchY,
-}
-pub struct Analog;
-impl hal::Adc for Analog {
-    type Channel = AdcChannel;
-    fn vbat(&mut self) -> Option<i16> {
-        None
-    }
-    fn sample(&mut self, _channel: AdcChannel) -> u16 {
-        0
-    }
-}
-impl hal::AdcWatchdog for Analog {
-    fn set_touch_watchdog(&mut self, _enabled: bool) {}
-}
+/// ADC: the real M4 PAC ADC1/ADC2 port (src/adc.rs).
+pub use crate::adc::{AdcChannel, Analog};
 
-/// DAC stub (L7 replaces with `embassy_stm32::dac::DacChannel`).
-#[derive(Clone, Copy)]
-pub enum DacChannel {
-    Two,
-}
-pub struct DacPort;
-impl hal::Dac for DacPort {
-    type Channel = DacChannel;
-    fn write(&mut self, _channel: DacChannel, _code: u16) {}
-}
+/// DAC: the real M4 Embassy DAC port (src/dac.rs).
+pub use crate::dac::{DacChannel, DacPort};
 
-/// Input-edge stub (L7 replaces with the PAC EXTI timestamp ring).
-#[derive(Clone, Copy)]
-pub enum Input {
-    Touch,
-    Lever,
-}
-pub struct Inputs;
-impl hal::InputEdges for Inputs {
-    type Input = Input;
-    fn pending(&self) -> bool {
-        false
-    }
-    fn poll(&mut self) -> Option<hal::EdgeEvent<Input>> {
-        None
-    }
-}
+/// Inputs: the real M4 PAC EXTI timestamp ring (src/exti.rs).
+pub use crate::exti::{Input, Inputs};
 
 /// System: the real M1 port incl. DFU quiesce/jump (src/system.rs).
 pub use crate::system::System;
@@ -143,13 +68,27 @@ impl vna_app::Hal<{ vna_core::storage::H4_POINTS }> for TargetHal {
     type System = System;
     type Inputs = Inputs;
     fn input_request(input: Input) -> u8 {
+        // Retained mapping (nanovna-h/instrument.rs:54): touch gets
+        // its own op, every lever/push edge requests lever service.
         match input {
             Input::Touch => vna_core::app::op::TOUCH,
-            Input::Lever => vna_core::app::op::LEVER,
+            _ => vna_core::app::op::LEVER,
         }
     }
     fn buttons(_inputs: &Inputs) -> u8 {
-        0
+        // Retained mapping (nanovna-h/instrument.rs:60): PA1 is
+        // DOWN, PA2 PUSH, PA3 UP, read live from GPIOA IDR.
+        use vna_core::ui::input::button;
+        let mut bits = 0;
+        for (pin, flag) in [(1, button::DOWN), (2, button::PUSH), (3, button::UP)] {
+            if crate::gpio::pad_is_high(crate::gpio::GPIOA, pin) {
+                bits |= flag;
+            }
+        }
+        bits
+    }
+    fn start_touch_timer(_adc: &mut Analog) {
+        crate::adc::start_touch_timer();
     }
     fn touch_channel(axis: vna_core::ui::TouchAxis) -> AdcChannel {
         match axis {

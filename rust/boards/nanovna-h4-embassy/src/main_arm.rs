@@ -299,16 +299,23 @@ fn instrument() -> ! {
                 &mut *(&raw mut nanovna_h4_embassy::spi_buffer)
                     .cast::<vna_hal::workspace::HWorkspace>()
             },
-            lcd_reset: stubs::Pin(0),
-            touch: [stubs::Pin(1), stubs::Pin(2), stubs::Pin(3), stubs::Pin(4)],
-            spi: stubs::Spi,
+            lcd_reset: stubs::Pin::LCD_RESET,
+            // XP, XN, YP, YN in ui::TouchLine order (retained
+            // nanovna-h/instrument.rs:168).
+            touch: [
+                stubs::Pin::TOUCH_XP,
+                stubs::Pin::TOUCH_XN,
+                stubs::Pin::TOUCH_YP,
+                stubs::Pin::TOUCH_YN,
+            ],
+            spi: stubs::Spi::new(),
             i2c: stubs::I2cPort::new(),
             flash: stubs::FlashPort,
             rtc: stubs::RtcPort,
-            adc: stubs::Analog,
-            dac: stubs::DacPort,
+            adc: stubs::Analog::new(),
+            dac: stubs::DacPort::new(),
             system: stubs::System,
-            inputs: stubs::Inputs,
+            inputs: stubs::Inputs::new(),
             clock,
             audio: stubs::BoardAudio,
             cdc,
