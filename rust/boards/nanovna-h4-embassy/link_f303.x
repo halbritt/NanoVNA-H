@@ -1,0 +1,162 @@
+/* Draft Embassy linker script for STM32F303xC (NanoVNA-H4).
+ *
+ * Source of the windows: EMBASSY-PORT-PLAN.md M1 and the retained patched
+ * script (NANOVNA_STM32_F303/STM32F303xC.ld as rewritten by
+ * rust/boards/build.rs:124-176). Region names flash0/flash7/ram0/ram4 are
+ * kept so the retained invariants port line by line; see invariants.ld in
+ * this directory and README.md for the line-by-line diff.
+ *
+ * Status: DRAFT for P6/P3. Nothing links this in production yet. The
+ * cortex-m-rt section names below follow the 0.7.x link.x conventions and
+ * must be re-checked against the pinned cortex-m-rt 0.7.7 when L1 pins
+ * land (L4 M1 work).
+ */
+MEMORY
+{
+    /* 145,408 B application window: 0x08000000..0x08023800.
+       The retained script splits this as flash0 142k (STM32F303xC.ld:22)
+       with flash7 moved from 0x0801C800 to 0x08023800 by build.rs:137;
+       142k is 145,408 B, so the two statements agree exactly. */
+    flash0  : org = 0x08000000, len = 145408
+    /* Saved data: 7 x 16 KiB slots + 2 KiB config (hardware.h:191,208-213),
+       0x08023800..0x08040000 = 114k. */
+    flash7  : org = 0x08023800, len = 114k
+    /* Main SRAM below the DFU magic word at 0x20009FFC (build.rs:130). */
+    ram0    : org = 0x20000000, len = 0x9ffc
+    /* CPU-only CCM RAM (STM32F303xC.ld:34). No DMA master reaches it. */
+    ram4    : org = 0x10000000, len = 8k
+}
+
+REGION_ALIAS("FLASH", flash0);
+REGION_ALIAS("RAM", ram0);
+REGION_ALIAS("CCM", ram4);
+REGION_ALIAS("CALDATA_FLASH", flash7);
+
+/* Stack size is a P4 output (bound.py on the Embassy ELF + >= 256 B,
+   plan section 3.1). 4 KiB is the generous placeholder from plan
+   section 3.3; override with --defsym=__stack_size__=0x.... */
+PROVIDE(__stack_size__ = 0x1000);
+
+SECTIONS
+{
+    .vector_table ORIGIN(flash0) :
+    {
+        __vector_table = .;
+        LONG(__stack_end__);            /* initial MSP = aligned stack end */
+        KEEP(*(.vector_table.reset_vector));
+        *(.vector_table.exceptions);
+        KEEP(*(.vector_table.interrupts));
+    } > flash0
+
+    .text :
+    {
+        *(.text .text.*);
+        *(.init .init.* .fini .fini.*);
+    } > flash0
+
+    .rodata :
+    {
+        *(.rodata .rodata.*);
+    } > flash0
+
+    /* SHT_ARM_EXIDX cannot share an output section with PROGBITS input
+       under LLD, so exidx gets its own section, as in cortex-m-rt. */
+    .ARM.exidx :
+    {
+        *(.ARM.exidx .ARM.exidx.*);
+    } > flash0
+
+    /* Single combined MSP stack at the bottom of RAM (plan section 3.1).
+       It is allocated first in ram0 so __stack_base__ == 0x20000000 and a
+       downward overflow leaves SRAM instead of corrupting .data/.bss. */
+    .stack (NOLOAD) :
+    {
+        . = ALIGN(8);
+        __stack_base__ = .;
+        . = . + __stack_size__;
+        . = ALIGN(8);
+        __stack_end__ = .;
+    } > ram0
+
+    .data :
+    {
+        . = ALIGN(4);
+        __sdata = .;
+        *(.data .data.*);
+        . = ALIGN(4);
+        __edata = .;
+    } > ram0 AT > flash0
+    __sidata = LOADADDR(.data);
+
+    .bss (NOLOAD) :
+    {
+        . = ALIGN(4);
+        __sbss = .;
+        *(.bss .bss.*);
+        *(COMMON);
+        . = ALIGN(4);
+        __ebss = .;
+    } > ram0
+
+    .uninit (NOLOAD) :
+    {
+        . = ALIGN(4);
+        *(.uninit .uninit.*);
+        . = ALIGN(4);
+    } > ram0
+
+    /* First free main-SRAM address above every static allocation. The
+       retained ChibiOS rules define the same symbol after their RAM data
+       (rules_data.ld __ram0_free__); size-report reads it. */
+    __ram0_free__ = ALIGN(., 4);
+    __ram0_end__ = ORIGIN(ram0) + LENGTH(ram0);
+
+    /* CCM holds GRAPH and nothing else. The first wildcard takes the one
+       sanctioned input section; the second captures anything else that
+       claims a .ccmram* section so invariants.ld can reject it instead of
+       orphan placement silently landing it in main SRAM. NOLOAD: no flash
+       LMA is spent; the assembly __pre_init zeroes __ccmram_start__..end
+       (L4 M1; GRAPH is all-zero, FEASIBILITY.md section 3.4). */
+    .ccmram (NOLOAD) :
+    {
+        . = ALIGN(4);
+        __ccmram_start__ = .;
+        *(.ccmram.graph);
+        . = ALIGN(4);
+        __ccmram_graph_end__ = .;
+        *(.ccmram .ccmram.*);
+        . = ALIGN(4);
+        __ccmram_end__ = .;
+    } > ram4
+
+    /* Saved-data window marker, as retained STM32F303xC.ld:92-95. */
+    .calsave (NOLOAD) : ALIGN(4)
+    {
+        *(.calsave)
+    } > CALDATA_FLASH
+
+    /DISCARD/ :
+    {
+        /* The target unwinds through .ARM.exidx, not DWARF .eh_frame. */
+        *(.eh_frame .eh_frame.*);
+    }
+}
+
+/* cortex-m-rt names for the same stack bounds. */
+_stack_start = __stack_end__;
+
+/* Aliases so the current rust/checks/size-report (which reads
+   __process_stack_* / __main_stack_* when __ram0_free__ exists) can read
+   an Embassy ELF before L1/L9 add provenance output: the single MSP
+   stack is reported as MSP and PSP is zero. Remove when size-report
+   learns __stack_base__/__stack_end__ natively. */
+__main_stack_base__ = __stack_base__;
+__main_stack_end__ = __stack_end__;
+__process_stack_base__ = __stack_end__;
+__process_stack_end__ = __stack_end__;
+
+/* Heap bounds for cortex-m-rt style consumers; no heap is allocated. */
+__sheap = __ram0_free__;
+__eheap = __ram0_end__;
+
+INCLUDE invariants.ld

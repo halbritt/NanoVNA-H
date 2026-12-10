@@ -1,0 +1,30 @@
+[package]
+name = "nanovna-h4-embassy"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+build = "build.rs"
+description = "Draft Embassy board package for NanoVNA-H4 (P6/P3 skeleton; not a production default)"
+
+# Deliberately NOT a member of the rust/ workspace yet: the empty table
+# below makes this its own workspace root so `cargo check` here cannot
+# disturb the retained workspace or its lockfile. L1 removes this and
+# adds the package to rust/Cargo.toml members when the Embassy dependency
+# pins land. See README.md (parallel split plan of record).
+[workspace]
+
+[features]
+# Mirrors the retained H4 manifest shape (rust/boards/nanovna-h4/Cargo.toml)
+# so the P3 command in EMBASSY-PORT-PLAN.md M0 works once the real
+# dependency is wired. Until then `instrument` pulls nothing.
+instrument = []
+size-probe = []
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
