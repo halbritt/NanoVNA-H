@@ -275,10 +275,31 @@ def pinned_source_text():
     return (baseline / "usbcfg.c").read_text(encoding="utf-8")
 
 
-def verify_pinned(text=None):
+def pinned_kernel_text():
+    """The pinned ChibiOS kernel header, where the 4.0.0 digits live."""
+    chibios = Path(subprocess.check_output([ROOT / "checks/c-baseline", "chibios"], text=True).strip())
+    return (chibios / "os/rt/include/ch.h").read_text(encoding="utf-8")
+
+
+def _define_value(text, name, label):
+    found = re.search(rf"^#define\s+{name}\s+(\d+)", text, re.MULTILINE)
+    if not found:
+        raise AssertionError(f"{label}: pinned #define {name} not found")
+    return int(found.group(1))
+
+
+def _require(pattern, text, label, count=1):
+    found = len(re.findall(pattern, text))
+    if found < count:
+        raise AssertionError(f"{label}: pinned anchor {pattern!r} found {found} times, need {count}")
+
+
+def verify_pinned(text=None, kernel_text=None):
     """Fail if the encoded expectations no longer match the pinned source."""
     if text is None:
         text = pinned_source_text()
+    if kernel_text is None:
+        kernel_text = pinned_kernel_text()
     device = text[text.index("vcom_device_descriptor_data"):text.index("vcom_device_descriptor =")]
     config = text[text.index("vcom_configuration_descriptor_data"):text.index("vcom_configuration_descriptor =")]
     _check_anchors(device, _DEVICE_ANCHORS, "device descriptor")
@@ -287,6 +308,33 @@ def verify_pinned(text=None):
     for digits in ("'n', 0, 'a', 0, 'n', 0, 'o', 0, 'v', 0", "'N', 0, 'a', 0, 'n', 0, 'o', 0, 'V', 0"):
         if digits not in text:
             raise AssertionError(f"pinned string anchor missing: {digits!r}")
+    # Value anchoring beyond token order (red-team D2): the endpoint
+    # constants come from #defines the token scan never reads, and
+    # several descriptor fields share token values (0x00, 0x02) with
+    # their neighbours, so each is anchored with its own comment.
+    data_request = _define_value(text, "USBD1_DATA_REQUEST_EP", "endpoint defines")
+    data_available = _define_value(text, "USBD1_DATA_AVAILABLE_EP", "endpoint defines")
+    interrupt_request = _define_value(text, "USBD1_INTERRUPT_REQUEST_EP", "endpoint defines")
+    if (data_request | 0x80, data_available, interrupt_request | 0x80) != (EP_BULK_IN, EP_BULK_OUT, EP_INTERRUPT_IN):
+        raise AssertionError(
+            "endpoint defines: pinned USBD1_*_EP values no longer give "
+            f"0x{EP_BULK_IN:02x}/0x{EP_BULK_OUT:02x}/0x{EP_INTERRUPT_IN:02x}"
+        )
+    _require(r"0x00,\s*/\* bDeviceSubClass", device, "device descriptor")
+    _require(rf"\b{NUM_CONFIGURATIONS}\)\s*/\* bNumConfigurations", device, "device descriptor")
+    _require(r"0x02,\s*/\* bInterfaceSubClass \(Abstract", config, "configuration descriptor")
+    _require(r"USB_DESC_BYTE\s+\(0x01\),\s*/\* bSlaveInterface0", config, "configuration descriptor")
+    # Both bulk endpoints: wMaxPacketSize 0x0040 followed by bInterval 0x00.
+    _require(r"0x0040,\s*/\* wMaxPacketSize\.\s*\*/\s+0x00\),?\s*/\* bInterval", config, "configuration descriptor", count=2)
+    # The fallback serial is the three kernel version digits; the
+    # digits themselves live in the pinned ChibiOS kernel header.
+    kernel = "".join(
+        str(_define_value(kernel_text, name, "kernel version"))
+        for name in ("CH_KERNEL_MAJOR", "CH_KERNEL_MINOR", "CH_KERNEL_PATCH")
+    )
+    if kernel != SERIAL_FALLBACK:
+        raise AssertionError(f"kernel version: pinned CH_KERNEL_* digits {kernel!r} != fallback serial {SERIAL_FALLBACK!r}")
+    _require(r"'0' \+ CH_KERNEL_MAJOR", text, "serial strings")
 
 
 # --- Self-tests ---------------------------------------------------------------
@@ -335,6 +383,32 @@ def selftest(out=sys.stdout):
     assert re.fullmatch(r"[0-9A-V]{12}", uid_serial_text((7, 8, 9)))
     assert len(expected["string3-serial-uid"]) == 26  # 13 UTF-16 words, pinned line 208
     print("selftest serial: fallback '400' and UID vectors OK", file=out)
+    # Anchoring mutations: every newly anchored pinned value must make
+    # verify_pinned fail when mutated, or the anchor is decoration.
+    pinned, kernel = pinned_source_text(), pinned_kernel_text()
+    verify_pinned(pinned, kernel)
+
+    def mutated(pattern, replacement, source):
+        changed, n = re.subn(pattern, replacement, source, count=1)
+        assert n == 1 and changed != source, pattern
+        return changed
+
+    def must_fail(label, text_arg, kernel_arg):
+        try:
+            verify_pinned(text_arg, kernel_arg)
+        except AssertionError:
+            print(f"selftest anchor mutation {label}: correctly rejected", file=out)
+            return
+        raise AssertionError(f"anchor mutation {label} was not rejected")
+
+    must_fail("USBD1_DATA_REQUEST_EP", mutated(r"(#define\s+USBD1_DATA_REQUEST_EP\s+)1", r"\g<1>3", pinned), kernel)
+    must_fail("USBD1_INTERRUPT_REQUEST_EP", mutated(r"(#define\s+USBD1_INTERRUPT_REQUEST_EP\s+)2", r"\g<1>4", pinned), kernel)
+    must_fail("bDeviceSubClass", mutated(r"0x00(,\s*/\* bDeviceSubClass)", r"0x01\g<1>", pinned), kernel)
+    must_fail("bNumConfigurations", mutated(r"\b1(\)\s*/\* bNumConfigurations)", r"2\g<1>", pinned), kernel)
+    must_fail("comm bInterfaceSubClass", mutated(r"0x02(,\s*/\* bInterfaceSubClass \(Abstract)", r"0x03\g<1>", pinned), kernel)
+    must_fail("Union bSlaveInterface0", mutated(r"(USB_DESC_BYTE\s+\()0x01(\),\s*/\* bSlaveInterface0)", r"\g<1>0x02\g<2>", pinned), kernel)
+    must_fail("bulk bInterval", mutated(r"(0x0040,\s*/\* wMaxPacketSize\.\s*\*/\s+)0x00", r"\g<1>0x01", pinned), kernel)
+    must_fail("CH_KERNEL_MAJOR", pinned, mutated(r"(#define\s+CH_KERNEL_MAJOR\s+)4", r"\g<1>5", kernel))
     print("usb_p1 selftest: PASS" if ok else "usb_p1 selftest: FAIL", file=out)
     return ok
 
