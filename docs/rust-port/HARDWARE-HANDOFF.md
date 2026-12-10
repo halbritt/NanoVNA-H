@@ -1,335 +1,377 @@
-# Hardware Qualification and Bench Handoff (`T16-M0`)
+# Hardware Qualification and Bench Handoff (`T16`)
 
-**Status:** Draft for bench handoff (no Rust image may be flashed yet).
-**Target unit on bench:** `NanoVNA-H` (STM32F072xB, serial `400`).
-**C baseline pinned by the campaign:** `cb6427c9c20002ebe26efd55808e50daee837bce` (`1.2.50-37-gcb6427c`), documented up to `master@fac3c85` (`INDEX.md` covers up to `50ca6c3`).
+**Status:** Executable offline preflight ready; **physical H4 bench flashing remains BLOCKED** (`hw-h4-absent`, `hw-rust-write-auth`, `INDEX.md:15,46`).
+**Production firmware split (settled by owner, `INDEX.md:14,21-23,44-48`):**
+- **`NanoVNA-H4` (`STM32F303xC`):** Production Rust target (`nanovna-h4`, `--features instrument`).
+- **`NanoVNA-H` (`STM32F072xB`):** Remains on standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Analysis-only Rust links overflow F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:33,44`); exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization.
 
-> **OPEN before first Rust flash:** Full Rust application integration (`T13`) has not landed on `master`, owner flashing approval (`hw-rust-write-auth`) is not granted, and the F072 flash scope (`f072-scope`, legacy 5-slot vs `A24` 4-slot layout) is unresolved (`INDEX.md:11-45,274-283`).
+**Integration base (`origin/master`):** `cb87dfd929068d304ae42dad351fc8780a1fff6f` (leaving `rust/` tree `18701b081cf1a9fa095ff025b5064a3d4a0ccedb` unchanged from `347543a7` / `1c3d1635`, adding `tests/host-sim/` F303 host-simulator updates and `INDEX.md` refreshes).
+**Pinned H4 firmware source revision:** `347543a711b7613e6eb7b1f5906113f22685f2bb` (tree `c685dab8`, merge parent `a0486d8c`, receipt `8f292cea`; historical `1c3d1635eef3c5bd3c09976ae2a2cdef8ed4a613` `INDEX.md` pin, `INDEX.md:12,23,483`).
+**Pinned C comparison baseline (`rust/checks/c-baseline.pin`):** `cb6427c9c20002ebe26efd55808e50daee837bce` (tree `a22dc043f817659232be8f45e5cfb0eef63835b8`, bundled `ChibiOS.7z` listing SHA-256 `40f382dabcd4b966300c004c6a7ce53b9ddfb858292e7f6031a65ad4862f923a`); H4 I²Cv2 oracle reference `tests/reference-c-h4-4837afc` uses later C `4837afc9748ef1850fb997988d2f70001d916ee9` (`MATRIX.md:249-250`).
+
+> **Hard rule:** Never use H/F072 backup binaries (`H.bin`, `original-full.bin`, `storage-area.bin`), H addresses (`0x08018000..0x08020000`), H flash sizes (`128 KiB`), or bench serial `400` calibration files as NanoVNA-H4 inputs. Historical F072 serial `400` records are preserved separately in Section 7 for C bench archival only.
 
 ---
 
-## 1. Preconditions and safety
+## 1. Landed H4 artifacts, build configuration, and layout limits
 
-### 1.1 Owner approval checklist (`hw-rust-write-auth`, `f072-scope`)
-Before flashing any Rust image to the `NanoVNA-H` (`F072`), written owner approval must explicitly name:
-1. **Target device:** `NanoVNA-H`, STM32F072xB, bench serial `400`.
-2. **Exact Rust candidate:** git commit hash, linked `.bin` byte count (`<= 98,304 B` for legacy layout, or updated ceiling if `A24` is approved), and SHA-256 of the binary to flash (`OPEN` until `T13` produces a complete linked image).
-3. **Storage/cal authorization:** explicit decision on `f072-scope` / `storage-layout` (`INDEX.md:27-39,281`) — specifically whether `A24` is adopted (moving cal addresses and changing slot count) and whether overwriting slots `0..4` / `config` (`0x08018000..0x08020000`) is authorized.
-4. **Verified rollback image:** confirmation that the C rollback binary and calibration backup below are present and hash-verified on the bench host before erasing `0x08000000`.
+### 1.1 Landed H4 release ELF and flashable binary (`347543a7` / `1c3d1635`, unchanged `rust/` on `cb87dfd9`, receipt `8f292cea`)
+Do **not** flash the plain default `nanovna-h4` build (`cargo build -p nanovna-h4` without `--features instrument`, `23,632 B` flash / `6,000 B` static SRAM, ELF `f4e91108...`): that links only the retained boot skeleton (`rust/boards/retained.rs:105-120`). Production firmware requires `--features instrument` (`rust/boards/nanovna-h4/Cargo.toml:16`):
 
-### 1.2 Way back: DFU entry, last-resort recovery, durable backups, and rollback images
-- **Software DFU entry (when firmware console or UI is running):** Console command `reset dfu`, or UI menu `CONFIG -> EXPERT SETTINGS -> >DFU -> RESET AND ENTER DFU` (`main.c:637-646`, `ui.c:2752-2755,2858`). Writes `0xDEADBEEF` to `0x20003FF0` and resets (`NANOVNA_STM32_F072/board.h:40-41`, `board.c:85-88`).
-- **Lever-push DFU entry (works only if startup reaches `__early_init`):** Hold the lever **push button** (`PA2` / `GPIOA_PUSH`) pressed down while powering on or resetting, then release (`NANOVNA_STM32_F072/board.c:65-83`, `board.h:52`; requires vector table + reset path + `board.c` startup under `RET-BOARD`). Device enumerates on USB as STMicroelectronics DFU `0483:df11` (`INVENTORY.md:255`).
-- **Last-resort recovery if the vector table or reset path fails (case must be opened):** Neither `PA2` nor `reset dfu` works if the CPU faults or hangs before `__early_init`. Recovery requires opening the `NanoVNA-H` enclosure and using one of:
-  - **Hardware `BOOT0` pin (`README.md:183`):** jumper the `BOOT0` pads high (`BOOT0`–`VDD`) on the PCB while powering/resetting so STM32 hardware boots directly into ROM DFU (`0x1FFFC800`, USB `0483:df11`), recover with `dfu-util` (`-a 0`), remove the jumper, and power-cycle.
-  - **SWD probe (`PA13`/`PA14`, `INVENTORY.md:245`):** connect an **ST-Link V2/V3** adapter to `SWDIO` (`PA13`), `SWCLK` (`PA14`), `GND`, and target `3V3` sense (`VTref` reference only — power the unit from its battery or USB; do not supply `3V3` from the probe) and restore the full backup or `H.bin` with `openocd` or `st-flash`.
-- **Existing bench-unit full backup (`2026-12-08 10:24`, archive durably out of `~/.cache`):**
-  - Source dump in cache (`0x08000000..0x08020000`, `131,072 B`): `~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin` (SHA-256 `eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a`; `VERIFICATION.md:471-474`, `provenance.json:10-16`). Archive it with its `.sha256` under a durable non-cache path named for serial `400`, e.g. `~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin` (+ `.sha256`).
-  - Committed storage window (`0x08018000..0x08020000`, `32,768 B`): `tests/reference-c/evidence/F072/storage-area.bin` (SHA-256 `16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2`; slots `0..1` valid `0x434f4e54`, slots `2..4` erased, `config` valid `0x434f4e56` SHA-256 `d007a1421eb443b8d42bf5d4e7ff9afa6ff9f2ca22f5db097a607c6e4901a667`; `VERIFICATION.md:468-480`).
-- **Pinned C baseline rollback image (`cb6427c`, `BASELINE.md:27-31`):**
-  - Rollback path on host: `~/.cache/build/nanovna-rust-port/t03-cb6427c/f072/H.bin` (`96,404 B`, SHA-256 `87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca`; copy durably as `~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin` + `.sha256`, or rebuild per `BASELINE.md:112-135`; matching `H.hex` `271,227 B` SHA-256 `636fccf4bfd35bb94a869c2386b471a9e78f806b5c563e6e8d38e4f3dcc88c97`).
-- **Bench commands (`Makefile:308-309`, `README.md:189`, `provenance.json:14`):**
-  1. **While C firmware is still running: capture console state and export every valid calibration slot to SD (`provenance.json:33-38`, required if `A24` is adopted, recommended anyway):**
-     Record baseline console replies (`info`, `sweep`, `cal`, `data 0`, `vbat`, `sd_list`, `edelay s21`; `VERIFICATION.md:470-496`). Because `SD CARD -> SAVE CALIBRATION` exports only the **currently active** calibration and serial `400` has both slot `0` and slot `1` valid, insert a FAT microSD card and export each slot individually (`recall 0` -> `SD CARD -> SAVE CALIBRATION`, e.g. `SLOT0`; then `recall 1` -> `SD CARD -> SAVE CALIBRATION`, e.g. `SLOT1`).
-  2. **Enter DFU mode, archive durable sn400 backups with documented `.sha256` files, and capture a fresh pre-flash full backup (`dfu-util 0.11`, check upload syntax with `dfu-util -h`):**
-     Enter DFU from the running C unit via `reset dfu` on the CDC console (or `CONFIG -> EXPERT -> >DFU`, or power-on while holding lever push `PA2`). Confirm `dfu-util -l` lists `alt=0, name="@Internal Flash..."` (never `alt=1` Option Bytes), copy the documented artifacts out of `~/.cache`, write their documented full SHA-256 digests directly into `.sha256` files (do not re-hash copies over documented `.sha256` files, and create each new backup's `.sha256` once), then capture and verify the fresh 128 KiB backup inside `~/nanovna-backups/sn400`:
+| Artifact | Purpose | Bytes | SHA-256 |
+|---|---|---:|---|
+| Release ELF (`nanovna-h4`, `--features instrument`) | Host/emulation, `bound.py`, and `h4_i2c.py` (`INDEX.md:12,23,483`) | `381,024` | `2954aca0b191044f70f4c8b3b698dfabc7ae6c94a40f0126fba56d4e89888934` |
+| `.text` raw section (`arm-none-eabi-objcopy -O binary --only-section=.text`) | Code identity across timestamps (`rust/checks/size/stack/h4.toml:7-8`) | `110,160` | `a96bcc3a7e44789285007463c2435e7c23691a77586838dd2fc59932638d2d4e` |
+| **Flashable raw `.bin`** (`arm-none-eabi-objcopy -O binary`) | **Image to flash at `0x08000000` via `dfu-util -a 0`** | **`127,448`** | **`934b1bab4ad4e75d323044f3c29f207b7019f65d37de251fafd5f990fafaae98`** |
+| DWARF companion (`CARGO_PROFILE_RELEASE_DEBUG=2`, same commit) | Static `bound.py --dwarf` only; do **not** flash (`127,452 B` `.bin` `adbbb8af...`, `.text` `075fa1d0...`, `INDEX.md:12,29,483`) | `—` | Approved `4251c2500882c2b8da2e1ced270189a1f87f6a1501e22247e671f2db0a32a239` (local rebuild embeds worktree path; record Cargo-output digest in `nanovna-h4-dwarf.sha256` before copying & hash-check consumed path) |
+| C baseline H4 rollback image (`cb6427c`, `BASELINE.md:32`) | C rollback reference (`93,924 B` app, preserves `0x08023800..`) | `93,924` | `27f04d97de38d83ed37bd26868fda08506741401e0ba5407b1a5f63777c3d1af` |
+
+### 1.2 Reproducible build configuration and offline rebuild
+- **Rust toolchain (`rust/rust-toolchain.toml`):** `1.99.1`, `profile = "minimal"`, target `thumbv7em-none-eabihf`.
+- **Linker & runtime (`rust/.cargo/config.toml:5-7`, `rust/backend/retained-lld`, `rust/boards/build.rs:229-250`):** `rust-lld` invoked through `rust/backend/retained-lld` stripping `libcompiler_builtins-*.rlib` and linking GNU Arm Embedded `8-2018-q4-major` (`GCC 8.2.1`, hard-float `-mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard`) `libgcc.a` + `libc_nano.a` alongside retained ChibiOS/C objects from `c-baseline`.
+- **Workspace release profile (`rust/Cargo.toml:21-25`):** `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`.
+- **Version metadata (`rust/crates/vna-app/src/version_spec.rs:4-36`):** Leaving `VERSION` unset builds `"1.2.50-h1"`. Any non-empty `VERSION` override is validated as printable ASCII `0x20..=0x7e`. Setting `SOURCE_DATE_EPOCH=1796863056` with `VERSION` unset fixes the embedded `Build Time` string (`Dec 10 2026 - 00:37:36` in `.rodata`) and reproduces `2954aca0...` / `934b1bab...` bit-for-bit on SSD3. Omitting `SOURCE_DATE_EPOCH` embeds the current build UTC timestamp (`Build Time` in `.rodata`), changing `.rodata` bytes (`4` bytes against a later same-date rebuild and `13` bytes against `epoch=0`, `Jan  1 1970 - 00:00:00`) and the whole ELF/`.bin` digest while keeping raw `.text` (`a96bcc3a...`) and `.bin` length (`127,448 B`) identical.
+
+Run from a clean isolated checkout under `cb87dfd9` (or historical `347543a7` / `1c3d1635` with identical `rust/` tree `18701b08...`) using a dedicated SSD3 target root so `rust/run size` (which builds plain `nanovna-h4` `f4e91108...` into `$CARGO_TARGET_DIR/thumbv7em-none-eabihf/release/nanovna-h4`) never overwrites the preserved release ELF or DWARF companion:
+```bash
+set -euo pipefail
+export PREFLIGHT_ROOT="$HOME/.cache/build/nanovna-rust-port/h4-bench-preflight"
+export ARM_GCC_BIN="$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin"
+export CARGO_BUILD_JOBS=3
+unset VERSION || true
+export SOURCE_DATE_EPOCH=1796863056
+mkdir -p "$PREFLIGHT_ROOT/release-build" "$PREFLIGHT_ROOT/dwarf-build" "$PREFLIGHT_ROOT/images"
+
+(
+  cd rust
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
+    cargo build --locked --release --target thumbv7em-none-eabihf -p nanovna-h4 --features instrument \
+      --target-dir "$PREFLIGHT_ROOT/release-build"
+  CARGO_PROFILE_RELEASE_DEBUG=2 \
+  systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
+    cargo build --locked --release --target thumbv7em-none-eabihf -p nanovna-h4 --features instrument \
+      --target-dir "$PREFLIGHT_ROOT/dwarf-build"
+)
+
+release_build_elf="$PREFLIGHT_ROOT/release-build/thumbv7em-none-eabihf/release/nanovna-h4"
+dwarf_build_elf="$PREFLIGHT_ROOT/dwarf-build/thumbv7em-none-eabihf/release/nanovna-h4"
+# Capture complete-ELF digest straight from clean pinned Cargo output BEFORE copying
+# (or substitute trusted approved 4251c2500882c2b8da2e1ced270189a1f87f6a1501e22247e671f2db0a32a239).
+expected_dwarf_sha=$(sha256sum "$dwarf_build_elf" | awk '{print $1}')
+
+release_elf="$PREFLIGHT_ROOT/images/nanovna-h4-release.elf"
+release_bin="$PREFLIGHT_ROOT/images/nanovna-h4.bin"
+release_text="$PREFLIGHT_ROOT/images/nanovna-h4.text.bin"
+dwarf_elf="$PREFLIGHT_ROOT/images/nanovna-h4-dwarf.elf"
+dwarf_bin="$PREFLIGHT_ROOT/images/nanovna-h4-dwarf.bin"
+dwarf_text="$PREFLIGHT_ROOT/images/nanovna-h4-dwarf.text.bin"
+cp -f "$release_build_elf" "$release_elf"
+cp -f "$dwarf_build_elf" "$dwarf_elf"
+[[ "$expected_dwarf_sha" =~ ^[0-9a-f]{64}$ ]]
+printf '%s  %s\n' "$expected_dwarf_sha" "$dwarf_elf" | sha256sum --strict -c -
+"$ARM_GCC_BIN/arm-none-eabi-objcopy" -O binary "$release_elf" "$release_bin"
+"$ARM_GCC_BIN/arm-none-eabi-objcopy" -O binary --only-section=.text "$release_elf" "$release_text"
+"$ARM_GCC_BIN/arm-none-eabi-objcopy" -O binary "$dwarf_elf" "$dwarf_bin"
+"$ARM_GCC_BIN/arm-none-eabi-objcopy" -O binary --only-section=.text "$dwarf_elf" "$dwarf_text"
+
+printf '%s  %s\n' \
+  '2954aca0b191044f70f4c8b3b698dfabc7ae6c94a40f0126fba56d4e89888934' "$release_elf" \
+  '934b1bab4ad4e75d323044f3c29f207b7019f65d37de251fafd5f990fafaae98' "$release_bin" \
+  'a96bcc3a7e44789285007463c2435e7c23691a77586838dd2fc59932638d2d4e' "$release_text" \
+  "$expected_dwarf_sha" "$dwarf_elf" \
+  'adbbb8af6cd7d8af09c4ce9db3773c359a3964e91b16cc0a9864031ff7781848' "$dwarf_bin" \
+  '075fa1d020a49a4ba41dc4621b76b8b380735b4da1ce7c2fee4905797e7cc868' "$dwarf_text" | sha256sum --strict -c -
+"$ARM_GCC_BIN/arm-none-eabi-readelf" -S "$dwarf_elf" | grep -c '\.debug_info' >/dev/null
+{
+  echo "commit=$(git rev-parse HEAD)"
+  echo "rust_tree=$(git rev-parse 'HEAD:rust')"
+  echo "source_date_epoch=$SOURCE_DATE_EPOCH"
+  echo "profile_flags=CARGO_PROFILE_RELEASE_DEBUG=2"
+  echo "expected_dwarf_sha=$expected_dwarf_sha"
+  sha256sum "$dwarf_elf" "$dwarf_bin" "$dwarf_text"
+} > "$PREFLIGHT_ROOT/images/nanovna-h4-dwarf.provenance"
+printf '%s\n' "$expected_dwarf_sha" > "$PREFLIGHT_ROOT/images/nanovna-h4-dwarf.sha256"
+./rust/checks/size-report "$release_elf" "$ARM_GCC_BIN"
+```
+(Without `-O binary`, `arm-none-eabi-objcopy --only-section=.text` emits a `239,764 B` ELF container instead of raw `110,160 B` `.text`; for DWARF companions, `h4.toml:9-15` documents the earlier identical-structure `16010a31...` build, `INDEX.md:12,29,483` approves the landed `347543a7` `4251c250...` companion whose `.bin` `adbbb8af...` and `.text` `075fa1d0...` match clean-checkout `CARGO_PROFILE_RELEASE_DEBUG=2` output while embedded DWARF paths determine the full-ELF digest, so `nanovna-h4-dwarf.sha256` stores ONLY the trusted full-ELF digest captured straight from Cargo output before copy so `--dwarf "$dwarf_elf"` checks verify the exact consumed file path regardless of `$PREFLIGHT_ROOT` relocation.)
+
+### 1.3 H4 layout limits (`NANOVNA_STM32_F303/STM32F303xC.ld`, `hardware.h:179-213`, `build.rs:109-193`)
+- **Application flash (`flash0`):** `0x08000000..0x080237FF` (`145,408 B` = `142 KiB`, `2,048 B` pages). `build.rs:126-129` replaces C's `0x0801C800` linker alias with `0x08023800`; `invariants.ld:2-3` fails the link if `LOADADDR(.data) + SIZEOF(.data) > 0x08023800`. Landed `nanovna-h4.bin` occupies `127,448 B` (`17,960 B` free).
+- **Saved data (`flash7`, `114 KiB`):** `0x08023800..0x0803FFFF` (`vna_hal::board::H4`, `board.rs:109-114`; `vna_core::storage::H4`, `storage/mod.rs:73-83`):
+  - **Slots `0..6` (`SAVEAREA_MAX = 7`, `16,384 B` stride):** `0x08023800`, `0x08027800`, `0x0802B800`, `0x0802F800`, `0x08033800` (`P-SLOTS`), `0x08037800`, `0x0803B800` (`P-SLOTS-EXT`). Each stores `16,252 B` `properties_t` (`magic = 0x434f4e54`, `checksum` at `+16248`, `INVENTORY.md:153-159,184-216`).
+  - **Config page (`2,048 B`):** `0x0803F800..0x0803FFFF` (`116 B` `config_t`, `magic = 0x434f4e56`, `checksum` at `+112`).
+- **SRAM (`40 KiB` main `ram0` + `8 KiB` CCM `ram4`):** `build.rs:121` caps `ram0` at `0x9ffc` (`40,956 B`), leaving `0x20009FFC..0x20009FFF` (`BOOT_FROM_SYTEM_MEMORY_MAGIC_ADDRESS`, `NANOVNA_STM32_F303/board.h:42`) outside linked RAM (`invariants.ld:4`). Static `ram0` usage is `37,176 B` including `PSP` (`2,304 B`, `0x900`) and `MSP` (`640 B`, `0x280`), leaving `836 B` below DFU (`size-report`). `audio_dma` (`384 B`), `spi_buffer` (`4,096 B`), and SPI DMA sinks remain in DMA-capable `ram0` (`invariants.ld:5-11`), not `ram4` CCM (`0x10000000..0x10001FFF`).
+
+### 1.4 Offline preflight checks runnable today (software/emulation only)
+Run all offline gates from repo root using `$PREFLIGHT_ROOT/gates` as `CARGO_TARGET_DIR` (keeping `$release_elf` and `$dwarf_elf` untouched under `$PREFLIGHT_ROOT/images`) under `systemd-run` 6 GiB before any future physical H4 test, with `BOOT_PYTHON` pointing to Python + Unicorn `2.1.4`:
+```bash
+set -euo pipefail
+export PREFLIGHT_ROOT="${PREFLIGHT_ROOT:-$HOME/.cache/build/nanovna-rust-port/h4-bench-preflight}"
+export CARGO_TARGET_DIR="$PREFLIGHT_ROOT/gates"
+export ARM_GCC_BIN="$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin"
+export BOOT_PYTHON="$HOME/.cache/nanovna-rust-feasibility/link-probe/venv/bin/python"
+export CARGO_BUILD_JOBS=3
+release_elf="$PREFLIGHT_ROOT/images/nanovna-h4-release.elf"
+dwarf_elf="$PREFLIGHT_ROOT/images/nanovna-h4-dwarf.elf"
+run6g() { systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- "$@"; }
+
+expected_dwarf_sha=$(tr -d '[:space:]' < "$PREFLIGHT_ROOT/images/nanovna-h4-dwarf.sha256")
+[[ "$expected_dwarf_sha" =~ ^[0-9a-f]{64}$ ]]
+mkdir -p "$CARGO_TARGET_DIR"
+printf '%s  %s\n' \
+  '2954aca0b191044f70f4c8b3b698dfabc7ae6c94a40f0126fba56d4e89888934' "$release_elf" \
+  "$expected_dwarf_sha" "$dwarf_elf" | sha256sum --strict -c -
+
+run6g ./rust/checks/c-source-guard --rev HEAD
+run6g ./rust/checks/matrix --self-test
+run6g ./rust/checks/matrix
+run6g ./rust/run test
+run6g ./rust/run size
+run6g ./rust/run boot
+run6g ./rust/run transport
+run6g ./rust/run boundary
+run6g ./rust/run negative
+run6g ./rust/run instrument
+
+# Re-verify the exact consumed release_elf and dwarf_elf paths immediately before bound.py & h4_i2c.py
+printf '%s  %s\n' \
+  '2954aca0b191044f70f4c8b3b698dfabc7ae6c94a40f0126fba56d4e89888934' "$release_elf" \
+  "$expected_dwarf_sha" "$dwarf_elf" | sha256sum --strict -c -
+run6g "$BOOT_PYTHON" -B rust/checks/size/stack/bound.py "$release_elf" \
+  --assume rust/checks/size/stack/h4.toml --dwarf "$dwarf_elf"
+
+oracle_dir="tests/reference-c-h4-4837afc"
+i2c_cand="$PREFLIGHT_ROOT/gates/h4-i2c-candidate.json"
+run6g "$BOOT_PYTHON" -B rust/checks/h4_i2c.py "$release_elf" --candidate "$i2c_cand"
+run6g python3 -B "$oracle_dir/py/verify.py" \
+  --fixture "$oracle_dir/fixtures/h4-4837afc-i2c-v2.json" --candidate "$i2c_cand"
+```
+**Verified offline baseline results (modeled/host evidence, not physical H4 hardware):**
+- `c-source-guard --rev HEAD`: `321` files, `0` faults, `0` pending; `47` faulty / `14` clean negative controls.
+- `matrix --self-test`: `86` faulty samples rejected across `37` error codes; `matrix`: `ok (133 features, 16 components, 1192 cells, 562 references)`.
+- `rust/run test`: `287` host tests passed, `0` failed, `3` pre-existing `#[ignore]`d (`t08b_frames::dump_frames`, `t08b_frames::dump_values`, `t09b_files::read_only_device_backups_match_the_c_loader`, `MATRIX.md:25`).
+- `rust/run size|boot|transport|boundary|negative`: plain `nanovna-h4` (`f4e91108...`, `23,632 B` flash / `6,000 B` static SRAM); boot/transport/boundary probes pass (`h4` ROM DFU quiescence, audio+SPI DMA error isolation, flash store `[(4, 4660)]`); `negative` confirms `nanovna-h4` rejects `145,408 B` overflow.
+- `rust/run instrument`: **23 linked Unicorn scenarios** passed (linking `$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4`, also `2954aca0...` when built with `SOURCE_DATE_EPOCH=1796863056`: `version`, `capture`, `queue-full`, `sd-list`, `script-busy`, `save-wait`, `script-display`, `script-display-uart` on H+H4; H4-only `dma-recovery`, `scan`, `rf-recovery`, `rf-power-auto`, `rf-power-stale`, `h4_exfat.py`, `h4_touch.py`; observed peak PSP `1,736/1,744 B` on `script-display-uart`, `h4_exfat.py` `1,696/1,744 B`).
+- `bound.py`: passes on complete hash-verified release `2954aca0` + complete hash-verified DWARF companion (`4251c250...` or provenance-pinned clean rebuild sharing `.bin` `adbbb8af...` / `.text` `075fa1d0...`): `PSP 2,172/2,304 B` (`1,960 + 212 B` IRQ allowance, `132 B` spare), `MSP 464/640 B` (`176 B` spare), `181/181` register calls resolved. Using `sha256sum --strict -c -` and 64-hex validation, older companion ELFs (`27ad26a4...`), stripped ELFs, wrong valid-hex digests, and single-character malformed digests (failing closed rather than warning and exiting 0) all reject before `bound.py` across same-directory, copied-`$PREFLIGHT_ROOT`, and pre-manifest swap controls (stripped ELFs additionally fail `bound.py` directly with exit `2`: `no vtable in its DWARF`).
+- `h4_i2c.py` + strict `4837afc` judge (`tests/reference-c-h4-4837afc/py/verify.py`): preserved release `2954aca0` exports `vna_i2c_transfer` at `0x080191c8` and passes all **20 strict H4 I²C traces** plus PE-reset retry checks. (Plain `f4e91108...` built by `rust/run size` lacks `vna_i2c_transfer`; do not pass the overwritten plain ELF to `h4_i2c.py` or `bound.py`.)
+
+---
+
+## 2. H4 prerequisites, identification, backup, recovery, and DFU
+
+### 2.1 Authorization prerequisites (`hw-rust-write-auth`, `hw-h4-absent`)
+Before flashing any `NanoVNA-H4`, obtain explicit written owner approval naming:
+1. **Target unit & PCB revision:** physical `NanoVNA-H4` (`STM32F303xC`) board label/unit identifier, actual PCB revision, and inspected hardware unbrick entry (`BOOT0` pads / SWD header) — must **not** be F072 serial `400`.
+2. **Exact candidate:** landed revision (`1c3d1635` / `347543a7`), `nanovna-h4.bin` (`127,448 B <= 145,408 B`), SHA-256 `934b1bab4ad4e75d323044f3c29f207b7019f65d37de251fafd5f990fafaae98`.
+3. **Storage & backup preservation:** **two independent** full `262,144 B` internal flash DFU reads matching byte-for-byte (`cmp`) with a verified self-contained `sha256sum --strict -c` manifest outside `~/.cache` (capturing all flash slots `0..6` and `config`; per-slot `.cal` SD exports are performed when the `RTC->BKP0R..4R` snapshot precondition below permits `recall`, or deferred otherwise).
+
+### 2.2 Bind one H4 unit across CDC runtime and ROM DFU (while stock C runs)
+Both C and Rust H4 firmware share `0483:5740`, USB product `"NanoVNA-H4"`, and default ChibiOS USB serial `"400"` (`usbcfg.c:185-189`), while STM32 ROM DFU exposes generic `0483:df11` and `alt=0`. Runtime VID/PID, serial `"400"`, `0483:df11`, or `alt=0` alone **cannot** identify which physical board or MCU is attached! Bind the whole procedure to one physical device before touching flash:
+1. **Capture OS port topology, create `$backup_dir`, & record non-mutating CDC `info` identity (`usbcfg.c:27-57,150-189`, `COMPAT.md:28-29`):**
+   - Initialize the backup archive path first:
      ```bash
-     mkdir -p ~/nanovna-backups/sn400
-     cp --update=none ~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin \
-       ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin
-     chmod a-w ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin
-     [ -e ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin.sha256 ] || \
-       printf '%s  %s\n' \
-         'eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a' \
-         'F072-sn400-original-full-2026-12-08.bin' \
-         > ~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin.sha256
-     cp --update=none ~/.cache/build/nanovna-rust-port/t03-cb6427c/f072/H.bin \
-       ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
-     chmod a-w ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
-     [ -e ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin.sha256 ] || \
-       printf '%s  %s\n' \
-         '87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca' \
-         'F072-sn400-cb6427c-H.bin' \
-         > ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin.sha256
-     backup="F072-sn400-prerust-full-$(date +%F).bin"
-     dfu-util -d 0483:df11 -a 0 -s 0x08000000:131072 -U "$HOME/nanovna-backups/sn400/$backup" \
-       && (cd ~/nanovna-backups/sn400 \
-           && sha256sum "$backup" > "$backup.sha256" \
-           && chmod a-w "$backup" "$backup.sha256" \
-           && sha256sum -c F072-sn400-original-full-2026-12-08.bin.sha256 \
-                           F072-sn400-cb6427c-H.bin.sha256 "$backup.sha256" \
-           && test "$(wc -c < "$backup")" -eq 131072)
+     serial="h4-<serial>"
+     backup_dir="$HOME/nanovna-backups/$serial"
+     mkdir -p "$backup_dir"
      ```
-  3. **STOP — do not execute this write step until ALL §1.1 checks hold (`hw-rust-write-auth`, `f072-scope`, `dfu-util -l` confirms `alt=0` is `"@Internal Flash"`, and `sha256sum -c` of both the backup and candidate `.sha256` passes in the chained command):**
-     Flash Rust candidate (`<= 98,304 B`, application window only; `OPEN`: exact artifact name pending `T13`):
-     ```bash
-     dfu-util -l   # confirm alt=0 names "@Internal Flash..."
-     sha256sum -c <rust-H.bin>.sha256 \
-       && (cd ~/nanovna-backups/sn400 && sha256sum -c "F072-sn400-prerust-full-$(date +%F).bin.sha256") \
-       && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D <rust-H.bin>
-     ```
-  4. **Restore unit after test (default: full `131,072 B` restore; always confirm `alt=0` is `"@Internal Flash"` via `dfu-util -l` and chain `sha256sum -c` with `&&`):**
-     - **Default full restore (`131,072 B`, restoring firmware + slots `0..4` + `config`) — required after any storage write (`save`, `saveconfig`, `clearconfig`, `touchcal` + `SAVE CONFIG`) or `A24`, and the recommended default after every Rust run:**
-       ```bash
-       dfu-util -l   # confirm alt=0 names "@Internal Flash..."
-       (cd ~/nanovna-backups/sn400 && sha256sum -c F072-sn400-prerust-full-<YYYY-MM-DD>.bin.sha256) \
-         && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave \
-            -D ~/nanovna-backups/sn400/F072-sn400-prerust-full-<YYYY-MM-DD>.bin
-       ```
-       (or substitute `F072-sn400-original-full-2026-12-08.bin.sha256` / `.bin`).
-     - **Optional application-only C rollback (`96,404 B`, preserves `0x08018000..` unchanged; only when no flash storage write or `A24` layout change occurred):**
-       ```bash
-       dfu-util -l   # confirm alt=0 names "@Internal Flash..."
-       (cd ~/nanovna-backups/sn400 && sha256sum -c F072-sn400-cb6427c-H.bin.sha256) \
-         && dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave \
-            -D ~/nanovna-backups/sn400/F072-sn400-cb6427c-H.bin
-       ```
+   - Attach only the target `NanoVNA-H4` (or keep a single dedicated port), record the physical USB port path (`dfu_port` / sysfs path via `readlink -f /sys/class/tty/ttyACM*/device/..` and `lsusb -t`), confirm `lsusb -d 0483:5740` shows `"NanoVNA-H4"` / `"nanovna.com"`, and record whether `USB DEVICE UID` is ON (12-char UID) or OFF (`"400"`).
+   - Open CDC (`\r` line ending) and verify `info` reports `Board: NanoVNA-H 4`, `p:401, IF:12k, ADC:384k, Lcd:480x320` (`STM32F303xC`, `480x320` ST7796S panel, `UI-BRIGHT` in `CONFIG`, slots `0..6`).
+2. **Precondition: capture `RTC->BKP0R..4R` via SWD BEFORE any recall, redraw, boot, or flash write:**
+   - **Critical ordering (`cb6427c main.c:777-809,1093-1128`):** DFU internal flash reads do **not** save or restore `RTC->BKP0R..BKP4R` (`0x40002850..0x40002860`) or `RTC->TR`/`RTC->DR`. Not only does `recall k` trigger `draw_all()` to overwrite all five words at `0x40002850..0x40002860`, **stock C boot tail (`update_frequencies -> draw_all`) without `recall` and linked Rust startup with zero console commands also overwrite all five words!** Therefore:
+     1. Before any `recall`, menu draw/redraw command, new boot, or flash download, record only non-mutating initial console replies (`version`, `info`, `sweep`, `cal`, `bandwidth`, `power`, `tcxo`, `threshold`, `time` [`RTC->TR`/`RTC->DR`]).
+     2. **With SWD (`PA13`/`PA14`):** capture the 20-byte bank at `0x40002850..0x40002860` into `"$backup_dir/rtc-bkp.bin"` **now—before ANY `recall k`, `CONFIG` change, `SD CARD` save, reboot, or DFU flash write**.
+     3. **Without SWD (`no-SWD stop point`):** if `"$backup_dir/rtc-bkp.bin"` cannot be captured and the unit's original backup-domain state (`REMEMBER STATE` startup `BKP0R..4R` + calendar `TR`/`DR`) must be preserved, **STOP before issuing any slot `recall k`, `SD CARD -> SAVE CALIBRATION` requiring `recall`, `CONFIG` toggle, `P-RTC` test, new boot, or flash download (`pending-pre-write`)** and mark all bank/write steps **`PENDING`**! Only proceed without `"$backup_dir/rtc-bkp.bin"` when explicitly authorized to run **flash-only recovery (`no-swd-flash-only`)** where DFU restores internal flash (`0x08000000..0x0803FFFF`) without restoring `RTC->BKP0R..4R` or `TR`/`DR` (and omit `recall`-based `.cal` exports until authorized; DFU backup + `DUMP FIRMWARE` already preserve all `116,736 B` of internal flash slots `0..6` verbatim).
+   - Once `"$backup_dir/rtc-bkp.bin"` is captured (or explicit flash-only authorization applies), record `data 0`, `data 1`, `vbat`, `sd_list`, `edelay s11`, `edelay s21`, `s21offset`, export populated slots `0..6` via `recall k` -> `SD CARD -> SAVE CALIBRATION` (`16,252 B` `.cal`, `INVENTORY.md:135,184`), and optionally capture `DUMP FIRMWARE` (`262,144 B`, `INVENTORY.md:140`).
+3. **Enter DFU (`reset dfu`) and record matching DFU path & `256 KiB` geometry:**
+   - Confirm `dfu-util -l` lists **exactly one** candidate on the recorded `path="<usb-bus-port>"` (`-p "$dfu_port"`) with `alt=0`, `name="@Internal Flash  /0x08000000/128*02Kg"` (`256 KiB` STM32F303xC `2 KiB` pages; stop if F072 `128 KiB` geometry appears). Pass `-p "$dfu_port"` (with `-d 0483:df11 -a 0`) on **every** DFU transfer.
 
-### 1.3 What must NEVER be done
-- **Never flash STM32 System Memory (`0x1FFFC800`)** — ST's read-only factory ROM DFU bootloader lives there (`NANOVNA_STM32_F072/board.h:39`).
-- **Never program or erase STM32 Option Bytes (`0x1FFFF800`, `alt=1`)** — setting Read Protection Level 2 or altering boot option bits can permanently brick DFU and SWD recovery. Always confirm `dfu-util -l` lists `alt=0` as `"@Internal Flash"` and pass `-a 0` before every `-D`.
-- **Never flash a firmware `.bin` larger than `98,304 B` (`0x18000`) onto `0x08000000`** under the legacy layout — anything past `0x08017FFF` overwrites saved calibration slots `0..4` (`0x08018000..0x0801F7FF`) and `config` (`0x0801F800..0x0801FFFF`) (`ARCHITECTURE.md:39-41`, `BASELINE.md:48`, `INVENTORY.md:153-155`). **Sole exception:** restoring a `sha256sum -c`-verified `131,072 B` full-flash backup captured from this unit (`F072-sn400-prerust-full-<YYYY-MM-DD>.bin` or `F072-sn400-original-full-2026-12-08.bin`).
+### 2.3 Full `262,144 B` double-read backup, comparator check, write/slice check, and final restore
+- **DFU behavior & unbrick prereq (`NANOVNA_STM32_F303/board.c:65-68`, `rust/backend/board_glue.c:366-399`):** H4 `board.c` does **not** check a RAM magic word or lever push at reset; software DFU requires `reset dfu` / `CONFIG -> EXPERT -> >DFU` (`vna_dfu` jumping to `0x1FFFD800`). Before flashing, open or inspect the unit's actual PCB revision and verify access to its hardware recovery entry:
+  - **Inspected PCB `BOOT0` pads:** strap `BOOT0` high to `VDD` during power-on/reset -> STM32F303 ROM DFU (`0483:df11`), restore via `dfu-util`, remove strap, power-cycle.
+  - **Inspected PCB SWD (`PA13` SWDIO / `PA14` SWCLK, `NANOVNA_STM32_F303/board.h:64-65,130-131`):** connect ST-Link V2/V3 to `SWDIO`, `SWCLK`, `GND`, and `VTref` `3V3` sense only (power unit from battery/USB; never back-power `3V3`) and restore `262,144 B` via `openocd` / `st-flash`.
+- **Two-read verified backup, self-contained manifest, & stock C comparator verification (`~/nanovna-backups/h4-<serial>/`):**
+  ```bash
+  set -euo pipefail
+  serial="h4-<serial>"
+  dfu_port="<usb-bus-port>"   # from dfu-util -l path="..." on the bound H4 port
+  backup_dir="$HOME/nanovna-backups/$serial"
+  backup_name="F303-$serial-prerust-full-$(date +%F).bin"
+  read2_name="${backup_name%.bin}.read2.bin"
+  mkdir -p "$backup_dir"
 
----
-## 2. First power-up checklist (`NanoVNA-H` / F072, serial 400)
-
-Run these steps **in order** immediately after flashing the signed-off Rust image. Record before/after readings against the pinned C baseline (`cb6427c`) on the same unit.
-
-| Step | Action | What you see / measure | Pass rule | What a failure means |
-|---|---|---|---|---|
-| **1. USB enumeration** | Connect USB cable to Linux/macOS host; run `lsusb` (`dmesg -T` / `ioreg`). Do not press the lever on power-up. | USB device descriptor (`usbcfg.c:39-65`, `INVENTORY.md:253-254`, `COMPAT.md:24`): VID `0483`, PID `5740`, product `"NanoVNA-H"`, manufacturer `"nanovna.com"`, serial (`VNA_MODE_USB_UID` 12-char UID or ChibiOS digits), CDC TTY node appears. | Enumerates as `0483:5740` (`CDC ACM`) within ~2 s and creates `/dev/ttyACM*` or `/dev/cu.usbmodem*`. | If `0483:df11` appears: stuck in DFU / `PA2` (`GPIOA_PUSH`) read high. If nothing enumerates: crash/hang before `usbConnectBus()` (`main.c:3662`) or wrong clock/HSI48 (`board.c`/`mcuconf.h`). |
-| **2. DFU round trip (before any write)** | Open the CDC port (no flow control; `\r` line ending), run `reset dfu`; check `lsusb` and `dfu-util -l`; then power-cycle back without pressing the lever and check `lsusb`. | Prints `Performing reset to DFU mode`, enumerates as `0483:df11` with `alt=0, name="@Internal Flash..."` (`board.c:85-109`, `main.c:637-650`), and reboots cleanly back to `0483:5740` on power cycle. | Reaches ROM DFU (`0483:df11`, `alt=0` `@Internal Flash`) and returns to `0483:5740` without flash or config writes; if `reset dfu` fails, stop and verify lever-held `PA2` DFU before continuing. | DFU magic (`0x20003FF0`) mismatch, clock/USB remap fault (`SYN-41`), or startup `__early_init` failure requiring `BOOT0`/SWD recovery before any write tests. |
-| **3. Console greeting and `info`** | Open the CDC port (no flow control; `\r` line ending) and run `info`. | On connect (`main.c:3698,3709`): `\r\nNanoVNA Shell\r\nch> `. `info` prints `Board: NanoVNA-H`, `Version: ... [p:101, IF:12k, ADC:192k, Lcd:320x240]` (`main.c:160-177`, `provenance.json:69`), followed by `ch> `. | Prompt arrives cleanly, `info` reports `NanoVNA-H`, `p:101`, `IF:12k`, `ADC:192k`, `Lcd:320x240`, prompt returns. (**`OPEN`:** whether Rust keeps exact `1.2.50` / build-time text from `main.c:160-177` pending `T07`/`T13` landing.) | Hung terminal or missing reply: USB write/stall bug (`CONSOLE_WRITE_TIMEOUT` 100 ms), `tx`/RX queue wiring fault, or main loop blocked before console service point (`DECISION.md §1`). |
-| **4. Display** | Inspect the LCD from power-on through steady sweep. | 320×240 screen (`lcd.c:434-509`, `INVENTORY.md:250`): clean grid, traces, markers, frequency footer, no torn tiles or inverted colors. | All four corners aligned, clean text/grid, traces redraw continuously without flicker artifacts or blank/white panel. | White/blank screen: ILI9341/ST7789 read-ID mismatch, reset pin `PA15`, or SPI1 init fault. Torn/shifted bands: cell DMA completion guard or orientation/window register bug (`DECISION.md §1`). |
-| **5. Lever and touch** | Jog lever Left/Right and Press; tap menus and run `CONFIG -> TOUCH TEST`. | Lever moves marker / menu cursor (`ui.c:248-343`); tap opens `CONFIG`, `TOUCH TEST` draws continuous lines under stylus (`ui.c:577-647`, `INVENTORY.md:94-95`). | Direction matches display orientation (`FLIP DISPLAY` if set), debounce/repeat works cleanly, stylus track aligns with touch spot and exits cleanly on release. | Dead lever/touch: `RET-EXTI` (`PA1-PA3`), `RET-ADC` watchdog (`PA6/PA7/PB0/PB1`, threshold `adc_v1.c:130`), or UI wait skipping the service-point wait (`DECISION.md §1`). |
-| **6. Sweep with nothing connected** | Leave Port 0 (CH0) and Port 1 (CH1) open (`NOT` terminated); check `pause`/`resume` state is sweeping. | Live S11/S21 traces refresh smoothly (`ACQ-SWEEP`, `ACQ-DSP`); open Port 0 S11 magnitude sits near unit circle (`\|Gamma\| ≈ 1`) and matches prior C baseline sweep visually under identical span/BW/cal state. | Traces update without stalling; UI and console respond normally (`IDLE_WAIT` 1 ms / sweep service points); toggling `pause` / `resume` stops and restarts acquisition. | Flat/zero or rail traces: Si5351 / TLV320AIC3204 I2C init fault (`RET-I2C`), I2S2 DMA (`RET-I2S`), or audio interrupt masked/overrun (`DECISION.md §1`, `VERIFICATION.md §3.6`). |
-| **7. `data 0`** | Send `data 0` over USB CDC console. | 101 lines (or active `sweep_points`) of `<real> <imag>\r\n` floating-point pairs (`main.c:863-877`, `INVENTORY.md:24`), ending with `ch> `. | Exact line count equals active `sweep_points` (`101` default), all values finite (no `NaN`/`Inf`), S11 magnitudes near `1.0` on bare open Port 0 and consistent with pre-flash C `data 0` capture. | Wrong row count, `NaN`, or garbage text: formatter bug (`vna-core::fmt`), uninitialized `measured[]` read before sweep completion, or DSP/gamma math regression. |
-| **8. Save and recall** | Run `cal` & `sweep` to note state; run `save 2` (avoiding slots `0..1` holding existing bench cal per `provenance.json:33-38`; restore full backup afterward); run `sweep start 10000000`; run `recall 2`; then `save 9` (negative control). | `save 2` and `recall 2` return silently to `ch> ` (`main.c:2315-2336`); `sweep` restores original start/stop/points; survives `reset` or power cycle; `save 9` prints `usage: save 0..4\r\n` (`COMPAT.md:106`). | Saved state recalls cleanly after power cycle and preserves slots `0` and `1`; out-of-range slot prints defined `usage: save 0..4` (`usage: recall 0..4`). (**`OPEN`:** if `A24` is selected, check updated valid slot range `0..3` instead of `0..4`, and use full backup restore afterwards.) | `Save failed` / `Err, default load` / corrupted sweep on boot: `RET-FLASH` erase/program/readback fault, checksum mismatch (`P-CHECKSUM`), or linker overlap with `0x08018000` (`BASELINE.md:48`). |
-| **9. SD card save and list** | Insert FAT16/FAT32 microSD card; trigger `SD CARD -> SAVE S1P` on LCD; run `sd_list` in console (`ui.c:2170-2229,2312`, `main.c:3065-3081`). | LCD pops `SD CARD SAVE` box showing lowercase `<8hex>.s1p` (or `<name>.s1p`) for ~2 s (never `"  Fail write  "`); `sd_list` prints uppercase `<NAME>.S1P <size>\r\n` matching non-empty `.S1P` file; LCD stays sharp afterward. | Valid `.S1P` created (`> 0` bytes), appears in `sd_list`, no `err: no card` on retry, and display suffers zero corruption after SD transfer (`display-sd-bus-rule`, `DECISION.md §1`). | `"  Fail write  "` or `err: no card`: SD SPI init / CS `PB11` fault (`RET-FATFS`, `SD-SPI`). Display garbled after SD write: SPI1 bus ownership or cell DMA completion guard violated. |
-| **10. Battery reading** | Run `vbat` in console (`main.c:2819-2824`, `adc_v1.c:88-123`) and inspect battery icon (`plot.c:1736-1791`). | Console prints `<mV> mV\r\n` (e.g., ~`3700..4200 mV` with charged cell, or `-1 mV` if diode D2 is absent per `adc_v1.c:118-120`); screen icon reflects same level (`COMPAT.md:24`). Wait > 5 s and re-read if voltage step expected (`VBAT_MEASURE_INTERVAL` 5 s cache). | Matches pre-flash C `vbat` reading (accounting for `config._vbat_offset`, `vbat_offset` console command) and does not lock up touch watchdog after reading (`adc_v1.c:103-111`). | Reading `-1 mV` when C reported ~4 V: `VREFINT`/`VBAT` ADC channel or `config._vbat_offset` struct layout mismatch (`RET-HARDWARE`, `RET-ADC`). Touch freezes after `vbat`: watchdog not restarted (`adc_v1.c:110-111`). |
-| **11. Sleep current (not measured)** | Record only; **no bench measurement performed** in campaign (`DECISION.md §1`, "Idle wait"). | When sweep is `pause`d, C enters `WFI` in the paused loop (`main.c:293-295`), whereas Rust sleeps `IDLE_WAIT` (`1 ms`) with ChibiOS `CORTEX_ENABLE_WFI_IDLE == FALSE` (`chcore_v6m.h:104-105`), keeping the core running in the idle thread. | Marked **`OPEN`** / informational (`DECISION.md §1`): expect higher paused supply current in Rust than C unless measured with an inline current meter (Section 4). | If runtime battery life in paused mode is unacceptable, enable/measure WFI idle policy in a follow-up change (outside `T16-M0`). |
-
----
-## 3. Per-feature qualification matrix (`MATRIX.md`, NanoVNA-H / F072)
-
-On `master@fac3c85`, `MATRIX.md` records **all 128 H-applicable rows** (`149` total rows minus `21` marked `NOT APPLICABLE` on H; `1,044` H+H4 cells `UNIMPLEMENTED`, `148` `NOT APPLICABLE` per `INDEX.md:262`), because the application, console, driver, display, SD, simulator (`T11`), CPU emulator (`T12`), and full-image (`T13`) crates are still in review. Below, every `MATRIX.md` row states what is covered on `master` today (against `rust/crates/vna-core/tests/` and `rust/run`) vs what remains **`OPEN` / board-only** on F072 serial `400`.
-
-Since there is no OSLT calibration kit on the bench, functional RF/UI/file checks compare **after (Rust)** directly against **before (pinned C `cb6427c` on serial 400)** with identical cables/loadlessness/card.
-
-### 3.1 Console (`CMD-*`)
-
-| Feature ID | Host tests (`master`) | Build / emu (`master`) | Bench step & exact command | Expected result & source (C before/after) |
-|---|---|---|---|---|
-| `CMD-scan` | `UNIMPLEMENTED` (`t07_fmt` formats only) | `UNIMPLEMENTED` (`T12`/`T13` pending) | Run `scan 50000 900000000 21 7`; then `resume`; negative: `scan 50000 900000000 21 0` (`INVENTORY.md:22,85`) | Mask `7` prints 21 text `freq s11_re s11_im s21_re s21_im` rows matching C grid; mask `0` is silent; sweeps pause until `resume` (`COMPAT.md:20`, `main.c:1584`). |
-| `CMD-scan_bin` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Capture binary output of `scan_bin 50000 100000000 21 3` via host script (`INVENTORY.md:23,85`) | Payload begins with LE `u16` mask `0x0003` + count `0x0015`, then 21 LE `(u32 Hz, f32, f32)` records before `ch> `; omitted mask sends no binary (`main.c:1666`). |
-| `CMD-data` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `data 0`, `data 1`, negative `data 9` (`INVENTORY.md:24`, `main.c:863-880`) | `data 0`/`1` emit active-`sweep_points` `re im` float pairs (`101` default) matching C bare-port magnitude/shape; `data 9` prints `usage: data [array]`. (**`OPEN`:** `COMPAT.md:97` domain semantics.) |
-| `CMD-frequencies` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `frequencies` (`INVENTORY.md:25`, `main.c:2602`) | Exact integer Hz per line matching C grid for current `sweep` (e.g. `50000`..`900000000`, `101` lines for bench default `provenance.json:53`). |
-| `CMD-freq` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `freq 10000000`, `freq`; restore `resume` (`INVENTORY.md:26`, `main.c:745`) | `freq 10000000` returns silently and pauses sweep at CW 10 MHz; bare `freq` prints usage (`main.c:745`). (RF output frequency accuracy **BLOCKED**, Section 4.) |
-| `CMD-sweep` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `sweep`, `sweep start 1000000`, `sweep stop 100000000`, `sweep span 10000000`, `sweep cw 20000000`, restore saved slot (`INVENTORY.md:27`, `COMPAT.md:79`) | Query matches C (`<start> <stop> <points>`, e.g. `50000 900000000 101`); `sweep span` sets width around center and `sweep cw` sets both endpoints to CW (fixing C's swap bug `COMPAT.md:79`). |
-| `CMD-power` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `power`, `power 0`, `power 255` (`INVENTORY.md:28`, `provenance.json:63`) | Bare `power` prints `power: <cur>` + usage (`power: 255` in bench backup); valid `0..3` or `255` return silently (`main.c:766`). |
-| `CMD-offset` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `offset`, note value (`12000`), run `offset 8000`, restore `offset 12000` (`INVENTORY.md:29`) | Query prints current IF offset + usage; setter returns silently and keeps `ACQ-DSP` sweep alive (`COMPAT.md:89` IF offset table equivalence). |
-| `CMD-bandwidth` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `bandwidth`, `bandwidth 3`, restore original (`INVENTORY.md:30`, `provenance.json:62`) | Bare `bandwidth` prints `bandwidth <n> (<hz>Hz)` (bench unit: `bandwidth 3 (1000Hz)`); setter echoes updated bandwidth string (`main.c:1443`). |
-| `CMD-time` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `time`; set `time y 26` or inspect date/time vs C (`INVENTORY.md:31`, `main.c:777`) | Prints `YYYY/MM/DD HH:MM:SS` + usage; setters update STM32 RTC registers and persist across soft reset if battery/LSE holds (`main.c:777`). |
-| `CMD-sd_list` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | With card removed run `sd_list`; insert FAT card and run `sd_list`, `sd_list *.S1P` (`INVENTORY.md:32`, `main.c:3065`) | Without card: `err: no card`. With card: lists 8.3 `<NAME> <bytes>` lines matching C (e.g., `HELLO.TXT 27`, `TEST1.S1P 536` from `provenance.json:77-96`). |
-| `CMD-sd_read` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run host script reading `HELLO.TXT` (`27 B`) via `sd_read HELLO.TXT` and compare SHA-256 (`INVENTORY.md:33`, `provenance.json:85-88`) | Receives 4-byte LE length (`0x1b,0,0,0`) + exact 27 bytes matching `24f1580b...` before `ch> `. Missing file prints `err: no file` (`main.c:3096`). |
-| `CMD-sd_delete` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Delete a scratch test file created in Section 2 step 9 (`sd_delete <TEST.S1P>`), then verify `sd_list`; negative: `sd_delete NOFILE.S1P` (`INVENTORY.md:34`) | Existing file prints `delete: <name> OK` and disappears from `sd_list`; missing file prints `delete: <name> err` (`main.c:3123`). |
-| `CMD-dac` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:35`, `MATRIX.md:29`) | `err: ?` / unknown command (`help` omits `dac`), matching C. |
-| `CMD-saveconfig` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Toggle a harmless config option (e.g. `vbat_offset`), run `saveconfig`, reboot, check value; then restore original option + `saveconfig` (or restore full backup) (`INVENTORY.md:36`, `main.c:835`) | Prints `Config saved`; setting survives power cycle (`P-CONFIG` `0x0801F800`); restore original config afterward (`F072-sn400-prerust-full-*.bin` if unsure). |
-| `CMD-clearconfig` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | **Only after verified full backup:** run `clearconfig 1234` (negative: `clearconfig 0`) (`INVENTORY.md:37`, `main.c:843-861`) | `clearconfig 1234` prints `Config and all cal data cleared.` + reset notice; wrong key (`clearconfig 0`) prints `Key unmatched.` (`main.c:850-851`, missing/extra args print usage). Restore verified `131,072 B` full backup afterward (`F072-sn400-prerust-full-*.bin`). |
-| `CMD-dump` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `dump 0` and `dump 1` (`INVENTORY.md:38`, `main.c:1386`) | Each prints `192` signed decimal integers (`12` per row = `16` rows); nonzero audio codec noise/tone samples on both lanes matching C format. |
-| `CMD-port` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:39`, `MATRIX.md:33`) | Unknown command (`help` omits `port`), matching C. |
-| `CMD-stat` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:40`, `MATRIX.md:34`) | Unknown command, matching C. |
-| `CMD-gain` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:41`, `MATRIX.md:35`) | Unknown command, matching C. |
-| `CMD-sample` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:42`, `MATRIX.md:36`) | Unknown command (`help` omits `sample`), matching C. |
-| `CMD-test` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:43`, `MATRIX.md:37`) | Unknown command, matching C. |
-| `CMD-touchcal` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `touchcal`, tap the two target crosshairs on LCD; reboot without `saveconfig`, OR if `saveconfig` was run, restore saved config (`F072-sn400-prerust-full-*.bin` or original `config`) afterward (`INVENTORY.md:44`, `main.c:2583`) | Prints instructions then 4 integer calibration values; UI touches align afterward (`UI-TOUCH`), and original bench `touch_cal` is restored afterward. |
-| `CMD-touchtest` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `touchtest`, draw on LCD, release (`INVENTORY.md:45`, `main.c:2595`) | Enters interactive touch draw test and returns when stylus lifts + exits test (`COMPAT.md:62` service point active). |
-| `CMD-pause` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `pause` (`INVENTORY.md:46`, `main.c:619`) | Silent return to `ch> `; live sweep stops updating on LCD; `data 0` freezes last frame. |
-| `CMD-resume` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `resume` (`INVENTORY.md:47`, `main.c:626`) | Silent return to `ch> `; restores configured sweep grid and resumes continuous sweep on LCD. |
-| `CMD-msg` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `msg 1500 "HELLO"` and modal `msg 0 "TAP" "TEST"` then `touch 10 10` + `release` (`INVENTORY.md:48`, `COMPAT.md:36-37,50`) | LCD displays popup; `1500` self-dismisses; `msg 0` dismisses via `touch` + `release` or panel tap; another console `sweep` during `msg` gets `err: busy` (`COMPAT.md:37`). |
-| `CMD-cal` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `cal`, compare against C capture (`load isoln Es Er Et cal'ed` in `provenance.json:54`); toggle `cal off` / `cal on` (`INVENTORY.md:49`) | Query matches C status string; `cal off`/`on` toggles correction state silently; `cal reset` clears active RAM cal without touching flash until `save`. |
-| `CMD-save` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `save 2` (spare slot) and negative `save 9` (`INVENTORY.md:50`, `COMPAT.md:106`) | `save 2` returns silently; `save 9` prints `usage: save 0..4\r\n` (`COMPAT.md:106`). (**`OPEN`:** `0..3` if `A24` adopted.) |
-| `CMD-recall` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `recall 2`, `recall 0`, negative `recall 9` (`INVENTORY.md:51`, `COMPAT.md:106`) | `recall 0`/`2` load slot state silently; invalid/erased slot prints `Err, default load`; `recall 9` prints `usage: recall 0..4\r\n`. |
-| `CMD-trace` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `trace`, compare 4 lines with C (`provenance.json:55-60`), test `trace 0 scale 20` (`INVENTORY.md:52`) | Query matches C (`<idx> <FMT> <CH> <scale> <refpos>`); setter updates trace silently on LCD. |
-| `CMD-marker` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `marker`, compare with C (`provenance.json:61`), test `marker 1 50` (`INVENTORY.md:53`) | Query prints `<id> <index> <freq>` (e.g. `1 19 171040500`); `marker 1 50` moves marker on screen silently. |
-| `CMD-edelay` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `edelay`, `edelay s11 100`, restore `edelay s11 0` (`INVENTORY.md:54`, `provenance.json:66-67`) | Query prints picoseconds (`0.000000000` in backup); setter shifts Smith/phase trace cleanly. |
-| `CMD-s21offset` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `s21offset`, `s21offset -10`, restore `s21offset 0` (`INVENTORY.md:55`, `provenance.json:68`) | Query prints dB (`0.000000000` in backup); setter offsets S21 logmag by `-10 dB`. |
-| `CMD-capture` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Capture raw (`capture` = 320×240×2 = `153,600 B`) and compressed (`capture 1`) via host script (`INVENTORY.md:56,87`) | Raw matches visual LCD pixels RGB565 LE; compressed starts with `0x42,0x4D` (`0x4d42`) + 320×240 PackBits stream and decodes identically (`main.c:884-932`). |
-| `CMD-measure` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `measure lc`, `measure cable`, restore `measure none` (`INVENTORY.md:57`) | Silent return to `ch> `; LCD shows matching measurement overlay (`MEAS-LC` / `MEAS-CABLE`), then clears on `measure none`. |
-| `CMD-refresh` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `refresh on` while reading binary records on host, then `refresh off` (`INVENTORY.md:58,87`) | Silent return; remote-display header records stream on CDC updates and stop on `refresh off` (`main.c:3025`). |
-| `CMD-touch` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `touch 160 120` + `release` (`INVENTORY.md:59`, `main.c:3036`) | Opens/taps menu item at `(160, 120)` on LCD without physical touch (`UI-REMOTE`). |
-| `CMD-release` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `touch 160 120` then `release` / `release -1 -1` (`INVENTORY.md:60`, `main.c:3042`) | Releases simulated press cleanly; dismisses remote modal box if waiting. |
-| `CMD-vbat` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `vbat` twice (`> 5 s` apart) (`INVENTORY.md:61`, `main.c:2819`) | Prints `<mV> mV\r\n` (e.g. ~`3700..4200 mV` or `-1 mV` if no D2), matching C on same battery (`adc_v1.c:88-123`). |
-| `CMD-tcxo` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `tcxo`, compare with C (`current: 26000000` in `provenance.json:64`) (`INVENTORY.md:62`) | Prints `current: 26000000` + usage (`main.c:1674`). (Actual RF crystal error requires a counter, Section 4.) |
-| `CMD-reset` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `reset`, then reconnect USB CDC; test `reset dfu` when ready to enter DFU (`INVENTORY.md:63`, `main.c:637-650`) | `reset` re-boots cleanly back to `0483:5740`; `reset dfu` prints `Performing reset to DFU mode` and re-enumerates as `0483:df11` (`board.c:85-109`). |
-| `CMD-smooth` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `smooth`, `smooth 2`, restore `smooth 0` (`INVENTORY.md:64`) | Query prints smoothing factor + usage (`main.c:661`); setter smooths sweep noise silently. |
-| `CMD-config` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `config flip 1`, verify inverted LCD, restore `config flip 0`; test negative `config` (`INVENTORY.md:65`) | Flip rotates LCD and swaps lever (`UI-LEVER`) cleanly (`main.c:672`); `config` without valid mode prints usage. |
-| `CMD-usart_cfg` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `usart_cfg`, `usart_cfg 38400`, restore `115200`; negative: `usart_cfg 100` (`INVENTORY.md:66`, `COMPAT.md:19`) | Prints `Serial: <baud> baud` (`115200` default); minimum `300` (`main.c:2986`). |
-| `CMD-usart` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Loop TX/RX (`PA9`/`PA10`) if serial adapter connected, run `usart "AT" 50` (otherwise **`OPEN`** — needs UART loopback/adapter) (`INVENTORY.md:67`, `main.c:2998`) | With TX/RX looped: echoes `"AT"` bytes back; unconnected returns empty after ~50 ms without hanging (`main.c:2998-3009`). |
-| `CMD-vbat_offset` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `vbat_offset`, set `vbat_offset 100`, verify `vbat` shifts +100 mV (`> 5 s` wait), restore original (`INVENTORY.md:68`) | Prints integer offset (`main.c:2827`); `vbat` changes by exact delta (`adc_v1.c:122`). |
-| `CMD-transform` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `transform on impulse`, inspect screen, restore `transform off` (`INVENTORY.md:69`, `COMPAT.md:80`) | Enables time-domain view cleanly (`UI-TIME`); bare port shows clean impulse peak (`~1.0` scale, fixing C's `dev_math` F072 FFT bug `COMPAT.md:80`). |
-| `CMD-threshold` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `threshold`, note value (`300000110` in `provenance.json:65`), clamp bounds `threshold 260000000` (`INVENTORY.md:70`, `COMPAT.md:16`) | Prints `current: 300000110`; clamps within `260,000,000..300,000,110 Hz`. |
-| `CMD-help` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `help` (`INVENTORY.md:71`) | Lists the 47 enabled H commands (`main.c:3290`) and excludes the 13 disabled ones; returns `ch> `. |
-| `CMD-info` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `info` (`INVENTORY.md:72`, `provenance.json:69`) | Matches Section 2 step 3 (`Board: NanoVNA-H`, `[p:101, IF:12k, ADC:192k, Lcd:320x240]`). |
-| `CMD-version` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `version` (`INVENTORY.md:73`, `main.c:2812`) | Prints firmware version string (`**OPEN:**` exact Rust git/semver string pending `T07`/`T13`). |
-| `CMD-color` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `color`, set one ID `color 0 0x000000`, restore original (`INVENTORY.md:74`, `main.c:2892`) | Prints palette list ` 0: 0x......` matching C RGB24 colors; setter changes trace/grid color on LCD. |
-| `CMD-i2c` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:75`, `MATRIX.md:69`) | Unknown command (`help` omits `i2c`), matching C. |
-| `CMD-si` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:76`, `MATRIX.md:70`) | Unknown command, matching C. |
-| `CMD-lcd` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:77`, `MATRIX.md:71`) | Unknown command, matching C. |
-| `CMD-threads` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:78`, `MATRIX.md:72`) | Unknown command, matching C. |
-| `CMD-t` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:79`, `MATRIX.md:73`) | Unknown command, matching C. |
-| `CMD-i` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:80`, `MATRIX.md:74`) | Unknown command, matching C. |
-| `CMD-b` | `NOT APPLICABLE` | `NOT APPLICABLE` | Not compiled on H (`INVENTORY.md:81`, `MATRIX.md:75`) | Unknown command, matching C. |
-
-### 3.2 Front panel and acquisition (`UI-*`, `MEAS-*`, `ACQ-*`)
-
-| Feature ID | Host tests (`master`) | Build / emu (`master`) | Bench step & exact command / UI path | Expected result & source (C before/after) |
-|---|---|---|---|---|
-| `UI-NAV` | `UNIMPLEMENTED` (`T08c` in progress) | `UNIMPLEMENTED` | Tap screen to open top menu; walk `DISPLAY`, `MARKER`, `STIMULUS`, `CALIBRATE`, `RECALL`, `MEASURE`, `SD CARD`, `CONFIG`, `<- BACK`, `PAUSE/RESUME` (`INVENTORY.md:93`, `ui.c:2882-2897`) | Every submenu opens, highlights selection, and returns cleanly to live sweep plot without stray menu artifacts. |
-| `UI-LEVER` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Jog lever Left/Right on plot (marker), hold for repeat, press to open menu; retest with `config flip 1` (`INVENTORY.md:94`, `ui.c:248-343`) | Debounce (`2 ms`) and repeat (`100 ms`) match C feel (`DECISION.md §1, §4`); flip reverses left/right cleanly. |
-| `UI-TOUCH` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Tap menu items; run `CONFIG -> TOUCH TEST` and `CONFIG -> TOUCH CAL` (do not `SAVE CONFIG` unless restoring full backup afterwards) (`INVENTORY.md:95,249`) | Taps match coordinates cleanly; `TOUCH TEST` traces stylus with zero phantom corners or watchdog lockup; reboot or restore config if `TOUCH CAL` altered RAM values. |
-| `UI-REMOTE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `refresh on` + `touch 280 40` + `release`; inspect LCD and host stream (`INVENTORY.md:96`) | Remote press navigates menu on LCD and emits 6-byte header + LE `i16` region frames; restore `refresh off` (`main.c:3013-3051`). |
-| `UI-KEYPAD` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Open `STIMULUS -> START`, enter `10` + `M`, test backspace (`<-`), cancel/confirm; also filename keypad in `SD CARD -> SAVE S1P` (`AUTO NAME` off) (`INVENTORY.md:97`) | Digits, unit multiplier keys (`M`, `k`, `G`, `x1`), backspace, and name entry produce exact `10000000` (`sweep` confirms) matching C. |
-| `UI-TRACE` | `UNIMPLEMENTED` (`t06_state` covers partial state) | `UNIMPLEMENTED` | Open `DISPLAY -> TRACE`, toggle `TRACE 0..3`, switch `CHANNEL S11/S21`, store trace; check `DISPLAY -> SCALE` (`INVENTORY.md:98`) | Active traces draw in distinct colors, `STORE` freezes trace, `AUTOSCALE` / `REF POS` behave identically to C (`provenance.json:55-60`). |
-| `UI-S11FMT` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Cycle `DISPLAY -> FORMAT -> S11` through `LOGMAG`, `PHASE`, `DELAY`, `SMITH`, `SWR`, `MORE` formats (`R/X/|Z|`) on bare port (`INVENTORY.md:99`) | Each format redraws trace and numeric header without `NaN` or scale panic, matching C visual trace. |
-| `UI-S21FMT` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Switch `TRACE 1` to `CHANNEL S21` and cycle `DISPLAY -> FORMAT -> S21` (`LOGMAG`, `PHASE`, `SMITH`, `SWR`/shunt/series) (`INVENTORY.md:100`) | S21 trace updates cleanly (~open crosstalk floor `-40..-80 dB` with CH1 open), matching pre-flash C capture. |
-| `UI-MARKERS` | `UNIMPLEMENTED` (`t06_state` covers partial state) | `UNIMPLEMENTED` | Enable 2 markers via `MARKER -> SELECT`, enable `DELTA`, test `SEARCH -> MIN/MAX` and `OPERATIONS -> ->CENTER` (`INVENTORY.md:101`) | Marker callouts update in top status area; delta and search move cursor identically to C (`provenance.json:61`). |
-| `UI-SMITH` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | With `SMITH` active, cycle `DISPLAY -> FORMAT -> SMITH VALUE` (`LIN`, `LOG`, `R+jX`, `R+L/C`, `G+jB`, parallel) (`INVENTORY.md:102`) | Smith marker readout switches units/prefixes cleanly without formatting faults. |
-| `UI-STIMULUS` | `UNIMPLEMENTED` (`t06_state` covers partial state) | `UNIMPLEMENTED` | Set `STIMULUS -> START/STOP`, `CENTER/SPAN`, `CW FREQ`, `SWEEP POINTS -> 51 / 101` (`INVENTORY.md:103`) | Screen header and `frequencies` count switch between `51` and `101` cleanly (minimum UI count `21`, `COMPAT.md:20`). |
-| `UI-BW` | `UNIMPLEMENTED` (`t06_state` covers partial state) | `UNIMPLEMENTED` | Cycle `DISPLAY -> BANDWIDTH` (`4000`, `2000`, `1000`, `333`, `100`, `30 Hz`); test `SMOOTH` / averaging (`INVENTORY.md:104`, `provenance.json:62`) | Noise floor narrows noticeably at `30 Hz` and `bandwidth` query matches nominal label/Hz; restore original BW (`1000Hz`). |
-| `UI-TIME` | `UNIMPLEMENTED` (`t06_state` covers partial state) | `UNIMPLEMENTED` | Enable `DISPLAY -> TRANSFORM -> TRANSFORM ON` (`LOW PASS IMPULSE`, `BANDPASS`) on bare port (`INVENTORY.md:105`, `COMPAT.md:80`) | Time-domain response draws smoothly across 256-pt FFT (`COMPAT.md:80`: fixes F072 nibble permutation defect so open reflection peak approaches `1.0`). |
-| `UI-CAL` | `UNIMPLEMENTED` (`t06_state` + `t05_author` partial) | `UNIMPLEMENTED` | Walk `CALIBRATE -> CALIBRATE -> OPEN` (bare CH0) and `ISOLN` (open ports), `RESET`/`APPLY` toggle (`INVENTORY.md:106`, avoiding overwriting slot 0/1 unless authorized) | Checkmarks appear on completed steps; `cal` status reflects active RAM flags; full 5-standard accuracy **BLOCKED** (no OSLT kit, Section 4). |
-| `UI-SLOTS` | `UNIMPLEMENTED` (`t05_author` covers slot binary layout) | `UNIMPLEMENTED` | Use `RECALL -> RECALL 0` / `RECALL 1`, and save test state in spare `CALIBRATE -> SAVE -> SAVE 2` (`INVENTORY.md:107`, `provenance.json:33-38`) | Slots `0..4` show saved frequency range/point metadata; recall restores pre-flash bench calibration on slot `0`/`1`. (**`OPEN`:** slots `0..3` if `A24` adopted.) |
-| `UI-MEASURE` | `UNIMPLEMENTED` (`t08d` in review R16) | `UNIMPLEMENTED` | Open `MEASURE`, switch between modes and `OFF` (`INVENTORY.md:108`) | Measurement overlay appears in plot margin and clears cleanly when `OFF` is selected. |
-| `MEAS-LC` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `MEASURE -> L/C MATCH` (or `measure lc`), note readout vs C on same bare trace (`INVENTORY.md:109`) | Matching topology/values appear identically to C baseline on the same `data 0` input; clear via `OFF`. |
-| `MEAS-CABLE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `MEASURE -> CABLE (S11)` / `measure cable`, set velocity factor (`INVENTORY.md:110`) | Readout matches C on identical open-port capture (calibrated coax loss/length accuracy **BLOCKED**, no OSLT/known cable kit). |
-| `MEAS-RESONANCE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `MEASURE -> RESONANCE` / `measure resonance` (`INVENTORY.md:111`) | Matches C search/overlay behavior cleanly without UI stall (`measure.c:744-797`). |
-| `MEAS-SHUNT` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `MEASURE -> SHUNT LC` / `measure lcshunt` (`INVENTORY.md:112`) | Matches C computation on identical S21 noise/crosstalk sweep (`measure.c:473-504`). |
-| `MEAS-SERIES` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `MEASURE -> SERIES LC` / `measure lcseries` (`INVENTORY.md:113`) | Matches C computation on identical S21 sweep (`measure.c:505-541`). |
-| `MEAS-XTAL` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `MEASURE -> SERIES XTAL` / `measure xtal` (`INVENTORY.md:114`) | Matches C crystal overlay format and load-resistance config (`measure.c:542-596`). |
-| `MEAS-FILTER` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `MEASURE -> FILTER` / `measure filter` (`INVENTORY.md:115`) | Matches C filter marker overlay (`measure.c:616-662`). (True DUT bandpass fidelity **BLOCKED** without thru cable/DUT fixture.) |
-| `UI-CONFIG` | `UNIMPLEMENTED` (`t06_state` covers partial state) | `UNIMPLEMENTED` | Open `CONFIG`: verify `VERSION`, `CONNECTION`, `DATE/TIME`, `SAVE CONFIG` (restore full backup afterwards if config changed) (`INVENTORY.md:116`, `ui.c:2864-2880`) | Every item renders cleanly; `VERSION` screen shows same info lines as `info`; `SAVE CONFIG` writes `P-CONFIG`. |
-| `UI-EXPERT` | `UNIMPLEMENTED` (`t06_state` covers partial state) | `UNIMPLEMENTED` | Open `CONFIG -> EXPERT SETTINGS -> > MORE`: inspect `MODE`, `USB DEVICE UID`, `>DFU`, `LOAD COMMAND SCRIPT` (`INVENTORY.md:117`, `ui.c:2799-2862`) | Settings cycle cleanly matching console counterparts; `>DFU -> RESET AND ENTER DFU` enters `0483:df11` cleanly (`BRD-DFU`). |
-| `UI-BRIGHT` | `NOT APPLICABLE` | `NOT APPLICABLE` | H4-only DAC brightness (`INVENTORY.md:118`, `MATRIX.md:106`) | Absent from H `CONFIG` menu (`nanovna.h:42-49`), matching C. |
-| `UI-RENORM` | `NOT APPLICABLE` | `NOT APPLICABLE` | Disabled in both builds (`INVENTORY.md:119`, `MATRIX.md:107`) | Absent from `CALIBRATE`/`DISPLAY` menus, matching C. |
-| `ACQ-SWEEP` | `UNIMPLEMENTED` (`dsp/gamma-F072.vec` C oracle exists) | `UNIMPLEMENTED` (`E2` / `T12` pending) | Run bare sweep `50000..900000000` (`101` pts) + `scan 50000 300000000 21 7`; compare `data 0` shape vs C (`INVENTORY.md:120`) | Sweep finishes smoothly, `S11` open magnitude ~`1.0`, IF switching across bands produces no hang or flat-line step; RF calibration precision **BLOCKED** (no OSLT kit). |
-| `ACQ-RANGE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Inspect `threshold` (`300000110`), test `freq 50000` through `freq 1500000000` harmonic sweep (`INVENTORY.md:121`, `COMPAT.md:16`) | Sweep covers `50 kHz..1.5 GHz` smoothly across harmonic multiplier regions; exact RF accuracy & `<1584 Hz` floor (`SYN-37`) **BLOCKED** (Section 4). |
-| `ACQ-DSP` | `UNIMPLEMENTED` (`dsp/table-F072.vec` & `accumulate-F072.vec` C oracles exist) | `UNIMPLEMENTED` (`E2` cycle model `OPEN` on `master`) | Run `dump 0` / `dump 1`, test `bandwidth 30 Hz` and `offset 12000`; compare `data 0` noise floor vs C (`INVENTORY.md:122`) | Audio samples (`dump`) nonzero, narrow BW narrows trace noise identically to C; actual IRQ cycle worst-case `<= 150 us` & missed half-buffers **BLOCKED** on hardware (Section 4). |
-
-### 3.3 SD and shared workspace (`SD-*`)
-
-| Feature ID | Host tests (`master`) | Build / emu (`master`) | Bench step & exact command / UI path | Expected result & source (C before/after) |
-|---|---|---|---|---|
-| `SD-S1P-SAVE` | `UNIMPLEMENTED` (`T09b` in review R23) | `UNIMPLEMENTED` | Save live & time-domain `SD CARD -> SAVE S1P`; read file back via `sd_read` (`INVENTORY.md:128`, `COMPAT.md:12`) | File starts `!File created by NanoVNA\r\n`, then `# Hz S RI R 50\r\n` (`ui.c:1479-1482`), followed by `sweep_points` rows (`101`) with dot decimal points matching `data 0`; time display restores cleanly afterwards. |
-| `SD-S2P-SAVE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Save `SD CARD -> SAVE S2P`; read via `sd_read` (`INVENTORY.md:129`) | File starts `!File created by NanoVNA\r\n`, then `# Hz S RI R 50\r\n` (`ui.c:1485-1488`), followed by 9 columns/row (`freq s11_re s11_im s21_re s21_im 0 0 0 0`), matching `data 0`/`data 1`. |
-| `SD-S1P-LOAD` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `SD CARD -> LOAD -> LOAD S1P`, open `TEST1.S1P` (`provenance.json:93-96`) & invalid `BADSNP.S1P` (`INVENTORY.md:130`) | `TEST1.S1P` installs trace and freezes sweep; `BADSNP.S1P` is rejected without corrupting prior sweep (`COMPAT.md:22,77`). |
-| `SD-S2P-LOAD` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `SD CARD -> LOAD -> LOAD S2P`, open a saved S2P from `SD-S2P-SAVE` (`INVENTORY.md:131`) | Installs both S11 and S21 traces cleanly matching saved frequencies (`ui.c:1589-1765`). |
-| `SD-BMP-SAVE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Set `SD CARD -> IMAGE FORMAT BMP`; run `SD CARD -> SCREENSHOT`; read via `sd_read` (`INVENTORY.md:132`) | Valid 320×240 16-bit RGB565 V4 BMP (`bmp_header_v4` + `320×240×2 B` rows, `ui.c:1767-1795`) renders identically to LCD screen on host. |
-| `SD-BMP-LOAD` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `SD CARD -> LOAD -> LOAD SCREENSHOT`, pick saved BMP (`INVENTORY.md:133`) | Displays screenshot full-screen without tearing until tap/lever exit (`vna_browser.c:140-197`). |
-| `SD-TIFF` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Toggle `SD CARD -> IMAGE FORMAT TIFF`; run `SCREENSHOT`, read via `sd_read`, and reload in `LOAD SCREENSHOT` (`INVENTORY.md:134`) | Valid 24-bit PackBits RGB TIFF (`320×240`) opens on host and in browser viewer identically to C (`ui.c:1817-1958`). |
-| `SD-CAL-SAVE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `SD CARD -> SAVE CALIBRATION`, note size in `sd_list` (`INVENTORY.md:135`, `INVENTORY.md:154`) | Exact `4,252 B` file (`sizeof(properties_t)` on F072) with valid `0x434f4e54` magic + checksum (`P-CAL`). |
-| `SD-CAL-LOAD` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | `SD CARD -> LOAD -> LOAD CAL` on saved `.CAL` and negative `BADCAL.CAL` (`provenance.json:77-80`, `INVENTORY.md:136`) | Valid `.CAL` restores properties (`Bad CRC! Loaded` only if stale checksum); `BADCAL.CAL` rejects cleanly without clobbering live state (`COMPAT.md:14`). |
-| `SD-BROWSER` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Open `SD CARD -> LOAD -> LOAD S1P` / `LOAD SCREENSHOT`, page up/down with lever/touch, delete or step screenshots (`INVENTORY.md:137`) | Lists matching files paginated cleanly; lever/touch open & exit restore sweep plot without artifacts (`vna_browser.c:49-358`). |
-| `SD-NAMES` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Test both `AUTO NAME` ON (`SD CARD -> SAVE S1P`) and OFF (keypad entry `"TESTA"`) (`INVENTORY.md:138`, `ui.c:2191-2202`) | On H (`FF_USE_LFN == 0`), `AUTO NAME` ON shows lowercase `%08x.s1p` on the LCD popup (`ui.c:2198,2216,2227`) while FatFs stores capitals so `sd_list` prints `<8HEX>.S1P` (`main.c:3077`); OFF opens keypad and displays `"TESTA.s1p"` on LCD / `"TESTA.S1P"` in `sd_list`, overwriting if repeated. |
-| `SD-SCRIPTS` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Record `edelay s21` first; place `SYN23.CMD` (`provenance.json:89-92`) on SD and run `CONFIG -> EXPERT -> > MORE -> LOAD COMMAND SCRIPT`; optionally test a custom `msg 0 "HOLD"` script (`INVENTORY.md:139`) | `SYN23.CMD` runs `msg 150 Step1..5 SYN23` + `edelay s21 11..55`: expect 5 brief (~150 ms) popup boxes (NOT `msg 0`), then restore the recorded `edelay s21` value (or power-cycle without `save`/`saveconfig`). A separate `msg 0` script tests modal `err: busy` until `touch`/`release` dismiss (`COMPAT.md:50`). |
-| `SD-FW-DUMP` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `CONFIG -> EXPERT -> > MORE -> DUMP FIRMWARE`, read `.BIN` via `sd_read` (`INVENTORY.md:140`, `ui.c:2073-2079`) | Creates 128 KiB (`131,072 B`) `.BIN` matching internal flash `0x08000000..0x08020000` (`dfu-util` upload comparison). |
-| `SD-RECOVERY` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Remove SD card mid-operation or eject before `SAVE S1P` / `LOAD S1P`, then reinsert card (`INVENTORY.md:141`) | Displays `"  Fail write  "` / error cleanly, detaches FatFs volume, recovers redraw, and works cleanly once card is reinserted (`COMPAT.md:23`). |
-| `SD-FAT` | `UNIMPLEMENTED` (`T09a` in R08c, `E10-SD` `e015052`) | `UNIMPLEMENTED` | Create/list/read/delete FAT16/FAT32 8.3 files with uppercase + wildcard `sd_list *.S1P`, inspect RTC timestamp (`INVENTORY.md:142`) | FAT16/32 mounts, directory wildcards and `get_fattime` timestamps match `time`, `sd_delete` removes cleanly. |
-| `SD-EXFAT` | `NOT APPLICABLE` | `NOT APPLICABLE` | H uses 8.3 FAT (`FF_FS_EXFAT == 0`) (`INVENTORY.md:143`, `MATRIX.md:131`) | exFAT card returns `err: no card` (`FR_NO_FILESYSTEM`) on H, matching C. |
-| `SD-SPI` | `UNIMPLEMENTED` (`T09a` oracle in review) | `UNIMPLEMENTED` | Boot **with card inserted** AND **hot-insert card after boot**, then `sd_list`; test old + SDHC cards (`INVENTORY.md:144`, `main.c:3668-3670`) | Both cards initialize and read/write cleanly without disturbing LCD SPI1; cold 80-clock pre-init waveform **BLOCKED** (no logic analyzer, `COMPAT.md:103`). |
-| `SD-ARENA` | `UNIMPLEMENTED` (`T09a` workspace tests in review) | `UNIMPLEMENTED` | Sweep/draw LCD continuously while triggering `SD CARD -> SAVE S1P` and `capture`, then console `sd_list` (`INVENTORY.md:145`) | Shared 4 KiB workspace swaps cleanly between LCD cell DMA and FatFs volume/file without pixel corruption (`DECISION.md §1`). |
-
-### 3.4 Persistent formats (`P-*`)
-
-| Feature ID | Host tests (`master`) | Build / emu (`master`) | Bench step & exact command / UI path | Expected result & source (C before/after) |
-|---|---|---|---|---|
-| `P-CONFIG` | `UNIMPLEMENTED` (`t05_author` + `storage/constants-F072.vec` exist) | `UNIMPLEMENTED` (`T12` pending) | Run `saveconfig`; dump flash via `dfu-util` (`-U`) or `DUMP FIRMWARE` and verify `0x0801F800` (`116 B`, magic `0x434f4e56`, checksum at `+112`) (`INVENTORY.md:153`) | Page `0x0801F800` holds valid 116-byte `config_t` readable identically by pinned C `H.bin` (`VERIFICATION.md:479-495`). (**`OPEN`:** if `A24` is adopted.) |
-| `P-PROPS` | `UNIMPLEMENTED` (`t05_author` + `storage/layout-F072.vec` exist) | `UNIMPLEMENTED` | Run `save 2`; dump `0x0801B000` (slot 2) and inspect `4,252 B` `properties_t` (`0x434f4e54`) (`INVENTORY.md:154`) | Exact `4,252 B` struct layout and padding (`0xFF` tail past `4,252 B`), readable by C `H.bin` (`VERIFICATION.md:486-491`). |
-| `P-SLOTS` | `UNIMPLEMENTED` (`t05_author` + `storage/device-F072.vec` exist) | `UNIMPLEMENTED` | Verify slots `0..4` (`0x08018000`, `0x08019800`, `0x0801B000`, `0x0801C800`, `0x0801E000`; 6,144 B stride) preserve pre-flash slots `0..1` (`INVENTORY.md:155`) | Pre-existing C bench slots `0` and `1` recall identically in Rust (`provenance.json:33-35`). (**`OPEN`:** `A24` changes addresses & slot count `INDEX.md:27-28`.) |
-| `P-SLOTS-EXT` | `NOT APPLICABLE` | `NOT APPLICABLE` | H has slots `0..4` only (`INVENTORY.md:156`, `MATRIX.md:142`) | `save 5` / `recall 5` return `usage: save 0..4` / `usage: recall 0..4` (`COMPAT.md:106`). |
-| `P-CHECKSUM` | `UNIMPLEMENTED` (`t05_author` + `storage/checksum.vec` exist) | `UNIMPLEMENTED` | Save slot `2` in Rust, swap back to C `H.bin`, and `recall 2`; flip 1 bit in flash/`.CAL` and recall (`INVENTORY.md:157`) | Valid Rust save loads without error in C; corrupted `.CAL` checksum prints `Bad CRC! Loaded` (`COMPAT.md:14`) or flash recall falls back `Err, default load`. |
-| `P-RTC` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Enable `CONFIG -> EXPERT -> REMEMBER STATE`, set `sweep`/traces/marker, reset (`reset`), verify restored state (`INVENTORY.md:158`) | 5 backup words (`points:9, bw:9, slot:4, lever:3, bright:7` + range/mode) restore exact active settings after reset (`main.c:1074-1134`). |
-| `P-CAL` | `UNIMPLEMENTED` (`t05_author` + `storage/device-F072-fields.vec` exist) | `UNIMPLEMENTED` | `SD CARD -> SAVE CALIBRATION` in Rust, then `LOAD CAL` in C (and vice versa) (`INVENTORY.md:159`) | Exact `4,252 B` `.CAL` binary cross-loads between Rust and baseline C with identical `cal`/`sweep`/`trace`/`marker` fields. |
-### 3.5 USB, clocks and board hardware (`BRD-*`)
-
-| Feature ID | Host tests (`master`) | Build / emu (`master`) | Bench step & exact command / UI path | Expected result & source (C before/after) |
-|---|---|---|---|---|
-| `BRD-MCU` | `UNIMPLEMENTED` (`rust/run size` skeleton builds `thumbv6m`) | `UNIMPLEMENTED` (`rust/run negative` checks sections) | Flash image (`<= 98,304 B`) and verify boot without `HardFault`, check `info` & `save`/`recall` (`INVENTORY.md:243`, `ARCHITECTURE.md:39-44`) | Boots cleanly in 128 KiB flash / 16 KiB SRAM without stack corruption into `0x20000800` or DFU magic `0x20003FF0` (`DECISION.md §7` `E5`). |
-| `BRD-CLOCK` | `UNIMPLEMENTED` | `UNIMPLEMENTED` (`rust/run boot` checks `TIM2` / RCC skeleton) | Power on without USB (`battery`), verify screen updates & sweep; then plug USB for CDC enumeration (`INVENTORY.md:244`) | 48 MHz SYSCLK (`HSI/2 × 12`), HSI48 USB clock lock cleanly; physical crystal/frequency stability **BLOCKED** (no counter/scope, Section 4). |
-| `BRD-GPIO` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Check lever (`PA1-3`), LCD CS/CD/reset (`PB6/PB7/PA15`), SD CS (`PB11`), LED `PC13` activity (`INVENTORY.md:245`, `board.h:50-85`) | Every front-panel pin acts identically to C; LED flashes cleanly during activity. |
-| `BRD-SPI` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Trigger continuous LCD updates alongside `SD CARD -> SAVE S1P` + `sd_list` (`INVENTORY.md:246`) | Both display and SD share SPI1 (`PB3-5`) + DMA1 ch2/3 cleanly; waveform/clock speed **BLOCKED** (no logic analyzer, Section 4). |
-| `BRD-I2C` | `UNIMPLEMENTED` (`T10` in review R22) | `UNIMPLEMENTED` | Power on, sweep `50 kHz..1.5 GHz`, verify `freq`, `bandwidth`, `dump 0` (`INVENTORY.md:247`) | Si5351 and TLV320AIC3204 respond on `PB8/PB9` (~900 kHz target, `T10`); bus waveform/rise time **BLOCKED** (Section 4). |
-| `BRD-I2S` | `UNIMPLEMENTED` (`T10` in review R22) | `UNIMPLEMENTED` | Run live sweep + `dump 0` / `dump 1` across all `bandwidth` settings (`INVENTORY.md:248`) | I2S2 circular DMA delivers 48 stereo pairs/half-buffer at 192 kHz; actual `PCMSYNC` frame sync **BLOCKED** (no logic analyzer, `COMPAT.md:102`). |
-| `BRD-TOUCH` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Tap all 4 screen corners + center; run `CONFIG -> TOUCH CAL` & `TOUCH TEST` (`INVENTORY.md:249`) | ADC ch6/7 + watchdog (`PA6/7, PB0/1`) match defaults `(530,795,3460,3350)` / saved `_touch_cal`. |
-| `BRD-LCD-H` | `UNIMPLEMENTED` (`T08a` in review R17) | `UNIMPLEMENTED` | Boot and visually verify 320×240 rotation, grid, fonts, colors, `capture` (`INVENTORY.md:250`) | Read-ID picks ILI9341/ST7789 cleanly; pixels match C `capture`. |
-| `BRD-LCD-H4` | `NOT APPLICABLE` | `NOT APPLICABLE` | H4-only ST7796S 480×320 (`INVENTORY.md:251`, `MATRIX.md:159`) | N/A on H. |
-| `BRD-CONSOLE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Test USB CDC (`0483:5740`); **`OPEN` for USART1** (`PA9/10`, needs 3.3 V USB-UART dongle + `CONFIG -> CONNECTION -> SERIAL` + `usart_cfg 115200`) (`INVENTORY.md:252`) | USB CDC interactive shell (`\r`, echo, `ch> `) matches C (`COMPAT.md:19`); switch back to `USB` before disconnecting. |
-| `BRD-USB-ID` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `lsusb -v -d 0483:5740`; toggle `CONFIG -> EXPERT -> > MORE -> USB DEVICE UID` + `SAVE CONFIG` + `reset`, recheck `lsusb -v`; then toggle `USB DEVICE UID` back + `SAVE CONFIG` + `reset` (or restore full backup) (`INVENTORY.md:253`) | Manufacturer `nanovna.com`, product `NanoVNA-H`, bcdUSB `1.10`, bcdDevice `2.00`; serial switches cleanly between ChibiOS digits and 12-char UID (`usbcfg.c:39-259`), and original UID setting/config is restored afterwards. |
-| `BRD-USB-CDC` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Open CDC port, stream `capture` (`153,600 B`) & `sd_read`; also stop reading from CDC host for `> 150 ms` during `data 0`, then resume and send `info` (`COMPAT.md:19`, `INVENTORY.md:254`) | Bulk transfers complete cleanly; stalled host drops remainder after `CONSOLE_WRITE_TIMEOUT` (`100 ms`), UI keeps sweeping, and next command recovers cleanly (`COMPAT.md:19`). |
-| `BRD-DFU` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Enter via `reset dfu`, via `CONFIG -> EXPERT -> >DFU`, AND via holding lever push (`PA2`) on power-on (`INVENTORY.md:255`, `board.c:65-109`) | All 3 paths enumerate `0483:df11` and respond to `dfu-util -l`; **`OPEN`** (`COMPAT.md:101` `SYN-41` ROM remap). |
-| `BRD-RTC` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Check `time`, set `time`, wait 60 s, verify elapsed seconds; toggle `CONFIG -> DATE/TIME -> RTC 512Hz` (`INVENTORY.md:256`) | Date/time advances ~1 s/s (LSE 32,768 Hz / LSI fallback); LED2 toggles if hardware wired (`ui.c:2821-2841`). |
-| `BRD-VBAT` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `vbat` and `vbat_offset` (`INVENTORY.md:257`, `COMPAT.md:24`) | Integer mV or `-1 mV` matches C (`adc_v1.c:88-123`) within same battery state. |
-| `BRD-SWITCHES` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Verify all default H baseline options active (`help`, `SD`, `DFU`, `RTC`, `MEASURE`, `capture 1`) (`INVENTORY.md:258`) | Matches baseline H build-time feature set. |
-| `BRD-M4DSP` | `NOT APPLICABLE` | `NOT APPLICABLE` | H4-only M4 SIMD DSP (`INVENTORY.md:259`, `MATRIX.md:167`) | N/A on Cortex-M0 H. |
-| `BRD-DISABLED` | `NOT APPLICABLE` | `NOT APPLICABLE` | Optional features off in both builds (`INVENTORY.md:260`, `MATRIX.md:168`) | N/A on H. |
-### 3.6 Retained C integration (`RET-*`)
-
-| Feature ID | Host tests (`master`) | Build / emu (`master`) | Bench step & exact command / UI path | Expected result & source (C before/after) |
-|---|---|---|---|---|
-| `RET-CHIBIOS-KERNEL` | `UNIMPLEMENTED` (`T01`/`A10` in review R21/R11d) | `UNIMPLEMENTED` (`rust/run boot` checks `TIM2` tick) | Boot, idle paused 60 s, press lever/touch while paused, run heavy sweep + `capture` (`MATRIX.md:176`, `DECISION.md §1`) | `chThdSleep` / `IDLE_WAIT` / wakeup across WFI/audio-wait never miss ticks or deadlock main stack (`USE_PROCESS_STACKSIZE`, no `waThread1`). |
-| `RET-CHIBIOS-HAL` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Test CDC traffic during UI FatFs write (`SD CARD -> SAVE S1P` while sending `info` over CDC) (`COMPAT.md:44-48`, `MATRIX.md:177`) | USB OUT NAKs cleanly until FatFs returns, then queued command runs/gets `err: busy`; timed channel null entries never called (`DECISION.md §1`). |
-| `RET-BOARD` | `UNIMPLEMENTED` | `UNIMPLEMENTED` (`rust/run boot` checks clocks skeleton) | Power cycle normally AND power cycle holding lever push (`PA2`), plus `reset dfu` (`MATRIX.md:178`) | Normal boot initializes clocks cleanly; lever-held boot enters ROM DFU `0483:df11` (`board.c:65-112`). |
-| `RET-HARDWARE` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Boot, verify TIM3 touch/ADC periodic poll, toggle `USB DEVICE UID` (`SAVE CONFIG` + restore setting + `SAVE CONFIG`), read `vbat` (`MATRIX.md:179`, `DECISION.md §1`) | C `main()` enters Rust entry; Rust-exported `config` layout feeds `usbcfg.c` (`_vna_mode`) and `adc_v1.c` (`_vbat_offset`) cleanly, with original `_vna_mode` restored afterwards. |
-| `RET-I2C` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Sweep across bands (`50 kHz..1.5 GHz`) and run `dump 0` (`MATRIX.md:180`) | I2C1 talks cleanly to Si5351 and codec without hanging; waveform timing **BLOCKED** (Section 4). |
-| `RET-I2S` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run live sweep + `dump 0` / `dump 1`; monitor sweeps 5 min under LCD + CDC activity (`MATRIX.md:181`) | `i2s_lld_serve_rx_interrupt` delivers unbroken 48-pair buffers; ISR cycle worst-case `<= 150 us` (`E2`) & zero missed halves **BLOCKED** (Section 4). |
-| `RET-ADC` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `vbat` (`> 5 s` wait) immediately followed by touching LCD menus & `TOUCH TEST` (`MATRIX.md:182`) | `adc_vbat_read` restores `handle_touch_interrupt` watchdog cleanly (`adc_v1.c:103-111`) and reads `config._vbat_offset`. |
-| `RET-DAC` | `NOT APPLICABLE` | `NOT APPLICABLE` | H default build disables DAC console/brightness (`MATRIX.md:183`) | N/A on H. |
-| `RET-RTC` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Set `time`, save SD `.S1P` with `AUTO NAME` ON, check filename matches `get_fattime()` (`MATRIX.md:184`, `ui.c:2198`) | `rtc_get_FAT()` supplies valid packed FAT timestamp matching `time` (`lcd.c:1435-1438`). |
-| `RET-EXTI` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Jog lever Left/Right and press rapidly during active sweep (`MATRIX.md:185`) | `handle_button_interrupt` delivers all edges without lost bits (single-writer / lock rule `DECISION.md §1`). |
-| `RET-FLASH` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Run `save 2`, `saveconfig`, reboot, `recall 2`, inspect slots `0..1`; then restore verified `131,072 B` full backup (`MATRIX.md:186`) | Erase, halfword program, and readback verification succeed without corrupting adjacent cal slots; full backup restores original storage. |
-| `RET-GPIO` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Exercise all buttons, touch, LCD, SD, LED pins (`MATRIX.md:187`) | All pin modes match `NANOVNA_STM32_F072/board.h`. |
-| `RET-DMA` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Sweep + full-screen `TOUCH TEST` + `SD CARD -> SAVE S1P` interleaved (`MATRIX.md:188`) | DMA1 SPI/I2S channels never collide or leave in-flight display DMA corrupting SD transfers (`DECISION.md §1`). |
-| `RET-USBCFG` | `UNIMPLEMENTED` | `UNIMPLEMENTED` | Check `lsusb -v -d 0483:5740`, toggle `USB DEVICE UID` (`_vna_mode`), `SAVE CONFIG`, `reset`, recheck `lsusb -v`; then restore original `USB DEVICE UID` + `SAVE CONFIG` + `reset` (or restore full backup) (`MATRIX.md:189`) | Serial string switches cleanly between ChibiOS digits and 12-char MCU UID (`usbcfg.c:201-259`), and original `_vna_mode` config is restored afterwards. |
-| `RET-FATFS` | `UNIMPLEMENTED` (`T09a` ABI/host tests in review R08c) | `UNIMPLEMENTED` | Run `SD CARD -> SAVE S1P` / `LOAD S1P`, `sd_list`, `sd_read`, `sd_delete`, plus eject-mid-op recovery (`MATRIX.md:190`) | All 6 hooks (`disk_*`, `get_fattime`), shared SPI1 guard, and volume detach-on-close-error behave cleanly (`DECISION.md §1`). |
-| `RET-LIBGCC` | `UNIMPLEMENTED` | `UNIMPLEMENTED` (`E1`/`T13a` in review R15b) | Verified primarily via ELF link (`E1`: single runtime) and F072 float behavior (`data 0`, `dump 0`) (`MATRIX.md:191`) | Only one runtime (`libgcc` + `newlib` `mem*`) linked (`E1`); F072 `data 0` matches expected float behavior (`VERIFICATION.md §3.2`). |
+  dfu-util -l   # STOP unless path="$dfu_port" has alt=0 "@Internal Flash .../128*02Kg"
+  dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:262144 -U "$backup_dir/$backup_name"
+  dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:262144 -U "$backup_dir/$read2_name"
+  cmp "$backup_dir/$backup_name" "$backup_dir/$read2_name"
+  rm -f "$backup_dir/$read2_name"
+  (
+    cd "$backup_dir"
+    test "$(wc -c < "$backup_name")" -eq 262144
+    sha256sum -- "$backup_name" > "$backup_name.sha256"
+    chmod a-w "$backup_name" "$backup_name.sha256"
+    sha256sum -- "$backup_name" | cmp - "$backup_name.sha256"
+    sha256sum --strict -c "$backup_name.sha256"
+  )
+  # Check whether unit app prefix (93,924 B) matches pinned C cb6427c H4.bin (27f04d97...);
+  # if not, label all baseline captures with the actual prefix SHA-256 and `version`/`info` string!
+  head -c 93924 "$backup_dir/$backup_name" | sha256sum | tee "$backup_dir/baseline-prefix.sha256"
+  ```
+  (Before crediting pre-flash RF, IRQ, or storage captures to `cb6427c`, verify `baseline-prefix.sha256` equals `27f04d97de38d83ed37bd26868fda08506741401e0ba5407b1a5f63777c3d1af`; otherwise explicitly identify the measured C comparator by its `version` string and prefix digest. Confirm `"$backup_dir/rtc-bkp.bin"` from §2.2 Step 2 exists if SWD backup-domain preservation is required.)
+- **Flash `127,448 B` app window (`0x08000000..`) & verify BOTH app AND `0x08023800..0x08040000` storage slice using fresh per-attempt upload paths (`O_EXCL`):**
+  `dfu-util v0.11` opens every `-U` destination with `O_CREAT | O_EXCL` (`src/main.c:716-722`), failing with exit `73` if an upload path already exists. Always allocate a fresh `mktemp -d` attempt directory (`$attempt_dir` / `$restore_dir`) for every write/resume so rapid same-second retries never collide and `$backup_dir/$backup_name` stays untouched. Never pass `:leave` on `-s 0x08023800` uploads (`src/dfuse.c:327-340` sets DfuSe `SET_ADDRESS` to the upload address before leaving!):
+  ```bash
+  set -euo pipefail
+  PREFLIGHT_ROOT="${PREFLIGHT_ROOT:-$HOME/.cache/build/nanovna-rust-port/h4-bench-preflight}"
+  release_bin="$PREFLIGHT_ROOT/images/nanovna-h4.bin"
+  # Bind exact basename (no path components), 262,144 B size, and SHA-256 before creating temp dirs or touching flash
+  [[ -n "${backup_dir:-}" && -n "${backup_name:-}" && "$backup_name" != */* && "$backup_name" != .* ]]
+  (
+    cd "$backup_dir"
+    test -f "$backup_name" && test -f "$backup_name.sha256"
+    test "$(wc -c < "$backup_name")" -eq 262144
+    sha256sum -- "$backup_name" | cmp - "$backup_name.sha256"
+    sha256sum --strict -c "$backup_name.sha256"
+  )
+  attempt_dir=$(mktemp -d "$backup_dir/install.XXXXXXXX")
+  printf '%s  %s\n' \
+    '934b1bab4ad4e75d323044f3c29f207b7019f65d37de251fafd5f990fafaae98' "$release_bin" \
+    | sha256sum --strict -c -
+  dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000 -D "$release_bin"
+  dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:127448 -U "$attempt_dir/postflash-app.bin"
+  dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08023800:116736 -U "$attempt_dir/postflash-storage.bin"
+  printf '%s  %s\n' \
+    '934b1bab4ad4e75d323044f3c29f207b7019f65d37de251fafd5f990fafaae98' "$attempt_dir/postflash-app.bin" \
+    | sha256sum --strict -c -
+  dd if="$backup_dir/$backup_name" bs=1 skip=$((0x23800)) count=116736 status=none \
+    | cmp - "$attempt_dir/postflash-storage.bin"
+  # Exit DFU ONLY after both app + storage checks pass: physical reset/power-cycle with BOOT0
+  # in normal position (backup power retained), OR DfuSe command-mode leave at 0x08000000 (no -D):
+  # dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:leave
+  ```
+- **Recovery decision boundary (`O_EXCL`-safe, repeatable):**
+  - **Pre-write abort (before any `-D` download starts):** flash is untouched—do **not** overwrite flash; restore only state already touched (e.g., SWD `rtc-bkp.bin` if captured and disturbed).
+  - **Mismatched double-read or unverified/corrupt backup manifest:** abort immediately; an unverified or mismatched backup cannot recover the unit.
+  - **Any possibly partial flash write (interrupted `-D` download, failed `postflash` app/storage verification, or aborted/failed/intentionally pending post-write run):** always run the full `262,144 B` restore below from immutable `"$backup_dir/$backup_name"` using a fresh `$restore_dir` upload path and verify full `cmp` match.
+  - **Recovery scope limits:** An app-only C image (`cb6427c` `H4.bin`, `93,924 B`) cannot recover overwritten slots `0..6` or `config`; with no SWD `"$backup_dir/rtc-bkp.bin"` snapshot, a clean `262,144 B` DFU restore recovers internal flash (`0x08000000..0x0803FFFF`) only, **not** `RTC->BKP0R..4R` or `RTC->TR`/`DR`.
+- **Final full `262,144 B` stock restore & verification (run at exit after §3.1–§3.5 finish, OR immediately after any aborted, failed, or intentionally pending post-write check; if resuming Rust tests later, re-flash and re-verify `934b1bab` + storage slice in a fresh `$attempt_dir` first):**
+  Do **not** pass `:leave` on `-s 0x08000000:262144 -U` (`dfu-util v0.11` `src/dfuse.c:427-429` leaves DFU and boots *before* upload returns), do **not** pass `-D /dev/null` with `-s 0x08000000:leave` (`src/dfuse.c:447-454` checks `start + size - 1 = 0x07ffffff` and exits `64`, `Last page at 0x07ffffff is not writeable`—use command-mode `-s 0x08000000:leave` with **no `-D`**, `src/main.c:397-402` & `src/dfuse.c:747-749`), do **not** use `dfu-util -e` (`MODE_DETACH` is runtime-to-DFU detach and returns `0` even on failure, `src/main.c:758-765`), and always use a fresh `$restore_dir` for `-U`:
+  ```bash
+  set -euo pipefail
+  # Bind exact basename (no path components), 262,144 B size, and SHA-256 before creating temp dirs or touching flash
+  [[ -n "${backup_dir:-}" && -n "${backup_name:-}" && "$backup_name" != */* && "$backup_name" != .* ]]
+  (
+    cd "$backup_dir"
+    test -f "$backup_name" && test -f "$backup_name.sha256"
+    test "$(wc -c < "$backup_name")" -eq 262144
+    sha256sum -- "$backup_name" | cmp - "$backup_name.sha256"
+    sha256sum --strict -c "$backup_name.sha256"
+  )
+  restore_dir=$(mktemp -d "$backup_dir/restore.XXXXXXXX")
+  dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000 -D "$backup_dir/$backup_name"
+  dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:262144 -U "$restore_dir/restored-full.bin"
+  cmp "$backup_dir/$backup_name" "$restore_dir/restored-full.bin"
+  # Hold in DFU/halted on any cmp or RTC bank failure (do NOT boot); retry into a fresh $restore_dir!
+  # If rtc-bkp.bin was captured via SWD, write 0x40002850..0x40002860 back and read back to verify
+  # all 5 words match rtc-bkp.bin BEFORE exiting DFU/halt.
+  # Only AFTER cmp (and bank readback if applicable) pass: perform a normal board reset / power-cycle
+  # with BOOT0 in its normal position and backup power retained (or DfuSe command-mode leave at
+  # vector base 0x08000000, no -D):
+  # dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:leave
+  ```
+  After booting into restored stock firmware: verify original startup state (`Board: NanoVNA-H 4`, `version`, `sweep`, `bandwidth`, `UI-BRIGHT`, `lever`, `USB DEVICE UID`, active slot `cal`/`data`, `REMEMBER STATE`) without triggering a slot `recall`! Validate all remaining slots `0..6` offline directly from verified `"$restore_dir/restored-full.bin"` (magic `0x434f4e54`, `16,252 B`, rotated-u32 checksums, `INVENTORY.md:153-159,184-216`)—or if exercising on-device `recall 0..6`, finish by re-restoring `rtc-bkp.bin` via SWD and re-verifying original startup state **last**. Whenever §3.5.2 (or any check) disturbed the calendar/clock, separately resynchronize `time b 0xYYMMDD 0xHHMMSS` (`RTC->TR`/`DR`, excluded from the 20-byte `BKP0R..4R` bank) before handback.
+- **Forbidden operations:** Never write Option Bytes (`alt=1`, `0x1FFFF800`), never write STM32F303 System Memory (`0x1FFFD800`), never flash `> 145,408 B` (`0x08023800`) except a verified `262,144 B` backup restore, and never flash any `F072` image onto H4.
 
 ---
-## 4. What cannot be checked with current bench equipment
 
-| Unverified item | Source / gate | Why blocked on current bench | Cheapest tool that closes it |
-|---|---|---|---|
-| **Audio interrupt (`E2`) service time & zero missed halves** | `VERIFICATION.md:365-434` (`<= 150 us` worst case over `BW × IF offset`, `>= 100,000` IRQs/cell) | Cortex-M0 has no DWT cycle counter; no oscilloscope/logic analyzer on bench (`INDEX.md:268`). | ~$10–15 24 MHz 8-ch USB logic analyzer (`FX2LP` + PulseView) toggling a spare GPIO (`PA0`/`PA4`, `board.h:50`) around `i2s_lld_serve_rx_interrupt` (`DECISION.md` / `VERIFICATION.md:425`). |
-| **Pre-`__early_init` fault / stack & unbrick recovery (SWD)** | `INVENTORY.md:245`, §1.2 recovery rule | No SWD debug probe on bench; USB/`PA2` DFU only works once code reaches `__early_init` (`board.c:65-88`). | ~$3–15 `ST-Link V2` (or ~$25 `ST-Link/V3-MINIE`) wired to `PA13`/`PA14`/`GND` + `VTref` `3V3` sense (power unit from battery or USB, never back-power `3V3` from probe) inside opened case + `openocd` / `probe-rs` / `st-flash` for `HardFault`, stack high-water, and recovery. |
-| **SPI, I2C, and I2S waveforms** | `DECISION.md §2` (`PCMSYNC` long-sync vs "Short sync" comment), `COMPAT.md:102-103` (`SYN-42` cold SD 80-clock pre-init, `900 kHz` I2C margins) | No oscilloscope or logic analyzer to capture bus edges, I2S frame sync, or SD init clock rate. | Same ~$10–15 24 MHz USB logic analyzer for SPI/I2C/I2S protocol/timing (or ~$60–100 entry digital scope for I2C/SPI analog rise-time margins). |
-| **Calibrated RF accuracy, directivity & harmonic output** | `COMPAT.md:98-99` (`SYN-37` floor `< 1584 Hz`, `SYN-33` low-pass fidelity), `INDEX.md:268` | No Open/Short/Load/Thru (OSLT) calibration kit or RF frequency counter/analyzer on bench. | ~$15–40 SMA NanoVNA OSLT kit + coax patch cable (closures for `cal`, `S11`/`S21`, `cable`); ~$35–60 `tinySA` or frequency counter (`freq` CW harmonic/threshold verification). |
-| **Paused supply current (`IDLE_WAIT` vs `WFI`)** | `DECISION.md §1` ("Idle wait", `chcore_v6m.h:104-105`) | Core remains active in 1 ms idle sleep (`CORTEX_ENABLE_WFI_IDLE == FALSE`). | ~$10–20 inline USB power/current meter or DMM in battery lead. |
-| **USART1 physical serial console (`PA9/PA10`) & 64 B queue drops** | `COMPAT.md:19,44-48`, `DECISION.md §4` | Requires physical UART transceiver (`300..115200` baud). | ~$3–8 3.3 V USB-UART (`CP2102`/`FT232RL`) wired to `PA9`/`PA10`/GND. |
+## 3. H4 physical qualification protocol (runs on physical `NanoVNA-H4` only)
+
+All checks below require a physical `NanoVNA-H4` (`STM32F303xC`) bound as in §2.2 and owner flashing authorization (`hw-rust-write-auth`). Record pre-flash stock C comparator (`H4.bin` `27f04d97...` or labeled unit comparator) captures alongside post-flash Rust (`934b1bab...` `.bin`) captures under identical cables, standards, reference plane, and microSD media.
+
+### 3.1 First power-up, console, display, touch, DFU, and battery (`BRD-*`, `RET-*`)
+1. **USB & CDC enumeration (`usbcfg.c:27-57,150-189`, `COMPAT.md:28-29`):** Boot on the bound port without strap; confirm `0483:5740` (`"NanoVNA-H4"` / `"nanovna.com"`, default serial `"400"`), `\r\nNanoVNA Shell\r\nch> `, `version` prints `1.2.50-h1`, `info` prints `Board: NanoVNA-H 4` and `p:401, IF:12k, ADC:384k, Lcd:480x320`. Toggle `USB DEVICE UID` (`CONFIG -> EXPERT -> > MORE -> USB DEVICE UID`, `SAVE CONFIG`, `reset`) and verify switch between `"400"` and 12-char MCU UID; restore original setting.
+2. **USB CDC queue saturation & USART1 (`DECISION.md §§1,4`, `COMPAT.md:20,61`):** Capture `capture` (`480x320x2 = 307,200 B` raw; `capture 1` compressed PackBits) and `refresh on`/`off` + explicit `touch <x> <y>` / `release` (bare `touch` with `< 2` args is a no-op, `handlers.rs:620-624`). For USB backpressure, a short 150 ms user-space read pause on a single `data 0` does **not** guarantee USB RX buffer saturation: drive large sustained output (`capture` or continuous `data 0`/`dump 0` bursts) while holding CDC RX stopped past host/OS USB RX buffering so the `64 B` TX endpoint stays blocked past `CONSOLE_WRITE_TIMEOUT` (`100 ms`), verify stall discard without freezing LCD sweep, confirm next-reply probe drops cleanly while blocked, then drain/resume or suspend USB and verify prompt recovery on `info`. If 3.3 V UART adapter wired (`PA9`/`PA10`, `NANOVNA_STM32_F303/board.h:60-61`), verify `CONFIG -> CONNECTION -> SERIAL` at `38400` / `115200` baud, then restore `USB`.
+3. **Display, backlight DAC, lever, and ADC2 touch (`nanovna.h:29-45,1187`, `defaults.rs:10`, `adc_v3.c:103-160,208-220`):** Verify `480x320` ST7796S layout without tearing; adjust `CONFIG -> BRIGHTNESS` (`PA5` DAC2) across levels and exit via stored push; test lever (`PA1-PA3`, `2 ms` debounce / `100 ms` repeat) and `config flip 1` / `0`; tap 4 corners + center (`H4_TOUCH_CALIBRATION = [380,665,3600,3450]`), `TOUCH TEST`, `CONFIG -> VERSION`, and `msg 0 "TAP"`: verify `ADC2` AWD1 IRQ (`Vector88`) wakes, masks, and rearms cleanly after modal exit (`h4_touch.py` modeled 5 interior targets at two discrete levels; physical analog levels, edge `< 16 px` corners, bounce, drag, and flipped touch require physical board).
+4. **DFU round trip (`vna_dfu`, `board_glue.c:366-399`):** Run `reset dfu` and verify `dfu-util -l` shows `0483:df11` (`alt=0`, `128*02Kg`) on the bound `$dfu_port`, then power-cycle back to `0483:5740`. Also test `CONFIG -> EXPERT -> >DFU -> RESET AND ENTER DFU`.
+5. **ADC1 VBAT (`adc_v3.c:103,162-206`):** Run `vbat` and `vbat_offset`, wait `> 5 s` (`VBAT_MEASURE_INTERVAL`), confirm voltage tracks stock C reading (`-1` if raw `< 100`, otherwise `(3300 * 2 * vbat >> 12) * VREFINT_CAL / vrefint + _vbat_offset`) and touch watchdog keeps firing afterward.
+
+### 3.2 Forward S11/S21 RF sweep & accuracy (`ACQ-*`, `UI-CAL`, `MEAS-*`) — analog acceptance **`PENDING`**
+H4 implements **forward S11/S21** calibration with **five correction terms** (`Ed, Es, Er, Et, Ex`, `vna-core/src/cal/mod.rs:12-13,85-95`); it does **not** measure reverse `S12`/`S22`, so this is forward 1-port SOL + Isolation + Thru, not full 2-port SOLT. Offline `instrument_stack.py` and `instrument_rf.py` inject synthetic `AUDIO_BLOCK` samples on uncalibrated `10-12 MHz`; analog RF qualification requires an SMA OSLT kit + characterized check standards and pre-agreed per-band limits (`hw-h4-absent`, `INDEX.md:15,543-544,551`):
+1. **Unconnected sweep & ADC sanity:** Confirm live sweep refreshes up to `401` points (`sweep 50000 900000000 401`, `scan ... 7`), `data 0` emits `401` finite pairs, and `dump 0` / `dump 1` return `192` signed 16-bit ADC samples spanning non-degenerate dynamic range (valid periodic I/Q captures can hit zero crossings, so do not require every sample to be nonzero). Verify scan LED (`PC13`, active low, `NANOVNA_STM32_F303/board.h:85,353`) turns on during active sweep/scan and releases cleanly afterward.
+2. **Forward SOL + Isolation + Thru calibration (`ui.c:753-825`, `main.c:2072-2258`):** Across target bands (e.g., `50 kHz..900 MHz`, `401` pts, spanning harmonic threshold `300,000,110 Hz`, `threshold`), calibrate **both** verified stock C (`H4.bin` `27f04d97...` or labeled comparator) and Rust (`934b1bab...` `.bin` from release ELF `2954aca0...`) on the same physical unit, reference plane, cables, and torque using Open, Short, Load, Isolation, Thru; confirm `cal` reports `load isoln Es Er Et cal'ed`.
+3. **Measurable acceptance criteria vs C & check standards (`VERIFICATION.md §§3.3,3.7`, `COMPAT.md:14,22,115-116`):**
+   - **Scope distinction:** T02 (`10.001 × 2^-24 × |gamma|`, `VERIFICATION.md §3.3`) bounds arithmetic divergence for identical digital inputs only and supplies **no** analog dB or phase tolerance.
+   - **Repeated connections & independent check standards (physical requirement, currently `PENDING`):** Measure repeated connections of independent check standards / characterized DUT (e.g., precision mismatched load, offset short, fixed attenuator, and characterized thru cable) across the calibrated bands; compare **calibrated Thru S21 phase vs expected electrical delay** (`-2π·f·τ`) and `|S21|` attenuation alongside `|S11|` return loss/phase against agreed per-band C/Rust magnitude (dB) and phase (deg) acceptance limits or an agreed repeatability/uncertainty procedure before sign-off.
+   - Compare `cal off` / `cal on`, enhanced-response S21 (`COMPAT.md:14`), `scan` / `scan_bin` (`4 + points * 20` B at mask `7`), `edelay`, `s21offset`, `512`-pt `UI-TIME` FFT (`transform on impulse`), and all 7 `MEAS-*` modes identically between C and Rust.
+
+### 3.3 Loaded acquisition, 48-cell IRQ matrix, and stack observation (`VERIFICATION.md §3.6`, `DECISION.md §§1,4`)
+- **H4 timing & exact menu divider parameters (`NANOVNA_STM32_F303/board.c:84`, `sweep/mod.rs:47-54`, `menu_data.rs:254-260,404-411`, `callbacks.rs:32,865-866`):**
+  - I2S2 DMA1 Ch4 (`48` stereo frames @ `192 kHz`, `72 MHz` `HSE x 9`) fires every **`250 us`** nominal arrival interval (`H4_DMA_BUFFER_TICKS = 25` @ `100 kHz`; `info` prints `ADC:384k` for `NanoVNA-App` compatibility, `nanovna.h:129,146,170`). `VERIFICATION.md:427,484-495` defines E2 (`<= 150 us`) for **F072**; `<= 150 us` on H4 is a **proposed target pending lead/owner agreement**.
+  - `menu_bandwidth` supplies **6 exact raw dividers** (`0`, `1`, `3`, `11`, `39`, `131`, displayed as `4000, 2000, 1000, 333, 100, 30 Hz`) and `menu_offset` supplies **8 IF offsets** (`4, 8, 12, 16, 20, 24, 28, 32 kHz` = `(0..=7 + 1) * 4000 Hz`) -> **48 `(divider, offset)` cells per image**, run identically on both the identified C comparator and Rust (`934b1bab...`).
+  - **Console divider vs Hz rule (`handlers.rs:163-174`):** Because `4000 / 30 - 1 = 132`, issuing `bandwidth 30 Hz` sets divider **`132`** (`bandwidth 132 (30Hz)`), whereas the UI menu sets raw divider **`131`** (`bandwidth 131 (30Hz)`). Use the UI menu or exact raw single-argument dividers **`bandwidth 0|1|3|11|39|131`** on both images so all 48 cells match the menu matrix! (`bandwidth 1000` without `Hz` sets raw divider `488` = `8 Hz`; `bandwidth 1000 Hz` sets `3`.) Use `offset 4000`..`offset 32000`.
+- **Foreground sweep pause vs circular I²S DMA (`cb6427c NANOVNA_STM32_F303/i2s.c:33-50`, `callbacks.rs:425-430`, `stimulus.rs:283-289`):** Run the 48-cell load with **continuous foreground sweep enabled** (`sweep_mode::ENABLE`) while simultaneously driving `480x320` LCD trace updates, CDC polling (`data`/`info`/`refresh on`), and `touch x y`/`release` or lever input. `SDCARD_CB` (`callbacks.rs:425-430`, via `toggle_sweep` in `stimulus.rs:283-289`) toggles off only the foreground `sweep_mode::ENABLE` flag; circular `DMA1_Channel4` I²S RX DMA (`STM32_DMA_CR_CIRC | HTIE | TCIE`, `i2s.c:33-50`) stays continuously armed in hardware and keeps raising half/full interrupts in the background. Record foreground sweep active vs paused intervals separately alongside SD I/O transfers.
+- **Required per-cell metrics & diagnostic-build attribution:** Production C (`H4.bin` / labeled comparator) and Rust (`2954aca0` / `934b1bab`) expose **no** internal `AUDIO_LOST` counter. External `PB12`/`PB13`/`PB15` frame-clock observation alone **cannot** count serviced halves or measure ISR entry-to-exit duration (without internal hooks or `DWT->CYCCNT`, treat ISR duration and missed-half count as **unmeasured** rather than claiming a timing pass). To qualify a passing cell (`>= 100,000` half-buffer IRQs/cell):
+  - Measure and report **ISR entry-to-exit maximum duration**, **missed half-buffers (must be `0`)**, **per-cell and overall Rust/C worst-case duration ratios**, and **per-cell `PSP`/`MSP` high-water** across all tested cells (plus `10-minute` idle `LOAD SCREENSHOT` BMP/TIFF wait with/without CDC traffic per `compat-viewer-wait`, `DECISION.md §1`).
+  - Use a **separately built, hashed, and paired diagnostic C + Rust image pair** (with SWD `DWT->CYCCNT` / GPIO toggle / missed-half counter + stack painting) and explicitly document both ELFs' digests, added instrumentation cycles/bytes, and release-vs-diagnostic differences alongside unmodified `2954aca0` external measurements.
+
+### 3.4 Stack & RAM integrity checks (`h4.toml`, `invariants.ld`, `NANOVNA_STM32_F303/board.h:42`)
+- **Offline proof already closed:** Static `bound.py` proves `PSP <= 2,172/2,304 B` (`132 B` spare) and `MSP <= 464/640 B` (`176 B` spare, `181/181` resolved) on `2954aca0` + complete hash-verified DWARF companion; Unicorn peak reached `1,736/1,744 B` on `script-display-uart`.
+- **On-board observation under deepest concurrent load (`401`-pt continuous sweep + `capture 1` / `refresh on` + `msg 0` modal + nested interrupts + SD saves):** Production `Reset_Handler` (`0x080001a4`, stack fill loop starting at `0x08000204`) already fills `.mstack` (`640 B`) and `.pstack` (`2,304 B`) with `0x55555555` at startup, so a clean reset per cell yields unused stack watermarks via SWD halt/dump (`PA13`/`PA14`) without modifying active stack frames or needing a separate stack-paint ELF. Check `vna_stack_guards()` (`rust/boards/nanovna-h/instrument.rs:187`, shared by `nanovna-h4`) never faults, record **`PSP`/`MSP` high-water per tested cell**, verify uncorrupted `0x55` tail and `0x20009FFC` DFU slot (`BOOT_FROM_SYTEM_MEMORY_MAGIC_ADDRESS`), and confirm `audio_dma` / `spi_buffer` stay in `ram0` (`0x2000xxxx`), not CCM (`0x1000xxxx`).
+
+### 3.5 Flash & microSD storage checks (`P-*`, `SD-*`) — run BEFORE final stock-C restore (§2.3)
+All Rust flash and microSD checks below must execute **while verified `934b1bab...` remains active** (do **not** run the final `262,144 B` stock-C restore in §2.3 until Rust flash/SD testing is finished or stopped; if interrupted by a restore, re-flash and re-verify `934b1bab...` + storage slice before crediting any later Rust test):
+1. **Flash persistence (`P-CONFIG`, `P-PROPS`, `P-SLOTS`, `P-SLOTS-EXT`, `P-CHECKSUM`, `P-RTC`):** Save calibration to internal flash slots `0..6` using `save 0`..`save 6` (`save` without a slot prints `usage: save 0..6` and targets internal flash, not SD, `handlers.rs:437-495`), including H4-only `save 5` (`0x08037800`) and `save 6` (`0x0803B800`); verify invalid `save 7` / `recall 7` print `usage: save 0..6` / `usage: recall 0..6` (`COMPAT.md:106`). For `P-RTC` (`REMEMBER STATE`): if SWD captured `RTC->BKP0R..BKP4R` (`0x40002850`) in §2.2 Step 2 before any redraw, toggle `REMEMBER STATE` + `saveconfig` + power cycle and verify startup restores `sweep_points`, `frequency0/1`, `var_freq`, `bandwidth`, `brightness`, `lever_mode`, `_vna_mode`, and slot selection (`main.c:1093-1128`); **otherwise leave `REMEMBER STATE` / `RTC->BKP0R..4R` mutation `PENDING`** (stock `time` reads/sets `RTC->TR`/`RTC->DR` only, `main.c:777-809`). Read back flash over DFU (`0x08023800..0x0803FFFF`, `114 KiB`) and confirm `0x434f4e54`/`0x434f4e56` magic, rotated-u32 checksums (`INVENTORY.md:157`), and `0xFF` tail past `16,252 B`/`116 B` load cleanly; test corrupting a scratch slot fails recall (`Err, default load`) cleanly; test `clearconfig 0` -> `Key unmatched.` and `clearconfig 1234` (preserving `934b1bab` in `flash0` for §3.5.2!). (Offline modeled H4 flash persistence `2beae0e6` and local held checks `f1a75499` / `03eafb09` remain off `master` under `agent-3684`'s publication hold, `INDEX.md:13,30-31,45,395`.)
+2. **microSD FAT32 & exFAT/LFN (`SD-EXFAT`, `SD-NAMES`, `SD-FAT`, `SD-SPI`, `SD-ARENA`, `SD-RECOVERY`):**
+   - Execute while verified Rust `934b1bab...` is still running (or re-flash & verify `934b1bab...` before starting). Test cold-boot with card inserted and hot-insert after boot (FAT32 + `mkfs.exfat` cards).
+   - Set `time` via RTC (`time b ...`), confirm LSE `32,768 Hz` tick accuracy over `>= 60 s` (and oscillator fallback if quartz absent, `rtc_v2.c:115-148`), save 401-pt Touchstone (`SD CARD -> SAVE S1P` / `SAVE S2P`) using both `AUTO NAME` ON (`VNA_YYMMDD_HHMMSS.s1p`) and manual 22-char keypad LFN (`FF_MAX_LFN = 22`), cold power-cycle, remount, read via `sd_list` and `sd_read <name>` / `sd_read <name> checked`, verify host `fsck.exfat -n` clean. Because Touchstone files carry headers (`!File created by NanoVNA\r\n# Hz S RI R 50\r\n`), frequency columns, and four `0 0 0 0` S12/S22 placeholders (`files/touchstone.rs:9-11`), compare **decoded numeric RI values** against a frozen sweep grid (`scan` / paused capture) within export formatting precision rather than raw text equality with `data 0`/`data 1`.
+   - Save `480x320` BMP & PackBits TIFF (`SCREENSHOT`), `16,252 B` `.CAL`, `262,144 B` `DUMP FIRMWARE`, run `.cmd` script (`LOAD COMMAND SCRIPT`), eject card mid-save -> verify `"  Fail write  "`, volume detach, clean LCD recovery, and working save on card reinsert.
+   - At test completion—**and equally after any aborted, failed, or intentionally pending check**—execute the **final full `262,144 B` stock-C restore & verification (using a fresh `$restore_dir`, keeping DFU/halt until `cmp` + `rtc-bkp.bin` restore pass before exiting via normal `BOOT0` reset/power-cycle or command-mode `0x08000000:leave` with no `-D`, and separately resynchronizing `time` if disturbed)** in §2.3!
+
+---
+
+## 4. Values and measurements requiring a physical H4 board and bench equipment
+
+Every item below **cannot** be established by host tests or Unicorn emulation (`vna-sim` / `instrument-images` / `h4_i2c.py`) alone (`INDEX.md:540-545`):
+
+| Measurement / item | Why offline emulation does not close it | Physical board & tool needed |
+|---|---|---|
+| **Forward calibrated S11/S21 accuracy, harmonic `< 1584 Hz` floor & directivity** | `instrument_stack.py` (`scan`) and `instrument_rf.py` inject synthetic I2S blocks on `10-12 MHz` uncalibrated; physical bridge, mixer, Si5351 harmonic spur/PLL settle (`4 ms` delay), analog noise, and per-band dB/deg acceptance limits are unmodeled (`COMPAT.md:129-130`). | Physical `NanoVNA-H4` + precision SMA OSLT kit, characterized thru/check standards, agreed per-band C/Rust tolerances; ~$35–60 `tinySA` / frequency counter (`tcxo`, `threshold`, harmonic output). |
+| **48-cell I2S2 IRQ entry-to-exit duration, missed halves & `PCMSYNC` sync** | Unicorn counts blocks/waits without physical STM32F303 bus contention, flash wait states, or codec `PCMSYNC` frame sync edges; external `PB12`/`PB13`/`PB15` clocks alone cannot count serviced halves or internal ISR duration (`VERIFICATION.md:427,484-495`, `i2s.c:61-62`). | Same C vs Rust 48-cell matrix (`0,1,3,11,39,131` × `4..32 kHz`) + hashed diagnostic C/Rust ELF pair (`DWT->CYCCNT` / GPIO / counter + overhead recorded) or external analyzer marking internal ISR metrics unmeasured. |
+| **SPI1, I2C1 (`TIMINGR = 0x00aa2841`), and SDHC waveforms & multi-block faults** | `h4_exfat.py` models single-block SDHC SPI faults in software without card timing, `80`-clock cold pre-init, or pull-up/rise-time electrical margins; `h4_i2c.py` omits `TCR` fault-precedence and `STOPF` (`INDEX.md:55`, `COMPAT.md:133-134`). | Same 24 MHz USB logic analyzer (protocol/clock edges) or ~$60–100 digital scope (I2C/SPI analog rise times); physical FAT32 & exFAT microSD cards. |
+| **Analog `ADC2` touch thresholds, edge `< 16 px` corners, bounce/drag & flipped touch** | `h4_touch.py` seeds `ISER0` bit 18, starts post-init `ADC2->ISR=1, CR=1`, and uses two discrete values (`3200`/`150`) at 5 unflipped interior targets (`MATRIX.md:325-345`). | Physical H4 4.0" resistive panel + stylus (`TOUCH TEST`, `TOUCH CAL`, flipped orientation). |
+| **Pre-`vna_dfu` fault recovery & live physical `.pstack`/`.mstack` high-water** | Software `vna_dfu` stops at modeled ROM entry (`MATRIX.md:361-365`); actual stack high-water under real ISR nesting requires hardware readback. | Inspected H4 PCB + ~$3–25 ST-Link V2/V3 on `PA13`/`PA14`/`GND`/`VTref` (`3V3` sense only) or PCB `BOOT0` strap (`NANOVNA_STM32_F303/board.h:64-65,130-131`). |
+| **Physical LSE/LSI RTC drift, flash erase/persistence & paused supply current** | Modeled RTC ticks once by command (`h4_exfat.py`); real `flash.c` busy-wait duration (`DECISION.md §4`), brownout survival across slots `0..6`, and `IDLE_WAIT` (`CORTEX_ENABLE_WFI_IDLE == FALSE`) vs `WFI` battery draw require hardware. | Physical H4 + battery/USB + ~$10–20 inline USB/battery current meter + real 60 s wall-clock RTC soak. |
+| **USART1 `PA9`/`PA10` serial & USB queue-saturated backpressure** | Modeled UART only (`script-display-uart`); requires real line driver, unflow-controlled RX bursts, and host USB stack saturation past `CONSOLE_WRITE_TIMEOUT` (`COMPAT.md:20,61`). | Physical H4 + ~$3–8 3.3 V USB-UART (`CP2102`/`FT232RL`) on `PA9`/`PA10`/`GND` + host CDC stall script. |
 
 ---
 
 ## 5. NanoVNA-H4 (`STM32F303xC`): blocked hardware checks
 
-All **133** H4-applicable hardware checks in `MATRIX.md` (`149` total rows minus `16` `NOT APPLICABLE` on H4: the `13` disabled debug commands `CMD-dac/port/stat/gain/sample/test/i2c/si/lcd/threads/t/i/b`, `UI-RENORM`, H-only `BRD-LCD-H`, and `BRD-DISABLED`) are **`BLOCKED`** (`hw-h4-absent`, `INDEX.md:267,275`) until a physical `NanoVNA-H4` board exists on the bench:
+All **133** H4-applicable rows in [MATRIX.md](MATRIX.md) (`149` total minus `16` `NOT APPLICABLE`: the `13` disabled debug commands `CMD-dac/port/stat/gain/sample/test/i2c/si/lcd/threads/t/i/b`, `UI-RENORM`, H-only `BRD-LCD-H`, and `BRD-DISABLED`) remain physically unqualified (`hw-h4-absent`, `hw-rust-write-auth`, `INDEX.md:15,538,542-544,551-552,557,562`). In [MATRIX.md](MATRIX.md)'s `H4 hardware` column, those **133** applicable rows divide into **32** `PENDING`, **47** `IMPLEMENTED, NOT VERIFIED`, and **54** `UNIMPLEMENTED`:
 
-- **47 enabled Console commands (`CMD-*`):** `CMD-scan`, `CMD-scan_bin`, `CMD-data`, `CMD-frequencies`, `CMD-freq`, `CMD-sweep`, `CMD-power`, `CMD-offset`, `CMD-bandwidth`, `CMD-time`, `CMD-sd_list`, `CMD-sd_read`, `CMD-sd_delete`, `CMD-saveconfig`, `CMD-clearconfig`, `CMD-dump`, `CMD-touchcal`, `CMD-touchtest`, `CMD-pause`, `CMD-resume`, `CMD-msg`, `CMD-cal`, `CMD-save`, `CMD-recall`, `CMD-trace`, `CMD-marker`, `CMD-edelay`, `CMD-s21offset`, `CMD-capture`, `CMD-measure`, `CMD-refresh`, `CMD-touch`, `CMD-release`, `CMD-vbat`, `CMD-tcxo`, `CMD-reset`, `CMD-smooth`, `CMD-config`, `CMD-usart_cfg`, `CMD-usart`, `CMD-vbat_offset`, `CMD-transform`, `CMD-threshold`, `CMD-help`, `CMD-info` (`384 kHz` advertised for `NanoVNA-App` compatibility, `COMPAT.md:25`), `CMD-version`, `CMD-color`.
-- **29 applicable Front panel & acquisition rows (`UI-*`, `MEAS-*`, `ACQ-*`):** `UI-NAV`, `UI-LEVER`, `UI-TOUCH` (ADC2 defaults `380,665,3600,3450`), `UI-REMOTE`, `UI-KEYPAD`, `UI-TRACE`, `UI-S11FMT`, `UI-S21FMT`, `UI-MARKERS`, `UI-SMITH`, `UI-STIMULUS` (`51..401` points), `UI-BW`, `UI-TIME` (`512`-pt FFT), `UI-CAL`, `UI-SLOTS` (slots `0..6`), `UI-MEASURE`, all 7 `MEAS-*`, `UI-CONFIG`, `UI-EXPERT`, H4-only **`UI-BRIGHT`** (DAC2 backlight `PA5`), `ACQ-SWEEP`, `ACQ-RANGE`, `ACQ-DSP`.
-- **18 SD & workspace rows (`SD-*`):** all 17 common SD rows (`480×320` BMP/TIFF, `16,252 B` `.CAL`, `256 KiB` flash dump) **plus H4-only `SD-EXFAT`** (writable exFAT + static `FF_MAX_LFN=22` LFN).
-- **7 Persistent format rows (`P-*`):** `P-CONFIG` (`0x0803F800`), `P-PROPS` (`16,252 B`), `P-SLOTS` (`0..4`, `16,384 B` stride), **H4-only `P-SLOTS-EXT`** (slots `5..6` at `0x08037800` and `0x0803B800`), `P-CHECKSUM`, `P-RTC`, `P-CAL`.
-- **16 applicable Board hardware rows (`BRD-*`):** `BRD-MCU` (`256 KiB` flash / `40 KiB` main SRAM / `8 KiB` CCM), `BRD-CLOCK` (`72 MHz` `HSE × 9`, USB PLL `/1.5`), `BRD-GPIO`, `BRD-SPI`, `BRD-I2C`, `BRD-I2S`, `BRD-TOUCH`, **H4-only `BRD-LCD-H4`** (`ST7796S` `480×320`), `BRD-CONSOLE`, `BRD-USB-ID`, `BRD-USB-CDC`, `BRD-DFU` (`vna_dfu` quiesces DMA, IRQ sources and peripherals, then points VTOR at the H4 ROM vector table, loads MSP from it and branches to the ROM reset handler, `rust/backend/board_glue.c`), `BRD-RTC`, `BRD-VBAT` (split ADC1/ADC2), `BRD-SWITCHES`, **H4-only `BRD-M4DSP`** (`__smlal*` `int64_t`).
-- **16 Retained C integration rows (`RET-*`):** all 15 common rows (including CCM-excluded DMA SRAM assertions under `RET-DMA`, BASEPRI masking under `RET-CHIBIOS-KERNEL`) **plus H4-only `RET-DAC`** (PA5 DAC brightness).
+- **32 `PENDING` hardware & retained-C rows:**
+  - **16 `BRD-*` rows:** `BRD-MCU`, `BRD-CLOCK`, `BRD-GPIO`, `BRD-SPI`, `BRD-I2C`, `BRD-I2S`, `BRD-TOUCH`, `BRD-LCD-H4`, `BRD-CONSOLE`, `BRD-USB-ID`, `BRD-USB-CDC`, `BRD-DFU`, `BRD-RTC`, `BRD-VBAT`, `BRD-SWITCHES`, `BRD-M4DSP`.
+  - **16 `RET-*` rows:** `RET-CHIBIOS-KERNEL`, `RET-CHIBIOS-HAL`, `RET-BOARD`, `RET-HARDWARE`, `RET-I2C`, `RET-I2S`, `RET-ADC`, `RET-DAC`, `RET-RTC`, `RET-EXTI`, `RET-FLASH`, `RET-GPIO`, `RET-DMA`, `RET-USBCFG`, `RET-FATFS`, `RET-LIBGCC`.
+- **47 `IMPLEMENTED, NOT VERIFIED` rows:** the `47` enabled `CMD-*` console commands (awaiting physical board execution on H4).
+- **54 `UNIMPLEMENTED` (`H4 hardware` column) rows:** `3` `ACQ-*`, `19` applicable `UI-*` (`UI-BRIGHT`, `480x320`, `512`-pt FFT), `7` `MEAS-*`, `18` `SD-*` (including H4-only `SD-EXFAT`), and `7` `P-*` persistent format rows (including H4-only `P-SLOTS-EXT` at `0x08037800` / `0x0803B800`).
 
 ---
 
-## 6. Known deliberate differences the owner will notice (`COMPAT.md`, `DECISION.md`)
+## 6. Known deliberate Rust behavior differences on H4 (`COMPAT.md`, `DECISION.md`)
 
-1. **Bounded USB console writes (`100 ms` `CONSOLE_WRITE_TIMEOUT`):** If the host stops reading CDC packets, Rust discards the rest of that reply after 100 ms and drops later replies until space clears instead of hanging the console/sweep forever (`COMPAT.md:19`, `DECISION.md §1, §4`).
-2. **Synchronous FatFs command-admission window:** Commands sent during an active SD/FatFs call wait until FatFs returns instead of immediately returning `err: busy`; over unflow-controlled USART1, bytes beyond its 64 B RX queue during an SD stall are dropped (`COMPAT.md:44`, `DECISION.md §4`).
-3. **1 ms idle poll & blocking USART1 replies:** When paused, console input is polled every `IDLE_WAIT` (`1 ms`) rather than preemptively; slow USART1 writes (e.g. `~2.1 s` for 64 B at 300 baud) block the main loop for that duration (`DECISION.md §1, §4`).
-4. **Paused supply current (`IDLE_WAIT` without `WFI`):** Rust sleeps on the ChibiOS timer (`CORTEX_ENABLE_WFI_IDLE` off) instead of looping in `WFI`, so paused battery draw may differ (`DECISION.md §1`).
-5. **Corrected F072 time-domain FFT (`rev_nibble`):** Rust fixes C's four swapped nibble-table entries (`3,B,5,D` -> `5,D,3,B`), raising ideal open reflection peaks from `0.588..0.694` to `0.974..1.000` (`COMPAT.md:80`, `INDEX.md:297`).
-6. **Swapped `sweep span` and `sweep cw` fixed:** Rust dispatches `span` and `cw` by keyword instead of C's inverted `ST_CW`/`ST_SPAN` enum dispatch (`COMPAT.md:79`, `INDEX.md:298`).
-7. **Defined invalid `save`/`recall` usage replies:** Out-of-range slots print `usage: save 0..4` / `usage: recall 0..4` (`0..6` on H4) cleanly instead of C's mismatched `%s`/`%d` undefined formatting (`COMPAT.md:106`, `INDEX.md:299`).
-8. **Touchstone trailing-junk rejection, SD read errors & bounded I2C:** Rust rejects malformed tokens like `1junk` in Touchstone files, surfaces SD/FatFs read failures (rebaseline framing `7f646b9`), and bounds I2C hangs while reporting RF programming failures (`COMPAT.md:76-78`, `INDEX.md:300`).
-9. **Formatter/plot bug fixes & `%*` omission:** Fixes C's `%q` >1 MHz digit over-read and top-clip bitmap UB (`plot.c:275`), and rejects unused `*` width/precision with `InvalidFormat` (`COMPAT.md:26,82-83`).
-10. **Unfused F303 float order (H4 only, currently blocked):** Rust uses one unfused `binary32` evaluation order across both targets, causing small ULP rounding differences from shipped H4 C's fused `vfma.f32` (`COMPAT.md:89-91`, `INDEX.md:293`).
-11. **Pending F072 storage layout (`OPEN` `A24` vs legacy 5-slot):** If `A24` is selected to fit flash (`INDEX.md:27-28,281`), slot count/addresses change and pre-flash calibrations must be exported to SD beforehand.
+1. **Bounded USB console writes (`100 ms` `CONSOLE_WRITE_TIMEOUT`):** Stops reading CDC past 100 ms drops the current stalled reply and subsequent stalled replies until queue space frees or USB suspends/reconfigures, rather than hanging the console/sweep indefinitely (`COMPAT.md:20`, `DECISION.md §§1,4`).
+2. **Synchronous FatFs / flash wait admission window:** Commands arriving during an active blocking SD/FatFs call wait for the next console poll after the call returns instead of preempting; unflow-controlled USART1 drops bytes past its 64 B RX queue during that window (`COMPAT.md:61`, `DECISION.md §4`).
+3. **`1 ms` `IDLE_WAIT`, `100 ms` picture viewer wait (`compat-viewer-wait`), and paused supply current:** Paused idle polls every `1 ms` on ChibiOS timer (`CORTEX_ENABLE_WFI_IDLE == FALSE`) instead of looping `WFI`, and `LOAD SCREENSHOT` polls at `100 ms` (`DECISION.md §§1,4`, `COMPAT.md:37`).
+4. **Swapped `sweep span`/`sweep cw` fixed; defined `save`/`recall` bounds:** `sweep span` / `sweep cw` select their named modes cleanly, and out-of-range slots return `usage: save 0..6` / `usage: recall 0..6` (`COMPAT.md:106`, `t07_console.rs`).
+5. **Touchstone RI validation (`caf53b4`), strict slot checks (`7d784e0`), checked `sd_read`, and bounded I2C (`c373b72`..`5e425ac`):** Adopts strict finite Touchstone token/column checks, per-recall flash validation without stale checksum caching, checked `sd_read` trailing `0000`/`ffff`, and `20 ms` I2C fault recovery retaining prior calibration on NACK (`COMPAT.md:22-26,93,100-101`).
+6. **Unfused F303 `binary32` arithmetic & `%*` omission:** Uses one unfused float evaluation order across targets (1–few ULP vs fused `vfma.f32` in C `H4.elf`, judged within T02 bounds `VERIFICATION.md §3.3`), and rejects unused `*` format width/precision (`COMPAT.md:30,115-121`).
+
+---
+
+## 7. Historical `NanoVNA-H` (`F072`, serial `400`) archival record — **NOT for H4**
+
+Per the settled decision (`INDEX.md:14,21-23,44`), **`NanoVNA-H` (`STM32F072xB`) stays on standalone C (`cb6427c`)** and no Rust production flash is authorized on serial `400`. Existing bench unit captures are retained strictly as historical C / host-oracle evidence:
+
+- **F072 serial `400` full flash backup (`131,072 B`, `0x08000000..0x08020000`, `2026-12-08 10:24:11`, `provenance.json:10-21`):** `~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin` (SHA-256 `eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a`; copy durably to `~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin`).
+- **Committed F072 storage & SD evidence (`tests/reference-c/evidence/F072/`, `provenance.json:2-100`):** `storage-area.bin` (`32,768 B` `0x08018000..0x08020000`, SHA-256 `16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2`; slots `0..1` valid, `2..4` erased, `config` SHA-256 `d007a1421eb443b8d42bf5d4e7ff9afa6ff9f2ca22f5db097a607c6e4901a667`), plus 5 SD fixture files (`BADCAL.CAL` `21 B` `afca0e30...`, `BADSNP.S1P` `229 B` `aecb4610...`, `HELLO.TXT` `27 B` `24f1580b...`, `SYN23.CMD` `170 B` `7e4d5256...`, `TEST1.S1P` `536 B` `a36ea56b...`).
+- **Pinned C baseline F072 rollback (`cb6427c`, `BASELINE.md:29-30`):** `H.bin` (`96,404 B`, SHA-256 `87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca`), `H.hex` (`271,227 B`, `636fccf4bfd35bb94a869c2386b471a9e78f806b5c563e6e8d38e4f3dcc88c97`).
+- **Closed / exploratory F072 Rust artifacts:** `f072-flash-fit` closed FAIL (`967e886`/`3d9e9d10` overflows `98,304 B`); `E8`/`A24` 4-slot layout and exploratory reports (`m9h352`, `ept0cw`, `8r6w99`) remain offline research only with no hardware-write authorization (`INDEX.md:14,33-35,44`).
