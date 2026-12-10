@@ -302,12 +302,17 @@ end `0x0801e55c`, default boot/transport, boundary probes, the 8 shared
 per-board scenarios, and the standalone I²C production ELF with SHA-256
 `5eaed3e0a7f22097f2052df02a76724554838595874faa4cb6689dd64f029aad`) come from
 the firmware and fixtures at `64fa214e940574e9bfa43c2b8a7979ede4c9d645`. The
-later H4-only linked scenarios cited below — `dma-recovery` (`761d67b2`),
-`exFAT/LFN` (`4803e82c`), `scan` (`c9db6d08`/`f02e4e9b`, note clarified at
-`347543a7`), `touch watchdog` (`6454129e`), and `rf-recovery` / `rf-power-auto`
-/ `rf-power-stale` (`e3eaea7a`, composed into the 23-scenario suite at
-`a0486d8c`, with the `rust/` workspace unchanged since `a0486d8c`) — were added
-after `64fa214e` and reproduce on the landed tree through `rust/run instrument`.
+later H4-only linked scenarios cited below were added after `64fa214e` and
+reproduce on the landed tree through `rust/run instrument`: `dma-recovery`
+(`761d67b2`), `exFAT/LFN` (`4803e82c`), `scan` (`c9db6d08`/`f02e4e9b`, note
+clarified at `347543a7`), `touch watchdog` (`6454129e`), and `rf-recovery` /
+`rf-power-auto` / `rf-power-stale` (`e3eaea7a`, composed into the historical
+23-scenario suite at `a0486d8c`), followed by `flash-persistence` (source
+`c0f22dd9`, landed at `92832cbd`), which added the 24th scenario in
+`rust/checks/` while leaving the firmware sources and build configuration
+(`rust/backend/`, `rust/boards/`, `rust/crates/`, `rust/Cargo.toml`,
+`rust/Cargo.lock`, `rust/.cargo/`, `rust/rust-toolchain.toml`, and
+`rust/toolchain/`) unchanged between `a0486d8c` and `92832cbd`.
 Run these commands from the repository root with a scratch `CARGO_TARGET_DIR`.
 Set `BOOT_PYTHON` to Python with Unicorn 2.1.4 and `ARM_GCC_BIN` to the GNU Arm
 Embedded tool directory. The default tool directory is
