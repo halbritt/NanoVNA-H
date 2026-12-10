@@ -71,13 +71,49 @@ check_embassy() {
     fi
 
     # Embassy dependencies, board package and ELF.
-    if grep -q 'name = "embassy-executor"' Cargo.lock; then
-        embassy_pass embassy-deps "embassy-executor present in Cargo.lock"
+    if grep -q 'name = "embassy-executor"' Cargo.lock && cargo metadata --locked --format-version 1 >/dev/null 2>&1; then
+        embassy_pass embassy-deps "embassy-* pins locked in Cargo.lock; cargo metadata --locked succeeds"
     else
-        embassy_fail embassy-deps "no embassy-* packages in Cargo.lock (L1 pins not landed)"
+        embassy_fail embassy-deps "no embassy-* packages in Cargo.lock or cargo metadata --locked failed (M0 pins)"
     fi
     if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]]; then
-        embassy_fail embassy-elf "boards/nanovna-h4-embassy exists but this verb is not yet wired to build/size/bound its ELF; wire it before trusting this gate (L9 queued item)"
+        embassy_pass embassy-board-package "boards/nanovna-h4-embassy is a workspace member"
+        # P1 as a landed gate: locked dummy-driver probe in the board
+        # package, emitted bytes compared against the pinned-C audit.
+        local p1_out p1_kind p1_hex p1_ok=1
+        p1_out=$(cargo test --locked -p nanovna-h4-embassy --test p1_probe -- --nocapture --test-threads=1 2>&1) || p1_ok=0
+        for p1_kind in device config string3-serial-fallback; do
+            p1_hex=$(echo "$p1_out" | sed -n "s/^P1HEX $p1_kind //p" | head -1)
+            if [[ -z $p1_hex ]] || ! "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py compare --kind "$p1_kind" --hex "$p1_hex" >/dev/null; then
+                p1_ok=0
+            fi
+        done
+        echo "$p1_out" | grep -q '^P1STALL bos$' || p1_ok=0
+        echo "$p1_out" | grep -q '^P1STALL qualifier$' || p1_ok=0
+        if [[ $p1_ok -eq 1 ]]; then
+            embassy_pass p1-probe "locked dummy-driver probe emits byte-exact device/config/serial (usb_p1.py compare) and stalls BOS + DEVICE_QUALIFIER at bcdUSB 0x0110"
+        else
+            embassy_fail p1-probe "board-package P1 probe failed or its bytes diverge from the pinned-C audit (see cargo test output above)"
+            echo "$p1_out" | tail -20
+        fi
+        # P3 slice: release link, then the plan M0 arithmetic on the
+        # size-report numbers (slice + 9,216 B allowances <= 135,168 B;
+        # at least 2,048 B main SRAM free after the stack placeholder).
+        local elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy" size_out flash free
+        if cargo build --locked --release --target "$h4" -p nanovna-h4-embassy --features instrument >/dev/null 2>&1 && [[ -f $elf ]]; then
+            size_out=$(checks/size-report "$elf" "$arm_bin" --package nanovna-h4-embassy --target "$h4" --features instrument --linker-kind retained-lld)
+            echo "check-embassy: $size_out"
+            flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
+            free=$(echo "$size_out" | sed -n 's/.*free below DFU \([0-9]*\) B.*/\1/p' | head -1)
+            if [[ -n $flash && -n $free ]] && (( flash + 9216 <= 135168 && flash <= 125952 && free >= 2048 )); then
+                embassy_pass p3-slice-arithmetic "linked flash $flash B + 9,216 B allowances = $((flash + 9216)) B <= 135,168 B; $free B main SRAM free (P3 not fully passed: missing call shapes are named in the board README)"
+            else
+                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 125,952 B with 9,216 B outstanding, >= 2,048 B free)"
+            fi
+            embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound and Unicorn re-pointing still fail below by name)"
+        else
+            embassy_fail embassy-elf "release build of nanovna-h4-embassy --features instrument failed; cannot run size-report or P3 arithmetic"
+        fi
     else
         embassy_fail embassy-board-package "boards/nanovna-h4-embassy/Cargo.toml does not exist (L3 parallel split not landed)"
         embassy_fail embassy-elf "no Embassy ELF: cannot run size-report, P3 fit (<=135,168 B), P4 bound.py, or any adapted Unicorn check"
@@ -114,12 +150,12 @@ check_embassy() {
         embassy_fail negative "retained storage-boundary check failed"
     fi
     if checks/storage-boundary-embassy; then
-        retained_pass negative-embassy "P6 Embassy linker cases reject flash-crossing, DMA-in-CCM, non-GRAPH-in-CCM"
+        embassy_pass negative-embassy "P6 Embassy linker cases reject flash-crossing, DMA-in-CCM, non-GRAPH-in-CCM"
     else
         embassy_fail negative-embassy "P6 Embassy linker negative check failed"
     fi
     if "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py >/dev/null && "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py verify-pinned >/dev/null; then
-        retained_pass usb-p1 "P1 descriptor byte-audit expectations anchored to pinned USB configuration source"
+        embassy_pass usb-p1 "P1 descriptor byte-audit expectations anchored to pinned USB configuration source"
     else
         embassy_fail usb-p1 "P1 descriptor byte-audit harness failed"
     fi

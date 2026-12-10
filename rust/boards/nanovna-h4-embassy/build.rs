@@ -22,8 +22,17 @@ fn main() {
         "cargo::rerun-if-changed={}",
         manifest.join("src/main.rs").display()
     );
-    if manifest.join("src/main.rs").is_file() {
+    // The board script is only for the ARM firmware bin.  Host builds
+    // (the P1 probe test) compile an empty host `main` shim and must
+    // not see the F303 linker script.
+    let target = env::var("TARGET").unwrap_or_default();
+    if target.starts_with("thumbv7em") && manifest.join("src/main.rs").is_file() {
         println!("cargo::rustc-link-arg-bin=nanovna-h4-embassy=-Tlink_f303.x");
+        // Weak DefaultHandler aliases for __INTERRUPTS, and the entry
+        // point cortex-m-rt's link.x would set.  Passed here rather
+        // than in link_f303.x so P6 raw-lld probes stay self-contained.
+        println!("cargo::rustc-link-arg-bin=nanovna-h4-embassy=-Tdevice.x");
+        println!("cargo::rustc-link-arg-bin=nanovna-h4-embassy=--entry=Reset");
         // Keep the layout-bearing statics live in the P3 slice even
         // before their drivers exist, as the retained build does for
         // spi_buffer (rust/boards/build.rs:194-195).

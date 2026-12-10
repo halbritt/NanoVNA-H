@@ -1,10 +1,11 @@
 # nanovna-h4-embassy — draft Embassy board package (L3 skeleton)
 
-Status: skeleton for probes P6 (done, see below) and P3 (not yet
-linkable). This package is **not** a member of the `rust/` workspace
-(`Cargo.toml` carries an empty `[workspace]` table), no `rust/run` build
-verb builds it, and the retained `nanovna-h4` entrypoint is untouched.
-L1 wires it into the workspace when the Embassy dependency pins land.
+Status: workspace member as of the W1 wiring lane. P6 is done (see
+below); the P3 slice links and its arithmetic is filled in below, but
+P3 itself is not yet passed (missing call shapes are named there).
+`rust/run check-embassy` builds the release ELF and runs the P1 probe
+test; the retained `nanovna-h4` entrypoint is untouched and this
+package is not a production default.
 
 ## Contents and provenance
 
@@ -56,7 +57,7 @@ Retained behaviour **not reproduced**, and where it must come back:
    checks a defined `config` lands in main SRAM.
 2. Separate MSP/PSP stacks, heap section and ChibiOS RAM-init tables
    are gone by design (single-MSP, plan §3.1). `size-report` still reads
-   `__process_stack_*`/`__main_stack_*` (`rust/checks/size-report:63-64`),
+   `__process_stack_*`/`__main_stack_*` (`rust/checks/size-report:105-106`),
    so the draft aliases them (PSP = 0) until L1/L9 teach it
    `__stack_base__`/`__stack_end__` plus provenance.
 3. Entry is still ChibiOS `Reset_Handler` with `--wrap=Vector78`
@@ -152,20 +153,16 @@ cd rust && cargo build --locked --release --target thumbv7em-none-eabihf \
     -p nanovna-h4-embassy --features instrument
 ```
 
-It cannot run yet. Missing, in dependency order:
+As of W1 the command runs and links (result below).  Items 1-2 and 6
+are done; 3 is partial (stub drivers, no PAC touches except
+TIM2/UID/flash views); 4-5 remain open for L4/P4:
 
-1. **L1 pins.** No Embassy crate is in `rust/Cargo.toml` or
-   `rust/Cargo.lock` (workspace deps end at `cortex-m`/`critical-section`,
-   `rust/Cargo.toml:14-21`). Needed pins per plan M0:
-   `embassy-executor 0.10.0`, `embassy-stm32 0.6.0`
-   (`time-driver-tim4`, `tick-hz-1_000_000`), `embassy-time 0.5.2`,
-   `embassy-sync 0.8.0`, patched `embassy-usb 0.6.0` (L2/P1),
-   `embassy-futures 0.1.2`, `stm32-metapac 21.0.0`,
-   `cortex-m-rt 0.7.7`, plus one online `cargo fetch`
-   (`embassy-time-queue-utils`) so `--locked` works offline.
-2. **Workspace wiring.** Remove this package's `[workspace]` table, add
-   it to `rust/Cargo.toml` members, and make `instrument` mean
-   `dep:vna-app` as in `rust/boards/nanovna-h4/Cargo.toml:14-19`.
+1. **L1 pins. Done (W1).** The M0 pins are in this package's
+   `Cargo.toml` and in `rust/Cargo.lock` (one online `cargo fetch`,
+   then `--locked --offline` works).
+2. **Workspace wiring. Done (W1).** Workspace member, no local
+   `[workspace]` table, `instrument = ["dep:vna-app"]`, and
+   `[patch.crates-io] embassy-usb` in `rust/Cargo.toml`.
 3. **Board implementation with real call shapes** (FEASIBILITY P3):
    every `vna-hal` trait implemented with production buffer sizes and
    PAC register touches (return-default bodies allowed); the transport
@@ -179,8 +176,8 @@ It cannot run yet. Missing, in dependency order:
    the `-Tlink_f303.x` wiring in `build.rs`.
 5. **P4 stack size** replacing the 4 KiB `PROVIDE`, then re-check main
    SRAM: `__ram0_end__ - __ram0_free__ >= 2,048 B` after the stack.
-6. **Size provenance (L1/L9)** so the P3 number is attributable to
-   package/target/features/linker kind.
+6. **Size provenance (L1/L9). Done.** `size-report` prints
+   package/target/features/linker provenance (see the P3 result).
 
 ### P3 arithmetic template (fill at each milestone, plan M0/M3–M5)
 
@@ -204,11 +201,51 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 
 | Line | Value (B) |
 |---|---:|
-| Linked slice flash (P3 ELF, `size-report`) | — not yet linkable |
+| Linked slice flash (P3 ELF, `size-report`) | 120,528 |
 | + remaining allowances | 9,216 |
-| = projection | — |
+| = projection | 129,744 |
 | Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 125,952 while 9,216 outstanding) | — |
+| Verdict (projection <= ceiling, slice <= 125,952 while 9,216 outstanding) | arithmetic passes; P3 not yet passed (see below) |
+
+#### P3 slice result (W1, 2026-12-10)
+
+Command and `size-report` output (provenance on the second line):
+
+```text
+$ cd rust && cargo build --locked --release --target thumbv7em-none-eabihf \
+      -p nanovna-h4-embassy --features instrument
+$ checks/size-report <elf> <arm_bin> --package nanovna-h4-embassy \
+      --target thumbv7em-none-eabihf --features instrument --linker-kind retained-lld
+nanovna-h4-embassy: flash 120528 B; static SRAM with alignment 28404 B; PSP 0 B; MSP 4096 B; free below DFU 8456 B
+nanovna-h4-embassy: provenance package=nanovna-h4-embassy target=thumbv7em-none-eabihf features=instrument profile=release linker=retained-lld elf=...
+```
+
+The linked slice is 120,528 B, so it fits the 125,952 B limit while
+all 9,216 B of allowances are outstanding, and the projection
+129,744 B is under the 135,168 B ceiling.  Main SRAM has 8,456 B free
+below the DFU word after the 4 KiB stack placeholder, which is over
+the 2,048 B floor.  The stack size is still the placeholder, not the
+P4 `bound.py` result, so that floor must be re-checked at P4.
+
+In the link today: `embassy_stm32::init` with the TIM4 time driver,
+the real `vna_app::load_config`/`boot`/`step` and `Port::draw` call
+shapes over stub board drivers (`src/stubs.rs`), the real `GRAPH`
+(8,062 B, sole `.ccmram` resident), `T13_APP` with the `config` `.set`,
+the TIM7 `InterruptExecutor` with one spawned task, the patched
+`embassy-usb` device build and `run_until_suspend` future, the CDC
+endpoint read/write futures, and `BufferedUart` construction at the
+production buffer sizes.
+
+Missing call shapes, exactly: the L5 pump tasks that own the USB and
+UART futures (this slice polls each future once and leaks the
+objects); the `BufferedUart` async read/write futures; PAC register
+touches inside the stub drivers (covered by the allowances above,
+except the real TIM2 counter read, factory UID read and flash views);
+the assembly `__pre_init` (stack paint and CCM zero, L4 — the link
+uses cortex-m-rt's `DefaultPreInit`); and the P4 stack size.  Because
+the pump-task futures and `__pre_init` are missing, **P3 is not
+claimed passed**; the arithmetic above is the slice evidence the next
+lane re-runs as those shapes land.
 
 Each driver landing replaces its allowance with the measured
 release-link delta (same ELF before/after, map attached); the

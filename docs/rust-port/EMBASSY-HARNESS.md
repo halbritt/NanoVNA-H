@@ -343,7 +343,7 @@ the degraded state stays visible instead of reading as progress.
 
 Retained `check` is one line: it runs `c-source-guard`, `matrix`,
 host tests, size probes, sizes and `instrument-images`
-(`rust/run:196`).
+(rust/run:245).
 It does not run `boot`, `transport`, `boundary`, `stack`,
 `negative`, `check-headless` or `h4_i2c.py`, although every one of
 those verbs and scripts exists beside it in the same file and
