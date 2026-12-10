@@ -178,8 +178,18 @@ fn main() -> ! {
     // the HAL enables its IRQ.
     let ls = clock::resolve_rtc_clock();
     clock::preset_tim4_priority();
-    let peripherals = embassy_stm32::init(clock::embassy_config(ls));
+    let mut peripherals = embassy_stm32::init(clock::embassy_config(ls));
     clock::after_init(); // PRFTBE, I2C1SW=SYSCLK, TIM2, NVIC table, RTC calendar
+    // M3 pin/bus setup under the startup mask, mirroring the retained
+    // boardInit pin table + i2c_start order (board_glue.c C main):
+    // PB8/PB9 AF4 + I2C1 init timing, PB12/PB13/PB15 AF5 for I2S2.
+    // The audio DMA itself starts later, from BoardAudio::start.
+    nanovna_h4_embassy::i2c::init(peripherals.PB8.reborrow(), peripherals.PB9.reborrow());
+    nanovna_h4_embassy::audio::init_pins(
+        peripherals.PB12.reborrow(),
+        peripherals.PB13.reborrow(),
+        peripherals.PB15.reborrow(),
+    );
     clock::vna_embassy_platform_ready();
     // ORDERING POINT (plan M1 / section 3.1): load_config runs here,
     // after clocks and TIM2/TIM4 exist and BEFORE USB (`transport`)
@@ -243,7 +253,7 @@ fn instrument() -> ! {
             lcd_reset: stubs::Pin(0),
             touch: [stubs::Pin(1), stubs::Pin(2), stubs::Pin(3), stubs::Pin(4)],
             spi: stubs::Spi,
-            i2c: stubs::I2cPort,
+            i2c: stubs::I2cPort::new(),
             flash: stubs::FlashPort,
             rtc: stubs::RtcPort,
             adc: stubs::Analog,

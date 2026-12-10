@@ -11,6 +11,9 @@
 #[cfg(all(feature = "instrument", target_arch = "arm"))]
 pub mod stubs;
 
+/// M3 audio/I2C modules (L6): I2S2+DMA1_CH4 and the I2C1 v2 port.
+#[cfg(target_arch = "arm")]
+pub mod audio;
 /// M1 platform modules (L4): clocks/TIM2/NVIC, flash, RTC and system/DFU.
 /// ARM-only because they name `embassy_stm32` and F303 registers; the
 /// host build keeps compiling for the P1 probe test.
@@ -18,6 +21,8 @@ pub mod stubs;
 pub mod clock;
 #[cfg(target_arch = "arm")]
 pub mod flash;
+#[cfg(target_arch = "arm")]
+pub mod i2c;
 #[cfg(target_arch = "arm")]
 pub mod rtc;
 #[cfg(target_arch = "arm")]
@@ -48,10 +53,12 @@ pub static mut GRAPH: [u8; 8062] = [0; 8062];
 #[unsafe(no_mangle)]
 pub static mut spi_buffer: [u32; 1024] = [0; 1024];
 
-/// 384 B I2S DMA double buffer (2 x 48 x u32). Retained twin:
-/// `rust/backend/board_glue.c:18`.
+/// 384 B I2S DMA double buffer (2 x 48 x u32), the plan M3
+/// `[[u32; 48]; 2]` shape. Retained twin:
+/// `rust/backend/board_glue.c:18`. Owned by DMA1 CH4 (src/audio.rs);
+/// stays in main SRAM `.bss`, never CCM (invariants.ld).
 #[unsafe(no_mangle)]
-pub static mut audio_dma: [u32; 96] = [0; 96];
+pub static mut audio_dma: [[u32; 48]; 2] = [[0; 48]; 2];
 
 // Stackless assembly `__pre_init` (plan M1). cortex-m-rt 0.7.7 `Reset`
 // calls it with `bl` before any RAM init and before anything has used

@@ -7,10 +7,6 @@
 //! Each remaining stub names the lane that replaces it with the real
 //! driver; the README P3 arithmetic table carries the byte allowance for
 //! that replacement.  Nothing here has run on hardware.
-use vna_core::{
-    dsp::{Accumulate as _, F303Accumulator, SinCosTable},
-    sweep::{self, Acquisition},
-};
 use vna_hal as hal;
 
 /// Board clock: the real M1 TIM2 port (src/clock.rs).
@@ -26,15 +22,8 @@ impl hal::GpioPin for Pin {
     }
 }
 
-/// I2C1 stub (L6 replaces with the custom `I2c1Port` over `pac::I2C1`).
-pub struct I2cPort;
-impl hal::I2c for I2cPort {
-    fn write(&mut self, _address: hal::Address7, _bytes: &[u8]) {}
-    fn write_read(&mut self, _address: hal::Address7, _write: &[u8], _read: &mut [u8]) {}
-    fn take_error(&mut self) -> Option<hal::I2cError> {
-        None
-    }
-}
+/// I2C1: the real M3 custom port over `pac::I2C1` (src/i2c.rs).
+pub use crate::i2c::I2c1Port as I2cPort;
 
 /// SPI1 stub (L7 replaces with the polled PAC `Spi1Dma`).  Reads fill
 /// 0xff, matching the faulted-bus contract, so panel/SD call paths keep
@@ -160,52 +149,11 @@ impl hal::Uart for Serial {
     }
 }
 
-/// Audio stub (L6 replaces start/capture with the I2S2 DMA port).  The
-/// DSP accumulator and its gate are the real production types, as in
-/// the retained board (`rust/boards/nanovna-h/audio.rs:5,14,30`), so
-/// the sweep DSP call shape links at full size.
-#[derive(Clone, Copy)]
-pub struct Sums(F303Accumulator);
-impl sweep::Accumulator for Sums {
-    fn reset(&mut self) {
-        self.0.reset();
-    }
-    fn process(&mut self, block: &hal::AudioBlock) {
-        // Only the audio owner calls this; REFERENCE is written whole
-        // under a critical section in `reference` below.
-        self.0.process(unsafe { &*(&raw const REFERENCE) }, block);
-    }
-    fn gamma(&self) -> [f32; 2] {
-        self.0.gamma()
-    }
-}
-const EMPTY: Sums = Sums(F303Accumulator::new());
-static GATE: Acquisition<Sums> = Acquisition::new(EMPTY);
-static mut REFERENCE: SinCosTable = SinCosTable::ZERO;
-
-pub struct BoardAudio;
-impl vna_app::Audio for BoardAudio {
-    type Sums = Sums;
-    fn gate(&self) -> &Acquisition<Sums> {
-        &GATE
-    }
-    fn reference(&mut self, offset: i32) {
-        let mut table = SinCosTable::ZERO;
-        table.generate(offset);
-        critical_section::with(|_| unsafe { (&raw mut REFERENCE).write(table) });
-    }
-    fn capture(
-        &mut self,
-        _now: u32,
-        _delay: u32,
-        _bandwidth: u16,
-        _lane: Option<bool>,
-        _samples: &mut [[u8; 2]; 192],
-        _system: &mut impl hal::SystemControl,
-    ) -> bool {
-        false
-    }
-}
+/// Audio: the real M3 I2S2+DMA port, gate and dump capture
+/// (src/audio.rs). The DSP accumulator and gate are the production
+/// types, as in the retained board
+/// (`rust/boards/nanovna-h/audio.rs:5,14,30`).
+pub use crate::audio::BoardAudio;
 
 /// The board HAL wiring for the P3 slice: real `vna-app::boot`/`step`
 /// call shapes over the stubs above.
@@ -239,5 +187,12 @@ impl vna_app::Hal<{ vna_core::storage::H4_POINTS }> for TargetHal {
     }
     type Clock = BoardClock;
     type Audio = BoardAudio;
+    /// Retained H4 timing hooks (nanovna-h/instrument.rs:91-96):
+    /// init timing before codec setup, working timing after it.
+    fn initial_i2c(i2c: &mut Self::I2c) {
+        i2c.use_initial_timing();
+    }
+    fn working_i2c(i2c: &mut Self::I2c) {
+        i2c.use_working_timing();
+    }
 }
-
