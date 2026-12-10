@@ -834,3 +834,57 @@ fi
 # change and `load_settings()` reads `BKP0R..4R`, `main.c:1225-1250`, `rtc_v2.c:97-119`; re-apply remembered settings and
 # `time b 0xYYMMDD 0xHHMMSS` when `f072-flash-only` or `RTC_RECOVERY=pending-or-failed`).
 ```
+
+### 8.6 Offline re-verification at `ae6f6e50`, 2026-12-10 — **OFFLINE, no hardware**
+
+Lane L10 re-ran the §8.2 offline gate at swarm base `ae6f6e50` (branch
+`wt/l10-f072`). No unit was flashed, and no host connected to Archon or to
+any hardware. `BOOT_PYTHON` was the Unicorn venv from §8.2
+(`$HOME/.cache/nanovna-rust-feasibility/link-probe/venv/bin/python`).
+
+```bash
+export BOOT_PYTHON="$HOME/.cache/nanovna-rust-feasibility/link-probe/venv/bin/python"
+export CARGO_BUILD_JOBS=3; unset VERSION
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- ./rust/run check-headless
+(cd tools/nanovna-serial && PYTHONPATH=src python3 -B -m unittest discover -s tests -v)
+(cd tools/nanovna-serial && PYTHONPATH=src "$BOOT_PYTHON" -B tests/linked_f072.py \
+  --elf "$CARGO_TARGET_DIR/thumbv6m-none-eabi/release/nanovna-h" \
+  --checks ../../rust/checks --artifacts <scratch-dir>)
+```
+
+Observed results (all exit 0; modeled Cortex-M0 emulation plus host tests,
+**not** physical USB, RF, or ROM evidence):
+
+- Sizes match the plan exactly (`EMBASSY-PORT-PLAN.md:177`, §8.1):
+  flash `27,160 B`, static SRAM with alignment `12,472 B`, `PSP 1,792 B`,
+  `MSP 640 B`, `1,464 B` free below the DFU word. The rebuilt `.bin`
+  SHA-256 is again `71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311`
+  and the ELF SHA-256 is again `752d0094290b5960d3bc3164896f07c1bede78fd42421be1622c3466e8c5aa54`,
+  so `ae6f6e50` reproduces the §8.1 authorized image byte-for-byte. This
+  does **not** extend the completed Archon authorization to any new flash,
+  restore, or bench run.
+- Stack bound (`bound.py`, `h-headless.toml`): `PSP 1,140/1,792 B`
+  (deepest `1,072`, interruptible `1,072 + 68`), `MSP 380/640 B`,
+  `28/28` register calls resolved, `7` jump tables. Stack paint
+  `PSP 1,072` / `MSP 280`, observed exception depth `360`.
+- Sweeps: `1` point / `1` DATA frame, `9` points / `2` frames, and
+  `101` points / `13` frames, each `S11 ≈ 0.500019`, `S21 ≈ 0.249997j`
+  (`rust/checks/headless_interop.py:240` `run`).
+- Fault recovery: malformed, truncated, CRC, `BUSY (3)`, RF NACK, stalled
+  DMA, short write, and USB generation-fence reconnect checks passed
+  (`rust/checks/headless_interop.py:87` `wire_checks`,
+  `rust/boards/nanovna-h/headless.rs:119`). Reset handed off to the F072
+  ROM vector under modeled DFU magic and `PA2` lever press/release.
+- Saved-data preservation: saved calibration verified at `2` and `101`
+  points (max errors `S11 5.96e-05`, `S21 3.97e-06`); RTC slot-1
+  selection, bad-checksum fallback to slot 0, disabled RTC restore, and
+  absent RTC backup each preserved all `32,768` storage bytes
+  (`rust/checks/headless_interop.py:154`, `:207`).
+- Python client: `16/16` unit tests passed (`tools/nanovna-serial/tests/test_serial.py`,
+  system `python3`). `linked_f072.py` passed against the release ELF:
+  firmware `1.2.50-h1`, `101` points `10–12 MHz`, `8` distinct request
+  IDs, and CRC, truncated-COBS, and acquisition-failure controls each
+  raised the expected client error.
+
+Nothing in this subsection marks any §8.4 bench row passed. The remaining
+physical row needs the runbook in §8.7 and a new named authorization.
