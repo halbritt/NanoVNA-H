@@ -36,8 +36,8 @@ build_headless() {
 sizes() {
     build "$h" nanovna-h
     build "$h4" nanovna-h4
-    checks/size-report "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$arm_bin"
-    checks/size-report "$CARGO_TARGET_DIR/$h4/release/nanovna-h4" "$arm_bin"
+    checks/size-report "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$arm_bin" --package nanovna-h --target "$h" --features '(none)' --linker-kind retained-lld
+    checks/size-report "$CARGO_TARGET_DIR/$h4/release/nanovna-h4" "$arm_bin" --package nanovna-h4 --target "$h4" --features '(none)' --linker-kind retained-lld
 }
 
 # Embassy gate (plan M6, EMBASSY-PORT-PLAN.md): runs every Embassy-related
@@ -142,7 +142,7 @@ case "${1:-}" in
         image="$CARGO_TARGET_DIR/$h/release/nanovna-h"
         dwarf="$out/dwarf/$h/release/nanovna-h"
         "$arm_bin/arm-none-eabi-objcopy" -O binary "$image" "$out/firmware.bin"
-        checks/size-report "$image" "$arm_bin"
+        checks/size-report "$image" "$arm_bin" --package nanovna-h --target "$h" --features headless --linker-kind retained-lld
         python=${BOOT_PYTHON:-python3}
         "$python" -B checks/size/stack/bound.py "$image" --dwarf "$dwarf" \
             --assume checks/size/stack/h-headless.toml --json "$out/stack.json"
@@ -166,9 +166,10 @@ case "${1:-}" in
         chip=$h
         board=nanovna-h
         features=()
+        features_label='(none)'
         case "$1" in
-            e1) label=e1-retained; features=(--features size-probe) ;;
-            e1-h4) label=e1-retained-h4; chip=$h4; board=nanovna-h4; features=(--features size-probe) ;;
+            e1) label=e1-retained; features=(--features size-probe); features_label=size-probe ;;
+            e1-h4) label=e1-retained-h4; chip=$h4; board=nanovna-h4; features=(--features size-probe); features_label=size-probe ;;
             plain) label=plain-retained ;;
         esac
         target="$CARGO_TARGET_DIR/$label"
@@ -188,7 +189,7 @@ if len(maps) != 1:
 print(maps[0])
 PYMAP
 )
-        checks/size-report "$target/$chip/release/$board" "$arm_bin" --map "$map_path"
+        checks/size-report "$target/$chip/release/$board" "$arm_bin" --map "$map_path" --package "$board" --target "$chip" --features "$features_label" --linker-kind retained-lld
         ;;
     transport)
         build "$h" nanovna-h

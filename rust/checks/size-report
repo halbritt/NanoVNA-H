@@ -27,6 +27,13 @@ parser.add_argument("--probe-lines", action="store_true", help="attribute the sy
 parser.add_argument(
     "--c-object", action="append", default=[], help="baseline object, e.g. dsp.o"
 )
+# Provenance (M0): printed on every report. Callers that know the exact
+# cargo invocation should pass these; anything omitted is derived from the
+# ELF/path where possible and otherwise reported as unknown, never guessed.
+parser.add_argument("--package", help="cargo package that produced the ELF (default: ELF file name)")
+parser.add_argument("--target", help="cargo --target triple (default: from the ELF path, else ELF float ABI)")
+parser.add_argument("--features", help="cargo --features value, or '(none)'; not recorded in the ELF")
+parser.add_argument("--linker-kind", help="linker kind, e.g. retained-lld or rust-lld (default: from .comment/__vna_runtime_selected)")
 args = parser.parse_args()
 nm = subprocess.check_output(
     [args.tools / "arm-none-eabi-nm", "-P", args.elf], text=True
@@ -57,6 +64,41 @@ if not loads:
     parser.error("ELF has no file-backed load segment")
 base = min(lo for lo, hi in loads)
 flash = max(hi for lo, hi in loads) - base
+def provenance():
+    package = args.package or args.elf.name
+    parts = args.elf.parts
+    target = args.target or next((p for p in parts if p.startswith("thumb")), None)
+    if target is None:
+        (e_flags,) = struct.unpack_from("<I", data, 36)
+        abi = "hard-float" if e_flags & 0x400 else "soft-float" if e_flags & 0x200 else "unknown-float"
+        target = f"unknown({abi} ELF, path has no target triple)"
+    profile = next((p for p in ("release", "debug") if p in parts), "unknown")
+    features = args.features if args.features is not None else "unknown(not recorded in ELF; pass --features)"
+    linker = args.linker_kind
+    if linker is None:
+        comment = b""
+        try:
+            shoff, = struct.unpack_from("<I", data, 32)
+            shentsize, shnum, shstrndx = struct.unpack_from("<3H", data, 46)
+            hdrs = [struct.unpack_from("<10I", data, shoff + i * shentsize) for i in range(shnum)]
+            strs = hdrs[shstrndx][4]
+            for name_off, _kind, _flags, _addr, off, size, *_ in hdrs:
+                start = strs + name_off
+                if data[start:data.index(b"\0", start)] == b".comment":
+                    comment = data[off:off + size]
+        except (struct.error, ValueError, IndexError):
+            comment = b""
+        match = re.search(rb"Linker: ([^\x00]+)", comment)
+        base = match[1].decode(errors="replace") if match else "unknown(no .comment Linker entry)"
+        # retained-lld (rust/backend/retained-lld) adds this defsym when
+        # libretained.a is on the link line; a plain rust-lld link lacks it.
+        linker = f"retained-lld -> {base}" if "__vna_runtime_selected" in symbols else base
+    return (
+        f"{args.elf.name}: provenance package={package} target={target} "
+        f"features={features} profile={profile} linker={linker} elf={args.elf}"
+    )
+
+
 if "__ram0_free__" in symbols:
     if base != 0x08000000 or max(hi for _, hi in loads) > 0x08040000:
         parser.error("board image has loadable data outside flash")
@@ -66,8 +108,10 @@ if "__ram0_free__" in symbols:
     print(
         f"{args.elf.name}: flash {flash} B; static SRAM with alignment {static} B; PSP {psp} B; MSP {msp} B; free below DFU {symbols['__ram0_end__'] - symbols['__ram0_free__']} B"
     )
+    print(provenance())
 else:
     print(f"{args.elf.name}: load extent {flash} B, base {base:#x}")
+    print(provenance())
 
 
 def group(owner, section, label):
