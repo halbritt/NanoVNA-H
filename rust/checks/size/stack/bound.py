@@ -239,6 +239,7 @@ IT_INV = {"eq": "ne", "ne": "eq", "cs": "cc", "cc": "cs", "hs": "lo", "lo": "hs"
 IT_EQUIV = {"cs": ("cs", "hs"), "hs": ("hs", "cs"), "cc": ("cc", "lo"), "lo": ("lo", "cc")}
 COND_BRANCH = re.compile(r"^b(eq|ne|cs|cc|hs|lo|mi|pl|vs|vc|hi|ls|ge|lt|gt|le|al)?$")
 NO_WRITE = frozenset({"cmp", "cmn", "tst", "teq", "nop", "cpsid", "cpsie", "dmb", "dsb", "isb",
+                      "clrex",
                       "wfi", "wfe", "sev", "yield", "svc", "udf", "bkpt", "msr", "vmsr",
                       "pld", "pli", "dbg", "it"})
 VMOV_MNS = frozenset({"vmov", "vmov.f32", "vmov.f64"})
@@ -4518,6 +4519,9 @@ def control_conservative_default(check, raises):
           spill([("add", "r4, sp, #4"), ("vmov", "s0, r4"), ("vmov", "r5, s0"), ("str", "r1, [r5]")]), ([], 1))
     # vstr onto [sp, #4] kills spilled function pointer
     check("vstr kills stack spill", spill([("vstr", "s0, [sp, #4]")]), ([], 1))
+    # clrex clears only the local exclusive monitor: no register, flag, memory
+    # or stack write, so a spilled literal survives it (Embassy atomics emit it).
+    check("clrex is a no-write barrier", spill([("clrex", "")]), ([[LA]], 0))
     # Unclassifiable instruction raises ToolError
     raises("unclassifiable instruction fails", lambda: one("w", [
         (W, "push", "{r4, lr}"), (W + 2, "mcr", "p15, 0, r0, c1, c0, 0"), (W + 6, "pop", "{r4, pc}")]),
