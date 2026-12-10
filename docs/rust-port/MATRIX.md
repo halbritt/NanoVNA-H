@@ -151,11 +151,11 @@ Coverage rules outside `## Console`:
 
 | Feature ID | H host test | H build or emulation | H simulation | H hardware | H4 host test | H4 build or emulation | H4 simulation | H4 hardware | Applicability reason |
 |---|---|---|---|---|---|---|---|---|---|
-| P-CONFIG | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_settings_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_bad_cal_points_reject_like_bad_checksum | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_settings_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_bad_cal_points_reject_like_bad_checksum | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | `*_bad_cal_points_reject_like_bad_checksum` verifies the `compat-cal-points-recall` policy (VERIFICATION.md:687-691, no COMPAT.md row) across `load_properties`/`load_settings`/`restore_after_cal_read_error`. |
+| P-CONFIG | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_settings_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_bad_cal_points_reject_like_bad_checksum | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_settings_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_bad_cal_points_reject_like_bad_checksum | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | `*_bad_cal_points_reject_like_bad_checksum` verifies the `compat-cal-points-recall` policy (VERIFICATION.md:687-691, no COMPAT.md row) across `load_properties`/`load_settings`/`restore_after_cal_read_error`. |
 | P-PROPS | PARTIAL 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_recall_bounds_match_c [query,set,effect]<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_out_of_range_contract [error] | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | PARTIAL 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_recall_bounds_match_c [query,set,effect]<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_out_of_range_contract [error] | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | C comparison covers accepted `2`/max calibration-point counts in slot 0 (`*_cal_points_recall_bounds_match_c`); out-of-range (`0`, `1`, max+1) rejection is verified as `CONTRACT` (`*_cal_points_out_of_range_contract`, VERIFICATION.md:687-691 `compat-cal-points-recall`, no COMPAT.md row). |
-| P-SLOTS | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_recall_bounds_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_settings_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_out_of_range_contract [error]<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_bad_cal_points_reject_like_bad_checksum | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_recall_bounds_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_settings_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_out_of_range_contract [error]<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_bad_cal_points_reject_like_bad_checksum | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | Slot `error` paths in `*_settings_match_c` compare against C, while out-of-range calibration-point rejection (`0`, `1`, max+1) and fallback use `CONTRACT` (`*_cal_points_out_of_range_contract`, `*_bad_cal_points_reject_like_bad_checksum`, VERIFICATION.md:687-691 `compat-cal-points-recall`, no COMPAT.md row). |
-| P-SLOTS-EXT | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_settings_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | H has only slots 0–4. |
-| P-CHECKSUM | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_recall_bounds_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_out_of_range_contract [error] | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_recall_bounds_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_out_of_range_contract [error] | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | Bad-checksum rejection compares against C (`*_flash_images_match_c`); out-of-range calibration-point rejection with a valid checksum is verified as `CONTRACT` (`*_cal_points_out_of_range_contract`, VERIFICATION.md:687-691 `compat-cal-points-recall`, no COMPAT.md row). |
+| P-SLOTS | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_recall_bounds_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_settings_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_out_of_range_contract [error]<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_bad_cal_points_reject_like_bad_checksum | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_recall_bounds_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_settings_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_out_of_range_contract [error]<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_bad_cal_points_reject_like_bad_checksum | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | Slot `error` paths in `*_settings_match_c` compare against C, while out-of-range calibration-point rejection (`0`, `1`, max+1) and fallback use `CONTRACT` (`*_cal_points_out_of_range_contract`, `*_bad_cal_points_reject_like_bad_checksum`, VERIFICATION.md:687-691 `compat-cal-points-recall`, no COMPAT.md row). |
+| P-SLOTS-EXT | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_settings_match_c | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | H has only slots 0–4. |
+| P-CHECKSUM | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_recall_bounds_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h_cal_points_out_of_range_contract [error] | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_flash_images_match_c<br>0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_recall_bounds_match_c<br>CONTRACT 0a21d8c rust/crates/vna-core/tests/t05_author.rs::h4_cal_points_out_of_range_contract [error] | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | Bad-checksum rejection compares against C (`*_flash_images_match_c`); out-of-range calibration-point rejection with a valid checksum is verified as `CONTRACT` (`*_cal_points_out_of_range_contract`, VERIFICATION.md:687-691 `compat-cal-points-recall`, no COMPAT.md row). |
 | P-RTC | 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_settings_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_settings_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
 | P-CAL | 9b1b2be rust/crates/vna-core/tests/t09b_files.rs::calibration_save_load_and_media_changes_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 9b1b2be rust/crates/vna-core/tests/t09b_files.rs::calibration_save_load_and_media_changes_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
 
@@ -229,12 +229,12 @@ Set `BOOT_PYTHON` to Python with Unicorn 2.1.4 and `ARM_GCC_BIN` to the GNU Arm
 Embedded tool directory. The default tool directory is
 `$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin`.
 
-- `rust/run instrument` links the production H4 image and runs 23 linked
+- `rust/run instrument` links the production H4 image and runs 24 linked
   scenarios through [instrument-images](../../rust/checks/instrument-images).
-  Eight scenarios run on each board. Seven run only on H4: `dma-recovery`,
+  Eight scenarios run on each board. Eight run only on H4: `dma-recovery`,
   `scan`, [exFAT/LFN](../../rust/checks/h4_exfat.py), the
   [touch watchdog](../../rust/checks/h4_touch.py), `rf-recovery`,
-  `rf-power-auto`, and `rf-power-stale`.
+  `rf-power-auto`, `rf-power-stale`, and `flash-persistence`.
   For one scenario, run `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario version`,
   `"$BOOT_PYTHON" -B rust/checks/h4_exfat.py "$elf"`, or
   `"$BOOT_PYTHON" -B rust/checks/h4_touch.py "$elf"`.
@@ -384,8 +384,7 @@ python3 -B "$oracle_dir/py/verify.py" \
   (legacy and checked) and independent on-disk UTF-16LE entries and bytes
   against the `cb6427c` C DSP/Touchstone oracle, and tests write-fault,
   close-fault detach/recovery, missing-file, and mid-read checked `0xffff`
-  controls. Oscillator fallback, full flash erase/persistence, and physical SD
-  card timing remain open.
+  controls. Oscillator fallback and physical SD card timing remain open.
 - **`CMD-scan`, `CMD-scan_bin`, `ACQ-SWEEP`.** The linked H4-only `scan`
   scenario in [instrument_stack.py](../../rust/checks/instrument_stack.py)
   drives the production console on the linked ELF with modeled I2S audio:
@@ -412,6 +411,36 @@ python3 -B "$oracle_dir/py/verify.py" \
   keep `IMPLEMENTED, NOT VERIFIED` because the linked scenario is not an
   active Rust test reference. Run it with
   `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario scan`.
+- **`P-CONFIG`, `P-SLOTS`, `P-SLOTS-EXT`, `P-CHECKSUM`, `RET-FLASH`.**
+  The linked H4-only `flash-persistence` scenario in
+  [instrument_stack.py](../../rust/checks/instrument_stack.py) models the
+  STM32F303 FLASH registers (KEYR unlock, PER/AR/STRT page erase to 0xFF,
+  PG halfword program, immediate SR, LOCK) in
+  [instrument_flash](../../rust/checks/instrument_flash.py) and drives the
+  production console on the linked ELF: it changes the harmonic threshold
+  and serial baud, sets a 401-point (H4-extended) sweep grid, saves the
+  config and slot 2 properties to dirty (non-erased) pages through the
+  retained `flash_erase_pages`/`vna_flash_program` driver, reboots a fresh
+  machine preserving only the saved-data area, and checks the restored
+  settings and recalled grid. Persisted magic, fields, ranges and the C
+  `properties_checksum` are checked against the pinned fixtures
+  ([constants-F303.vec](../../rust/fixtures/storage/constants-F303.vec),
+  [layout-F303.vec](../../rust/fixtures/storage/layout-F303.vec)); erased
+  record tails stay 0xFF, a neighbor slot, untouched slots and the code
+  region are byte-preserved, erase/program operations traverse the driver
+  exactly once per page/halfword, and a shadow array applying program
+  bit-clear semantics must match the observed bytes, so a bypassed or
+  erase-less save fails. A third boot with a corrupted config checksum
+  falls back to the default config while the intact slot still recalls,
+  and recall of an erased slot reports `Err, default load`. This check
+  covers configuration and slot properties, including the sweep grid.
+  Populated calibration terms and their application remain unverified. Modeled
+  erase/program behavior is not physical qualification: timing,
+  endurance, option bytes, write protection and torn writes stay with
+  the hardware handoff. These cells keep `IMPLEMENTED, NOT VERIFIED`
+  because the linked scenario is not an active Rust test reference. Run
+  it with
+  `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario flash-persistence`.
 - **`BRD-SWITCHES`, `RET-LIBGCC`.** `COMMON_OPTIONS` in
   [board.rs](../../rust/crates/vna-hal/src/board.rs) is an inventory.
   Use the separate feature rows for behavior evidence. The H4 production
