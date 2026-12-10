@@ -31,6 +31,12 @@ pub mod gpio;
 #[cfg(target_arch = "arm")]
 pub mod spi;
 #[cfg(target_arch = "arm")]
+pub mod adc;
+#[cfg(target_arch = "arm")]
+pub mod dac;
+#[cfg(target_arch = "arm")]
+pub mod exti;
+#[cfg(target_arch = "arm")]
 pub mod flash;
 #[cfg(target_arch = "arm")]
 pub mod i2c;
@@ -63,6 +69,22 @@ pub static mut GRAPH: [u8; 8062] = [0; 8062];
 /// `rust/boards/retained.rs:104`.
 #[unsafe(no_mangle)]
 pub static mut spi_buffer: [u32; 1024] = [0; 1024];
+
+/// Fallback `config` image for non-instrument links, so the ADC
+/// port's `config._vbat_offset` read (adc.rs) resolves exactly as
+/// the retained non-instrument image resolves it
+/// (`rust/boards/retained.rs` `initial_config`, offset 450 at byte
+/// 24). The instrument link defines `config` as the T13_APP alias
+/// in main_arm.rs instead.
+#[cfg(all(target_arch = "arm", not(feature = "instrument")))]
+#[unsafe(no_mangle)]
+pub static mut config: [u8; 116] = {
+    let mut b = [0u8; 116];
+    b[20] = 0x10;
+    b[24] = 450_u16.to_le_bytes()[0];
+    b[25] = 450_u16.to_le_bytes()[1];
+    b
+};
 
 /// 384 B I2S DMA double buffer (2 x 48 x u32), the plan M3
 /// `[[u32; 48]; 2]` shape. Retained twin:
