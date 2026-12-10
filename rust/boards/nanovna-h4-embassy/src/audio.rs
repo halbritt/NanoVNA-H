@@ -136,6 +136,10 @@ const IRQ_DMA1_CH4: u8 = 14;
 pub struct I2s2Audio;
 
 impl I2s2Audio {
+    // Kept as a real call boundary: it is the one place that arms
+    // the DMA sources, and the P5 harness (checks/audio_p5.py)
+    // drives this symbol directly to verify the register setup.
+    #[inline(never)]
     pub fn start() {
         // Clocks first so every register below is writable: DMA1 was
         // enabled in the retained C main (board_glue.c:86) and SPI2
