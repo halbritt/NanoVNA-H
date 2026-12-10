@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nanovna-serial"
+version = "0.1.0"
+description = "USB CDC control for the headless NanoVNA-H F072"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["pyserial>=3.5"]
+
+[project.scripts]
+nanovna-serial = "nanovna_serial.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
