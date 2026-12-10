@@ -1896,12 +1896,17 @@ fn dispatch_and_script_flags_are_applied() {
         assert!(cmd.admission(Activity::MEASUREMENT_IO) == Admission::Busy);
     }
     let capture = lookup(b"capture").unwrap();
-    assert!(capture.admission(Activity::UI) == Admission::Busy);
+    assert!(capture.admission(Activity::UI) == Admission::SweepUi { break_sweep: true });
+    assert!(capture.admission(Activity::UI | Activity::HANDLING_INPUT) == Admission::Busy);
     let config = lookup(b"config").unwrap();
     assert!(matches!(
         config.admission(Activity::UI),
         Admission::SweepUi { .. }
     ));
+    assert!(
+        config.admission(Activity::UI | Activity::HANDLING_INPUT)
+            == Admission::SweepUi { break_sweep: true }
+    );
     let touch = lookup(b"touch").unwrap();
     assert!(matches!(
         touch.admission(Activity::UI | Activity::WORKSPACE_BUSY),
@@ -2443,6 +2448,7 @@ fn nested_service_admits_only_input_for_every_command_and_activity() {
             Activity::default(),
             Activity::UI,
             Activity::UI | Activity::INPUT_WAIT,
+            Activity::UI | Activity::HANDLING_INPUT | Activity::INPUT_WAIT,
             Activity::UI | Activity::WORKSPACE_BUSY,
             Activity::UI | Activity::REMOTE_MODAL,
             Activity::MEASUREMENT_IO,

@@ -576,6 +576,11 @@ pub trait Frontend<const POINTS: usize>: Instrument<POINTS> {
         false
     }
 
+    /// A queued WAIT command that requested BREAK takes priority over a healthy sweep.
+    fn console_wait_break_pending(&self) -> bool {
+        false
+    }
+
     /// The safe point of the loop, main.c:300–307: run each command that the
     /// console queued for the sweep thread, and answer the console.
     fn run_console_commands(&mut self, app: &mut AppState<POINTS>);
@@ -619,14 +624,16 @@ pub fn loop_step<const POINTS: usize, P: Frontend<POINTS>>(
             recover_dma(app, port);
         }
     } else if app.sweep_mode() & (sweep_mode::ENABLE | sweep_mode::ONCE) != 0 {
-        let complete = sweep(app, port, true, mask);
-        if complete {
-            app.set_capture_flags(app.capture_flags() | capture::PENDING_DISPLAY);
-        }
-        // A shell query temporarily yields a complete point even in a single
-        // sweep. Preserve the remaining points until the next loop pass.
-        if complete || !port.yield_after_point() {
-            app.clear_sweep_mode(sweep_mode::ONCE);
+        if !port.console_wait_break_pending() {
+            let complete = sweep(app, port, true, mask);
+            if complete {
+                app.set_capture_flags(app.capture_flags() | capture::PENDING_DISPLAY);
+            }
+            // A shell query temporarily yields a complete point even in a single
+            // sweep. Preserve the remaining points until the next loop pass.
+            if complete || !port.yield_after_point() {
+                app.clear_sweep_mode(sweep_mode::ONCE);
+            }
         }
     } else if !(port.poll_console(app) || port.operation_requested()) {
         wait(app, port);
