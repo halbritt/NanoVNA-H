@@ -230,8 +230,10 @@ Embedded tool directory. The default tool directory is
 `$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin`.
 
 - `rust/run instrument` links the production H4 image and exercises the eight
-  H4 scenarios in [instrument-images](../../rust/checks/instrument-images).
-  For one scenario, run `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario version`.
+  H4 scenarios in [instrument-images](../../rust/checks/instrument-images)
+  plus the H4 linked exFAT/LFN check in [h4_exfat.py](../../rust/checks/h4_exfat.py).
+  For one scenario, run `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario version`
+  or `"$BOOT_PYTHON" -B rust/checks/h4_exfat.py "$elf"`.
   Set `elf` to
   `$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4`.
 - `rust/run boot` and `rust/run transport` exercise the default target images.
@@ -322,7 +324,7 @@ python3 -B "$oracle_dir/py/verify.py" \
   Six of the twelve checked register masks are active before the stack-probe
   handoff. A separate production-ELF check seeded all twelve before applying
   the same assertions. Both checks stop at ROM entry.
-- **`BRD-RTC`, `RET-RTC`, `RET-FLASH`, `RET-FATFS`.** Linked `version`
+- **`BRD-RTC`, `RET-RTC`, `RET-FLASH`, `RET-FATFS`, `SD-EXFAT`, `SD-NAMES`.** Linked `version`
   checks BCD reads, writes, rejected writes and backup restore, including
   reading the seeded flash config. The stack probe checks flash program
   stores. The H4 production image links all six FatFs callbacks. Its
@@ -333,9 +335,18 @@ python3 -B "$oracle_dir/py/verify.py" \
   pinned C baseline calls `rtc_get_FAT` directly from its FatFs hook. The H4
   FAT12 listing and script scenarios exercise reads. The
   [F303 exFAT/LFN host round trip](../../rust/crates/vna-fatfs/tests/t09a_fatfs.rs)
-  exercises the library and Rust wrapper. Linked writable exFAT, RTC
-  timestamp writes, close and detach failures, oscillator fallback and
-  full flash erase and persistence remain open.
+  exercises the library and Rust wrapper. [The H4 linked exFAT/LFN check](../../rust/checks/h4_exfat.py)
+  drives the production H4 ELF on a `mkfs.exfat`-formatted card through a
+  121-point Touchstone write with both a 22-character keypad LFN
+  (`H4_EXFAT-LFN_121PT.s1p`, `FF_MAX_LFN`) and an RTC-derived `AUTO_NAME` LFN
+  (`VNA_261209_163044.s1p`), checks `f_close` success and `0x5d8983d6`
+  `CreateTimestamp`/`LastModifiedTimestamp` from `RTC->TR`/`RTC->DR`, verifies
+  clean close (`fsck.exfat -n`), cold-boot remount `sd_list`/`sd_read`
+  (legacy and checked) and independent on-disk UTF-16LE entries and bytes
+  against the `cb6427c` C DSP/Touchstone oracle, and tests write-fault,
+  close-fault detach/recovery, missing-file, and mid-read checked `0xffff`
+  controls. Oscillator fallback, full flash erase/persistence, and physical SD
+  card timing remain open.
 - **`BRD-SWITCHES`, `RET-LIBGCC`.** `COMMON_OPTIONS` in
   [board.rs](../../rust/crates/vna-hal/src/board.rs) is an inventory.
   Use the separate feature rows for behavior evidence. The H4 production
