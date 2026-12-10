@@ -1,6 +1,6 @@
 # NanoVNA-H / H4 Embassy Port Completion Plan (Rev 2)
 
-**Status:** Revised planning specification grounded in `/home/halbritt/git/NanoVNA-H` (`master@de7df9c5` / builds reproduced at `9ee62288`) and updated to incorporate all build-backed findings from [FEASIBILITY.md](../../FEASIBILITY.md) (verdicts: **H4 proceed with revised gates**, **F072 full instrument STOP**, **F072 headless DEFER**).
+**Status:** Revised planning specification grounded in `/home/halbritt/git/NanoVNA-H` (`master@de7df9c5` / builds reproduced at `9ee62288`) and updated to incorporate all build-backed findings from [FEASIBILITY.md](FEASIBILITY.md) (verdicts: **H4 proceed with revised gates**, **F072 full instrument STOP**, **F072 headless DEFER**).
 **Scope:** Complete the NanoVNA-H4 (`STM32F303xC`) Rust firmware port onto Embassy (`embassy-executor`, `embassy-stm32`, `embassy-time`, `embassy-sync`, patched `embassy-usb`, `embassy-futures`, `stm32-metapac`, `cortex-m-rt`), removing ChibiOS and C board support (`rust/backend/`, `rust/boards/retained*`, `hardware.c`, `usbcfg.c`) while preserving the portable `no_std` Rust instrument core (`vna-core`, `vna-drivers`, `vna-sd`, `vna-app`) and deterministic host/emulator verification infrastructure. **Scope clarity:** this is a **ChibiOS and C board-code removal**, not a 100% C removal — `vna-fatfs` retains C FatFs (`FatFs/ff.c` + `ffunicode.c` via GCC `8.2.1`) for H4 writable exFAT + LFN (`FF_MAX_LFN=22`).
 
 ---

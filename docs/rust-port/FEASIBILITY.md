@@ -123,7 +123,7 @@ Four questions the plan bundles together, separated:
 | Remove ChibiOS from shipped firmware? | Yes — the requirement that justifies the work. |
 | Remove C board code (`board.c`, `hardware.c`, `usbcfg.c`, `rust/backend/*.c`)? | Yes for board support; this is the bulk of the custom-driver work. |
 | Remove all C? | **No.** `vna-fatfs` still compiles `FatFs/ff.c`(+`ffunicode.c`) with GCC 8.2.1; there is no mature `no_std` writable exFAT+LFN replacement (`DECISION.md:112`). The GCC toolchain stays in the build even after M7. The plan is a ChibiOS/board-code removal, not a C removal, and should say so. |
-| Compiler runtime (`libgcc.a`/`libc_nano.a` vs compiler-builtins)? | F303 (hard-float): either works; division helpers only. F072: only matters for a reduced build (§1.3); `libgcc` preserves the measured audio margin and smaller stack (`E1-size.md:248`), at the cost of keeping the `retained-lld` stripping trick. `mem*`/`strchr` are not blockers: FatFs maps `strchr` to its own `chk_chr` (`ff.c:730`) and the current links resolve `memcpy`/`memset` without newlib bulk **[build]**. |
+| Compiler runtime (`libgcc.a`/`libc_nano.a` vs compiler-builtins)? | F303 (hard-float): either works; division helpers only. F072: only matters for a reduced build (§1.3); `libgcc` preserves the measured audio margin and smaller stack (`E1-size.md:248`), at the cost of keeping the `retained-lld` stripping trick. `mem*`/`strchr` are not blockers on F303: `FatFs/ffconf_303.h:324` sets `FF_USE_STRINGLIB = 0`, so `ff.c:723-730` maps `strchr` to its own `chk_chr` and `memcpy`/`memset` to internal helpers (by contrast, `FatFs/ffconf_072.h:324` sets `FF_USE_STRINGLIB = 1`, which is why `DECISION.md:99` notes F072 FatFs needs `strchr`). |
 | Synchronous application core? | Keep. The `async` size evidence in `DECISION.md` §3 item 8 stands and was not contradicted by anything found here. Embassy is justified, if at all, as a board/transport layer under the existing synchronous core — which is what the plan proposes. An all-async rewrite is not required and not recommended. |
 
 The original request behind the plan was not found in the repository
@@ -202,8 +202,8 @@ as written.
 | C14 | §3.1, M1 | Single `.stack` = 2,944 B (H4) / 2,432 B (H) = old PSP+MSP | **Unsupported.** No Embassy ELF exists to bound TIM7 poll depth nested above the deepest foreground frame, plus audio/TIM2 frames and F303 FP stacking. Current static bounds are PSP 2,172/2,304 and MSP 464/640 on separate stacks | [source] `rust/checks/size/stack/h4.toml`; [unknown] poll depth | Stack must be sized from a new bound; CCM-freed SRAM removes any need to fix it at 2,944 B (§4.6) |
 | C15 | §3.1, M2 | "Lock-free" 64 B/128 B rings on F072 | **Inaccurate for Embassy types.** ARMv6-M has no CAS; `embassy-executor 0.10.0` selects critical-section task state there, `embassy-sync` cross-context types need `CriticalSectionRawMutex` (PRIMASK, copies under mask). A hand-written SPSC ring using only atomic load/store *can* be lock-free | [source] `embassy-executor/src/raw/mod.rs`, `state_critical_section.rs`; [build] F072 probe links | Wording and masked-time budget must be fixed; consequence is small if copies are bounded (§4.5) |
 | C16 | §3.2 (I2C, ADC) | Stock HAL lacks dynamic `TIMINGR` switch/4837afc recovery and F3 ADC watchdog | Correct in the pinned sources; custom PAC ports are transliterations of existing C/Rust glue, not new algorithms | [source] `embassy-stm32/src/i2c`, `src/adc/f3.rs`; `rust/backend/board_glue.c:196` | Bounded custom work; keep |
-| C17 | §3.2 (SPI) | Embassy SPI/DMA can host `Spi1Dma` preserving join semantics | **Unresolved risk.** Embassy async DMA brings its DMA IRQ at **priority P0 by default** (`Config::dma_interrupt_priority`), which would preempt audio; plan never mentions it. The retained polled join has no DMA IRQ at all | [source] `embassy-stm32/src/lib.rs:360` | Either keep PAC polled DMA (recommended) or explicitly deprioritize; must be decided in M4 text (§4.1, §5 table) |
-| C18 | §4 M1–M6 exits | Adapted Unicorn checks verify the Embassy board | Partially true. The harnesses run production code but intercept exactly the layer being replaced (`vna_stream_*`, `chThdSleep`, queue waits, direct IRQ calls, scripted timers). `rust/run check` does not even run `boot/transport/boundary/stack/negative/h4_i2c` | [source] §5 of verification review; `rust/checks/{boot.py,transport.py,instrument_stack.py,h4_i2c.py}`, `rust/run:117` | Verification rewrite is a first-class cost, under-budgeted in plan (§6) |
+| C17 | §3.2 (SPI) | Embassy SPI/DMA can host `Spi1Dma` preserving join semantics | **Unresolved risk.** Embassy async DMA brings its DMA IRQ at **priority P0 by default** (`Config::dma_interrupt_priority`), which would preempt audio; plan never mentions it. The retained polled join has no DMA IRQ at all | [source] `embassy-stm32/src/lib.rs:362` | Either keep PAC polled DMA (recommended) or explicitly deprioritize; must be decided in M4 text (§4.1, §5 table) |
+| C18 | §4 M1–M6 exits | Adapted Unicorn checks verify the Embassy board | Partially true. The harnesses run production code but intercept exactly the layer being replaced (`vna_stream_*`, `chThdSleep`, queue waits, direct IRQ calls, scripted timers). `rust/run check` does not even run `boot/transport/boundary/stack/negative/h4_i2c` | [source] §5 of verification review; `rust/checks/{boot.py,transport.py,instrument_stack.py,h4_i2c.py}`, `rust/run:115` | Verification rewrite is a first-class cost, under-budgeted in plan (§6) |
 | C19 | M3 exit | Unicorn verifies "cycle & stack budget (≤150 µs on F072)" | **Contradicted.** Unicorn has no cycle timing, NVIC, DMA contention, or flash wait states; repo itself bars E2 acceptance until the cycle model is frozen and demands hardware DWT evidence | [source] `VERIFICATION.md:446,484`, `DECISION.md:157` | Reword to instruction-count budget offline; 150 µs/missed-half claims move to hardware |
 | C20 | Header | "Stage-1 APPROVED, Gate-2 PASS" | Those reviews approved the **spec text** (and earlier found blocking text defects). No Embassy binary existed. `DECISION.md` R01–R09 approved the opposite (retained-C) architecture | [source] plan landing note; `DECISION.md:5,106` | Prior approvals establish text quality, not feasibility. This report is the first build-backed check |
 
@@ -625,10 +625,13 @@ depth (USB `run()` + class + driver: **[unknown]**, the probe's
 (snapshot copy uses a 192 B block buffer in the retained handler)
 + TIM2/USART frames + F303 FP stacking per level (basic frame 32 B,
 extended FP frame +72 B when FPCA is set and the handler touches
-FP state; lazy stacking still reserves the space). A plausible
-worst case is 1,960 + ~400–700 poll + ~250 audio + 3×~104 frames ≈
-**2,900–3,200 B [estimate]** — i.e. the plan's fixed 2,944 B sits
-inside the uncertainty band with no demonstrated ≥128 B margin.
+FP state; lazy stacking still reserves the space). Note that `EXTI`
+(prio 6) can itself be preempted by `TIM7` (4) → `Audio`/`USB` (3)
+→ `TIM2`/`TIM4`/`USART1`/`ADC` (2), giving up to **4** nested
+exception levels (`4×~104 B = 416 B` if FPCA is set). A plausible
+worst case is 1,960 + ~400–700 poll + ~250 audio + ~416 frames ≈
+**3,000–3,300 B [estimate]** — i.e. the plan's fixed 2,944 B sits
+inside (or below) the uncertainty band with no demonstrated ≥128 B margin.
 Summing the old reservations is a starting guess, not evidence.
 
 There is no reason to accept that risk: after the CCM move the H4
@@ -738,14 +741,19 @@ the plan.
 The patch alternative, verified against `embassy-usb 0.6.0` sources:
 
 1. `builder.rs:14` `UsbVersion` is a `#[non_exhaustive]` enum cast
-   to `u16` in `descriptor.rs:328` — add `OneOne = 0x0110` (and
-   check BOS gating: BOS is only required/emitted for ≥2.1 paths).
+   to `u16` in `descriptor.rs:328` — add `OneOne = 0x0110`, and gate
+   `descriptor_type::BOS` in `lib.rs:723` to return `Rejected` (STALL)
+   when `bcd_usb < 0x0201` (stock `Builder::new()` at `builder.rs:198,220`
+   unconditionally writes a 5 B BOS header — requiring a ≥5 B `bos_desc`
+   buffer — and `lib.rs:723` unconditionally returns `Accepted`).
 2. `class/cdc_acm.rs:250` — insert one `alt.descriptor(CS_INTERFACE,
    [CDC_TYPE_CALL_MANAGEMENT, 0x00, data_if])` for the missing 5 B.
 3. Endpoint numbers: `InterfaceAltBuilder::endpoint_*` already take
    `Option<EndpointAddress>` (`builder.rs:542`) and
    `embassy-stm32` `alloc_endpoint` honours explicit addresses —
-   pass `Some(0x82)` for comm, `Some(0x01/0x81)` for bulk.
+   expose explicit endpoint selection in `CdcAcmClass` (`cdc_acm.rs:281-288`
+   currently hardcodes `None`) and pass `Some(0x82)` for comm,
+   `Some(0x01/0x81)` for bulk.
 
 Maintain as a `[patch.crates-io]` vendored copy or git fork pinned in
 `Cargo.lock`; upstream the `UsbVersion` variant (it is a generally
@@ -901,11 +909,11 @@ review discipline; calendar time with review latency is longer).
 |---|---|---|---|---|
 | F1 | Blocker / H | Full F072 instrument cannot fit under any runtime: overflow 28,716 B **[build]**; Embassy slice alone 17,912 B exceeds gross removable board layer | Record stop at M0; remove full-image F072 exits from M1–M6; keep C production | Link error already reproduced; M5/M6 wording audit |
 | F2 | Blocker / all | M7 retires the only offline-green backend *before* M8 hardware qualification, and hardware is absent+unauthorized. If bench then fails (e.g. I2S sync), there is no buildable fallback in-tree | Move retirement to after M8 bench pass (or a new M9). Keep retained backend building on every commit until then | `rust/run check` green for both backends through M8 |
-| F3 | Blocker (spec) / all | Custom TIM2 driver as written returns wrapping time to Embassy: at ≈11.9 h uptime `now()` goes backwards; timers fire a period late/immediately; a past-armed CCR compare sleeps a period | Specify period extension + coherent read + distant-alarm rule (§4.4) in M1 text before coding | P2 wraparound tests (fake regs: wrap during read, overdue alarm, `u64::MAX`, alarm >11.9 h) |
+| F3 | Blocker (spec) / all | Custom TIM2 driver as written returns wrapping time to Embassy: at ≈11.9 h uptime `now()` goes backwards; timers fire a period late/immediately; a past-armed CCR compare sleeps a period | **Preferred on H4:** use stock `embassy-stm32` `time-driver-tim4` on H4's unused `TIM4` (`NANOVNA_STM32_F303/mcuconf.h:163`, zero extra flash over E-B), leaving `TIM2` untouched for 32-bit `Monotonic` + `CCR2` WFI wake. Otherwise (or on `TIM4`-less targets) specify period extension + coherent read + distant-alarm rule (§4.4) | H4: `TIM4` IRQ priority + `TIM2` `TIMER+0x24` boot check; if custom `TIM2` is used, P2 wraparound tests |
 | F4 | High / H4 | Resource truth arrives at M6. Probe contradicts the 8–12 KiB claim (slice = 17,872 B); candidate may land at ≈136,000 B, consuming the corrected 10 KiB reserve. Five milestones could be built on a layout that then fails | Insert P3 full-board slice link as M0/M1 gate with `size-report` provenance line; fix M6 gate to ≤135,168 B (or restate reserve) | P3 linked ELF with real `vna-app` + driver-shaped board impls |
 | F5 | High / all | Custom USB device layer re-implements `embassy-usb`'s control state machine (≈800–1,500 lines) for three descriptor bytes' worth of difference | Patch `embassy-usb` (§5.1) behind `[patch]`; delete custom-layer scope from M2 | P1 host descriptor byte-audit vs `usbcfg.c` arrays |
 | F6 | High / all | Priority table is aspirational: Embassy enables IRQs at reset priority 0 unless explicitly set; async DMA defaults to P0. As-built system could run TIM7/USB/DMA *above* audio, inverting §4.2 | M1/M4 text: explicit `set_priority` for every IRQ before enable; `dma_interrupt_priority` set or polled-DMA-only rule | Unicorn NVIC-priority assertion in boot check; review gate |
-| F7 | High / H4 | Single-stack size fixed at 2,944 B without a bound; plausible worst case 2,900–3,200 B **[estimate]** overlaps it; overflow at bottom-of-RAM corrupts `.data/.bss` silently until guard check | Size `.stack` from new `bound.py` profile (P4) + ≥256 B; spend CCM-freed SRAM; keep paint+guard | Static bound on release ELF + scenario paint maxima, distinct lines |
+| F7 | High / H4 | Single-stack size fixed at 2,944 B without a bound; plausible worst case 3,000–3,300 B **[estimate]** (up to 4 nested IRQ levels) exceeds it; downward overflow below `0x2000_0000` traps immediately with a BusFault/HardFault at `0x1FFF_FFFC` (safe against silent `.data`/`.bss` corruption, but crashes the instrument) | Size `.stack` from new `bound.py` profile (P4) + ≥256 B; spend CCM-freed SRAM; keep paint+guard | Static bound on release ELF + scenario paint maxima, distinct lines |
 | F8 | High / all | Verification exits overstate intercepted checks; `rust/run check` omits five checks; M3 claims a µs timing result from an emulator with no timing model | Split exits into production-path vs direct-call; add missing checks to `check` verb; reword M3 to instruction counts; add one un-intercepted USB path | Harness diff review; frozen cycle model per `VERIFICATION.md §3.6` |
 | F9 | Medium / all | "Lock-free" rings on v6m are PRIMASK sections with copies inside; F303 critical sections also mask audio (vs BASEPRI today) | State masked-time budget (copy ≤128 B per section); prefer load/store SPSC rings; measure max mask on hardware | P5 offline accounting; bench trace at M8 |
 | F10 | Medium / all | Foreground delay/ring-wait mechanism unstated; wrong form (masked spin, `block_on`) deadlocks or starves TIM7 (§4.3 interleavings) | One paragraph in M1/M2 defining TIM2-deadline waits, interrupts-on, start-order (TIM2+TIM7 before `boot()`) | Stalled-host full-ring scenario in adapted transport/instrument checks |
@@ -1001,19 +1009,16 @@ arrays (device 18 B, config 67 B) and endpoint addresses
 scope grows by days, not weeks. Effort: 0.5–1 d. Proves F5's fix;
 proves nothing about enumeration on a real host.
 
-**P2 — Custom TIM2 driver against fake registers.**
-Claim: §4.4 design satisfies the 0.2.3 contract. Setup: host unit
+**P2 — Custom TIM2 driver against fake registers (eliminated on H4 if `time-driver-tim4` is adopted).**
+On STM32F303xC (`H4`), `TIM4` is completely unused (`NANOVNA_STM32_F303/mcuconf.h:163`) and `embassy-stm32 0.6.0` ships `feature = "time-driver-tim4"` (`Cargo.toml:3155`), which provides stock `u64` Embassy time at zero extra flash over E-B while leaving `TIM2` 100% untouched for NanoVNA's 32-bit `Monotonic` + `CCR2` WFI wake (and Unicorn `TIMER+0x24` hooks). P2 is only needed if a `TIM4`-less target (e.g. deferred F072 headless without `time-driver-tim15`/`tim1`) or a single-timer `TIM2` driver is chosen.
+Claim (if custom `TIM2` is used): §4.4 design satisfies the 0.2.3 contract. Setup: host unit
 tests with a scripted TIM2 register model (CNT/CCR/SR as cells):
 wrap between period and CNT reads (both orders), UIF pending during
 PRIMASK, overdue `schedule_wake`, alarm at `u64::MAX`, alarm
 >11.9 h out, back-to-back alarms across a wrap, CCR2 arm racing a
 CCR1 expiry. Pass: `now()` never decreases over randomised
 interleavings; every wake fires at or after its tick, none a period
-late. Effort: 2–4 d incl. driver skeleton reusable in M1. Fail ⇒
-adopt stock `gp16` on TIM3 for Embassy time and keep TIM2 purely
-for the app clock (viable fallback; costs the Unicorn TIM2 hooks
-only if TIM2 is chosen — TIM3 is taken by touch TRGO, so this
-fallback needs care and is second choice).
+late. Effort: 2–4 d incl. driver skeleton reusable in M1.
 
 **P3 — Full-board slice link (the M6 gate, moved to M0).**
 Claim: H4 Embassy candidate fits flash/SRAM with stated reserve.
@@ -1197,8 +1202,14 @@ correctness *not* claimed), `InterruptExecutor` on `TIM7`
 foreground WFI loop with rooted work. Notable probe-era findings:
 F303 USB binding requires `USB_LP_CAN_RX0`; executor 0.10 task
 macro returns `Result<SpawnToken>`; no priority is set anywhere by
-default (F6). The probe was not run on hardware or under
-emulation; it is a link/size instrument only.
+default (F6). Minor probe config caveats: `Cargo.toml` used
+`edition = "2021"` and left `embassy-time` at its default 32,768 Hz
+tick rate (rather than `tick-hz-100_000`), and `usb_task` allocated
+`config_desc: [u8; 256]` + `bos_desc: [u8; 64]` inside the future
+(inflating the 1,208 B future by ≈245 B vs NanoVNA's 67 B config /
+8 B BOS). None of these alters the ≈17.9 KiB flash conclusion. The
+probe was not run on hardware or under emulation; it is a link/size
+instrument only.
 
 ## Appendix B: Key sources
 
@@ -1224,15 +1235,3 @@ Pinned crates (cargo registry sources):
 `stm32-metapac-21.0.0/src/{chips/stm32f303cc,chips/stm32f072cb,peripherals/spi_v3.rs,peripherals/spi_v3_i2s.rs,peripherals/rcc_f3v1.rs}`.
 Verification harnesses: `rust/checks/{boot.py,transport.py,boundary.py,stack.py,instrument_stack.py,h4_i2c.py,instrument-images,size-report,size/stack/h4.toml}`,
 `rust/run`, `tests/{host-sim,target-emu,reference-c,reference-c-h4-4837afc}`.
-
-
-
-
-
-
-
-
-
-
-
-
