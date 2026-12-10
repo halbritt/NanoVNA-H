@@ -197,23 +197,23 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 
 | Stub replaced by | Allowance (B) | Measured delta (B) | Remaining (B) |
 |---|---:|---:|---:|
-| I2C1 (L6) | 1,200 | — | 1,200 |
+| I2C1 (L6) | 1,200 | see combined | 0 |
 | SPI1+DMA (L7) | 2,000 | — | 2,000 |
-| I2S/audio (L6) | 700 | — | 700 |
+| I2S/audio (L6) | 700 | see combined | 0 |
 | ADC/DAC/GPIO/EXTI (L7) | 1,400 | — | 1,400 |
 | RTC (L4) | 1,000 | see combined | 0 |
 | Flash port (L4) | 500 | see combined | 0 |
 | Clock/system/DFU (L4) | 800 | see combined | 0 |
 | Unassigned margin | 1,616 | — | 1,616 |
-| **Total** | **9,216** | | **6,916** |
+| **Total** | **9,216** | | **5,016** |
 
 | Line | Value (B) |
 |---|---:|
-| Linked slice flash (P3 ELF, `size-report`) | 122,904 |
-| + remaining allowances | 6,916 |
-| = projection | 129,820 |
+| Linked slice flash (P3 ELF, `size-report`) | 125,768 |
+| + remaining allowances | 5,016 |
+| = projection | 130,784 |
 | Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 128,252 while 6,916 outstanding) | arithmetic passes; P3 not yet passed (see below) |
+| Verdict (projection <= ceiling, slice <= 130,152 while 5,016 outstanding) | arithmetic passes; P3 not yet passed (see below) |
 
 L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
 combined) are replaced by one measured release-link delta, because
@@ -222,7 +222,18 @@ and cannot be split honestly per row: 122,904 − 120,528 (the W1
 slice below) = **+2,376 B measured**, 76 B over the combined 2,300 B
 allowance. The projection absorbs it from the unassigned margin and
 stays 5,348 B under the ceiling. `rust/run check-embassy` carries
-the same 6,916 B remaining figure.
+the same remaining figure.
+
+L6/M3 re-run (2026-12-10): the two L6 allowances (1,900 B combined)
+are likewise replaced by one measured delta: 125,768 − 122,904 =
+**+2,864 B measured**, 964 B over the combined allowance (the PAC
+drivers, the DMA handler/gate/dump-capture path and the embassy
+GPIO AF setup for PB8/PB9/PB12/PB13/PB15). The projection absorbs
+it and stays 4,384 B under the ceiling, with 8,208 B main SRAM
+free below the DFU word. M3 evidence: `checks/h4_i2c.py --embassy`
+20/20 + PE retries + reload (strict-verified against the pinned
+4837afc fixture), `checks/audio_p5.py` copy/IRQ/PRIMASK accounting;
+both are wired into `rust/run check-embassy`.
 
 #### P3 slice result (W1, 2026-12-10)
 
@@ -264,13 +275,15 @@ the TIM7 `InterruptExecutor` with one spawned task, the patched
 endpoint read/write futures, and `BufferedUart` construction at the
 production buffer sizes.
 
-Missing call shapes, exactly (updated L4/M1): the L5 pump tasks
+Missing call shapes, exactly (updated L6/M3): the L5 pump tasks
 that own the USB and UART futures (this slice polls each future once
 and leaks the objects); the `BufferedUart` async read/write futures;
-PAC register touches inside the remaining stub drivers (I2C, SPI,
-ADC/DAC/EXTI, audio, CDC/UART — covered by the allowances above; the
-M1 platform types clock/flash/RTC/system are real since L4); and
-the P4 stack size. The assembly `__pre_init` landed with L4.
+PAC register touches inside the remaining stub drivers (SPI,
+ADC/DAC/EXTI, CDC/UART — covered by the allowances above; the
+M1 platform types clock/flash/RTC/system are real since L4, and
+I2C1 plus I2S2/audio are real PAC drivers since L6 in
+`src/i2c.rs`/`src/audio.rs`); and the P4 stack size. The assembly
+`__pre_init` landed with L4.
 Because the pump-task futures are still missing, **P3 is not
 claimed passed**; the arithmetic above is the slice evidence the
 next lane re-runs as those shapes land.

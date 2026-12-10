@@ -99,8 +99,10 @@ check_embassy() {
         # P3 slice: release link, then the plan M0 arithmetic on the
         # size-report numbers. L4/M1 landed its drivers, so its three
         # allowances (RTC 1,000 + flash 500 + clock/system 800 = 2,300 B)
-        # are replaced by the measured link delta in the figure below;
-        # 6,916 B of allowances remain for L5-L8 (board README table).
+        # are replaced by the measured link delta in the figure below.
+        # L6/M3 then landed I2C1 + I2S/audio (allowances 1,200 + 700 =
+        # 1,900 B, measured combined delta +2,864 B over the 122,904 B
+        # M1 slice); 5,016 B of allowances remain (board README table).
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
@@ -110,10 +112,10 @@ check_embassy() {
             echo "check-embassy: $size_out"
             flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
             free=$(echo "$size_out" | sed -n 's/.*free below DFU \([0-9]*\) B.*/\1/p' | head -1)
-            if [[ -n $flash && -n $free ]] && (( flash + 6916 <= 135168 && flash <= 128252 && free >= 2048 )); then
-                embassy_pass p3-slice-arithmetic "linked flash $flash B + 6,916 B remaining allowances = $((flash + 6916)) B <= 135,168 B; $free B main SRAM free (P3 not fully passed: missing call shapes are named in the board README)"
+            if [[ -n $flash && -n $free ]] && (( flash + 5016 <= 135168 && flash <= 130152 && free >= 2048 )); then
+                embassy_pass p3-slice-arithmetic "linked flash $flash B + 5,016 B remaining allowances = $((flash + 5016)) B <= 135,168 B; $free B main SRAM free (P3 not fully passed: missing call shapes are named in the board README)"
             else
-                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 128,252 B with 6,916 B outstanding, >= 2,048 B free)"
+                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 130,152 B with 5,016 B outstanding, >= 2,048 B free)"
             fi
             embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound runs below; Unicorn re-pointing still fails by name)"
         else
@@ -160,8 +162,21 @@ check_embassy() {
     else
         embassy_fail repoint-boot "boot.py --embassy failed or no Embassy ELF (needs BOOT_PYTHON with unicorn, as other Unicorn verbs)"
     fi
+    # M3 I2C oracle + P5 audio accounting: re-pointed and run on the
+    # Embassy ELF (checks/h4_i2c.py --embassy, checks/audio_p5.py).
+    # They print their own NOT-RUN items.
+    if [[ -n ${elf:-} && -f ${elf:-} ]] && "${BOOT_PYTHON:-python3}" -B checks/h4_i2c.py --embassy "$elf"; then
+        embassy_pass repoint-h4_i2c "h4_i2c.py --embassy ran on the Embassy ELF (20 cases, 14 PE=0 retries, 256/257 RELOAD wrap)"
+    else
+        embassy_fail repoint-h4_i2c "h4_i2c.py --embassy failed or no Embassy ELF (needs BOOT_PYTHON with unicorn, as other Unicorn verbs)"
+    fi
+    if [[ -n ${elf:-} && -f ${elf:-} ]] && "${BOOT_PYTHON:-python3}" -B checks/audio_p5.py "$elf"; then
+        embassy_pass p5-audio "audio_p5.py ran on the Embassy ELF (copy/race rejects, IRQ insn count, PRIMASK census, CPI-cap model; frozen cycle model named NOT-RUN inside)"
+    else
+        embassy_fail p5-audio "audio_p5.py failed or no Embassy ELF (needs BOOT_PYTHON with unicorn, as other Unicorn verbs)"
+    fi
     # Linked Unicorn harnesses: still hooked to ChibiOS symbols today.
-    for harness in transport boundary stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch h4_i2c; do
+    for harness in transport boundary stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch; do
         if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]] && grep -qi embassy "checks/$harness.py"; then
             embassy_fail "repoint-$harness" "checks/$harness.py mentions Embassy but this verb does not yet run it on the Embassy ELF; wire it (L9 queued item)"
         else
