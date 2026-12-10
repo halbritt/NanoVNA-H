@@ -134,11 +134,14 @@ Interface selection against `crates/vna-app` is compile-checked (with zero
   `fn start_console (`, wrong-feature builds across eras, missing hooks failing
   both integration features, live unset/empty ABI entry points on both the
   active target and pre-DMA `b4c28ab`, and the public `mutants` entry point on
-  reused/cached output directories). `tests/host-sim/run mutants` always runs
-  the normal build and ABI resolution path (and validates the cached C oracle
-  source) before invoking `check_mutants.py`, so reused or stale output
-  directories cannot execute a mismatched binary or overwrite `provenance.json`
-  with an unresolved or failed ABI.
+  reused/cached output directories and dirty working-tree C inputs).
+  `tests/host-sim/run mutants` always runs the normal Rust build and ABI
+  resolution path and unconditionally regenerates and validates the C oracle
+  from the actual selected inputs in a staging directory (publishing
+  `c-S0_m1-O2-1` only after `O2`x2, `O0`, `san`, and `expected/S0_m1.SHA256SUMS`
+  all match) before invoking `check_mutants.py`, so reused, stale, dirty, or
+  previously failed output directories cannot execute an audit on a mismatched
+  simulator or rejected C reference bundle.
 
 ## Meaning of a PASS
 

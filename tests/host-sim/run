@@ -272,16 +272,14 @@ prepare_t12a() {
         return
     fi
     local src="$OUT/refapp-src-${T12A_SHA:0:12}"
-    if [ ! -x "$src/tests/reference-app/run.sh" ]; then
-        rm -rf "$src" && mkdir -p "$src/rust/checks"
-        git -C "$repo" archive "$T12A_SHA" -- tests/reference-app tests/sim-models | tar -x -C "$src"
-        cat > "$src/rust/checks/c-baseline" <<EOF
+    rm -rf "$src" && mkdir -p "$src/rust/checks"
+    git -C "$repo" archive "$T12A_SHA" -- tests/reference-app tests/sim-models | tar -x -C "$src"
+    cat > "$src/rust/checks/c-baseline" <<EOF
 #!/usr/bin/env bash
 exec "$repo/rust/checks/c-baseline" "\$@"
 EOF
-        chmod +x "$src/rust/checks/c-baseline"
-        git -C "$src" init -q
-    fi
+    chmod +x "$src/rust/checks/c-baseline"
+    git -C "$src" init -q
     echo "$src/tests/reference-app/run.sh"
 }
 
@@ -289,8 +287,16 @@ run_c_oracle_s0_m1() {
     local refsh
     refsh=$(prepare_t12a)
     local bdir="$OUT/refapp-build"
-    local o2a="$OUT/c-S0_m1-O2-1" o2b="$OUT/c-S0_m1-O2-2" o0="$OUT/c-S0_m1-O0" san="$OUT/c-S0_m1-san"
-    rm -rf "$o2a" "$o2b" "$o0" "$san"
+    local stage="$OUT/c-S0_m1-staging"
+    local o2a="$stage/O2-1" o2b="$stage/O2-2" o0="$stage/O0" san="$stage/san"
+    # Invalidate prior C-oracle outputs, any legacy source marker, and refapp build before
+    # regenerating from the actual selected inputs; publish only after every check passes.
+    rm -rf "$OUT/c-S0_m1-O2-1" "$OUT/c-S0_m1-O2-1.stderr" "$OUT/c-S0_m1-O2-1.source" \
+           "$OUT/c-S0_m1-O2-2" "$OUT/c-S0_m1-O2-2.stderr" \
+           "$OUT/c-S0_m1-O0"   "$OUT/c-S0_m1-O0.stderr" \
+           "$OUT/c-S0_m1-san"  "$OUT/c-S0_m1-san.stderr" \
+           "$stage" "$bdir"
+    mkdir -p "$stage"
     REFAPP_BUILD="$bdir" "$refsh" build
     REFAPP_BUILD="$bdir" "$refsh" run O2 "$here/scenarios/S0_m1.scn" "$o2a"
     REFAPP_BUILD="$bdir" "$refsh" run O2 "$here/scenarios/S0_m1.scn" "$o2b"
@@ -300,11 +306,15 @@ run_c_oracle_s0_m1() {
     diff -u "$o2a/SHA256SUMS" "$o0/SHA256SUMS"  || die "S0_m1 O0 != O2"
     diff -u "$o2a/SHA256SUMS" "$san/SHA256SUMS" || die "S0_m1 san != O2"
     diff -u "$here/expected/S0_m1.SHA256SUMS" "$o2a/SHA256SUMS" || die "S0_m1 differs from expected/S0_m1.SHA256SUMS"
-    if [ "$USE_TREE" = "1" ]; then
-        printf 'working-tree:%s\n' "$HEAD_SHA" > "$OUT/c-S0_m1-O2-1.source"
-    else
-        printf 'pin:%s\n' "$T12A_SHA" > "$OUT/c-S0_m1-O2-1.source"
-    fi
+    mv "$o2a" "$OUT/c-S0_m1-O2-1"
+    mv "$o2b" "$OUT/c-S0_m1-O2-2"
+    mv "$o0"  "$OUT/c-S0_m1-O0"
+    mv "$san" "$OUT/c-S0_m1-san"
+    [ -f "$o2a.stderr" ] && mv "$o2a.stderr" "$OUT/c-S0_m1-O2-1.stderr"
+    [ -f "$o2b.stderr" ] && mv "$o2b.stderr" "$OUT/c-S0_m1-O2-2.stderr"
+    [ -f "$o0.stderr" ]  && mv "$o0.stderr"  "$OUT/c-S0_m1-O0.stderr"
+    [ -f "$san.stderr" ] && mv "$san.stderr" "$OUT/c-S0_m1-san.stderr"
+    rm -rf "$stage"
     say "C oracle S0_m1 verified (O2x2 == O0 == san == expected/S0_m1.SHA256SUMS)"
 }
 
@@ -664,27 +674,94 @@ verify_mutants_entry_point() {
         expected_hal="pin:$HAL_SHA"
     fi
 
-    # Negative control: cached OUT + incompatible explicit ABI must fail before audit and preserve prior provenance.
+    # Negative control 1: cached OUT + incompatible explicit ABI must fail before audit and preserve prior state.
     if [ "$HAS_VNA_APP" = "1" ] && { [ "$VNA_APP_ABI" = "integration-dma" ] || [ "$VNA_APP_ABI" = "integration" ]; }; then
         local other_abi="integration"
         [ "$VNA_APP_ABI" = "integration" ] && other_abi="integration-dma"
         local wrong_out="$OUT/mutants-ctrl-wrong" wrong_log="$OUT/mutants-ctrl-wrong.log" wrong_rc=0
         rm -rf "$wrong_out" && mkdir -p "$wrong_out"
-        cp "$OUT/host-sim-bin.path" "$OUT/provenance.json" "$OUT/c-S0_m1-O2-1.source" "$wrong_out/"
+        cp "$OUT/host-sim-bin.path" "$OUT/provenance.json" "$wrong_out/"
         cp -a "$OUT/c-S0_m1-O2-1" "$wrong_out/"
-        local prov_before
+        local prov_before c_sums_before
         prov_before=$(cat "$wrong_out/provenance.json")
+        c_sums_before=$(cat "$wrong_out/c-S0_m1-O2-1/SHA256SUMS")
         HOST_SIM_VNA_APP_ABI="$other_abi" HOST_SIM_OUT="$wrong_out" \
             "$here/run" "${tree_flag[@]}" mutants >"$wrong_log" 2>&1 || wrong_rc=$?
         [ "$wrong_rc" -ne 0 ] || die "cached mutants with incompatible ABI=$other_abi unexpectedly succeeded"
         [ ! -e "$wrong_out/mutant-check" ] || die "incompatible mutants created mutant-check before failing"
         [ "$(cat "$wrong_out/provenance.json")" = "$prov_before" ] \
             || die "failed incompatible mutants overwrote cached provenance.json"
-        say "mutants cached incompatible-ABI control verified ($other_abi rejected exit=$wrong_rc, no mutant-check, provenance preserved)"
+        [ "$(cat "$wrong_out/c-S0_m1-O2-1/SHA256SUMS")" = "$c_sums_before" ] \
+            || die "failed incompatible mutants altered cached c-S0_m1-O2-1/SHA256SUMS"
+        say "mutants cached incompatible-ABI control verified ($other_abi rejected exit=$wrong_rc, no mutant-check, provenance & C bundle preserved)"
     fi
 
-    # Positive control + full audit: poison OUT with a stale binary pointer & provenance (cross-era b4c28ab when available),
-    # then run the public `mutants` command to full completion and verify resolved binary identity and provenance.
+    # Negative control 2 (--use-tree): a working-tree C-oracle edit at the exact same HEAD must
+    # invalidate any cached bundle, fail golden validation before starting the audit, and keep
+    # failing on an identical retry in the same output directory.
+    if [ "$USE_TREE" = "1" ]; then
+        local dirty_repo="$OUT/mutants-ctrl-dirty-repo" dirty_out="$OUT/mutants-ctrl-dirty-out"
+        local dirty_log1="$OUT/mutants-ctrl-dirty-1.log" dirty_log2="$OUT/mutants-ctrl-dirty-2.log"
+        local dirty_rc1=0 dirty_rc2=0 common_git_dir
+        rm -rf "$dirty_repo" "$dirty_out"
+        mkdir -p "$dirty_repo" "$dirty_out"
+        git -C "$dirty_repo" init -q
+        common_git_dir=$(cd "$repo" && realpath "$(git rev-parse --git-common-dir)")
+        printf '%s/objects\n' "$common_git_dir" > "$dirty_repo/.git/objects/info/alternates"
+        git -C "$dirty_repo" update-ref --no-deref HEAD "$HEAD_SHA"
+        local copy_paths=(rust tests/host-sim tests/reference-app tests/sim-models)
+        [ -d "$repo/FatFs" ] && copy_paths+=(FatFs)
+        tar -C "$repo" --exclude='rust/target' -cf - "${copy_paths[@]}" | tar -C "$dirty_repo" -xf -
+        [ "$(git -C "$dirty_repo" rev-parse --verify HEAD)" = "$HEAD_SHA" ] \
+            || die "dirty-oracle scratch repo HEAD mismatch"
+        python3 -I -B - "$dirty_repo/tests/reference-app/glue/runner.c" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+orig = p.read_text("utf-8")
+needle = '  event("scenario %s", scenario_name);\n'
+if needle not in orig:
+    raise SystemExit("runner.c missing scenario event anchor")
+p.write_text(orig.replace(needle, needle + '  event("host-sim dirty-oracle control");\n', 1), "utf-8")
+PY
+        cp "$OUT/host-sim-bin.path" "$OUT/provenance.json" "$dirty_out/"
+        cp -a "$OUT/c-S0_m1-O2-1" "$dirty_out/"
+        printf 'working-tree:%s\n' "$HEAD_SHA" > "$dirty_out/c-S0_m1-O2-1.source"
+        mkdir -p "$dirty_out/mutant-check"
+        if [ "$ABI_EXPLICIT" = "0" ]; then
+            env -u HOST_SIM_VNA_APP_ABI HOST_SIM_OUT="$dirty_out" \
+                "$dirty_repo/tests/host-sim/run" --use-tree mutants >"$dirty_log1" 2>&1 || dirty_rc1=$?
+        else
+            HOST_SIM_VNA_APP_ABI="$VNA_APP_ABI" HOST_SIM_OUT="$dirty_out" \
+                "$dirty_repo/tests/host-sim/run" --use-tree mutants >"$dirty_log1" 2>&1 || dirty_rc1=$?
+        fi
+        [ "$dirty_rc1" -ne 0 ] || die "dirty working-tree C input unexpectedly passed mutants"
+        grep -qF 'S0_m1 differs from expected/S0_m1.SHA256SUMS' "$dirty_log1" \
+            || die "dirty working-tree C input did not fail golden S0_m1 validation"
+        [ ! -e "$dirty_out/c-S0_m1-O2-1" ] || die "failed C refresh left c-S0_m1-O2-1 published"
+        [ ! -e "$dirty_out/c-S0_m1-O2-1.source" ] || die "failed C refresh left legacy c-S0_m1-O2-1.source"
+        [ ! -e "$dirty_out/mutant-check" ] || die "failed C refresh left mutant-check present"
+        grep -qF 'host-sim dirty-oracle control' "$dirty_out/c-S0_m1-staging/O2-1/events.log" \
+            || die "dirty C-oracle staging output missing injected runner.c marker"
+
+        if [ "$ABI_EXPLICIT" = "0" ]; then
+            env -u HOST_SIM_VNA_APP_ABI HOST_SIM_OUT="$dirty_out" \
+                "$dirty_repo/tests/host-sim/run" --use-tree mutants >"$dirty_log2" 2>&1 || dirty_rc2=$?
+        else
+            HOST_SIM_VNA_APP_ABI="$VNA_APP_ABI" HOST_SIM_OUT="$dirty_out" \
+                "$dirty_repo/tests/host-sim/run" --use-tree mutants >"$dirty_log2" 2>&1 || dirty_rc2=$?
+        fi
+        [ "$dirty_rc2" -ne 0 ] || die "identical retry after failed C refresh unexpectedly passed mutants"
+        grep -qF 'S0_m1 differs from expected/S0_m1.SHA256SUMS' "$dirty_log2" \
+            || die "identical retry after failed C refresh did not fail golden S0_m1 validation"
+        [ ! -e "$dirty_out/c-S0_m1-O2-1" ] || die "failed C refresh retry left c-S0_m1-O2-1 published"
+        [ ! -e "$dirty_out/mutant-check" ] || die "failed C refresh retry created mutant-check"
+        rm -rf "$dirty_repo"
+        say "mutants dirty working-tree C-oracle & failed-retry controls verified (attempt1 exit=$dirty_rc1, retry exit=$dirty_rc2, no published bundle or mutant-check)"
+    fi
+
+    # Positive control + full audit: poison OUT with a stale Rust binary pointer/provenance AND
+    # a tampered C oracle bundle/legacy source marker, then run the public `mutants` command to
+    # full completion and verify binary identity, provenance, and fresh verified C bundle.
     if [ -f "$OUT/abi-ctrl-b4-default/host-sim-bin.path" ] && [ -f "$OUT/abi-ctrl-b4-default/provenance.json" ] && [ "$USE_TREE" = "1" ]; then
         cp "$OUT/abi-ctrl-b4-default/host-sim-bin.path" "$OUT/host-sim-bin.path"
         cp "$OUT/abi-ctrl-b4-default/provenance.json" "$OUT/provenance.json"
@@ -692,6 +769,8 @@ verify_mutants_entry_point() {
         printf '%s\n' "$OUT/stale-nonexistent-host-sim" > "$OUT/host-sim-bin.path"
         rm -f "$OUT/provenance.json"
     fi
+    printf '999999 stale-cache-poison\n' >> "$OUT/c-S0_m1-O2-1/events.log"
+    printf 'working-tree:%s\n' "$HEAD_SHA" > "$OUT/c-S0_m1-O2-1.source"
     rm -rf "$OUT/mutant-check"
     if [ "$ABI_EXPLICIT" = "0" ]; then
         env -u HOST_SIM_VNA_APP_ABI HOST_SIM_OUT="$OUT" "$here/run" "${tree_flag[@]}" mutants
@@ -704,8 +783,13 @@ verify_mutants_entry_point() {
         || die "public mutants provenance.json missing vna_app_abi=$VNA_APP_ABI"
     grep -q "\"hal_source\": \"$expected_hal\"" "$OUT/provenance.json" \
         || die "public mutants provenance.json missing hal_source=$expected_hal"
+    cmp -s "$here/expected/S0_m1.SHA256SUMS" "$OUT/c-S0_m1-O2-1/SHA256SUMS" \
+        || die "public mutants did not regenerate golden c-S0_m1-O2-1/SHA256SUMS"
+    ! grep -qF 'stale-cache-poison' "$OUT/c-S0_m1-O2-1/events.log" \
+        || die "public mutants retained poisoned c-S0_m1-O2-1/events.log"
+    [ ! -e "$OUT/c-S0_m1-O2-1.source" ] || die "public mutants left legacy c-S0_m1-O2-1.source"
     [ -d "$OUT/mutant-check" ] || die "public mutants did not create mutant-check"
-    say "public mutants entry point verified (stale/reused cache refreshed -> $expected_bin, vna_app_abi=$VNA_APP_ABI)"
+    say "public mutants entry point verified (stale Rust & C cache refreshed -> $expected_bin, vna_app_abi=$VNA_APP_ABI)"
 }
 
 case "${1:-}" in
@@ -717,7 +801,8 @@ case "${1:-}" in
         [ $# -eq 3 ] || die "usage: $0 [--use-tree] c-oracle SCENARIO OUTDIR"
         record_provenance
         refsh=$(prepare_t12a)
-        [ -x "$OUT/refapp-build/O2/refapp" ] || REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
+        rm -rf "$OUT/refapp-build"
+        REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
         REFAPP_BUILD="$OUT/refapp-build" "$refsh" run O2 "$2" "$3"
         ;;
     run-rust)
@@ -732,9 +817,9 @@ case "${1:-}" in
         stem=$(basename "$scn" .scn)
         c_dir="$OUT/cmp-c-$stem"
         r_dir="$OUT/cmp-rust-$stem"
-        rm -rf "$c_dir" "$r_dir"
+        rm -rf "$c_dir" "$r_dir" "$OUT/refapp-build"
         refsh=$(prepare_t12a)
-        [ -x "$OUT/refapp-build/O2/refapp" ] || REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
+        REFAPP_BUILD="$OUT/refapp-build" "$refsh" build
         REFAPP_BUILD="$OUT/refapp-build" "$refsh" run O2 "$scn" "$c_dir"
         r_rc=0
         "$bin" run --spi-timing zero-tick "$scn" "$r_dir" || r_rc=$?
@@ -757,11 +842,8 @@ case "${1:-}" in
         ;;
     mutants)
         build_and_test_rust
-        want_oracle="pin:$T12A_SHA"
-        [ "$USE_TREE" = "1" ] && want_oracle="working-tree:$HEAD_SHA"
-        if [ ! -f "$OUT/c-S0_m1-O2-1/SHA256SUMS" ] || [ "$(cat "$OUT/c-S0_m1-O2-1.source" 2>/dev/null || true)" != "$want_oracle" ]; then
-            run_c_oracle_s0_m1
-        fi
+        rm -rf "$OUT/mutant-check"
+        run_c_oracle_s0_m1
         bin=$(cat "$OUT/host-sim-bin.path")
         exec python3 -I -B "$here/py/check_mutants.py" \
             --c-dir "$OUT/c-S0_m1-O2-1" \
