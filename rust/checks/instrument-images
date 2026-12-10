@@ -82,13 +82,12 @@ def main():
             for elf, flags in ((h, []), (h4, ['--h4'])):
                 subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', elf,
                                 '--scenario', scenario, *flags], check=True)
-    subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', h4,
-                    '--scenario', 'dma-recovery', '--h4'], check=True)
-    subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', h4,
-                    '--scenario', 'scan', '--h4'], check=True)
+    for scenario in ('dma-recovery', 'scan', 'rf-recovery', 'rf-power-auto', 'rf-power-stale'):
+        subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', h4,
+                        '--scenario', scenario, '--h4'], check=True)
     subprocess.run([python, '-B', ROOT / 'checks/h4_exfat.py', h4], check=True)
     subprocess.run([python, '-B', ROOT / 'checks/h4_touch.py', h4], check=True)
-    print(f'Instrument links and 20 linked scenarios passed in {monotonic()-start:.1f} s')
+    print(f'Instrument links and 23 linked scenarios passed in {monotonic()-start:.1f} s')
 
 
 if __name__ == '__main__':

@@ -151,6 +151,18 @@ pub enum Admission {
 }
 
 impl CommandSpec {
+    pub(super) fn for_board(&'static self, board: &vna_hal::board::Capabilities) -> &'static Self {
+        static H4_POWER: CommandSpec = CommandSpec {
+            flags: WAIT | BREAK | SCRIPT,
+            ..COMMANDS[Command::Power as usize]
+        };
+        if self.command == Command::Power && board.max_points == crate::storage::H4_POINTS {
+            &H4_POWER
+        } else {
+            self
+        }
+    }
+
     pub fn name(&self) -> &'static [u8] {
         let start = usize::from(self.name_range & 511);
         let len = usize::from(self.name_range >> 9);

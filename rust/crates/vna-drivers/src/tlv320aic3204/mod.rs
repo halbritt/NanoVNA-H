@@ -1,6 +1,6 @@
 //! TLV320AIC3204 stereo audio codec driver over `vna_hal::I2c`.
 
-use vna_hal::{Address7, I2c, I2cError};
+use vna_hal::{Address7, I2c, I2cError, Monotonic, Ticks};
 
 /// Unshifted 7-bit I2C address of the TLV320AIC3204.
 pub const ADDRESS: Address7 = Address7::new(0x18).expect("valid 7-bit address");
@@ -46,11 +46,11 @@ const REG_39_IN3L_TO_RIGHT_N_10K: u8 = 1 << 2;
 
 /// Combined Page 0/1 init (`conf_data` + `conf_data_unmute`) for 8 MHz MCLK and 192 kHz fs.
 /// Each `(reg, val)` pair is sent as an individual 2-byte I2C transaction matching C.
+// Select Page 0 and issue a software reset.
+const RESET_PAIRS: &[u8] = &[0x00, 0x00, 0x01, 0x01];
+
 #[rustfmt::skip]
 const INIT_PAIRS: &[u8] = &[
-    // conf_data: Page 0 + SW reset
-    0x00, 0x00,
-    0x01, 0x01,
     // PLL clock: MCLK = 8.000 MHz * 12.2880 = 98.304 MHz
     0x04, 0x43,
     0x05, 0x91,
@@ -108,6 +108,16 @@ pub struct Tlv320Aic3204;
 impl Tlv320Aic3204 {
     /// Initialize the codec for 8 MHz MCLK and 192 kHz sample rate and unmute ADC channels.
     pub fn init<B: I2c>(i2c: &mut B) -> Result<(), I2cError> {
+        write_pairs(i2c, RESET_PAIRS);
+        write_pairs(i2c, INIT_PAIRS);
+        finish_i2c(i2c)
+    }
+
+    /// Initialize after the H4 synthesizer has provided the codec clock.
+    pub fn init_h4<B: I2c, M: Monotonic>(i2c: &mut B, clock: &M) -> Result<(), I2cError> {
+        write_pairs(i2c, RESET_PAIRS);
+        finish_i2c(i2c)?;
+        clock.delay(Ticks(Ticks::from_ms(1).0 + 1));
         write_pairs(i2c, INIT_PAIRS);
         finish_i2c(i2c)
     }

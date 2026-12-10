@@ -44,6 +44,7 @@ pub struct Signals {
     pub dma_wait_ticks: Cell<u32>,
     pub dma_waits: Cell<u32>,
     pub bus_down: Cell<bool>,
+    pub codec_select_nack: Cell<bool>,
     bus_error: Cell<Option<I2cError>>,
     pub idles: Cell<u32>,
     pub synth_writes: Cell<usize>,
@@ -72,6 +73,7 @@ pub struct Signals {
     pub lcd_commands: RefCell<Vec<u8>>,
     pub input: RefCell<VecDeque<u8>>,
     pub output: RefCell<Vec<u8>>,
+    pub acquisition_at_prompt: Cell<(usize, u32)>,
     pub usb_output_limit: Cell<usize>,
     pub usb_enabled: Cell<bool>,
     pub usb_generation: Cell<u32>,
@@ -116,6 +118,7 @@ impl Model {
                 dma_wait_ticks: Cell::new(0),
                 dma_waits: Cell::new(0),
                 bus_down: Cell::new(false),
+                codec_select_nack: Cell::new(false),
                 bus_error: Cell::new(None),
                 idles: Cell::new(0),
                 synth_writes: Cell::new(0),
@@ -144,6 +147,7 @@ impl Model {
                 lcd_commands: RefCell::default(),
                 input: RefCell::default(),
                 output: RefCell::default(),
+                acquisition_at_prompt: Cell::new((0, 0)),
                 usb_output_limit: Cell::new(usize::MAX),
                 usb_enabled: Cell::new(true),
                 usb_generation: Cell::new(0),
@@ -179,11 +183,12 @@ impl I2c for Model {
         if address.get() == 0x60 {
             self.0.synth_writes.set(self.0.synth_writes.get() + 1);
         }
-        if address.get() == 0x18 && bytes.first() == Some(&0x37) && bytes.len() == 5 {
+        let codec_select = address.get() == 0x18 && bytes.first() == Some(&0x37) && bytes.len() == 5;
+        if codec_select {
             self.0.codec_selections.borrow_mut().push(bytes[1]);
         }
         self.0.i2c_started.set(true);
-        if self.0.bus_down.get() {
+        if self.0.bus_down.get() || (codec_select && self.0.codec_select_nack.get()) {
             self.0.bus_error.set(Some(I2cError::Nack));
         }
     }
@@ -460,6 +465,12 @@ impl Cdc for Model {
         let mut output = self.0.output.borrow_mut();
         let count = src.len().min(self.0.usb_output_limit.get().saturating_sub(output.len()));
         output.extend_from_slice(&src[..count]);
+        if count != 0 && output.ends_with(b"ch> ") {
+            self.0.acquisition_at_prompt.set((
+                self.0.codec_selections.borrow().len(),
+                self.0.dma_callbacks.get(),
+            ));
+        }
         count
     }
 }
