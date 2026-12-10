@@ -231,18 +231,52 @@ point, or probe and the scope it covers:
   [S0_h4_rle8.scn](../../tests/host-sim/scenarios/S0_h4_rle8.scn) — on x86-64
   over modeled devices and validate the Rust bundles with
   [verify_f303.py](../../tests/host-sim/py/verify_f303.py) (`--mode s0-h4` and
-  `--mode rle8`, plus F072 substitution rejection and mutation controls). There
-  is no whole-app C host oracle for F303 and no F303 whole-app or I²C C-vs-Rust
-  parity.
-- **Compiled stock C capture-handler comparison.** Run
-  `tests/host-sim/run --use-tree verify-f303-capture-c` (or
-  `HOST_SIM_HAL_PIN=b4c28ab tests/host-sim/run verify-f303-capture-c`;
-  optional `HOST_SIM_STOCK_H4_ELF`, `ARM_GCC_BIN`, and `REFC_VENV` overrides
-  are documented in [tests/host-sim/run](../../tests/host-sim/run)) to execute
-  [verify_f303_capture_c.py](../../tests/host-sim/py/verify_f303_capture_c.py).
-  It runs compiled pinned stock F303 `H4.elf` (`cb6427c9`, checked by raw
-  load-image SHA-256 via `arm-none-eabi-objcopy`) `cmd_capture` and `cmd_color`
-  in Unicorn over modeled SPI1/GPIO/DMA1 `RAMRD` against the shared
+  `--mode rle8`, plus F072 substitution rejection and mutation controls). These
+  two x86-64 host-sim scenarios have no whole-app F303 C host oracle and
+  provide no whole-app or I²C C-vs-Rust comparison (`S0_h4` checks Rust
+  `i2c.trace` against `si5351_decode` only; `S0_h4_rle8` leaves `i2c.trace`
+  unchecked). Separately, [h4_i2c.py](../../rust/checks/h4_i2c.py) performs
+  transaction-level linked ARM comparison of production `vna_i2c_transfer` bus
+  traces against the checked-in later-C `4837afc` I²Cv2 oracle
+  ([tests/reference-c-h4-4837afc](../../tests/reference-c-h4-4837afc); see
+  [Reproduce the linked checks](#reproduce-the-linked-checks) and
+  `BRD-I2C`/`RET-I2C` in [Observations by row](#observations-by-row)), with the
+  documented length exception that Rust rejects empty transfers and supports
+  256/257-byte reload across both phases
+  ([h4_i2c.py](../../rust/checks/h4_i2c.py#L468-L486)) whereas the C
+  invalid-length case also rejects lengths above 255.
+- **Compiled stock C capture-handler comparison.**
+  [verify_f303_capture_c.py](../../tests/host-sim/py/verify_f303_capture_c.py)
+  (invoked via `tests/host-sim/run --use-tree verify-f303-capture-c` or
+  `HOST_SIM_HAL_PIN=b4c28ab tests/host-sim/run verify-f303-capture-c`) requires
+  three provisioned inputs checked in
+  [tests/host-sim/run](../../tests/host-sim/run#L699-L715): a prebuilt stock
+  F303 `H4.elf` from pinned C baseline `cb6427c` (`HOST_SIM_STOCK_H4_ELF`,
+  whose default points to a local cache under `reference-c/rp-t02/check-1/` and
+  fails if absent), GNU Arm Embedded `arm-none-eabi-objcopy` (`ARM_GCC_BIN`,
+  default `$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin`), and
+  the hash-pinned Python Unicorn venv built from
+  [tests/reference-c/requirements.txt](../../tests/reference-c/requirements.txt)
+  (`REFC_VENV`, default
+  `$HOME/.cache/nanovna-rust-port/reference-c/venv-<requirements hash>`). On a
+  provisioned host (see [tests/reference-c/README.md](../../tests/reference-c/README.md)
+  and [tests/reference-c/run.sh](../../tests/reference-c/run.sh)), build the
+  pinned stock ELF and Unicorn venv from the repository root and pass the built
+  `H4.elf` via `HOST_SIM_STOCK_H4_ELF` (under the 6 GiB / 3-job host rule):
+
+  ```sh
+  refc_dir="$HOME/.cache/build/nanovna-rust-port/reference-c/stock-h4"
+  REFC_BUILD_DIR="$refc_dir" tests/reference-c/run.sh build
+  HOST_SIM_STOCK_H4_ELF="$refc_dir/build/arm-F303/H4.elf" \
+    tests/host-sim/run --use-tree verify-f303-capture-c
+  ```
+
+  Set `ARM_GCC_BIN` or `REFC_VENV` if using non-default locations; for the
+  historical pre-DMA integration ABI, run
+  `HOST_SIM_HAL_PIN=b4c28ab HOST_SIM_STOCK_H4_ELF="$refc_dir/build/arm-F303/H4.elf" tests/host-sim/run verify-f303-capture-c`.
+  The check verifies the stock ELF's raw load-image SHA-256 via
+  `arm-none-eabi-objcopy`, then runs compiled stock F303 `cmd_capture` and
+  `cmd_color` in Unicorn over modeled SPI1/GPIO/DMA1 `RAMRD` against the shared
   Rust-rendered RGB565 frames from `S0_h4.scn` (raw `capture`) and
   `S0_h4_rle8.scn` (raw `capture`, `capture 1`, `capture rle`, unmapped
   fallback, and custom RLE8 captures, plus discriminating controls). That
