@@ -1,4 +1,13 @@
-"""Record and check the linked H4 instrument's I2C1 transactions."""
+"""Record and check the linked H4 instrument's I2C1 transactions.
+
+Default mode runs the retained H4 ELF (boot.run to vna_rust_main).
+--embassy runs the Embassy H4 ELF instead: boot.embassy_machine
+from the reset vector to the vna_embassy_platform_ready marker,
+where the M3 I2c1Port setup has loaded the init TIMINGR. Both
+modes then drive the same C-ABI vna_i2c_transfer /
+vna_i2c_working_timing symbols through the identical bus model,
+cases and expectations below.
+"""
 
 import argparse
 import hashlib
@@ -7,7 +16,7 @@ from pathlib import Path
 
 from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, arm_const as reg
 
-from boot import FLASH, TIMER, run
+from boot import FLASH, TIMER, embassy_machine, embassy_run_to, run
 
 CR1, CR2, TIMINGR, ISR, ICR, RXDR, TXDR = (
     0x40005400 + offset for offset in (0, 4, 16, 24, 28, 36, 40)
@@ -149,7 +158,9 @@ def transfer(uc, syms, bus, start_tick, tx, rn, *, address=0x60):
 
     clock = uc.hook_add(UC_HOOK_MEM_READ, tick, begin=syscnt, end=syscnt)
     # Call the same C ABI entry point as the Rust instrument's I2cPort.
-    sp = syms["__process_stack_end__"] - 16
+    # Retained images name the process stack end; the Embassy image
+    # has the single MSP stack end instead.
+    sp = syms.get("__process_stack_end__", syms.get("__stack_end__")) - 16
     txbuf, rxbuf = sp - 1024, sp - 512
     if tx:
         uc.mem_write(txbuf, tx)
@@ -282,8 +293,12 @@ def judge_case(observed):
     )
 
 
-def main(image, *, candidate_path=None, trace_path=None):
-    uc, syms = run(image, True, stop_at_instrument=True)
+def main(image, *, candidate_path=None, trace_path=None, embassy=False):
+    if embassy:
+        uc, syms, state, _rd, _wr = embassy_machine(image)
+        embassy_run_to(uc, syms, state, "vna_embassy_platform_ready")
+    else:
+        uc, syms = run(image, True, stop_at_instrument=True)
     init_timing = word(uc, TIMINGR)
     assert init_timing == TIMINGS[0]
     uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
@@ -529,5 +544,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--trace", type=Path, help="write observed register and payload traces"
     )
+    parser.add_argument(
+        "--embassy",
+        action="store_true",
+        help="run on the Embassy H4 ELF (reset to platform marker)",
+    )
     args = parser.parse_args()
-    main(args.image, candidate_path=args.candidate, trace_path=args.trace)
+    main(
+        args.image,
+        candidate_path=args.candidate,
+        trace_path=args.trace,
+        embassy=args.embassy,
+    )
