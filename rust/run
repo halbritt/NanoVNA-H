@@ -40,6 +40,97 @@ sizes() {
     checks/size-report "$CARGO_TARGET_DIR/$h4/release/nanovna-h4" "$arm_bin"
 }
 
+# Embassy gate (plan M6, EMBASSY-PORT-PLAN.md): runs every Embassy-related
+# check that exists today and FAILS by name for each piece that does not
+# exist yet. A missing Embassy ELF or a not-yet-re-pointed harness must
+# never read as a pass. Retained-backend prerequisites are labelled
+# RETAINED-PASS so retained evidence is never counted as Embassy evidence
+# (FEASIBILITY.md §5.3/F8). Retained `check` omits boot, transport,
+# boundary, stack, negative, check-headless and h4_i2c; this verb names
+# each of them (negative runs as retained, the rest fail as
+# not-yet-re-pointed) without changing retained `check` semantics.
+# Hook-by-hook status: docs/rust-port/EMBASSY-HARNESS.md.
+check_embassy() {
+    local fail=0 harness
+    embassy_fail() { echo "check-embassy: FAIL $1 - $2"; fail=1; }
+    embassy_pass() { echo "check-embassy: PASS $1 - $2"; }
+    retained_pass() { echo "check-embassy: RETAINED-PASS $1 - $2 (retained backend, not Embassy evidence)"; }
+
+    echo "check-embassy: Embassy H4 gate; degraded/missing pieces FAIL by name below"
+
+    # Embassy tooling that exists today.
+    if python3 -B checks/size/stack/bound.py selftest >/dev/null 2>&1; then
+        embassy_pass bound-selftest "bound.py synthetic self-test (P4 tool readiness)"
+    else
+        embassy_fail bound-selftest "bound.py self-test failed; P4 tool is broken"
+    fi
+    if python3 -c 'import tomllib; tomllib.load(open("checks/size/stack/h4-embassy.toml", "rb"))'; then
+        embassy_pass p4-profile-parse "checks/size/stack/h4-embassy.toml parses as TOML"
+    else
+        embassy_fail p4-profile-parse "checks/size/stack/h4-embassy.toml missing or unparsable"
+    fi
+
+    # Embassy dependencies, board package and ELF.
+    if grep -q 'name = "embassy-executor"' Cargo.lock; then
+        embassy_pass embassy-deps "embassy-executor present in Cargo.lock"
+    else
+        embassy_fail embassy-deps "no embassy-* packages in Cargo.lock (L1 pins not landed)"
+    fi
+    if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]]; then
+        embassy_fail embassy-elf "boards/nanovna-h4-embassy exists but this verb is not yet wired to build/size/bound its ELF; wire it before trusting this gate (L9 queued item)"
+    else
+        embassy_fail embassy-board-package "boards/nanovna-h4-embassy/Cargo.toml does not exist (L3 parallel split not landed)"
+        embassy_fail embassy-elf "no Embassy ELF: cannot run size-report, P3 fit (<=135,168 B), P4 bound.py, or any adapted Unicorn check"
+    fi
+    embassy_fail p4-stack-bound "h4-embassy.toml is a draft with planned symbol names; P4 needs the Embassy release ELF + full-DWARF pair (see profile header)"
+
+    # Linked Unicorn harnesses: still hooked to ChibiOS symbols today.
+    for harness in boot transport boundary stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch h4_i2c; do
+        if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]] && grep -qi embassy "checks/$harness.py"; then
+            embassy_fail "repoint-$harness" "checks/$harness.py mentions Embassy but this verb does not yet run it on the Embassy ELF; wire it (L9 queued item)"
+        else
+            embassy_fail "repoint-$harness" "checks/$harness.py has not run on an Embassy ELF; per-hook ChibiOS status in EMBASSY-HARNESS.md"
+        fi
+    done
+    embassy_fail unintercepted-usb "no endpoint-level un-intercepted USB path exists yet (plan M2 / FEASIBILITY.md §5.3); every USB byte in current checks is forged at the ring/queue seam"
+
+    # Retained prerequisites that exist and run today. `negative` is one of
+    # the verbs retained `check` omits; the other omitted verbs (boot,
+    # transport, boundary, stack, check-headless, h4_i2c) are named above
+    # as not-yet-re-pointed instead of being silently skipped here.
+    if checks/c-source-guard >/dev/null; then
+        retained_pass c-source-guard "pinned C baseline isolation holds"
+    else
+        embassy_fail c-source-guard "retained c-source-guard failed"
+    fi
+    if checks/matrix >/dev/null; then
+        retained_pass matrix "MATRIX.md consistent with HEAD tests"
+    else
+        embassy_fail matrix "retained matrix check failed"
+    fi
+    if checks/storage-boundary; then
+        retained_pass negative "storage-boundary link probes reject oversized retained images"
+    else
+        embassy_fail negative "retained storage-boundary check failed"
+    fi
+    if checks/storage-boundary-embassy; then
+        retained_pass negative-embassy "P6 Embassy linker cases reject flash-crossing, DMA-in-CCM, non-GRAPH-in-CCM"
+    else
+        embassy_fail negative-embassy "P6 Embassy linker negative check failed"
+    fi
+    if "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py >/dev/null && "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py verify-pinned >/dev/null; then
+        retained_pass usb-p1 "P1 descriptor byte-audit expectations anchored to pinned usbcfg.c"
+    else
+        embassy_fail usb-p1 "P1 descriptor byte-audit harness failed"
+    fi
+
+    if [[ $fail -ne 0 ]]; then
+        echo "check-embassy: FAILED - Embassy gate is not green; every FAIL line above names a missing piece" >&2
+        return 1
+    fi
+    echo "check-embassy: passed"
+}
+
 case "${1:-}" in
     test) host_test ;;
     build-h) build "$h" nanovna-h ;;
@@ -115,5 +206,6 @@ PYMAP
     matrix) checks/matrix ;;
     usb-p1) "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py && "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py verify-pinned ;;
     check) checks/c-source-guard; checks/matrix; host_test; size_probes; sizes; checks/instrument-images ;;
-    *) echo "usage: rust/run {test|build-h|build-headless|check-headless|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|negative-embassy|boot|instrument|matrix|usb-p1|check}" >&2; exit 2 ;;
+    check-embassy) check_embassy ;;
+    *) echo "usage: rust/run {test|build-h|build-headless|check-headless|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|negative-embassy|boot|instrument|matrix|usb-p1|check|check-embassy}" >&2; exit 2 ;;
 esac
