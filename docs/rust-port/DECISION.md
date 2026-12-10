@@ -1,6 +1,6 @@
 # Rust port: architecture decision memo
 
-Status: revision 5, 2026-12-08, by the campaign lead (Cairn campaign `nanovna-rust-port`).
+Status: revision 6, 2026-12-10. Revision 5 (2026-12-08) was by the campaign lead (Cairn campaign `nanovna-rust-port`). Revision 6 is in section 10: the owner approved the recommended answers to Q1, Q2, Q4 and Q5 of [EMBASSY-PORT-PLAN.md](EMBASSY-PORT-PLAN.md) section 5 on 2026-12-10, so the H4 Embassy port may proceed offline while sections 1 to 9 keep describing the retained backend that remains the shipping fallback until M8 passes.
 Revision 5a records the 1 ms board deadline for the audio wait in section 1.
 Revision 1 (`76efd81c`) was rejected by independent review R01 (Gemini 4 Neon). Revision 2 (`8251a1e`) was approved with required changes by review R02; revision 3 (`0371d49`) applied them and was approved by R03. Revision 4 (`bdef7b2`) replaced the cooperative executor with one thread and blocking calls, after the first size measurements and boundary review RV-A. Review R09 approved that direction with required changes; revision 5 applies them. Section 9 lists what changed in each revision.
 
@@ -103,9 +103,9 @@ The Rust-owned share remains the application: 73,873 of the 96,404 bytes of the 
 
 ## 3. Rejected and deferred alternatives
 
-1. **Pure-Rust board crates (revision 1 of this memo).** Better type-level ownership and no ChibiOS. Deferred, not built in this campaign. Reopen for one target only when that target has a board, a flashing authorization and instruments for I2S and timing, and when E1 and E5 show margin.
+1. **Pure-Rust board crates (revision 1 of this memo).** Better type-level ownership and no ChibiOS. Deferred, not built in this campaign. Reopen for one target only when that target has a board, a flashing authorization and instruments for I2S and timing, and when E1 and E5 show margin. *(Superseded for the H4 offline build only by revision 6, section 10: the Embassy board is built and verified offline, but it ships to no hardware and replaces nothing until M8.)*
 2. **Incremental replacement inside the C application (the study's sequence).** Each step adds FFI across application data structures and leaves the C architecture's ownership problems in place. The chosen split puts the single FFI seam at the hardware boundary instead.
-3. **Full `embassy-stm32` HAL.** Released 0.6.0 omits F303 I2S, and `stm32-metapac` 21.0.0 lacks the F303 I2S registers.
+3. **Full `embassy-stm32` HAL.** Released 0.6.0 omits F303 I2S, and `stm32-metapac` 21.0.0 lacks the F303 I2S registers. *(Revision 6 does not change this fact: the approved Embassy port uses `embassy-stm32` where it fits and PAC drivers where it does not, as [EMBASSY-PORT-PLAN.md](EMBASSY-PORT-PLAN.md) section 3 lists per peripheral.)*
 4. **RTIC.** RTIC runs priority tasks on one shared stack, so RAM is not the objection (revision 1 was wrong). It is not chosen because preemptive tasks make host scheduling non-deterministic and the retained ChibiOS interrupt setup already covers the hard-real-time parts.
 5. **Two preemptive threads as in C.** Keeps C's immediate console response in every state, but the console thread and the sweep thread then share the application state at arbitrary instructions. C tolerates those races; Rust would need locks or atomics around the state, and the harness could not control the interleavings. One thread with service points keeps the C dispatch rule without sharing.
 6. **Mechanical C-to-Rust translation.** Unsafe, untestable, keeps the ownership problems.
@@ -221,3 +221,22 @@ Changes from revision 4. Review R09 (record `e6252c51` v1; reviewer Gemini 4 Neo
 | LOW-1: measurement precision | Section 3 item 8, section 6, E5 and E7: corrected C display figures, console commit and probe share, reproduced and unreproduced figures marked, simulator limits |
 | Evidence after the review pin | Section 3 item 8, E1 and E5: the T01 boot and fixed-cost measurements, and the first blocking build of the whole boundary, which misses the E1 gate |
 | Found while the findings were checked | Section 1: the bundled drivers have no timed channel methods; the idle thread does not stop the core. Section 8: on F072 the ADC interrupt is at level 3, not above the audio interrupt. Section 3: `ui.o` is 22,558 B (revision 4 gave it in the wrong unit). E5: the gate is 16,368 B, the RAM below the DFU slot |
+
+## 10. Revision 6: H4 Embassy port may proceed offline (owner approved 2026-12-10)
+
+Revision 5 deferred pure-Rust board crates until the target had a board, a flashing authorization and instruments (sections 2 and 3). The feasibility study then showed that the H4 instrument fits with margin while the full F072 instrument cannot fit under any runtime ([FEASIBILITY.md](FEASIBILITY.md) sections 1 and 3), and the Embassy plan sequenced the work so that nothing needs hardware until M8. On 2026-12-10 the owner approved all four recommended answers in [EMBASSY-PORT-PLAN.md](EMBASSY-PORT-PLAN.md) section 5. This section records that decision. It supersedes only the hardware-first deferral, and only for building and verifying the H4 Embassy board offline. Every other rule in sections 1 to 9 stays in force for the retained backend, which remains the shipping fallback.
+
+| Question | Approved answer | What it settles |
+|---|---|---|
+| Q1: supersede the revision 5 hardware-first deferral now? | Yes, as this revision 6 | The H4 Embassy board may be built through M7 with no H4 on the bench. The retained ChibiOS backend must stay buildable and green on every commit until M8 hardware qualification passes. Backend deletion happens only in M9, after M8. |
+| Q2: byte-exact USB descriptors, or stock `embassy-usb`? | Byte-exact, through a small `[patch.crates-io]` fork of `embassy-usb 0.6.0` | The fork adds `UsbVersion::OneOne`, stalls the BOS request below USB 2.01, inserts the Call Management descriptor and exposes the endpoint addresses, as probe P1 must verify. Relaxing byte exactness needs a new owner decision. |
+| Q4: C FatFs and GCC 8.2.1 stay in the build? | Yes | The result is a ChibiOS-free board layer, not a C-free build. `vna-fatfs` keeps compiling the pinned C FatFs for writable exFAT with long filenames (section 3, item 7 is unchanged). A Rust exFAT rewrite is a separate decision and does not gate this port. |
+| Q5: H4 flash reserve? | 10,240 B of the 145,408 B application window, so a 135,168 B ceiling | The ceiling binds probe P3 (linked flash plus the remaining driver allowances) and the complete M6 ELF. A projection above the ceiling shrinks drivers first and reruns P3. It does not shrink the reserve without a new owner decision that records the new reserve in bytes. |
+
+Guards that this revision does not change:
+
+- **No default flip yet.** Revision 6 changes no production default. Flipping the offline H4 default to Embassy is M7 work, and deleting the retained backend is M9 work after M8 passes on hardware.
+- **No hardware authorization.** H4 flashing stays blocked until a board exists and the owner authorizes a named unit and image (section 8). The F072 headless authorization for Archon unit 400 covers only that unit and digest.
+- **F072 full standalone instrument stays stopped.** It overflows its 98,304 B window by 28,716 B at `ae6f6e50` (reproduced in the M0 re-pin, [E1-size.md](E1-size.md)), so standalone NanoVNA-H keeps shipping C firmware. This stop is also recorded in [EMBASSY-PORT-PLAN.md](EMBASSY-PORT-PLAN.md) sections 0 and 3.3 and in [FEASIBILITY.md](FEASIBILITY.md) finding F1. The F072 headless instrument and its Python client continue on the retained backend on their own schedule.
+- **Saved data and oracles stay pinned.** Saved-data layout and addresses, the pinned C sources for oracles, and the rule against regenerating fixtures from Rust output are unchanged.
+- **Go and no-go gates stay hard.** If P1 fails, or P3 projects above 135,168 B with no credible shrink path, the driver milestones stop and the question returns to the owner with numbers, as the plan states. Approval here is approval to run those probes, not a promise that they pass.
