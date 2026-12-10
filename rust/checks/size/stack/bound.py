@@ -792,9 +792,13 @@ class Image:
         self.names = names or {a: {labels[a]} for a in funcs}  # every symbol's demangled name
         self.by_name = defaultdict(list)
         for a in self.starts:
-            self.by_name[labels[a]].append(a)
-            if funcs[a][0] != labels[a]:
-                self.by_name[funcs[a][0]].append(a)
+            # Every symbol at this address names the same code: weak vector
+            # aliases (device.x EXTI1 -> DefaultHandler) must resolve by
+            # their own name so a profile can name handlers semantically
+            # and follow the address when a real handler replaces the alias.
+            for n in {labels[a], funcs[a][0]} | self.names.get(a, set()):
+                if a not in self.by_name[n]:
+                    self.by_name[n].append(a)
         self.code = defaultdict(list)
         self.it_blocks = defaultdict(dict)
         self.it_of = defaultdict(dict)
@@ -3537,8 +3541,8 @@ def main(argv):
 # ---- self-test: synthetic images, no ELF
 
 class FakeImage(Image):
-    def __init__(self, funcs, code, words=None, tables=None, mem=None):
-        self._index({a: v for a, v in funcs.items()}, {a: v[0] for a, v in funcs.items()})
+    def __init__(self, funcs, code, words=None, tables=None, mem=None, names=None):
+        self._index({a: v for a, v in funcs.items()}, {a: v[0] for a, v in funcs.items()}, names)
         for a, ins in code.items():
             self.code[a] = [(x, mn, canon(ops)) for x, mn, ops in ins]
         self._normalize_code()
@@ -3629,6 +3633,10 @@ def selftest():
     cyc = dict(code)
     cyc[L] = [(L, "push", "{r4, lr}"), (L + 2, "bl", f"{C:x} <c>"), (L + 6, "pop", "{r4, pc}")]
     raises("mutual recursion", lambda: bound(base, FakeImage(funcs, cyc, words)).run(), "recursion: ")
+    # alias names: a weak-alias symbol at leaf's address resolves as a root
+    alias_img = FakeImage(funcs, code, words,
+                          names={a: {v[0]} | ({"leaf_alias"} if a == L else set()) for a, v in funcs.items()})
+    check("root by alias name", bound({**base, "roots": ["root", "leaf_alias"]}, alias_img).run()["roots"]["leaf_alias"]["depth"], 8)
     # address keys
     check("site by address", bound({**base, "site": {hex(B + 12): {"targets": ["c"]}}}).resolved[0][3], [C])
     raises("stale address", lambda: bound({**base, "site": {hex(B + 10): {"targets": ["c"]}}}), "stale assumption")
