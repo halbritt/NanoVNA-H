@@ -400,10 +400,12 @@ python3 -B "$oracle_dir/py/verify.py" \
   `10.001 * 2**-24 * |gamma|` plus 1e-9 for text rounding. It also checks
   the exact binary header and length. The codec channel select on the
   modeled I2C bus assigns distinguishable tones to the reflection and
-  transmission segments; binary phases run with swapped tones, per-phase
-  codec-select counts equal the grid size per channel, and judge controls
-  reject swapped or stale channels, 4e-4 numeric drift, LF-only or
-  tab-delimited rows, and leading or trailing extra output.
+  transmission segments, and binary phases run with swapped tones. In phase
+  zero, the codec-select count per channel may equal the grid size or exceed
+  it by one while the boot sweep finishes its current point. In later phases,
+  the count equals the grid size for each channel. Judge controls reject
+  swapped or stale channels, 4e-4 numeric drift, LF-only or tab-delimited
+  rows, and leading or trailing extra output.
   Scope: H4 build or emulation `set` and `effect` for `CMD-scan` and
   `CMD-scan_bin`; `admission` stays with the host cells and queued-admission
   work, and the RF-failed scan path stays with `dma-recovery`. These cells
