@@ -11,7 +11,7 @@ from unicorn import arm_const as reg
 from boot import FLASH, RTC, TIMER, elapse_sleep, run
 from boundary import I2c
 from instrument_modal import ModalConsole, VERSION
-from instrument_rf import RfBus, RfRecovery
+from instrument_rf import RfBus, RfPower, RfRecovery
 from instrument_display import DisplayRecords
 from spi_model import SdCard, SpiDma
 from stack import disk_image
@@ -142,7 +142,9 @@ def experiment(
     path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
 ):
     dma_test = scenario == "dma-recovery"
-    rf_test = scenario == "rf-recovery"
+    rf_recovery_test = scenario == "rf-recovery"
+    rf_power_test = scenario.startswith("rf-power-")
+    rf_test = rf_recovery_test or rf_power_test
     assert h4 or not (dma_test or rf_test)
     uc, symbols = run(path, h4, stop_at_instrument=True)
     modal = ModalConsole(h4, scenario) if scenario in ("script-busy", "save-wait", "script-display", "script-display-uart") else None
@@ -271,8 +273,12 @@ def experiment(
     spi = SpiDma(uc, exchange)
     records = DisplayRecords(uc, symbols, spi) if modal and modal.display else None
     spi.submissions = deque(maxlen=256)
-    bus = RfBus(uc) if rf_test else I2c(uc, 0, addresses=(0x18, 0x60))
-    rf = RfRecovery(bus, symbols, card) if rf_test else None
+    bus = RfBus(uc, boot_nack=rf_recovery_test) if rf_test else I2c(uc, 0, addresses=(0x18, 0x60))
+    rf = None
+    if rf_recovery_test:
+        rf = RfRecovery(bus, symbols, card)
+    elif rf_power_test:
+        rf = RfPower(bus, symbols, scenario)
 
     def stack_write(machine, access, addr, size, value, arg):
         nonlocal scheduling
@@ -332,7 +338,7 @@ def experiment(
         "chSysHalt",
     ]
     ports = {symbols[n]: n for n in names}
-    if rf:
+    if rf_recovery_test:
         notice, = (addr for name, addr in symbols.items() if "saved_notice" in name)
         ports[notice] = "rf save notice"
     if scenario == "version":
@@ -788,7 +794,7 @@ if __name__ == "__main__":
     args.add_argument("--h4", action="store_true", help="use the STM32F303 board model")
     args.add_argument(
         "--scenario",
-        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait", "script-display", "script-display-uart", "dma-recovery", "rf-recovery"),
+        choices=("version", "capture", "queue-full", "sd-list", "script-busy", "save-wait", "script-display", "script-display-uart", "dma-recovery", "rf-recovery", "rf-power-auto", "rf-power-stale"),
         default="version",
     )
     args.add_argument(

@@ -337,6 +337,9 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
     fn synth_power(&mut self, drive: u8) {
         self.port.set_rf_power(drive);
     }
+    fn request_power(&mut self, value: u8) {
+        Device::request_power(self, value);
+    }
     fn set_frequency_offset(&mut self, offset: i32) {
         SynthControl::set_offset(self, offset);
     }

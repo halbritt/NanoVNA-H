@@ -143,13 +143,6 @@ fn vna_mode_text(index: u8) -> Option<[&'static [u8]; 2]> {
     })
 }
 
-/// `set_power`, main.c:757, with the synthesizer call that C makes inside it.
-fn set_power<const POINTS: usize, H: Host<POINTS>>(host: &mut H, value: u8) {
-    if let Some(drive) = host.app().set_power(value) {
-        host.synth_power(drive);
-    }
-}
-
 /// `ui_save_failed`, ui.c:855.
 fn save_failed<const POINTS: usize, H: Host<POINTS>>(host: &mut H) {
     message_box(host, Some(b"Error"), Some(b"Save failed"), 2000);
@@ -527,7 +520,7 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
         }
         cb::POWER_ACB => {
             let Some(b) = button else {
-                set_power(host, data);
+                host.request_power(data);
                 return;
             };
             group(b, app.props.power == data);
@@ -560,7 +553,7 @@ pub(crate) fn call<const POINTS: usize, H: Host<POINTS>>(
                     let power = app.props.calibration_power;
                     let (app, plot) = host.app_plot();
                     app.reset_sweep_frequency(plot);
-                    set_power(host, power);
+                    host.request_power(power);
                 }
                 return;
             };

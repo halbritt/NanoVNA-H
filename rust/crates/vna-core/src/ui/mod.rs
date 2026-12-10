@@ -346,6 +346,12 @@ pub trait Host<const POINTS: usize> {
 
     /// `si5351_set_power`, for the value that [`AppState::set_power`] returns.
     fn synth_power(&mut self, drive: u8);
+    /// Apply a drive requested by the power menu or the calibration range.
+    fn request_power(&mut self, value: u8) {
+        if let Some(drive) = self.app().set_power(value) {
+            self.synth_power(drive);
+        }
+    }
     /// `si5351_set_frequency_offset`. It sets `config.if_frequency`.
     fn set_frequency_offset(&mut self, offset: i32);
     /// `si5351_set_band_mode`.

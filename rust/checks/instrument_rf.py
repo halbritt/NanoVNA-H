@@ -11,9 +11,10 @@ SYNTH, CODEC = 0x60, 0x18
 
 
 class RfBus(I2c):
-    def __init__(self, uc):
+    def __init__(self, uc, *, boot_nack):
         super().__init__(uc, 6, addresses=(CODEC, SYNTH))
-        self.reject_address = SYNTH
+        self.reject_address = SYNTH if boot_nack else None
+        self.registers = {}
         self.selects_before_fault = None
         self.transfers = []
         self.timings = []
@@ -35,7 +36,10 @@ class RfBus(I2c):
             timing, = struct.unpack("<I", uc.mem_read(self.base + 0x10, 4))
             self.transfers.append((slave, count, timing, tick, self.failing, bytearray()))
         elif offset == 0x28:
-            self.transfers[-1][-1].append(value & 0xff)
+            slave, _, _, _, _, payload = self.transfers[-1]
+            payload.append(value & 0xff)
+            if slave == SYNTH and self.remaining == 0:
+                self.registers.update(enumerate(payload[1:], start=payload[0]))
 
     def reset_trace(self):
         self.transfers.clear()
@@ -43,10 +47,7 @@ class RfBus(I2c):
         self.sleeps.clear()
 
     def clk1(self, harmonic=1):
-        registers = {}
-        for slave, _, _, _, failed, payload in self.transfers:
-            if not failed and slave == SYNTH and payload:
-                registers.update(enumerate(payload[1:], start=payload[0]))
+        registers = self.registers
 
         def ratio(base):
             p3 = ((registers[base + 5] & 0xf0) << 12) | (
@@ -235,16 +236,20 @@ class RfRecovery:
             self.check_output(
                 self.generator["replayed_freq_hz"], self.generator["replayed_clk1_drive_bits"]
             )
-            bus.reset_trace()
-            usb.extend(b"power 3\r")
-        elif passes == 7:
-            reply(b"power 3")
-            assert len(bus.transfers) == self.generator["redundant_set_power_i2c_txns"]
             self.audio = True
             return "idle audio"
-        elif passes == 8:
+        elif passes == 7:
             self.audio = False
             assert wakeups > self.previous_wakeups + 1, "missing DMA verification"
+            assert bus.uc.mem_read(self.app + 5, 1) == b"\x00"  # DmaRecovery::Idle
+            bus.reset_trace()
+            usb.extend(b"power 3\r")
+        elif passes == 8:
+            reply(b"power 3")
+            assert len(bus.transfers) == self.generator["redundant_set_power_i2c_txns"], (
+                "redundant paused power transferred I2C after DMA verification", bus.transfers
+            )
+            print("H4 repeated power after DMA verification issued zero transfers", flush=True)
             bus.reject_address = SYNTH
             usb.extend(b"freq 50000000\r")
         elif passes == 9:
@@ -373,5 +378,102 @@ class RfRecovery:
             assert wakeups == self.previous_wakeups
             print("H4 UI saved existing CH0 and rejected missing CH1/time-domain exports before SD traffic or DMA",
                   flush=True)
+            return "done"
+        return None
+
+class RfPower:
+    """Drive the real paused console and power menu on a healthy H4 bootstrap."""
+
+    def __init__(self, bus, symbols, case):
+        self.bus = bus
+        self.app = symbols["T13_APP"]
+        self.config = symbols["config"]
+        self.properties = self.config - 16252
+        self.case = case
+        self.audio = False
+        self.pass_number = -1
+
+    def audio_started(self):
+        self.check_clk1(26_000_000, 0)
+
+    def before_audio_interrupt(self):
+        raise AssertionError("paused power probe unexpectedly acquired DMA")
+
+    def check_clk1(self, frequency, power):
+        actual, drive = self.bus.clk1()
+        assert abs(actual - frequency) < 1 and drive == power, (actual, drive, frequency, power)
+
+    def next_pass(self, passes, wakeups, usb, output):
+        self.pass_number = passes
+        bus = self.bus
+        app = self.app
+        assert wakeups == 0
+
+        def reply(command):
+            assert output.endswith(command + b"\r\nch> "), output[-500:]
+
+        def tap(x, y):
+            usb.extend(f"touch {x} {y}\rrelease\r".encode())
+
+        if passes == 0:
+            assert bus.uc.mem_read(self.properties + 31, 1) == b"\xff"  # Boot AUTO.
+            # Start before the first sweep, with acquisition held so the boot
+            # synth cache remains untouched until the shell consumes pause.
+            bus.uc.mem_write(app, b"\x00")
+            bus.reset_trace()
+            usb.extend(b"pause\r")
+            if self.case == "rf-power-stale":
+                usb.extend(b"power 1\rfreq 40000000\r")
+        elif self.case == "rf-power-auto":
+            if passes == 1:
+                reply(b"pause")
+                assert not bus.transfers
+                usb.extend(b"power 255\r")
+            elif passes == 2:
+                reply(b"power 255")
+                wrote_pll_reset = any(
+                    slave == SYNTH and data and data[0] == 177
+                    for slave, _, _, _, failed, data in bus.transfers if not failed
+                )
+                assert wrote_pll_reset, "clean boot AUTO did not program the paused synthesizer"
+                assert bus.uc.mem_read(self.config + 108, 1) == b"\x02"
+                # C 4837afc band_strategy_37H_SJWCH5351 selects 6 mA at 26 MHz.
+                self.check_clk1(26_000_000, 2)
+                print("H4 clean-boot AUTO moved CLK1 from 2 mA to 6 mA at 26 MHz", flush=True)
+                return "done"
+        elif passes == 1:
+            reply(b"freq 40000000")
+            self.check_clk1(40_000_000, 1)
+            bus.reset_trace()
+            usb.extend(b"resume\rpower 3\rpause\r")
+        elif passes == 2:
+            reply(b"pause")
+            assert bus.uc.mem_read(self.properties + 31, 1) == b"\x03"
+            assert not bus.transfers, "the running power request reached the hardware"
+            self.check_clk1(40_000_000, 1)
+            usb.extend(b"power 3\r")
+        elif passes == 3:
+            reply(b"power 3")
+            assert bus.transfers, "paused console skipped a stale hardware drive"
+            self.check_clk1(40_000_000, 3)
+            print("H4 paused console corrected stale CLK1 drive from 1 to 3 at 40 MHz", flush=True)
+            bus.reset_trace()
+            usb.extend(b"resume\rpower 1\rpause\r")
+        elif passes == 4:
+            reply(b"pause")
+            assert bus.uc.mem_read(self.properties + 31, 1) == b"\x01"
+            assert not bus.transfers
+            self.check_clk1(40_000_000, 3)
+            tap(140, 80)
+        elif passes == 5:
+            tap(450, 3 * 33 + 16)  # CALIBRATE in the top menu.
+        elif passes == 6:
+            tap(450, 38 + 19)  # POWER in the calibration menu.
+        elif passes == 7:
+            tap(450, 2 * 38 + 19)  # 4 mA, the stored value for drive bits 1.
+        elif passes == 8:
+            assert bus.transfers, "paused UI skipped a stale hardware drive"
+            self.check_clk1(40_000_000, 1)
+            print("H4 paused UI corrected stale CLK1 drive from 3 to 1 at 40 MHz", flush=True)
             return "done"
         return None
