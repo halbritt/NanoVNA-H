@@ -76,19 +76,47 @@ pub enum BusEvent {
     Suspended(bool),
 }
 
+/// Flush both rings on a bus reset, unconfigure or suspend,
+/// as the ChibiOS serial-USB hooks reset their queues on those
+/// events, so bytes from the old session cannot leak into the
+/// next one. This runs in the TIM7 device future; inside the
+/// joined TIM7 task the pumps are not running at this point in
+/// the poll, and the epoch bump makes the TX pump drop any
+/// packet it popped earlier. On the host (endpoint test) the
+/// same flush runs without a mask, single-threaded.
+fn flush_rings_on_bus_event() {
+    #[cfg(target_arch = "arm")]
+    critical_section::with(|_| {
+        vna_usb_rx_ring.flush();
+        vna_usb_tx_ring.flush();
+        FLUSH_EPOCH.fetch_add(1, Ordering::Relaxed);
+    });
+    #[cfg(not(target_arch = "arm"))]
+    {
+        vna_usb_rx_ring.flush();
+        vna_usb_tx_ring.flush();
+        FLUSH_EPOCH.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub fn on_bus_event(event: BusEvent) {
     match event {
         BusEvent::Reset => {
             BUS_CONFIGURED.store(false, Ordering::Release);
             BUS_SUSPENDED.store(false, Ordering::Release);
+            flush_rings_on_bus_event();
             bump_generation();
         }
         BusEvent::Configured(configured) => {
             BUS_CONFIGURED.store(configured, Ordering::Release);
+            if !configured {
+                flush_rings_on_bus_event();
+            }
             bump_generation();
         }
         BusEvent::Suspended(true) => {
             BUS_SUSPENDED.store(true, Ordering::Release);
+            flush_rings_on_bus_event();
             bump_generation();
         }
         BusEvent::Suspended(false) => {
