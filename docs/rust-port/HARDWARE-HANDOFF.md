@@ -3,7 +3,7 @@
 **Status:** Executable offline preflight ready; **physical H4 bench flashing remains BLOCKED** (`hw-h4-absent`, `hw-rust-write-auth`, `INDEX.md:15,46`).
 **Production firmware split (settled by owner, `INDEX.md:14,21-23,44-48`):**
 - **`NanoVNA-H4` (`STM32F303xC`):** Production Rust target (`nanovna-h4`, `--features instrument`).
-- **`NanoVNA-H` (`STM32F072xB`):** Remains on standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Analysis-only Rust links overflow F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:33,44`); exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization.
+- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. Separately, the landed experimental USB-only **headless F072 instrument + `nanovna_serial` v1 client** (`48e16fab` / `7f0b1c4c`, `27,160/98,304 B`) is handed off strictly in [§8](#8-experimental-headless-nanovna-h-f072--nanovna_serial-v1-offline-handoff--not-for-h4) below (**BLOCKED** pending explicit `hw-rust-write-auth`).
 
 **Integration base (`origin/master`):** `cb87dfd929068d304ae42dad351fc8780a1fff6f` (leaving `rust/` tree `18701b081cf1a9fa095ff025b5064a3d4a0ccedb` unchanged from `347543a7` / `1c3d1635`, adding `tests/host-sim/` F303 host-simulator updates and `INDEX.md` refreshes).
 **Pinned H4 firmware source revision:** `347543a711b7613e6eb7b1f5906113f22685f2bb` (tree `c685dab8`, merge parent `a0486d8c`, receipt `8f292cea`; historical `1c3d1635eef3c5bd3c09976ae2a2cdef8ed4a613` `INDEX.md` pin, `INDEX.md:12,23,483`).
@@ -369,9 +369,156 @@ All **133** H4-applicable rows in [MATRIX.md](MATRIX.md) (`149` total minus `16`
 
 ## 7. Historical `NanoVNA-H` (`F072`, serial `400`) archival record — **NOT for H4**
 
-Per the settled decision (`INDEX.md:14,21-23,44`), **`NanoVNA-H` (`STM32F072xB`) stays on standalone C (`cb6427c`)** and no Rust production flash is authorized on serial `400`. Existing bench unit captures are retained strictly as historical C / host-oracle evidence:
+Per the settled decision (`INDEX.md:14,21-23,46`), **`NanoVNA-H` (`STM32F072xB`) stays on standalone C (`cb6427c`)** in production; no Rust production flash is authorized on serial `400` without separate owner `hw-rust-write-auth` (for the separate landed experimental headless F072 instrument track, see [§8](#8-experimental-headless-nanovna-h-f072--nanovna_serial-v1-offline-handoff--not-for-h4)). Existing bench unit captures are retained strictly as historical C / host-oracle / rollback evidence:
 
 - **F072 serial `400` full flash backup (`131,072 B`, `0x08000000..0x08020000`, `2026-12-08 10:24:11`, `provenance.json:10-21`):** `~/.cache/build/NanoVNA-H/arch-bench-3602/original-full.bin` (SHA-256 `eed19df303df5991b0f36063f1d176d47ff7c26c48b30fbf9393bc703418850a`; copy durably to `~/nanovna-backups/sn400/F072-sn400-original-full-2026-12-08.bin`).
 - **Committed F072 storage & SD evidence (`tests/reference-c/evidence/F072/`, `provenance.json:2-100`):** `storage-area.bin` (`32,768 B` `0x08018000..0x08020000`, SHA-256 `16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2`; slots `0..1` valid, `2..4` erased, `config` SHA-256 `d007a1421eb443b8d42bf5d4e7ff9afa6ff9f2ca22f5db097a607c6e4901a667`), plus 5 SD fixture files (`BADCAL.CAL` `21 B` `afca0e30...`, `BADSNP.S1P` `229 B` `aecb4610...`, `HELLO.TXT` `27 B` `24f1580b...`, `SYN23.CMD` `170 B` `7e4d5256...`, `TEST1.S1P` `536 B` `a36ea56b...`).
 - **Pinned C baseline F072 rollback (`cb6427c`, `BASELINE.md:29-30`):** `H.bin` (`96,404 B`, SHA-256 `87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca`), `H.hex` (`271,227 B`, `636fccf4bfd35bb94a869c2386b471a9e78f806b5c563e6e8d38e4f3dcc88c97`).
-- **Closed / exploratory F072 Rust artifacts:** `f072-flash-fit` closed FAIL (`967e886`/`3d9e9d10` overflows `98,304 B`); `E8`/`A24` 4-slot layout and exploratory reports (`m9h352`, `ept0cw`, `8r6w99`) remain offline research only with no hardware-write authorization (`INDEX.md:14,33-35,44`).
+- **Closed / exploratory F072 Rust artifacts:** `f072-flash-fit` closed FAIL (`967e886`/`3d9e9d10` overflows `98,304 B`); `E8`/`A24` 4-slot layout and exploratory reports (`m9h352`, `ept0cw`, `8r6w99`) remain offline research only with no hardware-write authorization (`INDEX.md:14,35-36,46`).
+
+---
+
+## 8. Experimental Headless `NanoVNA-H` (`F072`) & `nanovna_serial` v1 Offline Handoff — **NOT for H4**
+
+**Status:** Offline emulation ready on `48e16fab650fa0f7f98ba8e1bd1ff6160f2b442e` (`7f0b1c4c755fd6ef0d08aeaadbf0549c8488579b` `INDEX.md` tip; unchanged `rust/` and `tools/nanovna-serial/`); **physical F072 bench flashing remains BLOCKED** (`hw-rust-write-auth`, `INDEX.md:11,15,46,48`). Before flashing any F072 unit, obtain explicit written owner authorization naming the physical `NanoVNA-H` (`STM32F072xB`) unit, exact revision (`48e16fab` / `7f0b1c4c`), and `.bin` digest `71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311`.
+
+> **F072 vs H4 hard boundary:** `nanovna-h --features headless` targets `STM32F072xB` (`131,072 B` = `128 KiB` total flash = `64*02Kg`, `0x08000000..0x0801FFFF`, `98,304 B` app + `32,768 B` five-slot storage at `0x08018000..0x0801FFFF`). It has **no LCD UI**, **no ASCII shell**, **no SD card**, **no FatFs** (`build.rs:212-213`), and **no F303 `RTC->BKP0R..4R` preservation prerequisite** in the stock F072 path. Never use any H4 (`256 KiB` / `128*02Kg` / `0x08023800`) artifact or check here, and never flash this `F072` image onto H4.
+
+### 8.1 Reviewed artifacts & protocol identity (`48e16fab` / `7f0b1c4c`, `a2fc86b3` v1)
+- **Firmware crate/profile ([rust/boards/nanovna-h/Cargo.toml:17](../../rust/boards/nanovna-h/Cargo.toml), [rust/boards/nanovna-h/headless.rs](../../rust/boards/nanovna-h/headless.rs)):** `cargo build --locked --release --target thumbv6m-none-eabi -p nanovna-h --features headless`. No `SOURCE_DATE_EPOCH` timestamp is embedded (`VERSION` `"1.2.50-h1"` is fixed unless `VERSION` is overridden; unset and `SOURCE_DATE_EPOCH=0` build identical outputs):
+
+| Artifact | Purpose / Limits | Bytes | SHA-256 |
+|---|---|---:|---|
+| Headless ELF (`nanovna-h`, `--features headless`) | Unicorn `2.1.4`, `bound.py --dwarf`, `linked_f072.py` | `176,472` | `752d0094290b5960d3bc3164896f07c1bede78fd42421be1622c3466e8c5aa54` |
+| `.text` raw section (`arm-none-eabi-objcopy -O binary --only-section=.text`) | Code identity | `24,816` | `7e981409bba3f35ba8e421ff0a5bc3365dcab522b2bf52c96c6e6920d373e884` |
+| **Flashable raw `.bin`** (`arm-none-eabi-objcopy -O binary`) | **Flash at `0x08000000` via `dfu-util -a 0` (`71,144 B` free below `0x08018000`)** | **`27,160`** | **`71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311`** |
+| Original `cb6427c` F072 C rollback (`BASELINE.md:29`) | App-only C restore (`96,404 B`, preserves `0x08018000..`); prefer verified full `131,072 B` unit backup below | `96,404` | `87858bc2ef8eb3e6d0f6618e4d4baaa6a2cf094024c75bd107204ce4a09c52ca` |
+
+- **SRAM layout (`build.rs:132,199-201`, `size-report`):** `ram0` is capped at `0x3ff0` (`16,368 B`, leaving `BOOT_FROM_SYTEM_MEMORY_MAGIC_ADDRESS` at `0x20003FF0..0x20003FFF`). Static data and alignment occupy `12,472 B`; `PSP` reserves `1,792 B` (`0x700`) and `MSP` `640 B` (`0x280`), totaling `14,904 B` (`__ram0_free__ = 0x20003a38`) and leaving `1,464 B` below the DFU word.
+- **Python package & framed wire v1 (`tools/nanovna-serial/pyproject.toml`, `protocol.py`, `client.py`, `__main__.py`, `a6a0194d` v1):** Installable package `nanovna-serial` (`0.1.0`, module `nanovna_serial`, CLI entry `nanovna-serial`, Python `>= 3.10`, `pyserial >= 3.5`). Every packet is COBS-encoded `(version=1, type, request_id:u16 LE, payload, crc16/CCITT-FALSE:u16 LE)` terminated by `0x00` (`192 B` max decoded). Operations: `HELLO (0x01)` -> `HELLO_REPLY (0x81: max_points u16, UTF-8 version)`; `SWEEP (0x02: start u32, stop u32, count u16; 600 Hz <= start <= stop <= 2,000,000,000 Hz, 1 <= count <= 101)` -> `DATA (0x82: first u16 + 1..8 records of <Iffff actual_hz, s11_re, s11_im, s21_re, s21_im)` + `DONE (0x83: total u16)`; `ERROR (0xff: 1 unsupported, 2 invalid args, 3 busy, 4 acquisition)`. Calibration capture, slot writes, and DFU entry (`reset dfu`) stay outside v1.
+
+### 8.2 Offline preflight reproduction (`INDEX.md:38-41,54`)
+Run in an isolated clean checkout under `48e16fab` / `7f0b1c4c` using SSD3 scratch storage and the `6 GiB` / `CARGO_BUILD_JOBS=3` limit. Note the environment split verified on this host: `BOOT_PYTHON` (`link-probe/venv`) provides `unicorn` (`2.1.4`) without `pyserial`, whereas system `python3` provides `pyserial` (`>= 3.5`) for unit tests and CLI wheel checks:
+```bash
+set -euo pipefail
+export F072_PREFLIGHT_ROOT="$HOME/.cache/build/nanovna-rust-port/f072-headless-preflight"
+export CARGO_TARGET_DIR="$F072_PREFLIGHT_ROOT/target"
+export ARM_GCC_BIN="$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin"
+export BOOT_PYTHON="$HOME/.cache/nanovna-rust-feasibility/link-probe/venv/bin/python"
+export CARGO_BUILD_JOBS=3
+unset VERSION || true
+rm -rf "$F072_PREFLIGHT_ROOT/linked-f072-out"
+mkdir -p "$F072_PREFLIGHT_ROOT"
+
+systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- ./rust/run check-headless
+
+headless_elf="$CARGO_TARGET_DIR/thumbv6m-none-eabi/release/nanovna-h"
+"$ARM_GCC_BIN/arm-none-eabi-objcopy" -O binary "$headless_elf" "$F072_PREFLIGHT_ROOT/headless-f072.bin"
+"$ARM_GCC_BIN/arm-none-eabi-objcopy" -O binary --only-section=.text "$headless_elf" "$F072_PREFLIGHT_ROOT/headless-f072.text.bin"
+printf '%s  %s\n' \
+  '752d0094290b5960d3bc3164896f07c1bede78fd42421be1622c3466e8c5aa54' "$headless_elf" \
+  '71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311' "$F072_PREFLIGHT_ROOT/headless-f072.bin" \
+  '7e981409bba3f35ba8e421ff0a5bc3365dcab522b2bf52c96c6e6920d373e884' "$F072_PREFLIGHT_ROOT/headless-f072.text.bin" \
+  | sha256sum --strict -c -
+
+(
+  cd tools/nanovna-serial
+  PYTHONPATH=src python3 -B -m unittest discover -s tests -v
+  PYTHONPATH=src "$BOOT_PYTHON" -B tests/linked_f072.py \
+    --elf "$headless_elf" --checks ../../rust/checks \
+    --artifacts "$F072_PREFLIGHT_ROOT/linked-f072-out"
+)
+```
+**Verified offline evidence (modeled Cortex-M0 emulation + host tests, NOT physical USB/RF/ROM):**
+- `check-headless`: `27,160 B` flash / `12,472 B` static SRAM; static `bound.py` (`h-headless.toml`) `PSP 1,140/1,792 B` (`1,072 + 68`), `MSP 380/640 B`, `28/28` indirect calls resolved (`7` jump tables); `headless_interop.py` verifies `rom_recovery` (`0x20003FF0=0xdeadbeef` and `GPIOA` `PA2` hold/release -> `0x1FFFC800`), `1/9/101`-pt sweeps, swapped S11/S21, `600 Hz..2 GHz` bounds, malformed/oversize/bad-version/CRC/truncated frames, `BUSY (3)`, RF NACK/stalled DMA (`4`), short write, USB generation-fence reconnect, `DamagedReply` (`ProtocolError`/`ResponseTimeout`), stack paint `PSP 1,072` / `MSP 280` (`exception depth 360`), and read-only `tests/reference-c/evidence/F072/storage-area.bin` (`16d85628...`) calibrated endpoints (`50 kHz`, `900 MHz`).
+- `tools/nanovna-serial`: `16/16` offline unit tests (`python3`) and `linked_f072.py` (`FragmentedLink` 3-byte writes, `101` pts `10–12 MHz` `S11 ≈ 0.500019`, `S21 ≈ 0.249997j`, CRC/truncated/acquisition faults, `8` distinct request IDs). Separately, review `a2fc86b3` v1 exercised the installed `nanovna-serial` CLI over a Linux PTY + `pyserial` `3.5` bridge to `LinkedF072`.
+
+### 8.3 Board binding, `131,072 B` backup, authorized flash, and slice verification
+Follow the exact §2.2/§2.3 safety model adapted to `STM32F072xB` (`128 KiB`, no `rtc-bkp.bin` precondition, physical power-cycle DFU exit):
+1. **Bind physical F072 across CDC and ROM DFU:** Attach only the target `NanoVNA-H`, verify OS topology (`dfu_port`) and `info` contains `STM32F072xB` (`101` pts, `320x240`), record unit serial (e.g. `f072-sn400` for bench serial `400`, USB DFU serial `FFFFFFFEFFFF`), enter DFU (`reset dfu`), and require `dfu-util -l` on `path="$dfu_port"` to report `alt=0`, `name="@Internal Flash  /0x08000000/64*02Kg"`. **Abort immediately if H4 `128*02Kg` (`256 KiB`) appears.**
+2. **Capture immutable two-read `131,072 B` backup (reuse §2.3 `cmp` + `chmod a-w` pattern):**
+```bash
+set -euo pipefail
+f072_serial="f072-<serial>"
+dfu_port="<usb-bus-port>"   # from dfu-util -l path="..." on bound F072 (@Internal Flash  /0x08000000/64*02Kg)
+f072_bak_dir="$HOME/nanovna-backups/$f072_serial"
+f072_bak_name="F072-$f072_serial-prerust-full-$(date +%F).bin"
+f072_read2="${f072_bak_name%.bin}.read2.bin"
+mkdir -p "$f072_bak_dir"
+
+dfu-util -l   # STOP unless path="$dfu_port" has alt=0 "@Internal Flash .../64*02Kg"
+dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:131072 -U "$f072_bak_dir/$f072_bak_name"
+dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:131072 -U "$f072_bak_dir/$f072_read2"
+cmp "$f072_bak_dir/$f072_bak_name" "$f072_bak_dir/$f072_read2"
+rm -f "$f072_bak_dir/$f072_read2"
+(
+  cd "$f072_bak_dir"
+  test "$(wc -c < "$f072_bak_name")" -eq 131072
+  sha256sum -- "$f072_bak_name" > "$f072_bak_name.sha256"
+  chmod a-w "$f072_bak_name" "$f072_bak_name.sha256"
+  sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
+  sha256sum --strict -c "$f072_bak_name.sha256"
+)
+# Record storage region digest (for bench serial 400 compare against §7 16d85628... / full eed19df3...)
+dd if="$f072_bak_dir/$f072_bak_name" bs=1 skip=$((0x18000)) count=32768 status=none | sha256sum | tee "$f072_bak_dir/baseline-storage.sha256"
+```
+3. **Authorized write (`27,160 B` app window) & readback of BOTH app and `32,768 B` storage (`0x08018000..0x0801FFFF`):**
+```bash
+set -euo pipefail
+F072_PREFLIGHT_ROOT="${F072_PREFLIGHT_ROOT:-$HOME/.cache/build/nanovna-rust-port/f072-headless-preflight}"
+headless_bin="$F072_PREFLIGHT_ROOT/headless-f072.bin"
+[[ -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
+(
+  cd "$f072_bak_dir"
+  test -f "$f072_bak_name" && test -f "$f072_bak_name.sha256"
+  test "$(wc -c < "$f072_bak_name")" -eq 131072
+  sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
+  sha256sum --strict -c "$f072_bak_name.sha256"
+)
+attempt_dir=$(mktemp -d "$f072_bak_dir/install.XXXXXXXX")
+printf '%s  %s\n' \
+  '71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311' "$headless_bin" \
+  | sha256sum --strict -c -
+dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000 -D "$headless_bin"
+dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:27160 -U "$attempt_dir/postflash-app.bin"
+dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08018000:32768 -U "$attempt_dir/postflash-storage.bin"
+printf '%s  %s\n' \
+  '71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311' "$attempt_dir/postflash-app.bin" \
+  | sha256sum --strict -c -
+dd if="$f072_bak_dir/$f072_bak_name" bs=1 skip=$((0x18000)) count=32768 status=none \
+  | cmp - "$attempt_dir/postflash-storage.bin"
+# Do NOT pass :leave on -U or -D /dev/null. Note physical F072 (`arch-bench-3602/post-leave-probe.log`)
+# can remain in DFU state(7)=dfuMANIFEST after `-s 0x08000000:leave` (LIBUSB_ERROR_PIPE); exit DFU ONLY after
+# both checks pass via physical power OFF/ON (BOOT0 normal / center lever released) until 0483:5740 enumerates.
+```
+
+### 8.4 Bench checks required on physical F072 (`nanovna-serial` v1 & unmodeled hardware)
+Because `LinkedF072` emulates USB CDC queues, ADC/I2S codec tones, I2C ACK/NACKs, and ROM handoff in Unicorn 2.1.4, **all items below remain physically `UNQUALIFIED` until observed on the hardware unit:**
+1. **Wire `v1` version & calibrated dual-channel sweeps (with `nanovna-serial` wheel in clean Python `>= 3.10` venv, exclusive CDC port):**
+   - `nanovna-serial --port "$cdc_port" version` -> prints `1.2.50-h1` (`HELLO` `max_points = 101`).
+   - `nanovna-serial --port "$cdc_port" sweep 1000000 5000000 101 > "$attempt_dir/sweep.csv"` -> header `frequency_hz,s11_real,s11_imag,s21_real,s21_imag`, `101` finite rows, distinct `s11` and `s21`.
+   - Using `NanoVNA.open(cdc_port, timeout=10)`, verify `1`, `9`, and `101` points over calibrated `50 kHz..900 MHz` (`slot 0` or RTC-selected slot at `0x08018000`) and full `600 Hz..2 GHz` bounds, plus local/`DeviceError(2)` rejection on invalid args (`count=0|102`, `start > stop`).
+2. **Physical USB & disconnect handling (`UNQUALIFIED` offline):** Real `0483:5740` CDC enumeration, no host `ModemManager` port contention, mid-sweep USB cable disconnect (`TransportError`/`ResponseTimeout` cleanly aborting without partial sweep return, close + reopen + new `HELLO`/`SWEEP`), `WRITE_TIMEOUT` (`100 ms`) stall recovery, and `DeviceError(3)` busy behavior under overlapping client requests.
+3. **Physical RF accuracy (`UNQUALIFIED` offline):** Compare headless `v1` `s11`/`s21` against stock C `cb6427c` (`H.bin`) across verified SMA OSLT / check standards on the same active calibration slot (`0x08018000`), verifying harmonic transitions (`threshold`) and real ADC/Si5351 signal behavior.
+4. **Physical ROM DFU recovery without wire `reset dfu` (`UNQUALIFIED` offline):** Because wire `v1` omits `reset dfu` and `--features headless` omits the ASCII shell, prove on hardware that holding **center lever push (`PA2`, released on DFU enumeration)** at power-on and/or asserting PCB **`BOOT0`** cleanly returns the flashed F072 headless unit to STM32 ROM DFU (`0483:df11`, `64*02Kg`) for restore.
+
+### 8.5 F072 full `131,072 B` restore plan & failure boundaries
+Apply the §2.3 boundaries to F072 (`131,072 B` target): **pre-write abort** leaves flash untouched (no write needed); **corrupt/mismatched backup or wrong basename/size** aborts before erase/write; **any interrupted write, failed `postflash` app/storage comparison, failed bench check, or end of session** requires full `131,072 B` restore from the immutable verified backup (`H.bin` `87858bc2...` restores app `0x08000000..0x08017FFF` only, not `0x08018000..` storage):
+```bash
+set -euo pipefail
+[[ -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
+(
+  cd "$f072_bak_dir"
+  test -f "$f072_bak_name" && test -f "$f072_bak_name.sha256"
+  test "$(wc -c < "$f072_bak_name")" -eq 131072
+  sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
+  sha256sum --strict -c "$f072_bak_name.sha256"
+)
+restore_dir=$(mktemp -d "$f072_bak_dir/restore.XXXXXXXX")
+dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000 -D "$f072_bak_dir/$f072_bak_name"
+dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:131072 -U "$restore_dir/restored-full.bin"
+cmp "$f072_bak_dir/$f072_bak_name" "$restore_dir/restored-full.bin"
+# Hold in DFU on cmp mismatch and retry into a fresh $restore_dir.
+# Only AFTER full 131,072 B cmp passes: perform physical OFF/ON power cycle (BOOT0 normal / lever released),
+# then confirm stock C restoration (`info` reports Version 1.2.50 STM32F072xB, LCD active, `cal`/`sweep` & storage match).
+```
