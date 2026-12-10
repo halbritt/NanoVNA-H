@@ -120,7 +120,7 @@ Coverage rules outside `## Console`:
 | UI-EXPERT | 0a21d8c rust/crates/vna-core/tests/t08c_menu.rs::menu_tree_matches_c_on_h<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::every_menu_item_matches_c<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::message_box_and_modes_match_c<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::every_measure_and_band_mode_matches_c<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::keypad_matches_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t08c_menu.rs::menu_tree_matches_c_on_h4<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::every_menu_item_matches_c<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::message_box_and_modes_match_c<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::every_measure_and_band_mode_matches_c<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::keypad_matches_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
 | UI-BRIGHT | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | 0a21d8c rust/crates/vna-core/tests/t08c_menu.rs::menu_tree_matches_c_on_h4<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::screens_match_c<br>CONTRACT 250deb0f rust/crates/vna-core/tests/t08c_events.rs::screens_match_c<br>250deb0f rust/crates/vna-core/tests/t08c_events.rs::every_menu_item_matches_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | Brightness control is H4-only. In screens_match_c's brightness_click_ends_the_steps helper, terminating cases (7dc1d0e:t08c_events.rs:2337–2377) compare brightness steps against C, while stored-push exit cases (:2379–2418, dt >= 500 ms click leaving a stored push, COMPAT.md:33 'Lever step loop with push stored' / `compat-lever-rule-long-tick`) are checked as CONTRACT on Rust. |
 | UI-RENORM | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | NOT APPLICABLE | Z renormalization is disabled in both builds. |
-| ACQ-SWEEP | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::solve_apply_and_interpolate_match_c<br>3e399d1 rust/crates/vna-core/tests/cal_golden.rs::cal_f072_matches_oracle_fixture<br>2e5a73e rust/crates/vna-core/tests/t06_sweep.rs::h_sweep_matches_c<br>3e399d1 rust/crates/vna-core/tests/t06_process.rs::delay_and_offset_match_the_firmware<br>71147be rust/crates/vna-core/tests/t06_state.rs::h_state_setters_match_c<br>2e5a73e rust/crates/vna-drivers/tests/t10_oracle.rs::h_f072_exact_i2c_trace_and_delays_match_c<br>3e399d1 rust/crates/vna-app/src/tests/oracle.rs::pinned_firmware_and_live_adapters_agree | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::solve_apply_and_interpolate_match_c<br>3e399d1 rust/crates/vna-core/tests/cal_golden.rs::cal_f303_matches_oracle_fixture<br>2e5a73e rust/crates/vna-core/tests/t06_sweep.rs::h4_sweep_matches_c<br>3e399d1 rust/crates/vna-core/tests/t06_process.rs::h4_delay_matches_the_firmware<br>3e399d1 rust/crates/vna-core/tests/t06_process.rs::h4_s21_offset_matches_the_firmware<br>71147be rust/crates/vna-core/tests/t06_state.rs::h4_state_setters_match_c<br>2e5a73e rust/crates/vna-drivers/tests/t10_oracle.rs::h4_f303_exact_i2c_trace_and_delays_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | H4 verifies Si5351 tuning, `cal_collect`/solve/interpolate, F303 cal-apply T02 exact-rational bounds (`cal_f303_matches_oracle_fixture`), and shipped/unfused H4 delay and S21 offset firmware vectors (`h4_delay_matches_the_firmware`, `h4_s21_offset_matches_the_firmware`). |
+| ACQ-SWEEP | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::solve_apply_and_interpolate_match_c<br>3e399d1 rust/crates/vna-core/tests/cal_golden.rs::cal_f072_matches_oracle_fixture<br>2e5a73e rust/crates/vna-core/tests/t06_sweep.rs::h_sweep_matches_c<br>3e399d1 rust/crates/vna-core/tests/t06_process.rs::delay_and_offset_match_the_firmware<br>71147be rust/crates/vna-core/tests/t06_state.rs::h_state_setters_match_c<br>2e5a73e rust/crates/vna-drivers/tests/t10_oracle.rs::h_f072_exact_i2c_trace_and_delays_match_c<br>3e399d1 rust/crates/vna-app/src/tests/oracle.rs::pinned_firmware_and_live_adapters_agree | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 0a21d8c rust/crates/vna-core/tests/t05_author.rs::solve_apply_and_interpolate_match_c<br>3e399d1 rust/crates/vna-core/tests/cal_golden.rs::cal_f303_matches_oracle_fixture<br>2e5a73e rust/crates/vna-core/tests/t06_sweep.rs::h4_sweep_matches_c<br>3e399d1 rust/crates/vna-core/tests/t06_process.rs::h4_delay_matches_the_firmware<br>3e399d1 rust/crates/vna-core/tests/t06_process.rs::h4_s21_offset_matches_the_firmware<br>71147be rust/crates/vna-core/tests/t06_state.rs::h4_state_setters_match_c<br>2e5a73e rust/crates/vna-drivers/tests/t10_oracle.rs::h4_f303_exact_i2c_trace_and_delays_match_c | IMPLEMENTED, NOT VERIFIED | UNIMPLEMENTED | UNIMPLEMENTED | H4 verifies Si5351 tuning, `cal_collect`/solve/interpolate, F303 cal-apply T02 exact-rational bounds (`cal_f303_matches_oracle_fixture`), and shipped/unfused H4 delay and S21 offset firmware vectors (`h4_delay_matches_the_firmware`, `h4_s21_offset_matches_the_firmware`). |
 | ACQ-RANGE | 71147be rust/crates/vna-core/tests/t06_state.rs::h_state_setters_match_c<br>2e5a73e rust/crates/vna-core/tests/t06_sweep.rs::h_sweep_matches_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h_settings_match_c<br>2e5a73e rust/crates/vna-drivers/tests/t10_oracle.rs::band_table_and_harmonic_levels_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 71147be rust/crates/vna-core/tests/t06_state.rs::h4_state_setters_match_c<br>2e5a73e rust/crates/vna-core/tests/t06_sweep.rs::h4_sweep_matches_c<br>0a21d8c rust/crates/vna-core/tests/t06_settings.rs::h4_settings_match_c<br>2e5a73e rust/crates/vna-drivers/tests/t10_oracle.rs::band_table_and_harmonic_levels_match_c | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED |  |
 | ACQ-DSP | 71147be rust/crates/vna-core/tests/dsp_golden.rs::matches_the_c_firmware<br>3e399d1 rust/crates/vna-core/tests/math_golden.rs::matches_the_c_firmware<br>CONTRACT 3e399d1 rust/crates/vna-core/tests/math_golden.rs::fft_f072_matches_oracle_fixture [effect] | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | 71147be rust/crates/vna-core/tests/dsp_golden.rs::matches_the_c_firmware<br>3e399d1 rust/crates/vna-core/tests/math_golden.rs::matches_the_c_firmware<br>3e399d1 rust/crates/vna-core/tests/math_golden.rs::fft_f303_matches_oracle_fixture | UNIMPLEMENTED | UNIMPLEMENTED | UNIMPLEMENTED | H checks F072 time-domain FFT against the oracle fixture built with fixed `rev_nibble` (`CONTRACT` `fft_f072_matches_oracle_fixture`, COMPAT.md:105 `compat-f072-fft`); remaining H/H4 operations compare against pinned C. |
 
@@ -229,8 +229,10 @@ Set `BOOT_PYTHON` to Python with Unicorn 2.1.4 and `ARM_GCC_BIN` to the GNU Arm
 Embedded tool directory. The default tool directory is
 `$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin`.
 
-- `rust/run instrument` links the production H4 image and exercises the eight
-  H4 scenarios in [instrument-images](../../rust/checks/instrument-images).
+- `rust/run instrument` links the production H4 image and exercises the
+  scenarios in [instrument-images](../../rust/checks/instrument-images): the
+  eight shared scenarios on both boards plus the H4-only `dma-recovery` and
+  `scan` scenarios.
   For one scenario, run `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario version`.
   Set `elf` to
   `$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4`.
@@ -336,6 +338,25 @@ python3 -B "$oracle_dir/py/verify.py" \
   exercises the library and Rust wrapper. Linked writable exFAT, RTC
   timestamp writes, close and detach failures, oscillator fallback and
   full flash erase and persistence remain open.
+- **`CMD-scan`, `CMD-scan_bin`, `ACQ-SWEEP`.** The linked H4-only `scan`
+  scenario in [instrument_stack.py](../../rust/checks/instrument_stack.py)
+  drives the production console on the linked ELF with modeled I2S audio:
+  `scan` and `scan_bin` at explicit start, stop, points and output mask 7 on
+  21-point and 401-point grids. It checks the frequency grid and order, text
+  and binary values against gamma computed in the scenario from the fed
+  integer samples with the C `dsp.c` accumulation and `calculate_gamma`
+  definitions (tolerance 5e-4, dominated by the int16 DSP table scale; the
+  T02 target-function bound applies to identical accumulator inputs), the
+  exact binary header and length, and the terminal prompt. The codec channel
+  select on the modeled I2C bus assigns distinguishable tones to the
+  reflection and transmission segments, and a channel-swap control scan plus
+  a swapped-expectation judge control prove the channels are not confused.
+  Scope: H4 build or emulation `set` and `effect` for `CMD-scan` and
+  `CMD-scan_bin`; `admission` stays with the host cells and queued-admission
+  work, and the RF-failed scan path stays with `dma-recovery`. These cells
+  keep `IMPLEMENTED, NOT VERIFIED` because the linked scenario is not an
+  active Rust test reference. Run it with
+  `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario scan`.
 - **`BRD-SWITCHES`, `RET-LIBGCC`.** `COMMON_OPTIONS` in
   [board.rs](../../rust/crates/vna-hal/src/board.rs) is an inventory.
   Use the separate feature rows for behavior evidence. The H4 production
