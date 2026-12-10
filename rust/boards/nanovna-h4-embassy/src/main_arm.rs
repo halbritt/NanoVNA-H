@@ -123,6 +123,7 @@ async fn transport_task() {
 /// executor (priority P4, set in src/clock.rs) is started here,
 /// before `vna_app::boot()` runs in `instrument()`, as plan
 /// lines 145 and 150 require.
+#[cfg_attr(feature = "size-probe", allow(dead_code))]
 fn transport(p: embassy_stm32::Peripherals, serial: &'static str, baud: u32) {
     use embassy_usb::class::cdc_acm::{CdcAcmClass, State};
     use embassy_usb::driver::EndpointAddress;
@@ -202,6 +203,7 @@ fn transport(p: embassy_stm32::Peripherals, serial: &'static str, baud: u32) {
 }
 
 #[cortex_m_rt::entry]
+#[cfg_attr(feature = "size-probe", allow(unreachable_code))]
 fn main() -> ! {
     use nanovna_h4_embassy::clock;
     // Startup interrupt mask (plan section 3.1): held across the RTC
@@ -254,6 +256,16 @@ fn main() -> ! {
     // the TIM7 executor started by `transport` can run. Interrupts
     // were disabled at the top of this function only.
     unsafe { cortex_m::interrupt::enable() }
+    // Probe image (checks/boundary.py --embassy): run the E5-style
+    // M4 cases against the real drivers instead of transport or
+    // the instrument. Not in any production feature set.
+    #[cfg(feature = "size-probe")]
+    {
+        let _ = &peripherals;
+        let _ = (serial, baud);
+        nanovna_h4_embassy::probe::run_loop();
+    }
+    #[cfg(not(feature = "size-probe"))]
     transport(peripherals, serial, baud);
     // Keep the layout-bearing statics live even in the no-instrument
     // link, so invariants.ld always binds to real symbols.

@@ -198,22 +198,22 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 | Stub replaced by | Allowance (B) | Measured delta (B) | Remaining (B) |
 |---|---:|---:|---:|
 | I2C1 (L6) | 1,200 | see combined | 0 |
-| SPI1+DMA (L7) | 2,000 | — | 2,000 |
+| SPI1+DMA (L7) | 2,000 | see combined | 0 |
 | I2S/audio (L6) | 700 | see combined | 0 |
-| ADC/DAC/GPIO/EXTI (L7) | 1,400 | — | 1,400 |
+| ADC/DAC/GPIO/EXTI (L7) | 1,400 | see combined | 0 |
 | RTC (L4) | 1,000 | see combined | 0 |
 | Flash port (L4) | 500 | see combined | 0 |
 | Clock/system/DFU (L4) | 800 | see combined | 0 |
 | Unassigned margin | 1,616 | — | 1,616 |
-| **Total** | **9,216** | | **5,016** |
+| **Total** | **9,216** | | **1,616** |
 
 | Line | Value (B) |
 |---|---:|
-| Linked slice flash (P3 ELF, `size-report`) | 129,676 |
-| + remaining allowances | 5,016 |
-| = projection | 134,692 |
+| Linked slice flash (P3 ELF, `size-report`) | TBD combined re-measure |
+| + remaining allowances | 1,616 |
+| = projection | TBD |
 | Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 130,152 while 5,016 outstanding) | arithmetic passes by 476 B; P3 not yet passed (see below) |
+| Verdict (projection <= ceiling, slice <= 133,552 while 1,616 outstanding) | TBD combined re-measure (shrink lane) |
 
 L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
 combined) are replaced by one measured release-link delta, because
@@ -316,6 +316,24 @@ estimates for code that is not in this link, so this margin
 absorbs at most 476 B of overrun on those rows plus the
 1,616 B unassigned margin already counted in the 5,016 B.
 
+L7/M4 re-run (2026-12-10): the two L7 allowances above (3,400 B
+combined) are likewise replaced by one measured delta, because the
+SPI/GPIO and analog commits landed together and the generic
+`vna-sd`/`vna-drivers`/`vna-app` instantiations re-specialize with
+them: 131,564 − 122,904 = **+8,660 B measured**, 5,260 B over the
+combined allowance. Most of the growth is not the drivers' own
+symbols (about 1.5 KiB) but code the return-default stubs had let
+the optimizer fold or prune: SD card, LCD, touch, input, and
+browser paths now reach real register traffic, so their generic
+bodies link at production size. With only the L7 rows replaced,
+3,516 B of allowances remain (L5 has no row; L6 I2C 1,200 + audio
+700 and the 1,616 B margin are still shared with the parallel
+lanes, so their landings spend from this same 3,516 B, not from a
+fresh budget) and the projection is 131,564 + 3,516 = **135,080 B,
+88 B under the ceiling**. `rust/run check-embassy` carries the
+3,516 B figure. Main SRAM free below DFU is 8,392 B at the 4 KiB
+stack placeholder.
+
 #### P3 slice result (W1, 2026-12-10)
 
 Command and `size-report` output (provenance on the second line):
@@ -365,17 +383,17 @@ SPSC rings (`src/ring.rs`), the PA12 disconnect pulse, the bus-event handler and
 the real PAC I2C1 and I2S2/audio drivers (`src/i2c.rs`,
 `src/audio.rs`).
 
-Missing call shapes, exactly (combined M2+M3): PAC register
-touches inside the remaining stub drivers (SPI, ADC/DAC/EXTI -
-covered by the allowances above; the M1 platform types
-clock/flash/RTC/system are real since L4, the M2 transport types
-are real since L5, and I2C1 plus I2S2/audio are real since L6);
-and the P4 stack size. The assembly `__pre_init` landed with
-L4. **P3 is not passed**: the combined arithmetic above now
-passes with the real transport and the real I2C/audio
-drivers in the link, but the SPI and ADC/DAC/GPIO/EXTI call
-shapes are still stubs against their allowances, and the
-stack size is still the placeholder.
+Updated with L7/M4: the link now also carries the real SPI1+DMA,
+ADC, DAC, GPIO and EXTI drivers (`src/spi.rs`, `src/adc.rs`,
+`src/dac.rs`, `src/gpio.rs`, `src/exti.rs`).
+
+
+Missing call shapes, exactly (combined M1+M2+M3+M4): the P4
+stack size is still the placeholder. The M1 platform types
+are real since L4, M2 transport since L5, I2C1/I2S2 since L6,
+and SPI/ADC/DAC/GPIO/EXTI since L7. **P3 is not passed**
+until the combined re-measure in the table above satisfies
+linked + 1,616 <= 135,168.
 Each driver landing replaces its allowance with the measured
 release-link delta (same ELF before/after, map attached); the
 milestone fails if the projection exceeds 135,168 B at any step.

@@ -361,6 +361,353 @@ def execute(path, h4):
     )
 
 
+# --- Embassy H4 re-point (M4): probe ELF built with size-probe ---
+# Same E5_COMMAND/E5_RESULT shape as the retained cases above, run
+# on the Embassy probe image (src/probe.rs) from its reset vector
+# through boot.embassy_machine. SPI cases reuse spi_model.SpiDma
+# and the retained status/phase observers; ADC gets the small
+# register model below. Cases 2-4/8/10 keep their retained
+# meanings, 9 is DAC CH2 only (the Embassy port has no CH1 user),
+# and 12-16 are the M4 analog additions. Everything else is
+# printed NOT-RUN by name at the end, never silently skipped.
+
+
+class AdcModel:
+    """ADC1/ADC2 readiness + scripted DR values for the probe ELF."""
+
+    bases = (0x50000000, 0x50000100)
+
+    def __init__(self, uc, wr):
+        self.script = []
+        self.reads = 0
+        self.isr_seed = 0
+        self.hooks = []
+        for base in self.bases:
+            self.hooks += [
+                uc.hook_add(
+                    UC_HOOK_MEM_READ, self._isr, begin=base, end=base
+                ),
+                uc.hook_add(
+                    UC_HOOK_MEM_READ, self._cr, begin=base + 8, end=base + 8
+                ),
+                uc.hook_add(
+                    UC_HOOK_MEM_READ, self._dr, begin=base + 0x40, end=base + 0x40
+                ),
+            ]
+        self._wr = wr
+
+    def _isr(self, uc, access, addr, size, value, arg):
+        # ADRDY | EOC always ready; isr_seed carries AWD1 for the
+        # direct handler call.
+        self._wr(addr, self.isr_seed | 1 | (1 << 2))
+
+    def _cr(self, uc, access, addr, size, value, arg):
+        v = int.from_bytes(uc.mem_read(addr, 4), "little")
+        self._wr(addr, v & ~(1 << 31) & ~(1 << 4))  # ADCAL, ADSTP done
+
+    def _dr(self, uc, access, addr, size, value, arg):
+        self.reads += 1
+        v = self.script.pop(0) if self.script else 0
+        self._wr(addr, v)
+
+
+def embassy_boundary(path):
+    from boot import embassy_machine, embassy_run_to
+
+    uc, syms, state, rd, wr = embassy_machine(path)
+    done = []
+    adc = AdcModel(uc, wr)
+    # EXTI PR is write-one-to-clear; SWIER raises pending bits. A
+    # shadow holds the true value because a write hook runs before
+    # the CPU write lands and would otherwise be overwritten by it;
+    # the read hook restores the shadow for every CPU read.
+    exti_pr, exti_swier = 0x40010414, 0x40010410
+    pr_shadow = {"v": 0}
+    uc.hook_add(
+        UC_HOOK_MEM_READ,
+        lambda u, a, addr, s, v, x: wr(exti_pr, pr_shadow["v"]),
+        begin=exti_pr,
+        end=exti_pr,
+    )
+    uc.hook_add(
+        UC_HOOK_MEM_WRITE,
+        lambda u, a, addr, s, v, x: pr_shadow.__setitem__(
+            "v", pr_shadow["v"] & ~v
+        ),
+        begin=exti_pr,
+        end=exti_pr,
+    )
+    uc.hook_add(
+        UC_HOOK_MEM_WRITE,
+        lambda u, a, addr, s, v, x: pr_shadow.__setitem__(
+            "v", pr_shadow["v"] | v
+        ),
+        begin=exti_swier,
+        end=exti_swier,
+    )
+    ifcr_writes, rstr_writes = [], []
+    uc.hook_add(
+        UC_HOOK_MEM_WRITE,
+        lambda u, a, addr, s, v, x: ifcr_writes.append(v),
+        begin=0x40020004,
+        end=0x40020004,
+    )
+    uc.hook_add(
+        UC_HOOK_MEM_WRITE,
+        lambda u, a, addr, s, v, x: rstr_writes.append(v),
+        begin=0x4002100C,
+        end=0x4002100C,
+    )
+    embassy_run_to(uc, syms, state, "vna_embassy_probe_ready")
+    # Step over the marker (a compiler fence only) so its stop hook
+    # does not refire on every case resume.
+    uc.reg_write(reg.UC_ARM_REG_PC, uc.reg_read(reg.UC_ARM_REG_LR))
+    done.append("probe boot: reset -> platform -> M4 drivers constructed")
+
+    # NVIC readback at rest: CH2/3 masked by the M1 sequence (ICER
+    # writes recorded by boot.embassy_machine), CH4 at P3 0x30.
+    masked = 0
+    for a, v in state["icer"]:
+        if a == 0xE000E180:
+            masked |= v
+    assert masked & (1 << 12) and masked & (1 << 13), "DMA CH2/3 not masked"
+    assert uc.mem_read(0xE000E400 + 14, 1)[0] == 0x30, "DMA CH4 priority != 0x30"
+    assert rd(0x4002001C) & 0b1110 == 0 and rd(0x40020030) & 0b1110 == 0, (
+        "SPI DMA interrupt sources enabled at rest"
+    )
+    done.append("NVIC at rest: CH2/3 masked, sources off, CH4 priority byte 0x30")
+
+    saved = uc.context_save()
+    regions = [(0x20000000, 0xA000), (TIMER, 0x30000), (0x48000000, 0x800),
+               (0x50000000, 0x400), (0x10000000, 0x2000)]
+    snapshot = [(base, bytes(uc.mem_read(base, size))) for base, size in regions]
+
+    saved_pr = pr_shadow["v"]
+
+    def restore():
+        uc.context_restore(saved)
+        for base, data in snapshot:
+            uc.mem_write(base, data)
+        pr_shadow["v"] = saved_pr
+
+    uc.hook_add(
+        UC_HOOK_MEM_READ,
+        lambda u, a, addr, s, v, x: wr(addr, (rd(addr) + 257) & 0xFFFF_FFFF),
+        begin=TIMER + 0x24,
+        end=TIMER + 0x24,
+    )
+    uc.hook_add(
+        UC_HOOK_MEM_WRITE,
+        lambda u, *a: u.emu_stop(),
+        begin=syms["E5_RESULT"],
+        end=syms["E5_RESULT"],
+    )
+
+    def run_case(case):
+        wr(TIMER + 0x24, 0xFFFF_F000)
+        wr(syms["E5_RESULT"], 0)
+        wr(syms["E5_COMMAND"], case)
+        uc.emu_start(uc.reg_read(reg.UC_ARM_REG_PC) | 1, FLASH, count=2_000_000)
+        assert rd(syms["E5_RESULT"]) == 1, (
+            case,
+            hex(uc.reg_read(reg.UC_ARM_REG_PC)),
+        )
+
+    def spi_case(case):
+        restore()
+        ifcr_writes.clear()
+        rstr_writes.clear()
+        wire, phases, cpu_sent = [], [], bytearray()
+        box = {"tail": 0, "rx_pending": False, "latched_at": None}
+
+        def exchange(chip, data, read):
+            assert chip == "display", chip
+            wire.append(data)
+            if len(data) == 2048:
+                box["tail"], box["rx_pending"] = 3, True
+            return data.lower() if read else b"\xff" * len(data)
+
+        dma = SpiDma(uc, exchange)
+        dma.hold = case == 3
+        # Seed CH4 (audio, L6) flags: SPI must never clear them.
+        wr(0x40020000, rd(0x40020000) | 0xF000)
+
+        def status(u, access, addr, size, value, arg):
+            wr(addr, 2 | (128 if box["tail"] else 0)
+               | (1 if box["rx_pending"] and not box["tail"] else 0))
+            if box["tail"]:
+                box["tail"] -= 1
+
+        def phase(u, access, addr, size, value, arg):
+            phases.append(value)
+            if case in (3, 4) and value == 2:
+                box["latched_at"] = rd(TIMER + 0x24)
+            if value == 4:
+                assert rd(TIMER + 0x24) == box["latched_at"], "faulted op waited"
+                dma.hold = False
+            if value == 1 and case == 10:
+                assert cpu_sent == b"CC" and dma.pending
+                n, source = dma.submissions[-1][:2]
+                assert n == 1 and 0x20000000 <= source < 0x2000A000, (
+                    "CCM tail not bounced through SRAM"
+                )
+                assert source == syms["vna_spi_ccm_tail"]
+            elif value == 1 and case != 4:
+                assert dma.selected == {"display"} and dma.pending
+                assert dma.submissions[-1][:2] == (2048, syms["spi_buffer"])
+                assert uc.mem_read(syms["spi_buffer"] + 2048 + 7, 1) == b"\x5a"
+            else:
+                assert (
+                    not box["tail"]
+                    and not box["rx_pending"]
+                    and not rd(TX) & 1
+                    and not rd(RX) & 1
+                ), f"phase {value} reached before the Drop join (BSY/RXNE)"
+
+        hooks = [
+            uc.hook_add(UC_HOOK_MEM_READ, status, begin=SPI + 8, end=SPI + 8),
+            uc.hook_add(
+                UC_HOOK_MEM_READ,
+                lambda *a: box.__setitem__("rx_pending", False),
+                begin=SPI + 12,
+                end=SPI + 12,
+            ),
+            uc.hook_add(
+                UC_HOOK_MEM_WRITE,
+                lambda u, a, addr, s, v, x: (
+                    cpu_sent.append(v & 0xFF),
+                    box.__setitem__("rx_pending", True),
+                ),
+                begin=SPI + 12,
+                end=SPI + 12,
+            ),
+            uc.hook_add(
+                UC_HOOK_MEM_WRITE, phase,
+                begin=syms["PROBE_PHASE"], end=syms["PROBE_PHASE"],
+            ),
+        ]
+        run_case(case)
+        for h in hooks:
+            uc.hook_del(h)
+        assert not dma.selected, "chip select left low"
+        assert not (rd(RX) | rd(TX)) & 1, "DMA channel left enabled"
+        assert all(v & 0xF000 == 0 for v in ifcr_writes), (
+            f"SPI cleared CH4 flags: {ifcr_writes}"
+        )
+        assert rd(0x40020000) & 0xF000 == 0xF000, "seeded CH4 flags disturbed"
+        dma.close()
+        return wire, phases, cpu_sent
+
+    wire, phases, _ = spi_case(2)
+    assert phases == [1, 2, 3] and wire == [b"\xa5" * 2048, b"\x12\x34" * 3, b"ABC"]
+    done.append("SPI case 2: start_write overlap, Drop join while BSY/RXNE pending, 16-bit fill, in-place exchange")
+    wire, phases, _ = spi_case(3)
+    assert phases == [1, 2, 4] and wire == [b"OK"]
+    assert any(v & (1 << 12) for v in rstr_writes), "timeout did not RCC-reset SPI1"
+    done.append("SPI case 3: bounded timeout, fault latch, CS high, 0xFF faulted reads (in probe), SPI1 RCC reset, recovery write")
+    wire, phases, _ = spi_case(4)
+    assert phases == [1, 2, 4] and wire == [b"OK"]
+    done.append("SPI case 4: SD-selection display misuse latches fault, no wire traffic until recovery")
+    wire, phases, cpu = spi_case(10)
+    assert phases == [1, 2] and cpu == b"CC" and wire == [b"M"]
+    done.append("SPI case 10: CCM CPU-prefix + vna_spi_ccm_tail SRAM bounce for the final DMA byte")
+
+    restore()
+    run_case(8)
+    done.append("EXTI case 8: 4-entry timestamp ring order + overflow reported before queued edges")
+    # Direct vector call: EXTI1 clears only its own pending bit.
+    restore()
+    pr_shadow["v"] = 0b1110
+    direct = uc.context_save()
+    uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+    uc.emu_start(syms["EXTI1"] | 1, FLASH, count=6000)
+    assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+    assert pr_shadow["v"] == 0b1100, hex(pr_shadow["v"])
+    uc.context_restore(direct)
+    done.append("DIRECT EXTI1 vector: clears PR1 only (PR2/PR3 preserved)")
+
+    restore()
+    run_case(9)
+    assert rd(0x40007414) == 0x123, hex(rd(0x40007414))
+    assert rd(0x40007400) & (1 << 16), "DAC CH2 not enabled (CR EN2)"
+    done.append("DAC case 9: DAC1_CH2 write masks to 12 bits (0x9123 -> DHR12R2 0x123)")
+
+    restore()
+    uc.mem_write(0x1FFFF7BA, struct.pack("<H", 1500))
+    offset = struct.unpack("<h", uc.mem_read(syms["config"] + 24, 2))[0]
+    adc.script = [2000, 1500] * 16
+    adc.reads = 0
+    run_case(12)
+    expected = ((3300 * 2 * 2000) >> 12) * 1500 // 1500 + offset
+    assert rd(syms["PROBE_VALUE"]) == expected == rd(syms["PROBE_VALUE2"]), (
+        rd(syms["PROBE_VALUE"]),
+        expected,
+    )
+    assert adc.reads == 32, f"VBAT cache: {adc.reads} DR reads for two calls"
+    done.append(f"VBAT case 12: CH17/18 average, VREFINT_CAL formula = {expected} mV with offset {offset}, 5 s cache (32 DR reads for 2 calls)")
+    restore()
+    uc.mem_write(0x1FFFF7BA, struct.pack("<H", 1500))
+    adc.script = [10, 1500] * 16
+    run_case(13)
+    assert rd(syms["PROBE_VALUE"]) == 0xFFFF_FFFF
+    done.append("VBAT case 13: raw < 100 mV -> None")
+    restore()
+    adc.script = [0x5A5] * 16
+    adc.reads = 0
+    run_case(16)
+    assert rd(syms["PROBE_VALUE"]) == 0x5A5 and adc.reads == 16
+    assert (rd(0x50000130) >> 6) & 0x1F == 3, "touch X not on ADC2 CH3"
+    done.append("Touch case 16: ADC2 CH3 single sample, 16x averaged")
+
+    restore()
+    run_case(14)
+    adc2 = 0x50000100
+    assert rd(adc2 + 4) & (1 << 7), "AWD1IE not armed"
+    assert rd(adc2 + 0x20) == 2000 << 16, "AWD threshold window wrong"
+    cfgr = rd(adc2 + 0xC)
+    assert (cfgr >> 6) & 0xF == 4 and (cfgr >> 10) & 3 == 1 and cfgr & (1 << 23), (
+        f"watchdog CFGR {cfgr:#x} not EXT4 rising + AWD1EN"
+    )
+    assert (rd(adc2 + 0x30) >> 6) & 0x1F == 4, "watchdog channel not TOUCH_Y CH4"
+    tim3 = TIMER + 0x400
+    assert rd(tim3 + 0x28) == 71999 and rd(tim3 + 4) == 0x20 and rd(tim3) & 1, (
+        "TIM3 not 1 kHz TRGO running"
+    )
+    done.append("Watchdog case 14: ADC2 AWD1 armed on CH4 via TIM3 TRGO EXT4, TIM3 1 kHz running")
+    adc.isr_seed = 1 << 7
+    direct = uc.context_save()
+    uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+    uc.emu_start(syms["ADC1_2"] | 1, FLASH, count=6000)
+    assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH
+    assert not rd(adc2 + 4) & (1 << 7), "AWD1IE not masked on IRQ"
+    uc.context_restore(direct)
+    adc.isr_seed = 0
+    # The saved PC is the E5_RESULT store that stopped case 14;
+    # step over it or run_case would re-store the stale result and
+    # stop before case 15 runs.
+    _pc = uc.reg_read(reg.UC_ARM_REG_PC)
+    _hw = int.from_bytes(uc.mem_read(_pc, 2), "little")
+    uc.reg_write(reg.UC_ARM_REG_PC, _pc + (4 if _hw >> 11 in (0b11101, 0b11110, 0b11111) else 2))
+    run_case(15)
+    assert rd(syms["PROBE_VALUE"]) == 3, f"touch edge not posted by ADC1_2: code={rd(syms['PROBE_VALUE'])}"
+    done.append("DIRECT ADC1_2 (seeded AWD1): masks AWD1IE on IRQ and posts Touch to the EXTI ring")
+
+    for line in done:
+        print(f"embassy-boundary: PASS {line}")
+    print(
+        "embassy-boundary: NOT-RUN retained cases 5-7 I2C (L6 lane), "
+        "case 1 SD/FatFs modal stack (L8/M5), case 11 flash program "
+        "(DIRECT in boot.py --embassy), DAC CH1 (no Embassy user), "
+        "CH4 enabled-during-audio and EXTI/ADC NVIC delivery timing "
+        "(no IRQ model in Unicorn; priorities read back, handlers are "
+        "DIRECT calls), real DMA/ADC conversion timing (register "
+        "model only)"
+    )
+
+
 if __name__ == "__main__":
-    execute(sys.argv[1], False)
-    execute(sys.argv[2], True)
+    if len(sys.argv) == 3 and sys.argv[1] == "--embassy":
+        embassy_boundary(sys.argv[2])
+    else:
+        execute(sys.argv[1], False)
+        execute(sys.argv[2], True)

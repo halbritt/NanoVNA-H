@@ -36,6 +36,8 @@ pub mod adc;
 pub mod dac;
 #[cfg(target_arch = "arm")]
 pub mod exti;
+#[cfg(all(target_arch = "arm", feature = "size-probe"))]
+pub mod probe;
 #[cfg(target_arch = "arm")]
 pub mod flash;
 #[cfg(target_arch = "arm")]

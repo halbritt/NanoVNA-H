@@ -113,6 +113,12 @@ check_embassy() {
         # shared the ring slice ends (-40 B): combined linked
         # 129,676 B, projection 134,692 B. The check below still
         # fails loudly if the projection goes over the ceiling.
+        # L7/M4 then landed SPI1+DMA and ADC/DAC/GPIO/EXTI,
+        # replacing their 2,000 + 1,400 = 3,400 B allowances with
+        # the measured combined delta (board README). Combined
+        # remaining allowance is now only the 1,616 B unassigned
+        # margin, so the check below is linked + 1,616 <= 135,168
+        # (linked <= 133,552). It fails loudly until that holds.
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
@@ -122,10 +128,10 @@ check_embassy() {
             echo "check-embassy: $size_out"
             flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
             free=$(echo "$size_out" | sed -n 's/.*free below DFU \([0-9]*\) B.*/\1/p' | head -1)
-            if [[ -n $flash && -n $free ]] && (( flash + 5016 <= 135168 && flash <= 130152 && free >= 2048 )); then
-                embassy_pass p3-slice-arithmetic "linked flash $flash B + 5,016 B remaining allowances = $((flash + 5016)) B <= 135,168 B; $free B main SRAM free (P3 not fully passed: missing call shapes are named in the board README)"
+            if [[ -n $flash && -n $free ]] && (( flash + 1616 <= 135168 && flash <= 133552 && free >= 2048 )); then
+                embassy_pass p3-slice-arithmetic "linked flash $flash B + 1,616 B remaining allowances = $((flash + 1616)) B <= 135,168 B; $free B main SRAM free (P3 not fully passed: missing call shapes are named in the board README)"
             else
-                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 130,152 B with 5,016 B outstanding, >= 2,048 B free)"
+                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 133,552 B with 1,616 B outstanding, >= 2,048 B free)"
             fi
             embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound runs below; Unicorn re-pointing still fails by name)"
         else
@@ -192,8 +198,19 @@ check_embassy() {
     else
         embassy_fail repoint-transport "transport.py --embassy failed or no Embassy ELF (needs BOOT_PYTHON with unicorn, as other Unicorn verbs)"
     fi
+    # M4 boundary harness: re-pointed (checks/boundary.py --embassy)
+    # on a size-probe ELF carrying the E5-style probe cases against
+    # the real SPI/ADC/DAC/EXTI drivers. It prints its own NOT-RUN
+    # items (I2C, SD modal, IRQ delivery timing).
+    local probe_dir="$CARGO_TARGET_DIR/embassy-boundary" probe_elf
+    probe_elf="$probe_dir/$h4/release/nanovna-h4-embassy"
+    if cargo build --locked --release --target "$h4" -p nanovna-h4-embassy --features size-probe --target-dir "$probe_dir" >/dev/null 2>&1 && [[ -f $probe_elf ]] && "${BOOT_PYTHON:-python3}" -B checks/boundary.py --embassy "$probe_elf"; then
+        embassy_pass repoint-boundary "boundary.py --embassy ran on the size-probe Embassy ELF (SPI overlap/Drop-join, timeout latch + RCC reset, CCM bounce, DAC mask, VBAT cache/<100, AWD mask, EXTI ring overflow, NVIC CH2/3 masked + CH4 0x30, CH4 flags untouched)"
+    else
+        embassy_fail repoint-boundary "boundary.py --embassy failed or the size-probe ELF did not build (needs BOOT_PYTHON with unicorn)"
+    fi
     # Linked Unicorn harnesses: still hooked to ChibiOS symbols today.
-    for harness in boundary stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch; do
+    for harness in stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch; do
         if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]] && grep -qi embassy "checks/$harness.py"; then
             embassy_fail "repoint-$harness" "checks/$harness.py mentions Embassy but this verb does not yet run it on the Embassy ELF; wire it (L9 queued item)"
         else

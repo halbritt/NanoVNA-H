@@ -151,8 +151,16 @@ impl hal::InputEdges for Inputs {
 // The retained handlers (exti_v1.c Vector5C/60/64) each clear only
 // their own pending bit and post the channel; channel numbers map
 // 1/2/3 to Lever1/Push/Lever2 as in retained
-// `handle_button_interrupt` (rust/boards/retained.rs:171).
-fn serve(channel: u8, input: Input) {
+// `handle_button_interrupt` (rust/boards/retained.rs:171). The
+// size-probe input check drives this same function with seeded
+// pending bits, as the retained check calls its C callback.
+pub(crate) fn serve(channel: u8) {
+    let input = match channel {
+        1 => Input::Lever1,
+        2 => Input::Push,
+        3 => Input::Lever2,
+        _ => return,
+    };
     let mask = 1u32 << channel;
     let pr = rd(EXTI_PR) & mask;
     wr(EXTI_PR, pr);
@@ -166,15 +174,15 @@ use stm32_metapac::interrupt;
 
 #[cortex_m_rt::interrupt]
 fn EXTI1() {
-    serve(1, Input::Lever1);
+    serve(1);
 }
 
 #[cortex_m_rt::interrupt]
 fn EXTI2_TSC() {
-    serve(2, Input::Push);
+    serve(2);
 }
 
 #[cortex_m_rt::interrupt]
 fn EXTI3() {
-    serve(3, Input::Lever2);
+    serve(3);
 }
