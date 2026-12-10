@@ -108,8 +108,11 @@ check_embassy() {
         # link on its own base. Combined remaining allowances are
         # 9,216 - 2,300 (L4) - 1,900 (L6) = 5,016 B (SPI 2,000 +
         # ADC/DAC/GPIO/EXTI 1,400 + unassigned 1,616; board README).
-        # The check below fails loudly if the combined projection is
-        # over the 135,168 B ceiling.
+        # The size-shrink lane then replaced the BufferedUart pumps
+        # with a PAC USART1 IRQ on the same rings (-3,008 B) and
+        # shared the ring slice ends (-40 B): combined linked
+        # 129,676 B, projection 134,692 B. The check below still
+        # fails loudly if the projection goes over the ceiling.
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"

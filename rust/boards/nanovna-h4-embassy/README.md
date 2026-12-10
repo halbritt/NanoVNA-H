@@ -174,7 +174,7 @@ TIM2/UID/flash views); 4-5 remain open for L4/P4:
 3. **Board implementation with real call shapes** (FEASIBILITY P3):
    every `vna-hal` trait implemented with production buffer sizes and
    PAC register touches (return-default bodies allowed); the transport
-   slice (TIM7 `InterruptExecutor`, CDC-ACM, `BufferedUart`, rings)
+   slice (TIM7 `InterruptExecutor`, CDC-ACM, USART1 PAC IRQ, rings)
    from L5 over L2's patched USB; TIM2 board clock from L4. The byte
    arrays in `src/lib.rs` are replaced by the real `GRAPH`, `T13_APP`
    and the `config` `.set`.
@@ -209,11 +209,11 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 
 | Line | Value (B) |
 |---|---:|
-| Linked slice flash (P3 ELF, `size-report`) | 132,724 |
+| Linked slice flash (P3 ELF, `size-report`) | 129,676 |
 | + remaining allowances | 5,016 |
-| = projection | 137,740 |
+| = projection | 134,692 |
 | Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 130,152 while 5,016 outstanding) | **FAIL by 2,572 B**; P3 not passed (see below) |
+| Verdict (projection <= ceiling, slice <= 130,152 while 5,016 outstanding) | arithmetic passes by 476 B; P3 not yet passed (see below) |
 
 L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
 combined) are replaced by one measured release-link delta, because
@@ -264,12 +264,13 @@ rows) - 1,900 (the two L6 rows) - 0 (M2 has no row) = **5,016 B**
 (SPI 2,000 + ADC/DAC/GPIO/EXTI 1,400 + unassigned 1,616). The
 combined linked slice is **132,724 B** (static SRAM 30,508 B,
 6,352 B free below DFU after the 4 KiB stack placeholder), so
-the projection is 132,724 + 5,016 = **137,740 B, 2,572 B over
+the projection was 132,724 + 5,016 = **137,740 B, 2,572 B over
 the ceiling**. The naive sum of the separate-base links was
 129,884 (M2) + 2,864 (M3 delta) = 132,748 B, so the two lanes
-share only 24 B; the deltas are essentially additive. This is
-the number the size-shrink lane has to beat, by shrinking
-drivers before any reserve change (plan DECISION rev6 Q5).
+share only 24 B; the deltas are essentially additive. That
+was the number the size-shrink lane had to beat, by shrinking
+drivers before any reserve change (plan DECISION rev6 Q5);
+the outcome is the next paragraph.
 
 Attribution of the transport delta on this combined base
 (132,724 - 125,768 = +6,956 B over M3; +6,980 B over M1 on its
@@ -292,6 +293,28 @@ pump-probe task (96 B), the stub `Cdc`/`Uart` bodies (about
 60 B) and 100 B of the USART1 IRQ handler. There is no
 `core::fmt` growth: the panic symbols are 8 B abort stubs in
 both links.
+
+Size-shrink outcome (2026-12-10): the USART half of that
+attribution is now a PAC interrupt handler (plan M2 allows
+either shape). IRQ 37 at the P2 byte from src/clock.rs moves
+one byte per RXNE or TXE event directly on the unchanged
+64 B rings, the foreground write sets TXEIE to start a drain,
+and baud keeps the retained `16..=65535` validation and the
+same oversampling-16 BRR for every validated baud, written
+directly under PRIMASK. That removes the two TIM7 UART pump
+futures, the `BufferedUart` internal buffers and its async
+futures: 132,724 -> 129,716 B. Sharing one ring slice
+implementation across the 64 B and 128 B rings took 40 B
+more, to **129,676 B** (static SRAM 29,964 B, 6,896 B free
+below DFU). The projection is now 129,676 + 5,016 =
+**134,692 B, 476 B under the ceiling**, with no allowance or
+reserve change. A pump-loop restructure measured at 24 B
+was rejected because it could drop a popped CDC packet on a
+disconnect race. What would still not fit: the SPI and
+ADC/DAC/GPIO/EXTI allowances (3,400 B of the 5,016 B) are
+estimates for code that is not in this link, so this margin
+absorbs at most 476 B of overrun on those rows plus the
+1,616 B unassigned margin already counted in the 5,016 B.
 
 #### P3 slice result (W1, 2026-12-10)
 
@@ -335,9 +358,9 @@ production buffer sizes.
 
 Updated with L5/M2 and L6/M3: the link now also carries the real
 transport - the joined TIM7 task that owns the USB device future
-and the CDC and USART1 pumps (`src/usb.rs`, `src/usart.rs`), the
-SPSC rings (`src/ring.rs`), the `BufferedUart` async read/write
-futures, the PA12 disconnect pulse, the bus-event handler and
+and the CDC pumps plus the USART1 PAC IRQ handler
+(`src/usb.rs`, `src/usart.rs`), the
+SPSC rings (`src/ring.rs`), the PA12 disconnect pulse, the bus-event handler and
 `usb_generation`, the real foreground `Cdc`/`Uart` impls, and
 the real PAC I2C1 and I2S2/audio drivers (`src/i2c.rs`,
 `src/audio.rs`).
@@ -348,10 +371,11 @@ covered by the allowances above; the M1 platform types
 clock/flash/RTC/system are real since L4, the M2 transport types
 are real since L5, and I2C1 plus I2S2/audio are real since L6);
 and the P4 stack size. The assembly `__pre_init` landed with
-L4. **P3 is not passed**: the combined projection above is
-2,572 B over the ceiling with the real transport and the real
-I2C/audio drivers in the link, and the stack size is still
-the placeholder.
+L4. **P3 is not passed**: the combined arithmetic above now
+passes with the real transport and the real I2C/audio
+drivers in the link, but the SPI and ADC/DAC/GPIO/EXTI call
+shapes are still stubs against their allowances, and the
+stack size is still the placeholder.
 Each driver landing replaces its allowance with the measured
 release-link delta (same ELF before/after, map attached); the
 milestone fails if the projection exceeds 135,168 B at any step.
