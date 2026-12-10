@@ -1,7 +1,9 @@
-# NanoVNA-H / H4 Embassy Port Completion Plan (Rev 3)
+# NanoVNA-H headless instrument and H4 Embassy port plan (Rev 4)
 
-**Status** Rev 3 incorporates the source review at `75cb55af`. Resource measurements come from the builds at `9ee62288`. H4 proceeds subject to the M0 decisions and gates below. Standalone F072 keeps the C firmware. The headless F072 Embassy migration remains deferred. [Feasibility assessment](FEASIBILITY.md)
-**Scope:** Complete the NanoVNA-H4 (`STM32F303xC`) Rust firmware port onto Embassy (`embassy-executor`, `embassy-stm32`, `embassy-time`, `embassy-sync`, patched `embassy-usb`, `embassy-futures`, `stm32-metapac`, `cortex-m-rt`), removing ChibiOS and C board support (`rust/backend/`, `rust/boards/retained*`, `hardware.c`, `usbcfg.c`) while preserving the portable `no_std` Rust instrument core (`vna-core`, `vna-drivers`, `vna-sd`, `vna-app`) and deterministic host/emulator verification infrastructure. **Scope clarity:** this is a **ChibiOS and C board-code removal**, not a 100% C removal — `vna-fatfs` retains C FatFs (`FatFs/ff.c` + `ffunicode.c` via GCC `8.2.1`) for H4 writable exFAT + LFN (`FF_MAX_LFN=22`).
+The **NanoVNA-H (F072) headless instrument** pairs Rust firmware with a Python client. The user chooses a frequency range and point count and gets complex S11 and S21 for each measured frequency. The firmware and client have passed linked Cortex-M0 emulation. The next qualification milestone is a calibrated sweep on a physical F072.
+
+The **NanoVNA-H4 (F303) Embassy port** has its own implementation and qualification milestones, M0–M9. H4 resource measurements below come from builds at `9ee62288` and the source review at `75cb55af`. The full-panel F072 continues to ship C firmware. [Embassy feasibility assessment](FEASIBILITY.md)
+**H4 migration scope:** Complete the NanoVNA-H4 (`STM32F303xC`) Rust firmware port onto Embassy (`embassy-executor`, `embassy-stm32`, `embassy-time`, `embassy-sync`, patched `embassy-usb`, `embassy-futures`, `stm32-metapac`, `cortex-m-rt`), removing ChibiOS and C board support (`rust/backend/`, `rust/boards/retained*`, `hardware.c`, `usbcfg.c`) while preserving the portable `no_std` Rust instrument core (`vna-core`, `vna-drivers`, `vna-sd`, `vna-app`) and deterministic host/emulator verification infrastructure. **Scope clarity:** this is a **ChibiOS and C board-code removal**, not a 100% C removal — `vna-fatfs` retains C FatFs (`FatFs/ff.c` + `ffunicode.c` via GCC `8.2.1`) for H4 writable exFAT + LFN (`FF_MAX_LFN=22`).
 
 ---
 
@@ -9,8 +11,8 @@
 
 1. **Target Scope & Hardware Definitions (`vna-hal/src/board.rs`, `hardware.h`, `NANOVNA_STM32_F{072,303}/*.ld`, `FEASIBILITY.md` §1)**:
    - **NanoVNA-H4 (`F303`) — Primary Embassy Shipping Target**: `STM32F303xC` (`thumbv7em-none-eabihf`, hard-float FPv4-SP), **145,408 B** app flash (`0x0800_0000..0x0802_3800`), **116,736 B** saved data (`0x0802_3800..0x0804_0000`, 7 x 16 KiB slots + 2 KiB `config` at `0x0803_F800`), **40,960 B** main SRAM (`0x2000_0000..0x2000_A000`, top 4 B `0x2000_9FFC` reserved for DFU magic), **8,192 B** CPU-only CCM RAM (`0x1000_0000..0x1000_2000`), `480x320` ST7796S LCD, `401` max sweep points, writable exFAT + static LFN (`FF_MAX_LFN=22`).
-   - **NanoVNA-H (`F072`) Full Standalone Instrument — STOPPED at M0**: `STM32F072xB` (`thumbv6m-none-eabi`, soft-float), **98,304 B** app flash (`0x0800_0000..0x0801_8000`, 5 x 6 KiB slots + 2 KiB `config`), **16,384 B** main SRAM (`0x2000_0000..0x2000_3FF0` usable below DFU magic). The full standalone Rust instrument overflows `98,304 B` by **+28,716 B** at `HEAD` (`FEASIBILITY.md` §1.2, §3.1), and the Embassy transport slice alone links at `17,912 B` (exceeding the `~15 KiB` gross removable F072 board layer). Production C firmware remains shipping on standalone NanoVNA-H.
-   - **NanoVNA-H (`F072`) Headless (`--features headless`) — Separate Reduced Product (DEFERRED)**: Already landed on the retained backend at **27,160 B** flash / `12,472 B` static SRAM with the framed binary v1 Python client (`tools/nanovna-serial/`). Preserved untouched on the retained backend through `M0`–`M8`; migrating it to Embassy is deferred unless explicitly chosen as a bench proving vehicle (§5 Q3).
+   - **NanoVNA-H (`F072`) Full Standalone Instrument — STOPPED at M0**: `STM32F072xB` (`thumbv6m-none-eabi`, soft-float), **98,304 B** app flash (`0x0800_0000..0x0801_8000`, 5 x 6 KiB slots + 2 KiB `config`), **16,384 B** main SRAM (`0x2000_0000..0x2000_3FF0` usable below DFU magic). The full-panel Rust instrument overflows `98,304 B` by **+28,716 B** at `HEAD` (`FEASIBILITY.md` §1.2, §3.1), and the Embassy transport slice alone links at `17,912 B` (exceeding the `~15 KiB` gross removable F072 board layer). Production C firmware remains shipping on standalone NanoVNA-H.
+   - **NanoVNA-H (F072) headless instrument.** The current firmware uses the retained board backend and fits the production flash layout. Its deliverables are the F072 image, framed v1 USB interface and installable Python client. The F072 qualification steps below can proceed independently of every H4 milestone.
 2. **Saved Flash & DFU Protection (`rust/backend/invariants.ld`, `docs/rust-port/HARDWARE-HANDOFF.md`)**:
    - Linker assertions MUST prevent firmware `.text`/`.rodata`/`.data` LMA from crossing `0x0802_3800` (H4), prevent RAM sections from overlapping DFU magic (`0x2000_9FFC`), enforce `.ccmram (NOLOAD)` contains **only** `GRAPH`, and enforce 4-byte alignment + main-SRAM placement (never CCM) for all DMA buffers (`audio_dma`, `spi_buffer`, SPI discard/fill/CCM-tail staging).
 3. **USB & Wire Compatibility (`usbcfg.c`, `docs/rust-port/COMPAT.md`)**:
@@ -26,6 +28,18 @@
    - All firmware crates remain `#![no_std]` with zero dynamic heap allocation (`alloc` absent). `vna-core`, `vna-drivers`, `vna-sd`, `vna-app`, and `vna-sim` remain testable on `x86_64` host and under Unicorn `tests/target-emu`.
 
 ---
+
+## F072 headless VNA delivery and qualification
+
+**Using the instrument.** A Python program opens the USB serial port with `NanoVNA.open()`, requests 1–101 sweep points and receives the actual frequency and complex S11 and S21 at each point. The CLI exports the same measurements to CSV. The device applies a valid saved calibration when selected. The client returns the sweep after every point and the matching completion frame arrive. [Client usage and CSV example](../../tools/nanovna-serial/README.md)
+
+| Milestone | Acceptance on F072 |
+|---|---|
+| Firmware and client integration | Run `rust/run check-headless` and the Python package tests. Exercise the release ELF through the v1 client for 1-, 9- and 101-point sweeps, saved calibration selection, malformed replies, acquisition errors and recovery. Check flash fit, stack bounds and preservation of all five calibration slots. Record the F072 results under their own target. |
+| First physical measurement | With authorization for the specific F072 unit and image, follow the backup and recovery procedure in the hardware handoff. Open the enumerated port, run a 101-point sweep from 1 to 5 MHz and capture the CSV. Record the active calibration and compare both complex channels against the stock C measurements on the same unit and RF standards. |
+| Repeatable bench use | Complete the remaining F072 bench checks for sweep range, USB disconnect/reopen, interrupted requests, storage preservation and ROM DFU recovery. Record the firmware digest, client version, calibration and measurements so another operator can repeat the run. |
+
+At `1c445d05`, the headless release check passed 1-, 9- and 101-point sweeps, recovered after injected transport and acquisition faults, and preserved all 32,768 saved-data bytes across the RTC calibration-selection cases. All 16 Python client tests passed. Physical USB operation and RF accuracy still need measurements on the F072. Its existing backend supports this work today. A future F072 Embassy evaluation can use these same acceptance criteria to judge what it offers the instrument. [F072 bench procedure, §8](HARDWARE-HANDOFF.md)
 
 ## 1. Repository & C Firmware Inventory
 
@@ -109,7 +123,7 @@
 ### 2.4 Current Completion Status & Open Gaps on `master` (`9ee62288` / `de7df9c5`)
 - **NanoVNA-H4 (`F303`)**: Instrument ELF links cleanly (**127,448 B** flash reproduced at `9ee62288`, **17,960 B** free below `145,408 B`; **37,176 B** static SRAM, **836 B** free below DFU `0x2000_9FFC` with `2,304 B` PSP + `640 B` MSP; `8,192 B` CCM RAM unused). Exact-ELF static stack profile (`rust/checks/size/stack/h4.toml`, 181 resolved sites: PSP `2,172/2,304 B`, MSP `464/640 B`), strict I2C `h4_i2c.py` 20/20, **16 H4** Unicorn scenario executions (`instrument_stack`, `instrument_flash`, `instrument_rf`, `h4_exfat`, `h4_touch`), F303 `tests/host-sim` (`S0_h4`, `S0_h4_rle8`), and host tests all pass.
 - **NanoVNA-H (`F072`) Full Standalone Instrument**: **DOES NOT FIT** — overflows `98,304 B` by **+28,716 B** at `9ee62288` (implied `~127,016 B`); gross removable board layer is `~15 KiB`, while the Embassy transport slice alone links at `17,912 B`. C firmware (`96,404 B`) remains shipping on standalone F072.
-- **NanoVNA-H (`F072`) Headless (`--features headless`)**: Separate reduced product landed at **27,160 B** flash / `12,472 B` static SRAM (`1,464 B` SRAM free) with framed binary v1 Python serial client (`tools/nanovna-serial/`) and checks (`headless_device.py`, `headless_interop.py`).
+- **NanoVNA-H (F072) headless.** The linked Cortex-M0 image and Python package implement the host-controlled instrument. The archived five-slot calibration storage and modeled RF acquisition are exercised together by `rust/run check-headless`.
 - **Remaining Open Gaps**:
   1. **Embassy Transition Gap**: `rust/Cargo.lock` still has zero `embassy-*` or `stm32-metapac` dependencies; all board startup, RTOS scheduling, USB CDC, USART1, TIM2, SPI1+DMA, I2C1, I2S2+DMA, ADC+AWD, DAC, RTC, EXTI, and Flash still live in ChibiOS + `rust/backend/*.c` (`20,819 B` total board layer on H4: `13,972 B` C/ChibiOS + `6,847 B` Rust glue).
   2. **Physical Hardware Qualification (`T16`)**: **BLOCKED** (`hw-h4-absent`, `hw-rust-write-auth`, `MATRIX.md` hardware cells `UNIMPLEMENTED`).
@@ -150,14 +164,14 @@
 | **DAC, GPIO, EXTI, RTC, Flash** | `dac_v1.c`, `gpio_v2.c`, `exti_v1.c`, `rtc_v2.c`, `flash.c` + `vna_flash_program` | `embassy_stm32::dac::DacChannel` (`PA5`), `gpio::Flex`/`Output`, PAC `EXTI` (`PA1/2/3` rising edge prio `6` -> 4-entry timestamp ring), `pac::RTC` (LSE auto-select + LSI fallback + 5 `BKPxR`), `pac::FLASH` halfword verify | Do not use async `ExtiInput` wakers for the synchronous foreground; latch directly into the 4-entry ring. `flash::program` skips implicit erase and enforces erased (`0xFFFF`) check + readback verify. `RTC` reads `TR` before `DR` inside critical section and supports raw BCD + `BKP0R..4R` + 512 Hz `COE`. |
 | **Storage / FatFs & C Runtime** | `vna-fatfs` compiling C `FatFs/ff.c` + `ffunicode.c` (`libfatfs.a`), routing `disk_*` to `vna-sd::SdCard`; `libgcc.a` | Keep `vna-fatfs` (calling Rust `SdDisk` over Embassy `Spi1Dma`, zero ChibiOS/`libretained.a`) for writable **exFAT + LFN** parity (`FF_MAX_LFN=22`). On F303, `ffconf_303.h:324` sets `FF_USE_STRINGLIB = 0` so FatFs uses internal `chk_chr`/`mem_*` (no `strchr` needed from `libc_nano.a`); hard-float F303 works with either `libgcc` or `compiler-builtins` for integer division helpers. | `DECISION.md` §3.7 notes no mature `no_std` writable exFAT+LFN crate exists; GCC `8.2.1` stays in the build for `vna-fatfs`. (Only F072's `ffconf_072.h:324` sets `FF_USE_STRINGLIB = 1` requiring `strchr`.) |
 
-### 3.3 Target-Specific Resource Budgets & F072 Disposition (`FEASIBILITY.md` §3)
+### 3.3 Flash and SRAM budgets by firmware image
 - **NanoVNA-H4 (`F303`) — Primary Embassy Shipping Target**:
   - **Reproduced Flash Baseline (`9ee62288`)**: **127,448 B** (`17,960 B` free below `145,408 B`). Gross removable board layer is **20,819 B** (`13,972 B` C/ChibiOS + `6,847 B` Rust glue).
   - **Measured Embassy Transport Slice (`FEASIBILITY.md` E-B)**: **17,872 B** (`cortex-m-rt`, `embassy_stm32::init`, `TIM7` `InterruptExecutor`, stock `gp16` time driver, `embassy-usb` CDC-ACM, `BufferedUart`, `Pipe`). Adding PAC drivers (`~5–9 KiB`) yields a candidate estimate of **~130,000–136,000 B** (`9–15 KiB` spare below `145,408 B`, uncertainty `±4 KiB`). P3 compares the measured slice plus the allowance for omitted drivers against **135,168 B** (`145,408 − 10,240`). M6 measures the complete instrument.
   - **Main SRAM Relief via CCM RAM (`8,192 B` @ `0x1000_0000`)**: Current H4 main SRAM has only **836 B** free (`37,176 B` static + `2,304 B` PSP + `640 B` MSP = `40,120 B` of `40,956 B` below DFU). Moving `GRAPH` (**8,062 B** linked, all-zero init, zero DMA consumers, leaving `130 B` CCM spare) alone into `.ccmram (NOLOAD)` and zeroing `.ccmram` in assembly `__pre_init` frees `8,062 B` of main SRAM. With Embassy statics/futures (`~2,180 B` in the probe, to be measured again with production USB buffers) and a generous single `.stack` (e.g., `<= 4,096 B` sized by `bound.py`), main SRAM lands around **~34,800 B of 40,956 B (`~6,100 B` free)**.
-- **NanoVNA-H (`F072`) — Full Instrument STOPPED; Headless DEFERRED**:
+- **NanoVNA-H (F072) firmware profiles**
   - **Full Standalone Instrument (STOP at M0)**: Overflows `98,304 B` by **+28,716 B** at `9ee62288`, while the Embassy transport slice alone (`17,912 B`) exceeds the `~15 KiB` removable board layer. Standalone C (`96,404 B`) remains shipping production firmware indefinitely; dual-target full-image F072 exit criteria are removed from `M1`–`M6`.
-  - **Headless F072 (`--features headless`, DEFER)**: Already ships offline on the retained backend at `27,160 B` flash / `12,472 B` static SRAM (`1,464 B` SRAM free). Keep it untouched and green on the retained backend; only build an Embassy headless variant (Probe P7) if the owner explicitly chooses it as a bench proving vehicle on the physical F072 unit (§5 Q3).
+  - **Headless F072 (`--features headless`).** The linked firmware occupies 27,160 of 98,304 application flash bytes. Its 12,472 B static SRAM plus the reserved stacks leave 1,464 B below the DFU reservation. Preserve the separate 32,768 B saved-data area on the unit.
 
 ### 3.4 Transitional & ChibiOS Decommissioning Strategy (`FEASIBILITY.md` F2)
 1. **Parallel Package/Binary Split at M0**: Today both board packages share `[[bin]] path = "../retained.rs"` and `.cargo/config.toml` hard-codes `retained-lld`. Create a parallel Embassy board crate/entrypoint (e.g., `rust/boards/nanovna-h4-embassy` or feature-isolated binary with `rust-lld`) at M0 so **both** the retained ChibiOS H4/headless-H builds and the Embassy H4 build compile and stay green on every commit through M8.
@@ -172,7 +186,7 @@
 
 ### M0 — Governance, Baseline Re-Pin, Parallel Split, & Go/No-Go Probes (`P1`/`P3`/`P4`/`P6`)
 - **Scope**:
-  - **Governance & Scope Decisions**: Obtain owner answers to §5 `Q1`–`Q5`; write `DECISION.md` revision 6 (explicitly superseding rev 5's hardware-first deferral while keeping the retained backend as shipping fallback until M8 bench pass); formally record **F072 full-instrument STOP** (standalone C stays production) and **F072 headless DEFER** (stays green on retained backend).
+  - **H4 governance.** Resolve the H4 decisions in §5 and record revision 6 of `DECISION.md` before starting the offline migration. Keep the retained H4 fallback through M8. Continue F072 headless firmware, client and qualification work on its own schedule.
   - **Baseline Re-Pin & Dependency Lock**: Re-pin all baseline sizes to `HEAD` (`127,448 B` H4, `27,160 B` headless H, 16 retained H4 and 8 F072 analysis-image executions) and confirm existing landed suites (`H4-DMA-recovery`, `H4-stack-current`, `h4_{exfat,touch}`, `instrument_{flash,rf}`, F303 `S0_h4`/`S0_h4_rle8`, `headless_*`) stay green as regression gates. Pin and lock Embassy dependencies (`embassy-executor 0.10.0`, `embassy-stm32 0.6.0` with `time-driver-tim4`, `embassy-time 0.5.2`, `embassy-sync 0.8.0`, patched `embassy-usb 0.6.0`, `embassy-futures 0.1.2`, `stm32-metapac 21.0.0`, `cortex-m-rt 0.7.7`, completing one online `cargo fetch` for `embassy-time-queue-utils` so offline `--locked` builds work) and add the minimal `[patch.crates-io]` `embassy-usb 0.6.0` patch.
   - **Parallel Board Split & Provenance**: Split board packages/entrypoints so Embassy (`rust-lld`) and retained (`retained-lld`) binaries coexist and stay green on every commit. Update `rust/checks/size-report` to print package/feature/linker provenance on every report.
   - **Early Go/No-Go Probes (Mandatory M0 Exits Before Driver Work — `FEASIBILITY.md` §7)**:
@@ -281,22 +295,22 @@
 - **Exit Criteria & Objective Verification**:
   - All offline gates (`tests/reference-c/run.sh check`, `tests/reference-c-h4-4837afc/run.sh check`, `tests/host/run.sh`, `tests/sim-models/check.sh`, `tests/target-emu/run`, `tests/host-sim/run check`, `rust/run check-embassy`) and all M8 physical bench items pass and are recorded in `MATRIX.md`.
 
-### M9 — ChibiOS & `rust/backend/` Retirement (Post-M8 Hardware Pass Only)
+### M9 — H4 retained backend retirement (Post-M8 Hardware Pass Only)
 - **Scope**:
   - Tag the final green retained-backend fallback commit.
-  - Retire `rust/backend/` (`board_glue.c`, `spi_bus.c`, `Makefile`, `retained-lld`), `rust/boards/retained.rs`, `rust/boards/retained/*`, and ChibiOS compilation from `rust/boards/build.rs` for H4 (if F072 headless stays on the retained backend per §5 Q3, scope removal to H4 or migrate headless F072 via Probe P7 first).
-  - Preserve both modes of `rust/checks/c-baseline`. The no-argument form supplies pinned `FatFs/ff.c` and `ffunicode.c` to the production H4 build. The `chibios` argument unpacks the RTOS for consumers that still require it, including retained F072 builds under Q3. Keep reference-oracle inputs available. [FatFs build script](../../rust/crates/vna-fatfs/build.rs) · [Baseline helper](../../rust/checks/c-baseline)
+  - Remove H4 dependencies on the retained board code and linker. Keep each shared build script, source file and linker path needed to build the F072 headless ELF, and verify it from a clean target directory after the H4 retirement.
+  - Preserve both modes of `rust/checks/c-baseline`. The no-argument form supplies pinned `FatFs/ff.c` and `ffunicode.c` to the production H4 build. The `chibios` argument unpacks the RTOS for consumers that still require it, including the headless F072 firmware. Keep reference-oracle inputs available. [FatFs build script](../../rust/crates/vna-fatfs/build.rs) · [Baseline helper](../../rust/checks/c-baseline)
 - **Deliverables / Files Touched**:
-  - Remove retired `rust/backend/` / `rust/boards/retained*` files (per Q3 scope); update `rust/boards/build.rs`, `rust/.cargo/config.toml`, `rust/run`, `docs/rust-port/*`.
+  - Remove H4-only retained code. Update `rust/boards/build.rs`, `rust/.cargo/config.toml`, `rust/run` and the port documentation for the surviving F072 build paths.
 - **Exit Criteria & Objective Verification**:
   - Build the Embassy H4 instrument with empty `NANOVNA_C_BASELINE_CACHE` and Cargo target directories. Verify that the build obtains the pinned FatFs sources and that its release link map contains FatFs with zero ChibiOS or retained board objects. Run the full offline suite, `rust/checks/c-source-guard` and `rust/checks/matrix` after retirement.
 
 ---
 
-## 5. Owner Decisions Required Before M0 Starts (`FEASIBILITY.md` §8)
+## 5. H4 decisions for M0 and independent F072 follow-up (`FEASIBILITY.md` §8)
 
 1. **Q1 — Supersede `DECISION.md` rev 5 hardware-first deferral now?** *Recommended:* Yes (rev 6), **iff** M9 keeps the retained backend as shipping fallback until M8 bench passes.
 2. **Q2 — Keep byte-exact USB descriptors via `[patch.crates-io]` `embassy-usb 0.6.0` fork, or relax to stock `embassy-usb`?** *Recommended:* Keep byte-exact via the small patch (verified by P1); revisit only if upstreaming/rebasing becomes costly.
-3. **Q3 — Confirm F072 disposition:** Standalone full Rust F072 is stopped (C remains production). Defer Embassy headless F072 for now? *Recommended:* Yes — defer headless F072 unless wanted as an Embassy proving vehicle on the existing physical F072 unit (Probe P7).
+3. **F072 backend follow-up (independent of M0).** The headless firmware and Python client continue on the retained backend. If an F072-specific need motivates an Embassy port, compare it against the existing firmware on sweep behavior, calibration, recovery and resource use. The F072 bench milestone can proceed on the current firmware once the unit and image are authorized.
 4. **Q4 — Accept C FatFs (`vna-fatfs`) + GCC `8.2.1` remaining in the build?** *Recommended:* Yes ("ChibiOS-free / pure-Rust board layer", not "C-free"); a writable `no_std` exFAT+LFN rewrite is a separate decision.
 5. **Q5 — Confirm the H4 flash reserve.** The proposed reserve is 10,240 B of the 145,408 B application window. Apply the resulting 135,168 B ceiling to the P3 slice plus outstanding driver allowances and to the measured complete M6 ELF. If the projected image exceeds the ceiling, revise the driver budget or implementation and rerun P3 before proceeding. Record any owner-approved reserve change in bytes.
