@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "boards/nanovna-h", "boards/nanovna-h4"]
+members = ["crates/*", "boards/nanovna-h", "boards/nanovna-h4", "boards/nanovna-h4-embassy"]
 default-members = ["crates/vna-core", "crates/vna-hal", "crates/vna-drivers", "crates/vna-fatfs"]
 
 [workspace.package]
@@ -17,6 +17,11 @@ vna-fatfs = { path = "crates/vna-fatfs" }
 vna-sd = { path = "crates/vna-sd" }
 cortex-m = { version = "0.7.10", features = ["critical-section-single-core"] }
 critical-section = "1.2"
+
+# Byte-exact USB descriptors via the vendored embassy-usb 0.6.0 fork
+# (docs/rust-port/EMBASSY-PORT-PLAN.md M0; rust/patches/embassy-usb/PATCHES.md).
+[patch.crates-io]
+embassy-usb = { path = "patches/embassy-usb" }
 
 [profile.release]
 opt-level = "z"

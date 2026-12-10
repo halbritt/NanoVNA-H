@@ -14,7 +14,7 @@ h4=thumbv7em-none-eabihf
 checks/c-baseline >/dev/null
 
 host_test() {
-    cargo test --locked --workspace --exclude nanovna-h --exclude nanovna-h4
+    cargo test --locked --workspace --exclude nanovna-h --exclude nanovna-h4 --exclude nanovna-h4-embassy
 }
 
 size_probes() {
