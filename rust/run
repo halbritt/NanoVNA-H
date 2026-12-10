@@ -113,6 +113,7 @@ PYMAP
         "${BOOT_PYTHON:-python3}" checks/boot.py "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$CARGO_TARGET_DIR/$h4/release/nanovna-h4"
         ;;
     matrix) checks/matrix ;;
+    usb-p1) "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py && "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py verify-pinned ;;
     check) checks/c-source-guard; checks/matrix; host_test; size_probes; sizes; checks/instrument-images ;;
-    *) echo "usage: rust/run {test|build-h|build-headless|check-headless|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|negative-embassy|boot|instrument|matrix|check}" >&2; exit 2 ;;
+    *) echo "usage: rust/run {test|build-h|build-headless|check-headless|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|negative-embassy|boot|instrument|matrix|usb-p1|check}" >&2; exit 2 ;;
 esac
