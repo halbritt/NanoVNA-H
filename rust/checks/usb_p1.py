@@ -75,6 +75,17 @@ BOS_EXPECTATION = {
     "bcd_usb": BCD_USB,
 }
 
+# GET_DESCRIPTOR(DEVICE_QUALIFIER) expectation, as data.  A device qualifier
+# is a USB 2.0 high-speed concept, so it stalls whenever bcdUSB is below
+# 0x0200 (lead decision, W1 lane).  The pinned C get_descriptor returns NULL
+# for it too (pinned lines 241-262), which the ChibiOS stack stalls.
+QUALIFIER_EXPECTATION = {
+    "descriptor_type": 0x06,
+    "stall_below_bcd_usb": 0x0200,
+    "expected_for_this_device": "STALL",
+    "bcd_usb": BCD_USB,
+}
+
 
 def word(value):
     """Little endian u16, as the pinned USB_DESC_WORD and USB_DESC_BCD do."""
@@ -172,6 +183,11 @@ def uid_serial_text(uid_words):
 def bos_expectation(bcd_usb):
     """Expected answer to GET_DESCRIPTOR(BOS) for a given bcdUSB."""
     return "STALL" if bcd_usb < BOS_EXPECTATION["stall_below_bcd_usb"] else "ACCEPTED"
+
+
+def qualifier_expectation(bcd_usb):
+    """Expected answer to GET_DESCRIPTOR(DEVICE_QUALIFIER) for a given bcdUSB."""
+    return "STALL" if bcd_usb < QUALIFIER_EXPECTATION["stall_below_bcd_usb"] else "ACCEPTED"
 
 
 def expected_map(uid_words=(0, 0, 0)):
@@ -305,6 +321,10 @@ def selftest(out=sys.stdout):
     assert bos_expectation(BCD_USB) == "STALL" and BOS_EXPECTATION["expected_for_this_device"] == "STALL"
     assert bos_expectation(0x0210) == "ACCEPTED"
     print(f"selftest bos: GET_DESCRIPTOR(BOS) at bcdUSB 0x{BCD_USB:04x} -> STALL (stall below 0x0201)", file=out)
+    # Device qualifier: this device stalls, a USB 2.0 device would not.
+    assert qualifier_expectation(BCD_USB) == "STALL" and QUALIFIER_EXPECTATION["expected_for_this_device"] == "STALL"
+    assert qualifier_expectation(0x0110) == "STALL" and qualifier_expectation(0x0200) == "ACCEPTED"
+    print(f"selftest qualifier: GET_DESCRIPTOR(DEVICE_QUALIFIER) at bcdUSB 0x{BCD_USB:04x} -> STALL (stall below 0x0200)", file=out)
     # Serial modes.  Vectors computed independently from the pinned lines
     # 215-232 before this file was written; the zero UID is all '0' digits.
     assert SERIAL_FALLBACK == "400"
@@ -354,6 +374,7 @@ def main(argv=None):
         for name, want in expected_map(tuple(args.uid)).items():
             print(f"{name} ({len(want)} bytes): {want.hex(' ')}")
         print(f"bos: GET_DESCRIPTOR(BOS) -> {bos_expectation(BCD_USB)} at bcdUSB 0x{BCD_USB:04x}")
+        print(f"qualifier: GET_DESCRIPTOR(DEVICE_QUALIFIER) -> {qualifier_expectation(BCD_USB)} at bcdUSB 0x{BCD_USB:04x}")
         print(f"builder buffers: {BUILDER_BUFFERS}")
         return 0
     if mode == "compare":

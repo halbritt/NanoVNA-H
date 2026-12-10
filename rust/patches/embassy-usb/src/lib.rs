@@ -772,6 +772,9 @@ impl<'d, D: Driver<'d>> Inner<'d, D> {
                     }
                 }
             }
+            // NanoVNA patch: a device qualifier exists only from USB 2.0.
+            // Stall it below bcdUSB 0x0200, as a stack with no qualifier does.
+            descriptor_type::DEVICE_QUALIFIER if (self.config.bcd_usb as u16) < 0x0200 => InResponse::Rejected,
             descriptor_type::DEVICE_QUALIFIER => InResponse::Accepted(&self.device_qualifier_descriptor),
             _ => InResponse::Rejected,
         }

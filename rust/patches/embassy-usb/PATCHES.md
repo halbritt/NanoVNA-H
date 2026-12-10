@@ -28,6 +28,7 @@ nothing in a retained build can see this code.
 | 2 | `src/lib.rs:723` | In `handle_get_descriptor`, answer `GET_DESCRIPTOR(BOS)` with `InResponse::Rejected` (STALL) when `bcd_usb < 0x0201`.  The 12 byte BOS that `Builder::new` writes at `src/builder.rs:198` is still written, so the 12 byte BOS buffer is still required. | Plan section 0 item 3 and M0 P1; FEASIBILITY 5.1 item 1.  Pinned C `get_descriptor` at `usbcfg.c:241-262` returns NULL for unlisted types, BOS included. |
 | 3 | `src/class/cdc_acm.rs:25` and after the Header descriptor (`:254-261` area) | Add `CDC_TYPE_CALL_MANAGEMENT = 0x01` and insert the 5 byte Call Management functional descriptor (`[0x01, 0x00, data_if]`) between Header and ACM.  It is inserted for both constructors, so every `CdcAcmClass` from this fork carries it. | Plan section 3.2 USB row item 2; FEASIBILITY 5.1 item 2.  Pinned C `usbcfg.c:89-95`.  This is the 5 bytes that take the stock 62 byte configuration to the required 67 bytes. |
 | 4 | `src/class/cdc_acm.rs:243,281,287-288` | Keep `CdcAcmClass::new` with its stock signature (all addresses `None`).  Add `CdcAcmClass::new_with_endpoints(builder, state, max_packet_size, comm_ep_addr, read_ep_addr, write_ep_addr)`, where each address is an `Option<EndpointAddress>`.  Both go through one private `new_inner`.  No builder edit is needed, because the endpoint helpers already accept `Option<EndpointAddress>` (`src/builder.rs:542` area). | Plan section 3.2 USB row item 3; FEASIBILITY 5.1 item 3.  Pinned C endpoint addresses at `usbcfg.c:112` (0x82), `:128` (0x01) and `:133` (0x81).  The M2 caller passes `Some(0x82)`, `Some(0x01)`, `Some(0x81)`. |
+| 5 | `src/lib.rs:771` | In `handle_get_descriptor`, answer `GET_DESCRIPTOR(DEVICE_QUALIFIER)` with `InResponse::Rejected` (STALL) when `bcd_usb < 0x0200`, in the same style as the BOS gate (hunk 2).  A USB 1.1 device has no qualifier. | Lead decision (W1 lane).  A device qualifier is a USB 2.0 high-speed concept, and the pinned C `get_descriptor` at `usbcfg.c:241-262` returns NULL for it, which the ChibiOS stack stalls. |
 
 ## What the caller must still set (no patch hunk)
 
@@ -42,15 +43,14 @@ at boot (`"400"`, or the 12 char mixed-UID string of pinned
 `usbcfg.c:215-232`; see `rust/checks/usb_p1.py`).  Builder buffers are
 72 byte configuration, 12 byte BOS and 64 byte control, as in plan M2.
 
-## Known residual outside this patch
+## Former residual, now closed by hunk 5
 
-`GET_DESCRIPTOR(DEVICE_QUALIFIER)` is still answered with `Accepted` at
-pristine `src/lib.rs:771`, for every `bcd_usb`.  A device qualifier is a
-USB 2.0 high-speed concept, and the pinned C stack stalls it (NULL from
-`usbcfg.c:241-262`).  The plan gates only BOS, so this patch does too.
-If byte-exact control behaviour is wanted for the qualifier request as
-well, it needs its own owner or lead decision before M2.  It does not
-affect the 18 byte or 67 byte descriptor audit.
+`GET_DESCRIPTOR(DEVICE_QUALIFIER)` was answered with `Accepted` at
+pristine `src/lib.rs:771` for every `bcd_usb`.  The lead decided to
+close this in the W1 lane, so hunk 5 stalls it whenever
+`bcd_usb < 0x0200`.  It does not affect the 18 byte or 67 byte
+descriptor audit, but it makes the control behaviour at USB 1.1 match
+the pinned C stack.
 
 ## Upstreaming note
 

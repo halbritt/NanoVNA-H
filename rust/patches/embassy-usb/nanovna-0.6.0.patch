@@ -1,6 +1,6 @@
 diff -ruN a/src/builder.rs b/src/builder.rs
---- a/src/builder.rs	2006-07-23 18:21:28.000000000 -0700
-+++ b/src/builder.rs	2026-12-10 12:35:43.313921735 -0800
+--- a/src/builder.rs	2026-12-10 12:44:04.369278899 -0800
++++ b/src/builder.rs	2026-12-10 12:44:04.370604350 -0800
 @@ -12,6 +12,8 @@
  #[non_exhaustive]
  /// Allows Configuring the Bcd USB version below 2.1
@@ -11,8 +11,8 @@ diff -ruN a/src/builder.rs b/src/builder.rs
      Two = 0x0200,
      /// Usb version 2.1
 diff -ruN a/src/class/cdc_acm.rs b/src/class/cdc_acm.rs
---- a/src/class/cdc_acm.rs	2006-07-23 18:21:28.000000000 -0700
-+++ b/src/class/cdc_acm.rs	2026-12-10 12:35:55.828910225 -0800
+--- a/src/class/cdc_acm.rs	2026-12-10 12:44:04.369332917 -0800
++++ b/src/class/cdc_acm.rs	2026-12-10 12:44:04.370656762 -0800
 @@ -10,7 +10,7 @@
  use embassy_sync::waitqueue::WakerRegistration;
  
@@ -109,8 +109,8 @@ diff -ruN a/src/class/cdc_acm.rs b/src/class/cdc_acm.rs
          drop(func);
  
 diff -ruN a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2006-07-23 18:21:28.000000000 -0700
-+++ b/src/lib.rs	2026-12-10 12:35:43.430921624 -0800
+--- a/src/lib.rs	2026-12-10 12:44:04.369783492 -0800
++++ b/src/lib.rs	2026-12-10 12:44:04.371084929 -0800
 @@ -720,6 +720,10 @@
          let (dtype, index) = req.descriptor_type_index();
  
@@ -122,3 +122,13 @@ diff -ruN a/src/lib.rs b/src/lib.rs
              descriptor_type::BOS => InResponse::Accepted(self.bos_descriptor),
              descriptor_type::DEVICE => InResponse::Accepted(&self.device_descriptor),
              descriptor_type::CONFIGURATION => InResponse::Accepted(self.config_descriptor),
+@@ -768,6 +772,9 @@
+                     }
+                 }
+             }
++            // NanoVNA patch: a device qualifier exists only from USB 2.0.
++            // Stall it below bcdUSB 0x0200, as a stack with no qualifier does.
++            descriptor_type::DEVICE_QUALIFIER if (self.config.bcd_usb as u16) < 0x0200 => InResponse::Rejected,
+             descriptor_type::DEVICE_QUALIFIER => InResponse::Accepted(&self.device_qualifier_descriptor),
+             _ => InResponse::Rejected,
+         }
