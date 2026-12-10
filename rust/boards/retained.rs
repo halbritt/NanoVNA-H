@@ -91,6 +91,7 @@ unsafe extern "C" {
     fn vna_start_console();
     fn vna_start_audio();
     fn vna_ticks() -> u32;
+    #[cfg(not(f072_headless))]
     fn vna_start_touch_timer();
     fn vna_thread_sleep(ticks: u32);
     fn vna_stack_guards() -> bool;

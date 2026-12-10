@@ -1,17 +1,25 @@
 //! The instrument owns one application state on the retained ChibiOS main thread.
-use super::{BOOT_HEARTBEAT, Board, peripherals, vna_stack_guards};
+use super::peripherals;
+#[cfg(not(f072_headless))]
+use super::{BOOT_HEARTBEAT, Board, vna_stack_guards};
+#[cfg(not(f072_headless))]
 use core::sync::atomic::Ordering;
 use vna_core::app::AppState;
 #[path = "audio.rs"]
 mod audio;
+#[cfg(f072_headless)]
+#[path = "headless.rs"]
+mod headless;
 #[cfg(not(board_h4))]
 use vna_core::{plot::H as Geometry, storage::H_POINTS as POINTS};
 #[cfg(board_h4)]
 use vna_core::{plot::H4 as Geometry, storage::H4_POINTS as POINTS};
 
+#[cfg(not(f072_headless))]
 struct TargetHal;
 // Both the shell and the display are on the instrument thread. A blocked
 // queue write can switch threads but cannot run another shell callback.
+#[cfg(not(f072_headless))]
 impl vna_core::console::wire::DisplayOutput for TargetHal {
     fn connected(&self) -> bool {
         unsafe { peripherals::vna_cdc_connected() }
@@ -30,6 +38,7 @@ impl vna_core::console::wire::DisplayOutput for TargetHal {
     }
 }
 
+#[cfg(not(f072_headless))]
 impl vna_app::Hal<POINTS> for TargetHal {
     type Board = Geometry;
     type Pin = peripherals::Pin;
@@ -106,7 +115,9 @@ impl vna_app::Hal<POINTS> for TargetHal {
 }
 
 type State = AppState<POINTS>;
+#[cfg(not(f072_headless))]
 static mut MEASUREMENTS: vna_app::Measurements = vna_app::Measurements::new();
+#[cfg(not(f072_headless))]
 static mut GRAPH: vna_app::Graph<Geometry, POINTS> = vna_app::Graph::zeroed();
 #[unsafe(no_mangle)]
 static mut T13_APP: State = State::zeroed();
@@ -131,10 +142,12 @@ extern "C" fn load_config() {
     vna_app::load_config::<Geometry, POINTS>(unsafe { &mut *(&raw mut T13_APP) }, &flash);
 }
 
+#[cfg(not(f072_headless))]
 type Transports = (crate::BoardClock, peripherals::Usb, peripherals::Serial);
 
 /// The board handles are moved once. Boot-only arguments and their spill
 /// slots can then unwind before any UI, file or console service runs.
+#[cfg(not(f072_headless))]
 #[inline(never)]
 fn start_instrument<'a>(
     app: &mut State,
@@ -175,6 +188,7 @@ fn start_instrument<'a>(
     )
 }
 
+#[cfg(not(f072_headless))]
 #[unsafe(no_mangle)]
 extern "C" fn vna_rust_main() -> ! {
     let app = unsafe { &mut *(&raw mut T13_APP) };

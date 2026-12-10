@@ -61,6 +61,47 @@ requests a new display grid.
 The retry waits and capture availability follow the DMA cases in the approved
 `f1a425d` reference for C `4837afc`. H4 also bounds ordinary acquisition and
 dump waits, including waits where later C still uses its unbounded DSP loop.
-F072 retains its historical wait behavior. The host tests exercise the console
+The full-panel F072 profile retains its historical wait behavior. The host tests exercise the console
 and FAT import and export paths. The linked H4 scenario withholds callbacks,
 injects one late callback, and restores delivery through the actual IRQ.
+
+## Headless F072 instrument
+
+`rust/run build-headless` builds the experimental NanoVNA-H F072 target on
+the original 98,304-byte application region. It reads the original five
+calibration slots and configuration at `0x08018000..0x08020000`. A valid RTC
+selection restores its slot. Otherwise startup recalls slot 0 when valid.
+Sweeps apply the loaded calibration and report both complex channels on the
+instrument's actual frequency grid. The lever at reset and the reserved DFU
+word still select the STM32 ROM bootloader. Standalone C is the production
+F072 firmware.
+
+The USB CDC ACM interface uses framed binary v1. Each message contains version
+1, a one-byte type, a little-endian 16-bit request ID, a payload and a
+little-endian CRC-16/CCITT-FALSE over the preceding bytes. COBS encodes the
+message and a zero byte terminates it. The decoded limit including CRC is 192
+bytes. The instrument ignores malformed frames through their delimiter. Only
+one sweep runs at a time.
+
+| Operation | Payload and reply |
+| --- | --- |
+| HELLO (0x01) | Empty. HELLO_REPLY (0x81) gives the maximum count as u16 followed by the UTF-8 firmware version. |
+| SWEEP (0x02) | Start and stop in Hz as u32, then count as u16. Both endpoints must be in 600 Hz through 2 GHz, in ascending or equal order. Count is 1 through 101. A single point uses the start frequency. |
+| DATA (0x82) | First index as u16, then 1 through 8 successive records. Each record contains actual Hz as u32 followed by S11 real, S11 imaginary, S21 real and S21 imaginary as IEEE binary32. |
+| DONE (0x83) | Total point count as u16. Accept a sweep only after contiguous DATA and matching DONE for its request ID. |
+| ERROR (0xff) | One byte. 1 means unsupported operation, 2 invalid arguments, 3 busy and 4 acquisition failure. |
+
+All numeric fields are little-endian. Start a fresh request after interruption.
+An interrupted transfer may leave a partial frame on the stream. The delimiter
+restores framing. Version 1 supports identification and sweeps. Calibration
+collection, slot writes and bootloader entry are outside the wire interface.
+
+`rust/run check-headless` runs the size report, static stack bound and a
+Cortex-M0 test using the importable `nanovna_serial` client. Set `BOOT_PYTHON`
+to a Python interpreter with Unicorn 2.1.4. The default client source is
+`tools/nanovna-serial/src` in the repository. Set `HEADLESS_PYTHON_SRC` to
+the absolute `src` directory of a separate client checkout during integration.
+The test starts at the linked reset vector, supplies distinct modeled codec
+signals, injects serial and acquisition failures, and compares calibrated
+endpoint readings against coefficients from the saved F072 bench flash.
+The USB queues, peripheral timing and analog inputs are modeled.

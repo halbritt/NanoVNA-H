@@ -33,3 +33,6 @@ pub mod ui;
 pub fn idle(clock: &impl vna_hal::Monotonic) {
     clock.delay(vna_hal::Ticks::from_ms(1));
 }
+
+#[cfg(any(feature = "headless", test))]
+pub mod headless;

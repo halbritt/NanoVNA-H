@@ -34,7 +34,7 @@ mod version_spec;
 mod user_interface;
 pub use sweep_port::Port;
 
-pub(crate) const VERSION: &str = env!("VNA_VERSION"); // Single build-time source per C 4837afc.
+pub const VERSION: &str = env!("VNA_VERSION"); // Single build-time source per C 4837afc.
 macro_rules! info_text {
     ($board:literal, $profile:literal, $arch:literal, $platform:literal) => {
         concat!(
@@ -247,7 +247,8 @@ impl<B: Profile<N>, const N: usize> SettingsHooks<N> for Settings<'_, B, N> {
     }
 }
 
-fn read_backup(rtc: &impl RtcControl) -> [u32; app::BACKUP_WORDS] {
+/// The five RTC words used to restore the saved instrument settings at startup.
+pub fn read_backup(rtc: &impl RtcControl) -> [u32; app::BACKUP_WORDS] {
     let mut words = [0; app::BACKUP_WORDS];
     for (i, word) in words.iter_mut().enumerate() {
         let Ok(value) = rtc.backup_word(i as u8) else {
