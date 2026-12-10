@@ -132,8 +132,13 @@ Interface selection against `crates/vna-app` is compile-checked (with zero
   `"vna_app_abi": "none"`). `tests/host-sim/run check` exercises live
   compile-time and boot-behavior regression controls (whitespace-reformatted
   `fn start_console (`, wrong-feature builds across eras, missing hooks failing
-  both integration features, and live unset/empty ABI entry points on both the
-  active target and pre-DMA `b4c28ab`).
+  both integration features, live unset/empty ABI entry points on both the
+  active target and pre-DMA `b4c28ab`, and the public `mutants` entry point on
+  reused/cached output directories). `tests/host-sim/run mutants` always runs
+  the normal build and ABI resolution path (and validates the cached C oracle
+  source) before invoking `check_mutants.py`, so reused or stale output
+  directories cannot execute a mismatched binary or overwrite `provenance.json`
+  with an unresolved or failed ABI.
 
 ## Meaning of a PASS
 

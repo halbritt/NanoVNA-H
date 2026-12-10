@@ -228,7 +228,6 @@ PY
                 VNA_APP_ABI="integration"
                 say "auto-selected vna-app ABI: integration (compile-checked pre-DMA --features instrument)"
             else
-                record_provenance
                 echo "host-sim/run: neither integration-dma (--features fallible-capture) nor pre-DMA integration (--features instrument) compiled against crates/vna-app." >&2
                 echo "--- integration-dma probe ---" >&2
                 tail -n 30 "$probe_dma_log" >&2
@@ -237,7 +236,6 @@ PY
                 exit 101
             fi
         fi
-        record_provenance
         if [ "$VNA_APP_ABI" = "legacy" ]; then
             feat_args=(--features legacy-vna-app)
             say "detected crates/vna-app: building nanovna-host-sim with --features legacy-vna-app (HOST_SIM_VNA_APP_ABI=legacy)"
@@ -248,8 +246,6 @@ PY
             feat_args=(--features fallible-capture)
             say "detected crates/vna-app: building nanovna-host-sim with --features fallible-capture (HOST_SIM_VNA_APP_ABI=integration-dma)"
         fi
-    else
-        record_provenance
     fi
     CARGO_TARGET_DIR="$target_dir" \
     NANOVNA_C_BASELINE_REPOSITORY="${NANOVNA_C_BASELINE_REPOSITORY:-$repo}" \
@@ -266,6 +262,7 @@ PY
     echo "$manifest" > "$OUT/host-sim-manifest.path"
     echo "$has_vna_app" > "$OUT/host-sim-has-app"
     echo "$models_dir" > "$OUT/host-sim-models.path"
+    record_provenance
 }
 
 prepare_t12a() {
@@ -303,6 +300,11 @@ run_c_oracle_s0_m1() {
     diff -u "$o2a/SHA256SUMS" "$o0/SHA256SUMS"  || die "S0_m1 O0 != O2"
     diff -u "$o2a/SHA256SUMS" "$san/SHA256SUMS" || die "S0_m1 san != O2"
     diff -u "$here/expected/S0_m1.SHA256SUMS" "$o2a/SHA256SUMS" || die "S0_m1 differs from expected/S0_m1.SHA256SUMS"
+    if [ "$USE_TREE" = "1" ]; then
+        printf 'working-tree:%s\n' "$HEAD_SHA" > "$OUT/c-S0_m1-O2-1.source"
+    else
+        printf 'pin:%s\n' "$T12A_SHA" > "$OUT/c-S0_m1-O2-1.source"
+    fi
     say "C oracle S0_m1 verified (O2x2 == O0 == san == expected/S0_m1.SHA256SUMS)"
 }
 
@@ -651,6 +653,61 @@ verify_f303_scenario() {
     say "F303 S0_h4 verified (timed x2 deterministic + zero-tick + independent C contract + F072-rejection & mutation controls)"
 }
 
+verify_mutants_entry_point() {
+    local tree_flag=()
+    [ "$USE_TREE" = "1" ] && tree_flag=(--use-tree)
+    local expected_bin expected_hal
+    expected_bin=$(cat "$OUT/host-sim-bin.path")
+    if [ "$USE_TREE" = "1" ]; then
+        expected_hal="working-tree:$HEAD_SHA"
+    else
+        expected_hal="pin:$HAL_SHA"
+    fi
+
+    # Negative control: cached OUT + incompatible explicit ABI must fail before audit and preserve prior provenance.
+    if [ "$HAS_VNA_APP" = "1" ] && { [ "$VNA_APP_ABI" = "integration-dma" ] || [ "$VNA_APP_ABI" = "integration" ]; }; then
+        local other_abi="integration"
+        [ "$VNA_APP_ABI" = "integration" ] && other_abi="integration-dma"
+        local wrong_out="$OUT/mutants-ctrl-wrong" wrong_log="$OUT/mutants-ctrl-wrong.log" wrong_rc=0
+        rm -rf "$wrong_out" && mkdir -p "$wrong_out"
+        cp "$OUT/host-sim-bin.path" "$OUT/provenance.json" "$OUT/c-S0_m1-O2-1.source" "$wrong_out/"
+        cp -a "$OUT/c-S0_m1-O2-1" "$wrong_out/"
+        local prov_before
+        prov_before=$(cat "$wrong_out/provenance.json")
+        HOST_SIM_VNA_APP_ABI="$other_abi" HOST_SIM_OUT="$wrong_out" \
+            "$here/run" "${tree_flag[@]}" mutants >"$wrong_log" 2>&1 || wrong_rc=$?
+        [ "$wrong_rc" -ne 0 ] || die "cached mutants with incompatible ABI=$other_abi unexpectedly succeeded"
+        [ ! -e "$wrong_out/mutant-check" ] || die "incompatible mutants created mutant-check before failing"
+        [ "$(cat "$wrong_out/provenance.json")" = "$prov_before" ] \
+            || die "failed incompatible mutants overwrote cached provenance.json"
+        say "mutants cached incompatible-ABI control verified ($other_abi rejected exit=$wrong_rc, no mutant-check, provenance preserved)"
+    fi
+
+    # Positive control + full audit: poison OUT with a stale binary pointer & provenance (cross-era b4c28ab when available),
+    # then run the public `mutants` command to full completion and verify resolved binary identity and provenance.
+    if [ -f "$OUT/abi-ctrl-b4-default/host-sim-bin.path" ] && [ -f "$OUT/abi-ctrl-b4-default/provenance.json" ] && [ "$USE_TREE" = "1" ]; then
+        cp "$OUT/abi-ctrl-b4-default/host-sim-bin.path" "$OUT/host-sim-bin.path"
+        cp "$OUT/abi-ctrl-b4-default/provenance.json" "$OUT/provenance.json"
+    else
+        printf '%s\n' "$OUT/stale-nonexistent-host-sim" > "$OUT/host-sim-bin.path"
+        rm -f "$OUT/provenance.json"
+    fi
+    rm -rf "$OUT/mutant-check"
+    if [ "$ABI_EXPLICIT" = "0" ]; then
+        env -u HOST_SIM_VNA_APP_ABI HOST_SIM_OUT="$OUT" "$here/run" "${tree_flag[@]}" mutants
+    else
+        HOST_SIM_VNA_APP_ABI="$VNA_APP_ABI" HOST_SIM_OUT="$OUT" "$here/run" "${tree_flag[@]}" mutants
+    fi
+    [ "$(cat "$OUT/host-sim-bin.path")" = "$expected_bin" ] \
+        || die "public mutants did not restore expected binary path $expected_bin (got $(cat "$OUT/host-sim-bin.path"))"
+    grep -q "\"vna_app_abi\": \"$VNA_APP_ABI\"" "$OUT/provenance.json" \
+        || die "public mutants provenance.json missing vna_app_abi=$VNA_APP_ABI"
+    grep -q "\"hal_source\": \"$expected_hal\"" "$OUT/provenance.json" \
+        || die "public mutants provenance.json missing hal_source=$expected_hal"
+    [ -d "$OUT/mutant-check" ] || die "public mutants did not create mutant-check"
+    say "public mutants entry point verified (stale/reused cache refreshed -> $expected_bin, vna_app_abi=$VNA_APP_ABI)"
+}
+
 case "${1:-}" in
     test)
         run_si5351_tests
@@ -699,11 +756,11 @@ case "${1:-}" in
         verify_f303_scenario
         ;;
     mutants)
-        [ -d "$OUT/c-S0_m1-O2-1" ] || run_c_oracle_s0_m1
-        if [ -f "$OUT/host-sim-bin.path" ]; then
-            record_provenance
-        else
-            build_and_test_rust
+        build_and_test_rust
+        want_oracle="pin:$T12A_SHA"
+        [ "$USE_TREE" = "1" ] && want_oracle="working-tree:$HEAD_SHA"
+        if [ ! -f "$OUT/c-S0_m1-O2-1/SHA256SUMS" ] || [ "$(cat "$OUT/c-S0_m1-O2-1.source" 2>/dev/null || true)" != "$want_oracle" ]; then
+            run_c_oracle_s0_m1
         fi
         bin=$(cat "$OUT/host-sim-bin.path")
         exec python3 -I -B "$here/py/check_mutants.py" \
@@ -726,11 +783,7 @@ case "${1:-}" in
             --scenario "$here/scenarios/S0_m1.scn" \
             --work-dir "$OUT/compare-controls" \
             --host-sim-bin "$bin"
-        python3 -I -B "$here/py/check_mutants.py" \
-            --c-dir "$OUT/c-S0_m1-O2-1" \
-            --scenario "$here/scenarios/S0_m1.scn" \
-            --work-dir "$OUT/mutant-check" \
-            --host-sim-bin "$bin"
+        verify_mutants_entry_point
         if [ "$HAS_VNA_APP" = "1" ] && { [ "$VNA_APP_ABI" = "integration-dma" ] || [ "$VNA_APP_ABI" = "integration" ]; }; then
             verify_f303_scenario
         fi
