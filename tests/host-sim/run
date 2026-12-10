@@ -10,13 +10,18 @@
 #   tests/host-sim/run compare-rust SCN       run C oracle + Rust host-sim on SCN and compare
 #   tests/host-sim/run compare --c-dir C_DIR --rust-dir R_DIR --scenario SCN
 #                                             compare C and Rust records
-#   tests/host-sim/run verify-f303            run F303 S0_h4, independent contract
-#                                             verifier, and F072-rejection controls
+#   tests/host-sim/run verify-f303            run F303 S0_h4 + S0_h4_rle8, independent
+#                                             contract verifiers, and F072-rejection controls
+#   tests/host-sim/run verify-f303-capture-c  compare F303 raw + compressed RLE8 captures
+#                                             against compiled stock C H4.elf (Unicorn)
 #   tests/host-sim/run mutants                run compare.py reporting-site mutant check
 #
 # Environment variables:
 #   HOST_SIM_HAL_PIN                 git commit/ref for rust/ workspace (default: 80f18a9)
 #   HOST_SIM_T12A_PIN                git commit/ref for tests/reference-app & sim-models
+#   HOST_SIM_STOCK_H4_ELF            pinned stock F303 H4.elf for verify-f303-capture-c
+#   ARM_GCC_BIN                      arm-none-eabi toolchain bin/ for verify-f303-capture-c
+#   REFC_VENV                        tests/reference-c Python venv with unicorn for verify-f303-capture-c
 #   HOST_SIM_VNA_APP_ABI             explicit vna-app interface ABI when crates/vna-app is
 #                                    present: "integration-dma" (--features fallible-capture;
 #                                    requires Audio::start, Hal::start_console, bounded DMA
@@ -660,7 +665,71 @@ verify_f303_scenario() {
         --scenario "$scn" \
         --host-sim-bin "$bin" \
         --work-dir "$OUT/f303-controls"
-    say "F303 S0_h4 verified (timed x2 deterministic + zero-tick + independent C contract + F072-rejection & mutation controls)"
+    local rle_scn="$here/scenarios/S0_h4_rle8.scn"
+    local r_t1="$OUT/f303-S0_h4_rle8-timed-1" r_t2="$OUT/f303-S0_h4_rle8-timed-2" r_zt="$OUT/f303-S0_h4_rle8-zero-tick"
+    rm -rf "$r_t1" "$r_t2" "$r_zt"
+    "$bin" run --spi-timing timed "$rle_scn" "$r_t1"
+    "$bin" run --spi-timing timed "$rle_scn" "$r_t2"
+    diff -u "$r_t1/SHA256SUMS" "$r_t2/SHA256SUMS" || die "S0_h4_rle8 timed run non-deterministic"
+    "$bin" run --spi-timing zero-tick "$rle_scn" "$r_zt"
+    python3 -I -B "$here/py/verify_f303.py" \
+        --mode rle8 \
+        --bundle "$r_t1" \
+        --scenario "$rle_scn" \
+        --host-sim-bin "$bin" \
+        --expected-spi-timing timed \
+        --json-out "$OUT/f303-S0_h4_rle8-timed.json"
+    python3 -I -B "$here/py/verify_f303.py" \
+        --mode rle8 \
+        --bundle "$r_zt" \
+        --scenario "$rle_scn" \
+        --host-sim-bin "$bin" \
+        --expected-spi-timing zero-tick \
+        --json-out "$OUT/f303-S0_h4_rle8-zero-tick.json"
+    python3 -I -B "$here/py/verify_f303.py" \
+        --mode rle8 \
+        --self-check \
+        --bundle "$r_t1" \
+        --scenario "$rle_scn" \
+        --host-sim-bin "$bin" \
+        --work-dir "$OUT/f303-rle8-controls"
+    say "F303 S0_h4 + S0_h4_rle8 verified (timed x2 deterministic + zero-tick + independent C contract + F072-rejection & mutation controls)"
+}
+
+verify_f303_capture_c() {
+    local bin c_elf arm_bin arm_objcopy req_file req_hash venv
+    bin=$(cat "$OUT/host-sim-bin.path")
+    c_elf="${HOST_SIM_STOCK_H4_ELF:-$HOME/.cache/build/nanovna-rust-port/reference-c/rp-t02/check-1/arm-F303/H4.elf}"
+    arm_bin="${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}"
+    arm_objcopy="$arm_bin/arm-none-eabi-objcopy"
+    if [ -n "${REFC_VENV:-}" ]; then
+        venv="$REFC_VENV"
+    else
+        req_file="$repo/tests/reference-c/requirements.txt"
+        [ -f "$req_file" ] || die "verify-f303-capture-c: missing $req_file (or set REFC_VENV)"
+        req_hash=$(sha256sum "$req_file" | cut -c1-12)
+        venv="$HOME/.cache/nanovna-rust-port/reference-c/venv-$req_hash"
+    fi
+    [ -f "$c_elf" ] || die "verify-f303-capture-c: missing stock F303 ELF $c_elf (set HOST_SIM_STOCK_H4_ELF)"
+    [ -x "$arm_objcopy" ] || die "verify-f303-capture-c: missing $arm_objcopy (set ARM_GCC_BIN)"
+    [ -x "$venv/bin/python" ] || die "verify-f303-capture-c: missing Unicorn venv python $venv/bin/python (set REFC_VENV)"
+
+    local mode timing out_dir
+    for pair in "timed-1:timed" "zero-tick:zero-tick"; do
+        mode=${pair%%:*}
+        timing=${pair#*:}
+        out_dir="$OUT/f303-capture-c-$mode"
+        rm -rf "$out_dir"
+        "$venv/bin/python" -I -B "$here/py/verify_f303_capture_c.py" \
+            --c-elf "$c_elf" \
+            --arm-objcopy "$arm_objcopy" \
+            --rust-bundle "$OUT/f303-S0_h4-$mode" \
+            --rle8-bundle "$OUT/f303-S0_h4_rle8-$mode" \
+            --host-sim-bin "$bin" \
+            --expected-spi-timing "$timing" \
+            --out "$out_dir"
+    done
+    say "F303 raw + RLE8 capture verified against compiled stock C H4.elf (timed-1 + zero-tick + discriminating controls)"
 }
 
 verify_mutants_entry_point() {
@@ -840,6 +909,11 @@ case "${1:-}" in
         build_and_test_rust
         verify_f303_scenario
         ;;
+    verify-f303-capture-c)
+        build_and_test_rust
+        verify_f303_scenario
+        verify_f303_capture_c
+        ;;
     mutants)
         build_and_test_rust
         rm -rf "$OUT/mutant-check"
@@ -872,6 +946,6 @@ case "${1:-}" in
         say "ALL HOST-SIM CHECKS PASSED"
         ;;
     *)
-        die "usage: $0 [--use-tree] {check|test|verify-f303|mutants|c-oracle SCN OUTDIR|run-rust SCN OUTDIR|compare-rust SCN|compare ...}"
+        die "usage: $0 [--use-tree] {check|test|verify-f303|verify-f303-capture-c|mutants|c-oracle SCN OUTDIR|run-rust SCN OUTDIR|compare-rust SCN|compare ...}"
         ;;
 esac
