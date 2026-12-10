@@ -1,0 +1,124 @@
+# DRAFT — NOT YET RUNNABLE. Assumptions of bound.py for the future H4 Embassy
+# instrument image (planned package nanovna-h4-embassy, --features instrument,
+# thumbv7em-none-eabihf, release), P4 in docs/rust-port/FEASIBILITY.md §7 and
+# M0/M6 in docs/rust-port/EMBASSY-PORT-PLAN.md.
+#
+# Status at ae6f6e50: no Embassy board package and no Embassy ELF exist
+# (rust/boards/ holds only nanovna-h, nanovna-h4, retained.rs; rust/Cargo.lock
+# has zero embassy-* entries). Every symbol name below is therefore PLANNED,
+# taken from the plan (§3.1 priority table, §3.2 transition map), not read
+# from an image. bound.py stops on the first unknown root, by design
+# (bound.py:3372-3374 "roots: unknown function"): that stop is the current
+# honest result, not a defect to widen around. Do not mark P4 passed from
+# this file. When the P3 ELF exists, re-establish every entry from that
+# image and its matching full-DWARF build, exactly as h4.toml:30-31 requires
+# for the retained profile.
+#
+# What this draft already fixes, because it does not depend on the ELF:
+#   * the single-MSP shape (below), the 4 interrupt nesting levels and their
+#     members (plan §3.1: P6 EXTI -> P4 TIM7 -> P3 audio/USB -> P2
+#     TIM2/TIM4/USART1/ADC), and the hardware exception frame sizes, which
+#     are CPU properties already evidenced in h4.toml:425 (nest 36 B basic,
+#     nest_fpu 108 B extended, each including STKALIGN padding).
+# What it cannot fix without the ELF (the exact P4 blockers):
+#   * root/handler symbol spellings (cortex-m-rt and embassy-stm32 name
+#     handlers after the interrupt, e.g. TIM7 / DMA1_CHANNEL4, where the
+#     retained image uses ChibiOS VectorXX names, h4.toml:33-40);
+#   * every [site] indirect-call entry: the retained profile resolves 181
+#     sites (h4.toml:14,25-26), of which all ChibiOS queue/USB/timer sites
+#     (iq*/oq*/ibq*/obq*, _usb_ep0*, Vector16C+..., chSysTimerHandlerI,
+#     _port_thread_start) disappear with the replaced layer, all Rust
+#     monomorphized names change with the new board crate's types
+#     (e.g. send_cmd::<nanovna_h4::spi::Selection, ...>), and new sites
+#     appear in the embassy-executor TIM7 poll chain (waker/vtable calls),
+#     embassy-usb control handling, and BufferedUart;
+#   * the .stack size: plan §3.1 sizes it as this profile's bound + >=256 B,
+#     so `size` below is a placeholder ceiling from plan §3.3
+#     ("<= 4,096 B sized by bound.py"), not a measured allocation;
+#   * [interrupts] locked: the retained regex names ChibiOS *S/*I functions
+#     run under the kernel lock (h4.toml:399). The Embassy equivalent is the
+#     PRIMASK critical-section census (P5, plan §3.1: masked copies <=128 B),
+#     whose function names are unknown until the ELF exists. The empty list
+#     below is conservative for the [stacks.msp] total-depth model, which
+#     does not use the locked/interruptible split at all (see gap note).
+#
+# Single-MSP modelling with today's bound.py (no tool change needed for a
+# first bound, one semantic gap to record):
+#   bound.py knows only [stacks.psp] (one thread root + one interrupt
+#   allowance, bound.py:3382-3395) and [stacks.msp] (sum over priority
+#   levels of the deepest handler + nest per preemptable level,
+#   bound.py:3396-3417). The Embassy design has no PSP: Thread mode and all
+#   handlers share one MSP stack at 0x2000_0000 (plan §3.1). That is exactly
+#   [stacks.msp] with the Thread-mode root as the lowest (first) level:
+#   bound = foreground depth + sum over the 4 interrupt levels, one hardware
+#   frame per nesting. Gap: [stacks.msp] uses total depth only, so a deepest
+#   foreground frame reached inside a PRIMASK section (where no interrupt can
+#   actually nest on top) is still charged the full nesting sum. The result
+#   is an over-estimate (safe direction) until bound.py grows a
+#   locked/interruptible split for the msp path like the psp path has at
+#   bound.py:3386-3392. Record any P4 number with that caveat.
+#   Deleted vs h4.toml: the [switch."_port_switch+0xe"] thread-switch entry,
+#   SVC_Handler/_port_switch_from_isr/_idle_thread roots, and the whole
+#   [stacks.psp] section including its 104 B artificial port_extctx
+#   allowance (h4.toml:405-409) — none exists without ChibiOS threads.
+#   FP note: nest_fpu is selected when the *handler* reaches FPU
+#   instructions (bound.py:3405-3408); hardware lazy stacking sizes the
+#   frame by the interrupted context's FPCA state instead. With the
+#   foreground in level 1 reaching FPU code (vna-core DSP), level 1 is
+#   charged nest_fpu, which covers the first nesting; deeper levels charge
+#   nest unless that handler itself uses the FPU. Re-check this against the
+#   P3 ELF's FPCCR setup (retained: ASPEN|LSPEN, h4.toml:403-404).
+
+# PLANNED names (unverified, see header). Reset is the cortex-m-rt entry
+# (retained Reset_Handler has no equivalent symbol); handlers are the
+# embassy-stm32 interrupt names for the plan §3.1 assignments. DefaultHandler
+# and HardFault cover unhandled vectors (retained _unhandled_exception).
+roots = ["Reset", "HardFault", "DefaultHandler",
+         "EXTI1", "EXTI2_TSC", "EXTI3", "TIM7",
+         "DMA1_CHANNEL4", "USB_LP_CAN_RX0",
+         "TIM2", "TIM4", "USART1", "ADC1_2"]
+
+[recursion]
+# C FatFs stays (plan §3.2 storage row), so this C symbol and its bound carry
+# over unchanged: pattern_match recurses with recur-1 from FIND_RECURS = 4
+# (ff.c:2807,2863-2868,4763), five frames — evidence in h4.toml:[recursion].
+# Re-verify the call site in the Embassy ELF; do not carry the offsets.
+pattern_match = 5
+# TODO(P4): vna_sd::sd::wire::send_cmd = 2 (self-call with CMD55, wire.rs:51-62)
+# under its Embassy monomorphized name once the SPI selection/clock types of
+# the Embassy board crate exist. The retained spelling
+# send_cmd::<nanovna_h4::spi::Selection, nanovna_h4::BoardClock, false>
+# (h4.toml:[recursion]) will not occur in the Embassy ELF.
+
+[interrupts]
+# TODO(P4/P5): PRIMASK critical-section entry points of the Embassy board
+# crate and embassy-sync, from the P5 masked-section census. Empty today:
+# no function is claimed uninterruptible (conservative, see header).
+locked = []
+
+[stacks.msp]
+# PLACEHOLDER ceiling (plan §3.3), to be replaced by bound + >=256 B at P4
+# and written into link_f303.x (plan M1). Levels are bottom-up: Thread-mode
+# foreground first, then plan §3.1 priorities P6, P4, P3, P2. One handler
+# per level is charged (bound.py:3402-3411), matching NVIC preemption.
+size = 4096
+levels = [["Reset"],
+          ["EXTI1", "EXTI2_TSC", "EXTI3"],
+          ["TIM7"],
+          ["DMA1_CHANNEL4", "USB_LP_CAN_RX0"],
+          ["TIM2", "TIM4", "USART1", "ADC1_2"]]
+nest = 36
+nest_fpu = 108
+
+# TODO(P4): [site] entries for every register-indirect call bound.py cannot
+# resolve in the Embassy ELF (executor poll/waker vtables, embassy-usb
+# callbacks, BufferedUart, dyn vna-hal seams), each with `why` evidence read
+# from that ELF. None can be written before the ELF exists; bound.py's
+# unresolved-site stop is the forcing function.
+# TODO(P4): [jump] entries if the Embassy link keeps compiler-rt/libgcc
+# helpers with computed jumps (retained equivalents are the __aeabi_fdiv /
+# __aeabi_fmul tables in h.toml/h4.toml); depends on the L3 linker choice
+# (rust-lld + compiler-builtins vs libgcc, plan §3.2 storage row).
+# TODO(P4): monomorphic_dwarf_entry if the Embassy board crate gives
+# bound.py a single concrete boot entry like h-headless.toml does
+# (monomorphic_dwarf_entry = "nanovna_h::plain::headless::boot").
