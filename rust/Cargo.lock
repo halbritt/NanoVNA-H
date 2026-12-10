@@ -698,6 +698,8 @@ dependencies = [
  "embassy-sync",
  "embassy-time",
  "embassy-usb",
+ "embedded-io 0.7.1",
+ "embedded-io-async 0.7.0",
  "stm32-metapac",
  "vna-app",
  "vna-core",

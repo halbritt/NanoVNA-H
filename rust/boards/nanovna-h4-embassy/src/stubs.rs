@@ -115,39 +115,11 @@ impl hal::InputEdges for Inputs {
 /// System: the real M1 port incl. DFU quiesce/jump (src/system.rs).
 pub use crate::system::System;
 
-/// CDC stub (L5 replaces with the TIM7 Embassy USB pump rings).
-pub struct Usb;
-impl hal::Cdc for Usb {
-    fn reset(&mut self, _enabled: bool) {}
-    fn connected(&self) -> bool {
-        false
-    }
-    fn generation(&self) -> u32 {
-        0
-    }
-    fn read(&mut self, _dst: &mut [u8]) -> usize {
-        0
-    }
-    fn write(&mut self, _src: &[u8], _timeout: hal::Ticks) -> usize {
-        0
-    }
-}
+/// CDC: the real M2 TIM7 Embassy USB pump rings (src/usb.rs).
+pub use crate::usb::Usb;
 
-/// USART1 stub (L5 replaces with the BufferedUart pump).
-pub struct Serial;
-impl hal::Uart for Serial {
-    type Error = ();
-    fn reset(&mut self) {}
-    fn set_baud(&mut self, _baud: u32) -> Result<(), ()> {
-        Err(())
-    }
-    fn read(&mut self, _dst: &mut [u8], _timeout: hal::Ticks) -> usize {
-        0
-    }
-    fn write(&mut self, _src: &[u8], _timeout: hal::Ticks) -> usize {
-        0
-    }
-}
+/// USART1: the real M2 BufferedUart pump rings (src/usart.rs).
+pub use crate::usart::Serial;
 
 /// Audio: the real M3 I2S2+DMA port, gate and dump capture
 /// (src/audio.rs). The DSP accumulator and gate are the production

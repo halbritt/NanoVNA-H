@@ -1,0 +1,141 @@
+//! Single-writer SPSC byte rings between the foreground thread and
+//! the TIM7 `InterruptExecutor` tasks (plan M2 and section 3.1).
+//!
+//! Plan basis, by file and line in `docs/rust-port/EMBASSY-PORT-PLAN.md`:
+//! - line 145: TIM7 tasks run the USB CDC and USART1 pumps over
+//!   "static 64 B RX / 128 B TX rings", touch "only their drivers and
+//!   ring ends" and never `AppState`, `Console` or `Wire`.
+//! - line 149 (the section 3.1 PRIMASK budget): "Prefer single-writer
+//!   `AtomicU32` load/store SPSC byte rings between foreground and
+//!   `TIM7`, and cap any masked copy at `<= 128 B`", because the
+//!   `cortex-m` single-core critical section masks audio too.
+//! - line 224 (M2 scope): the same 64 B RX / 128 B TX sizes and the
+//!   same `<= 128 B` masked-copy cap.
+//!
+//! How this file meets the budget: no operation here takes a
+//! critical section at all. Each index is an `AtomicU32` with exactly
+//! one writer (the producer owns `head`, the consumer owns `tail`),
+//! and the bytes are `AtomicU8`, so push and pop are plain
+//! load/store pairs with acquire and release ordering on the index
+//! that publishes the bytes. The one masked operation in the
+//! transport layer is the reset flush in `usb.rs` and `usart.rs`,
+//! which stores two index words and copies zero bytes under
+//! PRIMASK, so it is under the 128 B cap by construction. Slice
+//! copies outside any mask are still chunked to at most
+//! [`MAX_COPY_CHUNK`] bytes per contended-index re-read, which is
+//! also the largest copy any caller may wrap in a mask.
+
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+/// Largest single copy chunk (plan line 149 cap is `<= 128 B`).
+pub const MAX_COPY_CHUNK: usize = 128;
+
+/// A power-of-two SPSC byte ring with monotonic `AtomicU32` indices.
+///
+/// The usable capacity is the full `N` bytes: monotonic counters
+/// distinguish full (`head - tail == N`) from empty (difference 0)
+/// without wasting a slot. `N` must be a nonzero power of two; the
+/// transport sizes are 64 and 128 (plan lines 145 and 224).
+pub struct Ring<const N: usize> {
+    bytes: [AtomicU8; N],
+    /// Next write position. Written only by the producer end.
+    head: AtomicU32,
+    /// Next read position. Written only by the consumer end, except
+    /// by [`Ring::flush`], whose caller quiesces the other end.
+    tail: AtomicU32,
+}
+
+impl<const N: usize> Ring<N> {
+    pub const fn new() -> Self {
+        const { assert!(N.is_power_of_two(), "ring size must be a power of two") };
+        Self {
+            bytes: [const { AtomicU8::new(0) }; N],
+            head: AtomicU32::new(0),
+            tail: AtomicU32::new(0),
+        }
+    }
+
+    fn mask(index: u32) -> usize {
+        (index & (N as u32 - 1)) as usize
+    }
+
+    /// Bytes available to read.
+    pub fn len(&self) -> usize {
+        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.load(Ordering::Relaxed);
+        head.wrapping_sub(tail) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Free slots the producer may write without overwriting.
+    pub fn space(&self) -> usize {
+        N - self.len()
+    }
+
+    /// Producer end: copy as much of `src` as fits and return the
+    /// count. Bytes are stored before the release store to `head`,
+    /// so a consumer that acquires the new `head` sees the bytes.
+    #[inline(never)]
+    pub fn push_slice(&self, src: &[u8]) -> usize {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        let free = N - head.wrapping_sub(tail) as usize;
+        let count = src.len().min(free).min(MAX_COPY_CHUNK);
+        for (i, byte) in src[..count].iter().enumerate() {
+            self.bytes[Self::mask(head.wrapping_add(i as u32))]
+                .store(*byte, Ordering::Relaxed);
+        }
+        self.head
+            .store(head.wrapping_add(count as u32), Ordering::Release);
+        count
+    }
+
+    /// Consumer end: copy out as much as is available and return the
+    /// count. The release store to `tail` publishes the freed slots.
+    #[inline(never)]
+    pub fn pop_slice(&self, dst: &mut [u8]) -> usize {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        let avail = head.wrapping_sub(tail) as usize;
+        let count = dst.len().min(avail).min(MAX_COPY_CHUNK);
+        for (i, slot) in dst[..count].iter_mut().enumerate() {
+            *slot = self.bytes[Self::mask(tail.wrapping_add(i as u32))]
+                .load(Ordering::Relaxed);
+        }
+        self.tail
+            .store(tail.wrapping_add(count as u32), Ordering::Release);
+        count
+    }
+
+    /// Discard every queued byte by moving `tail` to `head`.
+    ///
+    /// This writes the consumer index, so the caller must quiesce
+    /// the consumer end for the duration. The transport resets call
+    /// it inside a PRIMASK section that blocks the TIM7 executor
+    /// (priority P4, plan line 147) and copies zero bytes there, so
+    /// the masked work stays far below the 128 B cap of line 149.
+    pub fn flush(&self) {
+        let head = self.head.load(Ordering::Acquire);
+        self.tail.store(head, Ordering::Release);
+    }
+
+    /// Harness and test view of the raw indices, by symbol-stable
+    /// accessor rather than struct layout.
+    pub fn indices(&self) -> (u32, u32) {
+        (
+            self.head.load(Ordering::Acquire),
+            self.tail.load(Ordering::Acquire),
+        )
+    }
+}
+
+/// USB foreground receive ring, TIM7 producer (64 B, plan line 224).
+pub type RxRing = Ring<64>;
+/// USB foreground transmit ring, TIM7 consumer (128 B, plan line 224).
+pub type TxRing = Ring<128>;
+/// USART1 ring, either direction (64 B, plan line 162 table row and
+/// `docs/rust-port/EMBASSY-HARNESS.md` transport table).
+pub type UartRing = Ring<64>;

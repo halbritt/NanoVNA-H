@@ -17,6 +17,13 @@ pub mod audio;
 /// M1 platform modules (L4): clocks/TIM2/NVIC, flash, RTC and system/DFU.
 /// ARM-only because they name `embassy_stm32` and F303 registers; the
 /// host build keeps compiling for the P1 probe test.
+/// M2 transport (L5): SPSC rings compile on the host too, so the
+/// P1 and endpoint board tests can use the same ring, serial and
+/// `embassy-usb` config code as the firmware. The ARM-only parts
+/// (TIM7 tasks, foreground waits) are gated inside the modules.
+pub mod ring;
+pub mod usb;
+pub mod usart;
 #[cfg(target_arch = "arm")]
 pub mod clock;
 #[cfg(target_arch = "arm")]
