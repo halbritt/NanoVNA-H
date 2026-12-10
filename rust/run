@@ -119,7 +119,7 @@ check_embassy() {
         embassy_fail negative-embassy "P6 Embassy linker negative check failed"
     fi
     if "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py >/dev/null && "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py verify-pinned >/dev/null; then
-        retained_pass usb-p1 "P1 descriptor byte-audit expectations anchored to pinned usbcfg.c"
+        retained_pass usb-p1 "P1 descriptor byte-audit expectations anchored to pinned USB configuration source"
     else
         embassy_fail usb-p1 "P1 descriptor byte-audit harness failed"
     fi
