@@ -191,10 +191,15 @@ _PPM_G_LO_MASK = bytes(b & 0x1C for b in range(256))
 
 
 def resolve_exec_path(path: Path | str) -> str:
-    """Resolve local/relative executable paths (including ./name) before subprocess exec."""
+    """Resolve explicit paths (including ./name) or PATH-selected executables to an absolute path."""
     raw = os.fspath(path)
+    if os.sep in raw or (os.altsep and os.altsep in raw):
+        return os.path.abspath(raw)
+    found = shutil.which(raw)
+    if found is not None:
+        return os.path.abspath(found)
     p = Path(raw)
-    if p.exists() or os.sep in raw or (os.altsep and os.altsep in raw):
+    if p.is_file() and os.access(p, os.X_OK):
         return os.path.abspath(raw)
     return raw
 
@@ -945,7 +950,7 @@ def run_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, work_d
     f072_scn.write_text(f072_text, "utf-8")
     f072_dir = work_dir / "f072_ctrl_out"
     proc = subprocess.run(
-        [str(host_sim_bin), "run", "--spi-timing", "zero-tick", str(f072_scn), str(f072_dir)],
+        [resolve_exec_path(host_sim_bin), "run", "--spi-timing", "zero-tick", str(f072_scn), str(f072_dir)],
         capture_output=True,
         text=True,
     )
@@ -1821,7 +1826,12 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
     check_mut("undeclared_flash_receipt", None, "scenario expect-flash records", custom_scn_fn=scn_omit_flash)
 
     # Positive regression checks: genuine runner-produced formatted scenario (tabs, inline comment,
-    # indented expect-flash) verified via both absolute and relative (`./local-host-sim`) paths.
+    # indented expect-flash) verified via explicit relative (`./local-host-sim`) and PATH-only names.
+    host_sim_abs = resolve_exec_path(host_sim_bin)
+    if not os.path.isabs(host_sim_abs):
+        raise SystemExit(
+            f"RLE8 self-check could not resolve --host-sim-bin {host_sim_bin!r} to an absolute path"
+        )
     fmt_lines = scn_text.splitlines(keepends=True)
     pw_ln = parsed_scn["pause_wait_line"]
     fl_lns = parsed_scn["flash_record_lines"]
@@ -1834,14 +1844,14 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
     fmt_scn.write_text(fmt_text, "utf-8")
     fmt_dir = work_dir / "fmt_ctrl_out"
     p_fmt = subprocess.run(
-        [resolve_exec_path(host_sim_bin), "run", "--spi-timing", "zero-tick", str(fmt_scn), str(fmt_dir)],
+        [host_sim_abs, "run", "--spi-timing", "zero-tick", str(fmt_scn), str(fmt_dir)],
         capture_output=True,
         text=True,
     )
     if p_fmt.returncode != 0:
         raise SystemExit(f"RLE8 formatted scenario live run failed (exit {p_fmt.returncode}): {p_fmt.stderr}")
     rel_link = work_dir / "local-host-sim"
-    rel_link.symlink_to(resolve_exec_path(host_sim_bin))
+    rel_link.symlink_to(host_sim_abs)
     p_rel = subprocess.run(
         [
             sys.executable, "-I", "-B", str(Path(__file__).resolve()),
@@ -1856,9 +1866,63 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
     if p_rel.returncode != 0:
         raise SystemExit(f"RLE8 relative --host-sim-bin + formatted scenario check failed: {p_rel.stderr}")
 
+    if os.environ.get("_VERIFY_F303_SKIP_PATH_PROBE") != "1":
+        path_bin_dir = work_dir / "path_only_bin"
+        path_cwd_dir = work_dir / "path_only_cwd"
+        path_sc_dir = work_dir / "path_only_self_check"
+        path_bin_dir.mkdir()
+        path_cwd_dir.mkdir()
+        path_only_name = "nanovna-host-sim-path-only-probe"
+        (path_bin_dir / path_only_name).symlink_to(host_sim_abs)
+        assert not (path_cwd_dir / path_only_name).exists()
+        path_env = os.environ.copy()
+        orig_path = path_env.get("PATH", "")
+        path_env["PATH"] = (
+            f"{path_bin_dir.resolve()}{os.pathsep}{orig_path}" if orig_path else str(path_bin_dir.resolve())
+        )
+        p_path_val = subprocess.run(
+            [
+                sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                "--mode", "rle8", "--bundle", str(fmt_dir.resolve()),
+                "--scenario", str(fmt_scn.resolve()), "--host-sim-bin", path_only_name,
+                "--expected-spi-timing", "zero-tick",
+            ],
+            cwd=path_cwd_dir,
+            env=path_env,
+            capture_output=True,
+            text=True,
+        )
+        if p_path_val.returncode != 0:
+            raise SystemExit(
+                f"RLE8 PATH-only --host-sim-bin validation check failed: {p_path_val.stderr or p_path_val.stdout}"
+            )
+        path_sc_env = dict(path_env, _VERIFY_F303_SKIP_PATH_PROBE="1")
+        p_path_sc = subprocess.run(
+            [
+                sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+                "--mode", "rle8", "--bundle", str(bundle.resolve()),
+                "--scenario", str(scenario_path.resolve()), "--host-sim-bin", path_only_name,
+                "--self-check", "--work-dir", str(path_sc_dir.resolve()),
+            ],
+            cwd=path_cwd_dir,
+            env=path_sc_env,
+            capture_output=True,
+            text=True,
+        )
+        if p_path_sc.returncode != 0:
+            raise SystemExit(
+                f"RLE8 PATH-only --host-sim-bin self-check failed: {p_path_sc.stderr or p_path_sc.stdout}"
+            )
+        child_link = path_sc_dir / "local-host-sim"
+        if not child_link.is_symlink() or not os.path.isabs(os.readlink(child_link)) or not child_link.exists():
+            raise SystemExit(
+                f"RLE8 PATH-only self-check created invalid local-host-sim symlink: "
+                f"target={os.readlink(child_link) if child_link.is_symlink() else None!r}"
+            )
+
     print(
         "verify_f303 rle8 self-check: PASS (baseline F303 RLE8 + live F072 substitution rejection "
-        "+ formatted scenario & relative-bin positive control + 21/21 re-hashed RLE8 verifier mutation controls)"
+        "+ formatted scenario, relative-bin & PATH-only positive controls + 21/21 re-hashed RLE8 verifier mutation controls)"
     )
 
 
