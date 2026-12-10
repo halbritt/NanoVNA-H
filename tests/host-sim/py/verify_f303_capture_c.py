@@ -497,23 +497,35 @@ def rle8_controls(elf, frame, rust_default_rle8, default_palette_bytes, out):
     return results
 
 
-def rle8_bundle_and_alias_controls(elf, rle8_bundle, scenario, rust_default_rle8, alt_stream, out, expected_spi_timing):
-    """Exercise standalone comparator rejection on reply/receipt tampering and alias-mismatch stream retention."""
+def rle8_bundle_and_alias_controls(
+    elf, rle8_bundle, scenario, host_sim_bin, rust_default_rle8, alt_stream, out, expected_spi_timing
+):
+    """Exercise standalone comparator rejection on scenario/reply/receipt tampering and alias-mismatch retention."""
     tmp_root = out / "_rle8_ctrl_tmp"
     shutil.rmtree(tmp_root, ignore_errors=True)
     tmp_root.mkdir(parents=True)
+    scn_text = scenario.read_text("utf-8")
     try:
-        def expect_reject(name, mutate_fn, needle):
+        def expect_reject(name, mutate_fn, needle, *, custom_scn_fn=None):
             mdir = tmp_root / f"bundle_{name}"
             mout = tmp_root / f"out_{name}"
             shutil.copytree(rle8_bundle, mdir)
-            mutate_fn(mdir)
+            scn_to_use = scenario
+            if custom_scn_fn is not None:
+                scn_to_use = tmp_root / f"scn_{name}.scn"
+                scn_to_use.write_text(custom_scn_fn(scn_text), "utf-8")
+                man_p = mdir / "manifest.json"
+                man_obj = json.loads(man_p.read_text("utf-8"))
+                man_obj["scenario_sha256"] = sha256(scn_to_use)
+                man_p.write_text(json.dumps(man_obj, indent=2) + "\n", "utf-8")
+            if mutate_fn is not None:
+                mutate_fn(mdir)
             rehash_bundle(mdir)
             mout.mkdir(parents=True)
             try:
                 compare_rle8_bundle(
-                    elf, mdir, mout, expected_spi_timing=expected_spi_timing,
-                    scenario=scenario, run_controls=False,
+                    elf, mdir, host_sim_bin, mout, expected_spi_timing=expected_spi_timing,
+                    scenario=scn_to_use, run_controls=False,
                 )
             except ValueError as exc:
                 msg = str(exc)
@@ -572,6 +584,37 @@ def rle8_bundle_and_alias_controls(elf, rle8_bundle, scenario, rust_default_rle8
             require(n == 1, "missing saveconfig receipt anchor")
             (d / "events.log").write_text(ev2, "utf-8")
 
+        def mut_flash_receipt_before_save(d):
+            lines = (d / "events.log").read_text("utf-8").splitlines(keepends=True)
+            fl = next(i for i, l in enumerate(lines) if " expect-flash record " in l)
+            moved = lines.pop(fl)
+            c27 = next(i for i, l in enumerate(lines) if ' send "color 27 0xabcdef\\r" ' in l)
+            lines.insert(c27 + 3, moved)
+            (d / "events.log").write_text("".join(lines), "utf-8")
+
+        def mut_flash_receipt_before_wait(d):
+            lines = (d / "events.log").read_text("utf-8").splitlines(keepends=True)
+            fl = next(i for i, l in enumerate(lines) if " expect-flash record " in l)
+            moved = lines.pop(fl)
+            sc = next(i for i, l in enumerate(lines) if ' send "saveconfig\\r" ' in l)
+            lines.insert(sc + 1, moved)
+            (d / "events.log").write_text("".join(lines), "utf-8")
+
+        def scn_invalid_wait(txt):
+            old = 'send "pause\\r"\nrun until console-wait\n'
+            require(old in txt, "missing pause wait anchor")
+            return txt.replace(old, 'send "pause\\r"\nrun until console-wait unexpected-token\n', 1)
+
+        def scn_board_f072(txt):
+            require("board F303\n" in txt, "missing board F303 anchor")
+            return txt.replace("board F303\n", "board F072\n", 1)
+
+        def scn_omit_flash(txt):
+            lines = txt.splitlines(keepends=True)
+            kept = [l for l in lines if not l.startswith("expect-flash ")]
+            require(len(lines) - len(kept) == 1, "missing expect-flash anchor")
+            return "".join(kept)
+
         validation_results = {
             "nonempty-color6-reply": expect_reject("nonempty_color6", mut_nonempty_color6, "cmd[7] b'color 6 0x808080\\r' reply"),
             "nonempty-pause-reply": expect_reject("nonempty_pause", mut_nonempty_pause, "cmd[5] b'pause\\r' reply"),
@@ -581,6 +624,11 @@ def rle8_bundle_and_alias_controls(elf, rle8_bundle, scenario, rust_default_rle8
             "misassociated-reply-receipt": expect_reject("misassociated_receipt", mut_misassociated_receipt, "expect-reply receipts mismatch at receipt#0"),
             "bad-saveconfig-reply": expect_reject("bad_saveconfig_reply", mut_bad_saveconfig_reply, "cmd[12] b'saveconfig\\r' reply"),
             "wrong-saveconfig-receipt-len": expect_reject("wrong_saveconfig_len", mut_wrong_saveconfig_receipt_len, "expect-reply receipts mismatch at receipt#4"),
+            "flash-receipt-before-save": expect_reject("flash_receipt_before_save", mut_flash_receipt_before_save, "expect-flash receipts mismatch at receipt#0"),
+            "flash-receipt-before-wait": expect_reject("flash_receipt_before_wait", mut_flash_receipt_before_wait, "expect-flash receipt not preceded by send + console-wait"),
+            "invalid-wait-syntax": expect_reject("invalid_wait_syntax", None, "runner parse-scenario rejected", custom_scn_fn=scn_invalid_wait),
+            "wrong-board-f072": expect_reject("wrong_board_f072", None, "scenario board 'F072' != 'F303'", custom_scn_fn=scn_board_f072),
+            "undeclared-flash-receipt": expect_reject("undeclared_flash_receipt", None, "scenario expect-flash records", custom_scn_fn=scn_omit_flash),
         }
 
         # Alias mismatch retention control: replace both default `capture 1` and `capture rle`
@@ -600,7 +648,7 @@ def rle8_bundle_and_alias_controls(elf, rle8_bundle, scenario, rust_default_rle8
         alias_out.mkdir(parents=True)
         try:
             compare_rle8_bundle(
-                elf, alias_bundle, alias_out, expected_spi_timing=expected_spi_timing,
+                elf, alias_bundle, host_sim_bin, alias_out, expected_spi_timing=expected_spi_timing,
                 scenario=scenario, run_controls=False,
             )
         except ValueError as exc:
@@ -633,10 +681,14 @@ def rle8_bundle_and_alias_controls(elf, rle8_bundle, scenario, rust_default_rle8
         shutil.rmtree(tmp_root, ignore_errors=True)
 
 
-def compare_rle8_bundle(elf, rle8_bundle, out, expected_spi_timing=None, *, scenario=None, run_controls=True):
+def compare_rle8_bundle(
+    elf, rle8_bundle, host_sim_bin, out, expected_spi_timing=None, *, scenario=None, run_controls=True
+):
     if scenario is None:
         scenario = TESTS / "host-sim" / "scenarios" / "S0_h4_rle8.scn"
-    errors, stats = verify_rle8_bundle(rle8_bundle, scenario, expected_spi_timing=expected_spi_timing)
+    errors, stats = verify_rle8_bundle(
+        rle8_bundle, scenario, host_sim_bin, expected_spi_timing=expected_spi_timing
+    )
     require(not errors, "\n".join(errors))
     console = (rle8_bundle / "console.bin").read_bytes()
     replies = parse_console_replies_rle8(console, S0_H4_RLE8_COMMANDS, H4_FRAME_BYTES, errors)
@@ -746,7 +798,7 @@ def compare_rle8_bundle(elf, rle8_bundle, out, expected_spi_timing=None, *, scen
         ctrl = rle8_controls(elf, default_frame, replies[3], default_c_pal, out)
         alt_stream = (out / "control-rle8-packbits-reencode.bin").read_bytes()
         bundle_val, alias_ret = rle8_bundle_and_alias_controls(
-            elf, rle8_bundle, scenario, replies[3], alt_stream, out, expected_spi_timing
+            elf, rle8_bundle, scenario, host_sim_bin, replies[3], alt_stream, out, expected_spi_timing
         )
         ctrl["rle8-bundle-validation"] = bundle_val
         ctrl["rle8-alias-mismatch-retention"] = alias_ret
@@ -760,6 +812,7 @@ def compare_rle8_bundle(elf, rle8_bundle, out, expected_spi_timing=None, *, scen
         "raw_default_capture_sha256": hashlib.sha256(c_raw_default).hexdigest(),
         "expect_replies_verified": stats.get("expect_replies_verified"),
         "expect_reply_receipts_verified": stats.get("expect_reply_receipts_verified"),
+        "expect_flash_receipts_verified": stats.get("expect_flash_receipts_verified"),
         "cases": cases_report,
         "controls": ctrl,
     }
@@ -845,7 +898,7 @@ def main():
 
     if args.rle8_bundle is not None:
         rle8_report = compare_rle8_bundle(
-            args.c_elf, args.rle8_bundle, args.out,
+            args.c_elf, args.rle8_bundle, args.host_sim_bin, args.out,
             expected_spi_timing=args.expected_spi_timing,
             scenario=args.rle8_scenario,
         )

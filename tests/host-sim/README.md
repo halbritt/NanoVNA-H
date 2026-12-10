@@ -89,7 +89,7 @@ finding):
 
 ```sh
 systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
-  env CARGO_BUILD_JOBS=3 tests/host-sim/run check
+  env CARGO_BUILD_JOBS=3 tests/host-sim/run --use-tree check
 ```
 
 By default `run` builds strictly against pinned commits (`HOST_SIM_HAL_PIN=80f18a9`,
@@ -218,15 +218,18 @@ with handler-level comparison against compiled stock F303 C (`verify_f303_captur
   - Custom redrawn frame (`custom.rgb565`, after `run for 500ms` redraw):
     `capture 1` only (exercising colliding index selection `6 -> 2`), followed
     by `color` dump and `saveconfig` (`Config.palette` persistence).
-  Verified by `py/verify_f303.py --mode rle8`: `SHA256SUMS`, manifest,
-  `events.log` command/receipt order and association (all scenario-declared
-  `expect-reply` directives — empty `pause` and three `color`-set replies plus
-  `saveconfig` — and `expect-capture`/`expect-flash`), all 3 frames/PPMs, 1,600
-  ordered `RAMRD` rows in `lcd.trace`, `console.bin` replies and RLE8
-  framing/palette/PackBits decode, `flash.bin` `Config.palette` reconciliation,
-  live F072 substitution rejection, and 16 re-hashed mutation controls. Does
-  **not** inspect `i2c.trace` (I2C/Si5351 checks live in `S0_h4` and F072
-  `compare.py`).
+  Verified by `py/verify_f303.py --mode rle8`: `SHA256SUMS`, manifest, full
+  scenario grammar and `board F303` validation via `nanovna-host-sim
+  parse-scenario --json`, `events.log` numeric tick-prefix syntax and
+  file-order command/receipt association (all scenario-declared `expect-reply`
+  directives — empty `pause` and three `color`-set replies plus `saveconfig` —
+  `expect-capture`, and `expect-flash` associated with `saveconfig`; file
+  ordering is checked independently of tick monotonicity across lines), all 3
+  frames/PPMs, 1,600 ordered `RAMRD` rows in `lcd.trace`, `console.bin` replies
+  and RLE8 framing/palette/PackBits decode, `flash.bin` `Config.palette`
+  reconciliation, live F072 substitution rejection, and 21 re-hashed mutation
+  controls. Does **not** inspect `i2c.trace` (I2C/Si5351 checks live in `S0_h4`
+  and F072 `compare.py`).
 - **Compiled stock C H4 capture-handler comparison** (`py/verify_f303_capture_c.py`
   and `tests/host-sim/run verify-f303-capture-c`): Rust host-sim produces the
   snapshots (`*.rgb565`), `lcd.trace`, `console.bin`, and `flash.bin`. Compiled,
@@ -248,7 +251,7 @@ with handler-level comparison against compiled stock F303 C (`verify_f303_captur
   `pixel-byte-swap`; RLE8 `rle8-row-swap`, `rle8-pixel-byte-swap`,
   `rle8-palette-entry-change`, `rle8-palette-duplicate-order`,
   `rle8-packbits-reencode-equivalent`, 5 `rle8-framing` rejections,
-  8 `rle8-bundle-validation` reply/receipt checks, and
+  13 `rle8-bundle-validation` scenario/reply/receipt checks, and
   `rle8-alias-mismatch-retention`). Preserves any first mismatch without
   canonicalization, retaining both original C and Rust streams alongside
   structured diagnostic JSON (`rle8-mismatch-capture-rle.json` +

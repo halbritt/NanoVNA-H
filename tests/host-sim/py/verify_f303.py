@@ -1123,90 +1123,94 @@ def _unescape_scenario_bytes(raw: str, lineno: int) -> bytes:
     return bytes(out)
 
 
-def _tokenize_scenario_line(line: str, lineno: int) -> list[tuple[str, str]]:
-    """Tokenize one nanovna-scenario 1 line into ('word'|'quoted', text) pairs."""
-    tokens: list[tuple[str, str]] = []
-    i = 0
-    n = len(line)
-    while i < n:
-        while i < n and line[i] in " \t":
-            i += 1
-        if i >= n or line[i] in "#\r\n":
-            break
-        if line[i] == '"':
-            i += 1
-            buf: list[str] = []
-            closed = False
-            while i < n:
-                if line[i] == '"':
-                    i += 1
-                    closed = True
-                    break
-                if line[i] == "\\":
-                    if i + 1 >= n:
-                        raise ValueError(f"line {lineno}: unterminated escape")
-                    buf.append("\\")
-                    buf.append(line[i + 1])
-                    i += 2
-                else:
-                    buf.append(line[i])
-                    i += 1
-            if not closed:
-                raise ValueError(f"line {lineno}: unterminated quoted string")
-            if i < n and line[i] not in " \t#\r\n":
-                raise ValueError(f"line {lineno}: trailing characters after quoted string")
-            tokens.append(("quoted", "".join(buf)))
-        else:
-            start = i
-            while i < n and line[i] not in " \t#\r\n":
-                if line[i] == '"':
-                    raise ValueError(f"line {lineno}: unexpected quote in word")
-                i += 1
-            tokens.append(("word", line[start:i]))
-    return tokens
-
-
-def parse_scenario_rle8_directives(
+def parse_scenario_via_runner(
+    host_sim_bin: Path,
     scenario_path: Path,
-) -> tuple[list[bytes], list[tuple[int, bytes, bytes]], list[int]]:
-    """Parse ordered send, expect-reply, and expect-capture associations from a scenario file."""
+) -> dict[str, object]:
+    """Parse and validate a scenario file using the exact nanovna-host-sim runner grammar."""
+    proc = subprocess.run(
+        [str(host_sim_bin), "parse-scenario", "--json", str(scenario_path)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout).strip()
+        raise ValueError(f"runner parse-scenario rejected {scenario_path.name} (exit {proc.returncode}): {detail}")
+    try:
+        parsed = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"runner parse-scenario returned invalid JSON: {exc}") from exc
+
     sends: list[bytes] = []
+    frames: list[str] = []
     expect_replies: list[tuple[int, bytes, bytes]] = []
     expect_captures: list[int] = []
+    expect_flash_records: list[tuple[int, bytes, int, int, int]] = []
+    expect_flash_erased: list[tuple[int, bytes, int, int]] = []
+    assertion_order: list[tuple[str, int, bytes]] = []
     waited_after_send = False
-    for lineno, line in enumerate(scenario_path.read_text("utf-8").splitlines(), 1):
-        toks = _tokenize_scenario_line(line, lineno)
-        if not toks:
-            continue
-        kind, head = toks[0]
-        if kind != "word":
-            raise ValueError(f"{scenario_path.name}:{lineno}: directive cannot start with string")
-        if head == "send":
-            if len(toks) != 2 or toks[1][0] != "quoted":
-                raise ValueError(f"{scenario_path.name}:{lineno}: malformed send directive")
-            sends.append(_unescape_scenario_bytes(toks[1][1], lineno))
+
+    for d in parsed.get("directives", []):
+        kind = d.get("kind")
+        lineno = d.get("line")
+        if kind == "send":
+            sends.append(bytes.fromhex(d["bytes_hex"]))
             waited_after_send = False
-        elif head == "run" and len(toks) >= 3 and toks[1] == ("word", "until") and toks[2] == ("word", "console-wait"):
+        elif kind == "run-until-console-wait":
             if sends:
                 waited_after_send = True
-        elif head == "expect-reply":
-            if len(toks) != 2 or toks[1][0] != "quoted":
-                raise ValueError(f"{scenario_path.name}:{lineno}: malformed expect-reply directive")
+        elif kind == "frame":
+            frames.append(d["name"])
+        elif kind == "expect-reply":
             if not sends or not waited_after_send:
                 raise ValueError(f"{scenario_path.name}:{lineno}: expect-reply without preceding send + console-wait")
-            expect_replies.append((len(sends) - 1, sends[-1], _unescape_scenario_bytes(toks[1][1], lineno)))
-        elif head == "expect-capture":
-            if len(toks) != 1:
-                raise ValueError(f"{scenario_path.name}:{lineno}: malformed expect-capture directive")
+            expect_replies.append((len(sends) - 1, sends[-1], bytes.fromhex(d["bytes_hex"])))
+            assertion_order.append(("expect-reply", len(sends) - 1, sends[-1]))
+        elif kind == "expect-capture":
             if not sends or not waited_after_send:
                 raise ValueError(f"{scenario_path.name}:{lineno}: expect-capture without preceding send + console-wait")
             expect_captures.append(len(sends) - 1)
-    return sends, expect_replies, expect_captures
+            assertion_order.append(("expect-capture", len(sends) - 1, sends[-1]))
+        elif kind == "expect-flash-record":
+            if not sends or not waited_after_send:
+                raise ValueError(
+                    f"{scenario_path.name}:{lineno}: expect-flash record without preceding send + console-wait"
+                )
+            expect_flash_records.append(
+                (len(sends) - 1, sends[-1], int(d["at"]), int(d["size"]), int(d["magic"]))
+            )
+            assertion_order.append(("expect-flash", len(sends) - 1, sends[-1]))
+        elif kind == "expect-flash-erased":
+            if not sends or not waited_after_send:
+                raise ValueError(
+                    f"{scenario_path.name}:{lineno}: expect-flash erased without preceding send + console-wait"
+                )
+            expect_flash_erased.append((len(sends) - 1, sends[-1], int(d["at"]), int(d["size"])))
+            assertion_order.append(("expect-flash-erased", len(sends) - 1, sends[-1]))
+        elif kind == "run-for":
+            pass
+        else:
+            raise ValueError(f"{scenario_path.name}:{lineno}: unexpected directive kind {kind!r} for S0_h4_rle8")
+
+    return {
+        "scenario": parsed.get("scenario"),
+        "board": parsed.get("board"),
+        "refl": parsed.get("refl"),
+        "trans": parsed.get("trans"),
+        "sends": sends,
+        "frames": frames,
+        "expect_replies": expect_replies,
+        "expect_captures": expect_captures,
+        "expect_flash_records": expect_flash_records,
+        "expect_flash_erased": expect_flash_erased,
+        "assertion_order": assertion_order,
+    }
 
 
 def verify_rle8_bundle(
     bundle: Path,
     scenario_path: Path,
+    host_sim_bin: Path,
     expected_spi_timing: str | None = None,
 ) -> tuple[list[str], dict[str, object]]:
     """Verify an `S0_h4_rle8.scn` host-sim bundle against the independent H4 RLE8 contract."""
@@ -1233,14 +1237,32 @@ def verify_rle8_bundle(
         errors.append(f"manifest spi_timing {man.get('spi_timing')!r} != {expected_spi_timing!r}")
 
     try:
-        scn_sends, scn_expect_replies, scn_expect_captures = parse_scenario_rle8_directives(scenario_path)
+        scn = parse_scenario_via_runner(host_sim_bin, scenario_path)
     except ValueError as exc:
         errors.append(f"scenario parse error: {exc}")
         return errors, stats
 
+    if scn["board"] != "F303":
+        errors.append(f"scenario board {scn['board']!r} != 'F303'")
+    if scn["scenario"] != "S0_h4_rle8":
+        errors.append(f"scenario name {scn['scenario']!r} != 'S0_h4_rle8'")
+    if scn["refl"] != REFL_MAG or scn["trans"] != TRANS_MAG:
+        errors.append(f"scenario dut tone ({scn['refl']}, {scn['trans']}) != ({REFL_MAG}, {TRANS_MAG})")
+    if scn["frames"] != ["default", "unmapped", "custom"]:
+        errors.append(f"scenario frames {scn['frames']!r} != ['default', 'unmapped', 'custom']")
+
+    scn_sends: list[bytes] = scn["sends"]  # type: ignore[assignment]
+    scn_expect_replies: list[tuple[int, bytes, bytes]] = scn["expect_replies"]  # type: ignore[assignment]
+    scn_expect_captures: list[int] = scn["expect_captures"]  # type: ignore[assignment]
+    scn_expect_flash_records: list[tuple[int, bytes, int, int, int]] = scn["expect_flash_records"]  # type: ignore[assignment]
+    scn_expect_flash_erased: list[tuple[int, bytes, int, int]] = scn["expect_flash_erased"]  # type: ignore[assignment]
+    scn_assertion_order: list[tuple[str, int, bytes]] = scn["assertion_order"]  # type: ignore[assignment]
+
     want_sends = [c + b"\r" for c in S0_H4_RLE8_COMMANDS]
     if scn_sends != want_sends:
         errors.append(f"scenario send sequence does not match S0_h4_rle8 contract: got {scn_sends!r}")
+    if scn_expect_captures != [2]:
+        errors.append(f"scenario expect-capture associations {scn_expect_captures!r} != [2]")
     required_expect_replies = [
         (5, b"pause\r", b""),
         (6, b"color 0 0x081018\r", b""),
@@ -1253,14 +1275,22 @@ def verify_rle8_bundle(
             errors.append(
                 f"scenario missing required expect-reply for cmd[{req_item[0]}] {req_item[1]!r} -> {req_item[2]!r}"
             )
+    required_expect_flash = [(12, b"saveconfig\r", H4_CONFIG_ADDR, H4_CONFIG_SIZE, H4_CONFIG_MAGIC)]
+    if scn_expect_flash_records != required_expect_flash:
+        errors.append(
+            f"scenario expect-flash records {scn_expect_flash_records!r} != required {required_expect_flash!r}"
+        )
+    if scn_expect_flash_erased:
+        errors.append(f"scenario contains unexpected expect-flash erased directives: {scn_expect_flash_erased!r}")
 
     ev_lines = (bundle / "events.log").read_text("utf-8").splitlines()
     if not any(l == "0 board F303" for l in ev_lines):
         errors.append("events.log missing '0 board F303'")
-    flash_receipts: list[tuple[int, int, int, int]] = []
+    observed_flash_receipts: list[tuple[int, bytes, int, int, int, int]] = []
     ev_sends: list[bytes] = []
     observed_reply_receipts: list[tuple[int, bytes, int]] = []
     observed_capture_receipts: list[tuple[int, bytes, int]] = []
+    observed_assertion_order: list[tuple[str, int, bytes]] = []
     cur_send_idx = -1
     saw_wait_after_send = False
     for idx, line in enumerate(ev_lines, 1):
@@ -1289,14 +1319,24 @@ def verify_rle8_bundle(
         elif CONSOLE_WAIT_EVENT_RE.fullmatch(line):
             if cur_send_idx >= 0:
                 saw_wait_after_send = True
-        elif body.startswith("expect-flash "):
+        elif body.startswith("expect-flash"):
             fm = FLASH_RECEIPT_RE.fullmatch(line)
             if not fm:
                 errors.append(f"events.log:{idx}: malformed expect-flash receipt: {line}")
+            elif cur_send_idx < 0 or not saw_wait_after_send:
+                errors.append(f"events.log:{idx}: expect-flash receipt not preceded by send + console-wait: {line}")
             else:
-                flash_receipts.append(
-                    (int(fm.group(1), 16), int(fm.group(2), 10), int(fm.group(3), 16), int(fm.group(4), 16))
+                observed_flash_receipts.append(
+                    (
+                        cur_send_idx,
+                        ev_sends[cur_send_idx],
+                        int(fm.group(1), 16),
+                        int(fm.group(2), 10),
+                        int(fm.group(3), 16),
+                        int(fm.group(4), 16),
+                    )
                 )
+                observed_assertion_order.append(("expect-flash", cur_send_idx, ev_sends[cur_send_idx]))
         elif body.startswith("expect-reply"):
             rm = EXPECT_REPLY_RECEIPT_RE.fullmatch(line)
             if not rm:
@@ -1305,6 +1345,7 @@ def verify_rle8_bundle(
                 errors.append(f"events.log:{idx}: expect-reply receipt not preceded by send + console-wait: {line}")
             else:
                 observed_reply_receipts.append((cur_send_idx, ev_sends[cur_send_idx], int(rm.group(1))))
+                observed_assertion_order.append(("expect-reply", cur_send_idx, ev_sends[cur_send_idx]))
         elif body.startswith("expect-capture"):
             cm = EXPECT_CAPTURE_RECEIPT_RE.fullmatch(line)
             if not cm:
@@ -1313,6 +1354,7 @@ def verify_rle8_bundle(
                 errors.append(f"events.log:{idx}: expect-capture receipt not preceded by send + console-wait: {line}")
             else:
                 observed_capture_receipts.append((cur_send_idx, ev_sends[cur_send_idx], int(cm.group(1))))
+                observed_assertion_order.append(("expect-capture", cur_send_idx, ev_sends[cur_send_idx]))
 
     if ev_sends != scn_sends:
         errors.append(f"events.log send sequence mismatch: got {len(ev_sends)} sends, expected {len(scn_sends)}")
@@ -1335,7 +1377,20 @@ def verify_rle8_bundle(
             f"(got {len(observed_reply_receipts)}, expected {len(want_reply_receipts)}): "
             f"got={got_item!r}, expected={want_item!r}"
         )
+    if observed_assertion_order != scn_assertion_order:
+        first_diff = next(
+            (i for i, (g, w) in enumerate(zip(observed_assertion_order, scn_assertion_order)) if g != w),
+            min(len(observed_assertion_order), len(scn_assertion_order)),
+        )
+        got_item = observed_assertion_order[first_diff] if first_diff < len(observed_assertion_order) else None
+        want_item = scn_assertion_order[first_diff] if first_diff < len(scn_assertion_order) else None
+        errors.append(
+            f"events.log assertion receipt order mismatch at assertion#{first_diff} "
+            f"(got {len(observed_assertion_order)}, expected {len(scn_assertion_order)}): "
+            f"got={got_item!r}, expected={want_item!r}"
+        )
     stats["expect_reply_receipts_verified"] = len(observed_reply_receipts)
+    stats["expect_flash_receipts_verified"] = len(observed_flash_receipts)
 
     frames: dict[str, bytes] = {}
     for fname in ("default", "unmapped", "custom"):
@@ -1419,8 +1474,22 @@ def verify_rle8_bundle(
             errors.append(f"flash config checksum 0x{c_stored:08x} != P-CHECKSUM 0x{c_calc:08x}")
         if flash_pal_bytes != H4_CUSTOM_PALETTE_BYTES:
             errors.append("flash config palette bytes != expected custom H4 palette")
-        if len(flash_receipts) != 1 or flash_receipts[0] != (H4_CONFIG_ADDR, H4_CONFIG_SIZE, H4_CONFIG_MAGIC, c_stored):
-            errors.append(f"events.log config flash receipt mismatch: {flash_receipts!r}")
+        want_flash_receipts = [
+            (cidx, send_b, at, sz, mag, c_stored)
+            for cidx, send_b, at, sz, mag in scn_expect_flash_records
+        ]
+        if observed_flash_receipts != want_flash_receipts:
+            first_diff = next(
+                (i for i, (g, w) in enumerate(zip(observed_flash_receipts, want_flash_receipts)) if g != w),
+                min(len(observed_flash_receipts), len(want_flash_receipts)),
+            )
+            got_item = observed_flash_receipts[first_diff] if first_diff < len(observed_flash_receipts) else None
+            want_item = want_flash_receipts[first_diff] if first_diff < len(want_flash_receipts) else None
+            errors.append(
+                f"events.log expect-flash receipts mismatch at receipt#{first_diff} "
+                f"(got {len(observed_flash_receipts)}, expected {len(want_flash_receipts)}): "
+                f"got={got_item!r}, expected={want_item!r}"
+            )
         stats["config_checksum"] = f"0x{c_stored:08x}"
 
     # Verify wire-framed console replies (raw capture + 4 compressed captures + color dump).
@@ -1500,7 +1569,7 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
     shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    base_errs, _ = verify_rle8_bundle(bundle, scenario_path)
+    base_errs, _ = verify_rle8_bundle(bundle, scenario_path, host_sim_bin)
     if base_errs:
         raise SystemExit(f"verify_f303 rle8 self-check: baseline bundle failed: {base_errs}")
 
@@ -1518,17 +1587,26 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
     )
     if proc.returncode != 1:
         raise SystemExit(f"RLE8 F072 substitution control expected exit 1, got {proc.returncode}")
-    f072_errs, _ = verify_rle8_bundle(f072_dir, f072_scn)
+    f072_errs, _ = verify_rle8_bundle(f072_dir, f072_scn, host_sim_bin)
     if len(f072_errs) < 4:
         raise SystemExit(f"RLE8 F072 substitution bundle produced too few verifier errors: {f072_errs}")
 
-    # Re-hashed mutation controls targeting RLE8 framing, palette, PackBits indices, and RAMRD.
-    def check_mut(name: str, fn, needle: str) -> None:
+    # Re-hashed mutation controls targeting RLE8 framing, palette, PackBits indices, RAMRD, scenario, and receipts.
+    def check_mut(name: str, fn, needle: str, *, custom_scn_fn=None) -> None:
         mdir = work_dir / f"mut_{name}"
         shutil.copytree(bundle, mdir)
-        fn(mdir)
+        scn_to_use = scenario_path
+        if custom_scn_fn is not None:
+            scn_to_use = work_dir / f"scn_{name}.scn"
+            scn_to_use.write_text(custom_scn_fn(scn_text), "utf-8")
+            man_p = mdir / "manifest.json"
+            man_obj = json.loads(man_p.read_text("utf-8"))
+            man_obj["scenario_sha256"] = hashlib.sha256(scn_to_use.read_bytes()).hexdigest()
+            man_p.write_text(json.dumps(man_obj, indent=2) + "\n", "utf-8")
+        if fn is not None:
+            fn(mdir)
         rehash_bundle(mdir)
-        errs, _ = verify_rle8_bundle(mdir, scenario_path)
+        errs, _ = verify_rle8_bundle(mdir, scn_to_use, host_sim_bin)
         if not errs or not any(needle in e for e in errs):
             raise SystemExit(f"verify_f303 rle8 mutant {name!r} missed {needle!r}; got {errs}")
 
@@ -1652,6 +1730,37 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
         assert len(lines) - len(kept) == 1
         (d / "events.log").write_text("".join(kept), "utf-8")
 
+    def mut_flash_receipt_before_save(d: Path) -> None:
+        lines = (d / "events.log").read_text("utf-8").splitlines(keepends=True)
+        fl_idx = next(i for i, l in enumerate(lines) if " expect-flash record " in l)
+        moved = lines.pop(fl_idx)
+        c27 = next(i for i, l in enumerate(lines) if ' send "color 27 0xabcdef\\r" ' in l)
+        lines.insert(c27 + 3, moved)
+        (d / "events.log").write_text("".join(lines), "utf-8")
+
+    def mut_flash_receipt_before_wait(d: Path) -> None:
+        lines = (d / "events.log").read_text("utf-8").splitlines(keepends=True)
+        fl_idx = next(i for i, l in enumerate(lines) if " expect-flash record " in l)
+        moved = lines.pop(fl_idx)
+        sc_idx = next(i for i, l in enumerate(lines) if ' send "saveconfig\\r" ' in l)
+        lines.insert(sc_idx + 1, moved)
+        (d / "events.log").write_text("".join(lines), "utf-8")
+
+    def scn_invalid_wait(txt: str) -> str:
+        old = 'send "pause\\r"\nrun until console-wait\n'
+        assert old in txt
+        return txt.replace(old, 'send "pause\\r"\nrun until console-wait unexpected-token\n', 1)
+
+    def scn_board_f072(txt: str) -> str:
+        assert "board F303\n" in txt
+        return txt.replace("board F303\n", "board F072\n", 1)
+
+    def scn_omit_flash(txt: str) -> str:
+        lines = txt.splitlines(keepends=True)
+        kept = [l for l in lines if not l.startswith("expect-flash ")]
+        assert len(lines) - len(kept) == 1
+        return "".join(kept)
+
     check_mut("bad_rle8_magic", mut_bad_magic, "RLE8 header signature")
     check_mut("bad_palette_size", mut_bad_pal_size, "RLE8 palette byte count")
     check_mut("palette_byte_flip", mut_pal_byte, "default RLE8 palette bytes")
@@ -1668,10 +1777,15 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
     check_mut("misassociated_reply_receipt", mut_misassociated_reply_receipt, "expect-reply receipts mismatch at receipt#0")
     check_mut("wrong_saveconfig_receipt_len", mut_wrong_saveconfig_receipt_len, "expect-reply receipts mismatch at receipt#4")
     check_mut("missing_saveconfig_receipt", mut_missing_saveconfig_receipt, "expect-reply receipts mismatch at receipt#4")
+    check_mut("flash_receipt_before_save", mut_flash_receipt_before_save, "expect-flash receipts mismatch at receipt#0")
+    check_mut("flash_receipt_before_wait", mut_flash_receipt_before_wait, "expect-flash receipt not preceded by send + console-wait")
+    check_mut("invalid_wait_syntax", None, "runner parse-scenario rejected", custom_scn_fn=scn_invalid_wait)
+    check_mut("wrong_board_f072", None, "scenario board 'F072' != 'F303'", custom_scn_fn=scn_board_f072)
+    check_mut("undeclared_flash_receipt", None, "scenario expect-flash records", custom_scn_fn=scn_omit_flash)
 
     print(
         "verify_f303 rle8 self-check: PASS (baseline F303 RLE8 + live F072 substitution rejection "
-        "+ 16/16 re-hashed RLE8 verifier mutation controls)"
+        "+ 21/21 re-hashed RLE8 verifier mutation controls)"
     )
 
 
@@ -1700,6 +1814,7 @@ def main() -> int:
         errors, stats = verify_rle8_bundle(
             args.bundle,
             args.scenario,
+            args.host_sim_bin,
             expected_spi_timing=args.expected_spi_timing,
         )
     else:
