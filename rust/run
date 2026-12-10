@@ -29,6 +29,10 @@ build() {
     cargo build --locked --release --target "$1" --package "$2"
 }
 
+build_headless() {
+    cargo build --locked --release --target "$h" -p nanovna-h --features headless "$@"
+}
+
 sizes() {
     build "$h" nanovna-h
     build "$h4" nanovna-h4
@@ -39,6 +43,21 @@ sizes() {
 case "${1:-}" in
     test) host_test ;;
     build-h) build "$h" nanovna-h ;;
+    build-headless) build_headless ;;
+    check-headless)
+        build_headless
+        out="$CARGO_TARGET_DIR/headless-check"
+        CARGO_PROFILE_RELEASE_DEBUG=2 build_headless --target-dir "$out/dwarf"
+        image="$CARGO_TARGET_DIR/$h/release/nanovna-h"
+        dwarf="$out/dwarf/$h/release/nanovna-h"
+        "$arm_bin/arm-none-eabi-objcopy" -O binary "$image" "$out/firmware.bin"
+        checks/size-report "$image" "$arm_bin"
+        python=${BOOT_PYTHON:-python3}
+        "$python" -B checks/size/stack/bound.py "$image" --dwarf "$dwarf" \
+            --assume checks/size/stack/h-headless.toml --json "$out/stack.json"
+        PYTHONPATH="${HEADLESS_PYTHON_SRC:-../tools/nanovna-serial/src}${PYTHONPATH:+:$PYTHONPATH}" \
+            "$python" -B checks/headless_interop.py "$image"
+        ;;
     build-h4) build "$h4" nanovna-h4 ;;
     size) sizes ;;
     size-probes) size_probes ;;
@@ -94,5 +113,5 @@ PYMAP
         ;;
     matrix) checks/matrix ;;
     check) checks/c-source-guard; checks/matrix; host_test; size_probes; sizes; checks/instrument-images ;;
-    *) echo "usage: rust/run {test|build-h|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|boot|instrument|matrix|check}" >&2; exit 2 ;;
+    *) echo "usage: rust/run {test|build-h|build-headless|check-headless|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|boot|instrument|matrix|check}" >&2; exit 2 ;;
 esac

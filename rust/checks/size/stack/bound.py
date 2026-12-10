@@ -3483,7 +3483,15 @@ def main(argv):
         img = Image(args.image, dis)
     assume = tomllib.loads(Path(args.assume).read_text())
     vtables, traits, globals_traits = dwarf_info(dwarf, img, arm_tool("readelf"))
-    if not vtables:
+    if entry := assume.get("monomorphic_dwarf_entry"):
+        # A statically dispatched application may have no vtable. Require a
+        # mapped Rust subprogram DIE as positive evidence for the DWARF, and
+        # reject this mode as soon as any linked function or global uses dyn.
+        addresses = img.by_name.get(entry, [])
+        if (len(addresses) != 1 or addresses[0] not in traits or vtables
+                or any(traits.values()) or globals_traits):
+            raise ToolError(f"{dwarf}: expected full monomorphic Rust DWARF including {entry}")
+    elif not vtables:
         raise ToolError(f"{dwarf}: no vtable in its DWARF; pass a full-DWARF build of the same commit as --dwarf")
     b = Bound(img, assume, vtables, traits, globals_traits=globals_traits)
     report = b.run(args.without, args.through, frames)

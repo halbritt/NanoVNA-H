@@ -19,6 +19,15 @@ fn main() {
     let name = env::var("CARGO_PKG_NAME").unwrap();
     let h4 = name == "nanovna-h4";
     println!("cargo::rustc-check-cfg=cfg(board_h4)");
+    println!("cargo::rustc-check-cfg=cfg(f072_headless)");
+    let headless = !h4 && env::var_os("CARGO_FEATURE_HEADLESS").is_some();
+    if headless {
+        assert!(
+            env::var_os("CARGO_FEATURE_A24_STORAGE").is_none(),
+            "headless requires the original five-slot F072 layout"
+        );
+        println!("cargo::rustc-cfg=f072_headless");
+    }
     if h4 {
         println!("cargo::rustc-cfg=board_h4");
     }
@@ -200,21 +209,24 @@ fn main() {
     arg(&format!("-Map={}", out.join("firmware.map").display()));
     // Keep the original FatFs surface and the baseline software arithmetic
     // in the fixed-cost fixture even before the UI/SD application calls them.
-    for function in [
-        "f_mount",
-        "f_open",
-        "f_read",
-        "f_write",
-        "f_sync",
-        "f_lseek",
-        "f_close",
-        "f_opendir",
-        "f_readdir",
-        "f_findnext",
-        "f_closedir",
-        "f_unlink",
-    ] {
-        arg(&format!("--undefined={function}"));
+    // The USB-only profile has no filesystem operations.
+    if !headless {
+        for function in [
+            "f_mount",
+            "f_open",
+            "f_read",
+            "f_write",
+            "f_sync",
+            "f_lseek",
+            "f_close",
+            "f_opendir",
+            "f_readdir",
+            "f_findnext",
+            "f_closedir",
+            "f_unlink",
+        ] {
+            arg(&format!("--undefined={function}"));
+        }
     }
     if !h4 {
         for sym in [

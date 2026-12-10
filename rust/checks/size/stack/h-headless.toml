@@ -1,0 +1,61 @@
+# F072 USB-only release, normal H linker and ChibiOS configuration.
+# All Rust instrument calls are statically dispatched. The analyzer verifies
+# mapped Rust DWARF, resolves each indirect site, and rejects stale entries.
+monomorphic_dwarf_entry = "nanovna_h::plain::headless::boot"
+roots = ["Reset_Handler", "_port_switch_from_isr", "NMI_Handler", "_unhandled_exception", "Vector54", "Vector58", "__wrap_Vector6C", "Vector70", "Vector7C", "VectorAC", "VectorBC", "_idle_thread"]
+
+[stacks.psp]
+size = 1792
+roots = ["Reset_Handler"]
+# Basic exception frame with possible alignment word, plus ChibiOS IRQ epilogue frame.
+interrupt = 68
+
+[stacks.msp]
+size = 640
+# F072 mcuconf.h priorities: EXTI/DMA/ADC/USB at 3, TIM2/USART1 at 2.
+levels = [["Vector54", "Vector58", "__wrap_Vector6C", "Vector70", "VectorBC"], ["Vector7C", "VectorAC"]]
+nest = 36
+
+[interrupts]
+locked = ['^(ch|bq|ibq|obq|sdu|usb|q|q_)[A-Z][A-Za-z]*[SI]$', '^_port_switch$', '^_port_switch_from_isr$', '^chSchDoReschedule$']
+
+[switch."_port_switch+0x12"]
+why = "ChibiOS chcoreasm_v6m.s saves 36 bytes in the outgoing thread context and replaces SP with the incoming context, which owns an equally sized frame."
+
+[site]
+"Reset_Handler+0x6e" = {targets=["nanovna_h::plain::load_config"], why="The .xtors init array contains only the early config constructor."}
+"Reset_Handler+0x82" = {targets=[], why="The fini array is empty."}
+"Reset_Handler+0x8a" = {targets=["__default_exit"], why="crt0 loads __default_exit after main."}
+"_port_thread_start+0x4" = {targets=["_idle_thread"], why="chSysInit creates only the idle thread. The instrument runs on the reset thread."}
+"chSysTimerHandlerI+0x42" = {targets=["wakeup","vna_audio_timeout"], why="chSchGoSleepTimeoutS and vna_wait_for_interrupt install the two virtual timer callbacks."}
+"__early_init+0x58" = {targets=[], why="F072 board.c sets MSP and transfers to the STM32 ROM bootloader. The ROM owns its stack."}
+"iqGetTimeout+0x28" = {targets=[], why="sd_lld_init passes NULL as the serial input notification."}
+"iqReadTimeout+0x8e" = {targets=[], why="sdObjectInit input notification is NULL."}
+"oqPutTimeout+0x2e" = {targets=["notify1"], why="sd_lld_init installs notify1 for USART1 output."}
+"oqWriteTimeout+0x90" = {targets=["notify1"], why="sdObjectInit output notification is notify1."}
+"vna_usb_event+0x22" = {targets=["usb_event"], why="board_glue.c calls usbcfg.event_cb after updating the generation."}
+"ibqReleaseEmptyBufferS+0x26" = {targets=["ibnotify"], why="sduObjectInit sets the input buffer callback to ibnotify."}
+"obqPostFullBufferS+0x14" = {targets=["obnotify"], why="sduObjectInit sets the output buffer callback to obnotify."}
+"_usb_ep0_error+0x1e" = {targets=["vna_usb_event","usb_event"], why="USB configuration event_cb, observed_usb and usbcfg."}
+"set_address+0x1c" = {targets=["vna_usb_event","usb_event"], why="USB configuration event_cb."}
+"_usb_reset+0x32" = {targets=["vna_usb_event","usb_event"], why="USB configuration event_cb."}
+"_usb_suspend+0x10" = {targets=["vna_usb_event","usb_event"], why="USB configuration event_cb."}
+"_usb_wakeup+0x10" = {targets=["vna_usb_event","usb_event"], why="USB configuration event_cb."}
+"_usb_ep0setup+0xe2" = {targets=["vna_usb_event","usb_event"], why="USB configuration event_cb."}
+"_usb_ep0setup+0x2a" = {targets=["sduRequestsHook"], why="usbcfg requests_hook_cb."}
+"_usb_ep0setup+0xa8" = {targets=["get_descriptor"], why="usbcfg get_descriptor_cb."}
+"_usb_ep0in+0x5e" = {targets=["set_address"], why="hal_usb assigns only set_address to ep0endcb."}
+"_usb_ep0out+0x44" = {targets=["set_address"], why="Same ep0endcb field."}
+"VectorBC+0x68" = {targets=["sof_handler"], why="usbcfg start-of-frame callback."}
+"VectorBC+0xe2" = {targets=["_usb_ep0in","sduDataTransmitted","sduInterruptTransmitted"], why="IN callbacks for control, CDC data and interrupt endpoints in usbcfg.c and hal_usb_lld.c."}
+"VectorBC+0x100" = {targets=["_usb_ep0setup"], why="Only control endpoint 0 has a setup callback."}
+"VectorBC+0x1a2" = {targets=["_usb_ep0out","sduDataReceived"], why="Control and CDC data OUT endpoint callbacks."}
+"i2s_lld_serve_rx_interrupt+0x38" = {targets=["nanovna_h::plain::audio::audio"], why="headless::boot installs audio::audio as the only AUDIO_SINK before I2S start."}
+
+[jump]
+"__aeabi_fdiv+0x62" = {entries=16, why="libgcc Thumb-1 fdiv r9 is one of 0, 4, 8, 12 and r1=0. The next table begins sixteen words later."}
+"__aeabi_fdiv+0x84" = {entries=13, why="Index guarded by cmp r3,#12; bhi."}
+"__aeabi_fdiv+0xb8" = {entries=14, why="Index is r9 | 1 with r9 in 0, 4, 8, 12."}
+"__aeabi_fmul+0x68" = {entries=16, why="Index guarded by cmp r2,#15; bls."}
+"_usb_ep0setup+0x56" = {entries=10, why="USB request switch guard cmp r0,#9; bls."}
+"_usb_ep0in+0x12" = {entries=7, why="Endpoint state switch guard cmp r3,#6; bhi."}

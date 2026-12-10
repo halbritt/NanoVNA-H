@@ -27,7 +27,7 @@ unsafe extern "C" {
         len: usize,
         timeout_ticks: u32,
     ) -> usize;
-    #[cfg(feature = "instrument")]
+    #[cfg(all(feature = "instrument", not(f072_headless)))]
     pub(super) fn vna_uart_display_write(src: *const u8, len: usize) -> usize;
     fn vna_uart_baud(baud: u32);
     fn vna_uart_clock() -> u32;
