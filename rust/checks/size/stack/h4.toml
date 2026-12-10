@@ -1,19 +1,21 @@
 # Assumptions of bound.py for the H4 instrument image (package nanovna-h4, --features instrument,
 # thumbv7em-none-eabihf, release): the roots, the targets of the register calls that the tool cannot
 # resolve by itself, bounded recursion, interrupt masking, and the two stacks.
-# Every changed entry states its evidence from the UI-only integrated d5017e36fb release ELF
-# (nanovna-h4, SOURCE_DATE_EPOCH=1796859888, default VERSION, sha256
-# 335743e4941da7ec158d61c919d176e9f8e4a790cdf7d7087fbaf57bf7e6c5c7, .text 109668 B sha256
+# Every changed entry states its physical disassembly and .rodata vtable evidence from the UI-only
+# integrated d5017e36fb release ELF (nanovna-h4, SOURCE_DATE_EPOCH=1796859888, default VERSION,
+# sha256 335743e4941da7ec158d61c919d176e9f8e4a790cdf7d7087fbaf57bf7e6c5c7, .text 109668 B sha256
 # 0337ebdfdc6372cdb53666485a79b6335eba0e10a3935df94e931548ac0654c4) with the matching full-DWARF
-# build of d5017e36fb as --dwarf (sha256
+# companion of d5017e36fb as --dwarf (sha256
 # 6511fe07c2ed37f93e88691e0a537516a416036c23d9abf009a7f908aba340aa, .text 109672 B sha256
 # a6c6b0e2b062fcc774b185af92a3e44ac795e323f87ac131f16f76786164d0a0; 926/926 disassembled
 # non-outlined .text functions correspond by name, with calibrate +4 B, parse_ri +2 insns in 532 B,
 # and fmt::parse::float FP reorder, while all 99 outlined helper signatures, stack operations, and
 # 181 indirect sites/targets match) and pinned C baseline cb6427c9c20002ebe26efd55808e50daee837bce.
+# Companion 6511fe07 addresses are labeled separately, and physical OUTLINED_FUNCTION_* calls are
+# distinguished from bound.py's inline helper expansion.
 # Unchanged site descriptions preserve baseline provenance established on 805ddb2cde / 11d62c1e3e
 # and re-verified on d5017e36fb (all 27 unchanged offset-keyed sites matched size, mnemonics, and
-# offsets; all 5 Console::read_line sites re-audited against disassembly).
+# offsets; all 5 Console::read_line sites re-audited against raw physical disassembly).
 # When bound.py stops on a stale key, a changed call count, stale callers or an unknown function,
 # re-establish that entry from the new image and its sources; do not widen it to make the run pass.
 
@@ -153,7 +155,7 @@ why = "i2s_lld_serve_rx_interrupt @ 0x800e590 loads AUDIO_SINK from [0x20009588+
 calls = 1
 targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::generation"]
 callers = ["nanovna_h4::plain::start_instrument"]
-why = "Sole caller nanovna_h4::plain::start_instrument+0x5e (0x800bd36, 0 non-.text stored boot pointers) passes r1 holding sole Cdc vtable 0x801bb20. boot @ 0x8000898 (size 1096 B) reloads r0 from [sp,#32] (+0x3a8), reads (data, vtable) via ldmia r0, {r5, r10, r11} (+0x3aa) and slot +20 via ldr r1, [r10,#20] (+0x3ae), blx r1 at +0x3ba (0x8000c52). Sole Cdc vtable 0x801bb20+20 = 0x800dc51 (<Usb as Cdc>::generation)."
+why = "Release 335743e4: sole caller nanovna_h4::plain::start_instrument+0x5e (0x0800bd36, 0 non-.text stored boot pointers) loads sole Cdc vtable 0x0801bb1c from literal 0x0800bd64 (+0x42 ldr r2, [pc,#72]), stores (data, vtable) at [sp,#4] (+0x50), and passes r1 = sp+4 (+0x54). boot @ 0x08000898 (size 1096 B) reloads r0 from [sp,#32] (+0x3a8), reads (data, vtable) via ldmia.w r0, {r5, sl, fp} (+0x3aa), loads slot +20 via ldr.w r1, [sl,#20] (+0x3ae), and executes physical blx r1 at +0x3ba (0x08000c52). Release .rodata 0x0801bb1c+20 (0x0801bb30) = 0x0800dcb9 (<Usb as Cdc>::generation|1; sole occurrence). Companion 6511fe07: literal 0x0800bd64 = 0x0801bb20, +20 = 0x0800dc51."
 
 [site."<vna_app::measurement::Measurements as vna_core::plot::seam::Overlay<401: usize>>::prepare::<vna_core::plot::Plot<vna_core::plot::board::H4, vna_app::display::Platform<401: usize>, 401: usize>>"]
 calls = 1
@@ -286,19 +288,19 @@ why = "wire.rs:236 write_usb timeout check calls out.now() through Wire.clock at
 
 [site."<vna_core::console::Console>::read_line+0x4e"]
 targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::reset"]
-why = "Console::read_line @ 0x8011e30 (size 628 B) inlines Wire::select (wire.rs:122): self.usb.borrow_mut().reset(...) passes r9 = wire+8 (+0x3c), bl RefCell::borrow_mut (+0x3e), ldrd r0, r1, [r0] (+0x42), ldr r2, [r1,#12] (+0x46), blx r2 at +0x4e (0x8011e7e). Sole Cdc vtable 0x801bb20+12 = 0x800dc6d (Usb::reset)."
+why = "Release 335743e4: Console::read_line @ 0x08011e30 (size 628 B) inlines Wire::select (wire.rs:122): add.w r9, sl, #8 (+0x30, wire+8), mov r0, r9 (+0x3c), bl RefCell::borrow_mut (+0x3e, 0x080121f0), physical bl 0x0801530c <OUTLINED_FUNCTION_67> (+0x42: mov r4, r1; ldrd r0, r1, [r0]; bx lr; bound.py expands inline at +0x42), ldr r2, [r1,#12] (+0x46), physical blx r2 at +0x4e (0x08011e7e). Release sole Cdc vtable 0x0801bb1c+12 (0x0801bb28) = 0x0800dcd5 (Usb::reset|1). Companion 6511fe07: read_line @ 0x08011e34, OUTLINED_FUNCTION_67 @ 0x08015310, blx r2 at 0x08011e82, Cdc vtable 0x0801bb20+12 = 0x0800dc6d."
 [site."<vna_core::console::Console>::read_line+0x64"]
 targets = ["<nanovna_h4::peripherals::Serial as vna_core::console::wire::Serial>::reset"]
-why = "Console::read_line @ 0x8011e30 inlines Wire::select (wire.rs:123): self.uart.borrow_mut().reset() adds r0, r10, #20 (+0x56), bl RefCell::borrow_mut (+0x5a), ldrd r0, r1, [r0] (+0x5e), ldr r1, [r1,#12] (+0x62), blx r1 at +0x64 (0x8011e94). Sole Serial vtable 0x801bb40+12 = 0x800bf9d (Serial::reset)."
+why = "Release 335743e4: Console::read_line @ 0x08011e30 inlines Wire::select (wire.rs:123): add.w r0, sl, #20 (+0x56, wire+20), bl RefCell::borrow_mut (+0x5a, 0x080121f0), physical bl 0x0801530c <OUTLINED_FUNCTION_67> (+0x5e: mov r4, r1; ldrd r0, r1, [r0]; bx lr; bound.py expands inline at +0x5e), ldr r1, [r1,#12] (+0x62), physical blx r1 at +0x64 (0x08011e94). Release sole Serial vtable 0x0801bb3c (start_instrument literal 0x0800bd60) +12 (0x0801bb48) = 0x0800bf9d (Serial::reset|1). Companion 6511fe07: OUTLINED_FUNCTION_67 @ 0x08015310, blx r1 at 0x08011e98, Serial vtable 0x0801bb40+12 = 0x0800bf9d."
 [site."<vna_core::console::Console>::read_line+0x7a"]
 targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::generation"]
-why = "Console::read_line @ 0x8011e30 inlines Wire::select (wire.rs:126): self.usb.borrow().generation() passes r9 = wire+8 (+0x72), bl RefCell::borrow (+0x74), ldrd r0, r1, [r0], ldr r1, [r1,#20], blx r1 at +0x7a (0x8011eaa). Sole Cdc vtable 0x801bb20+20 = 0x800dc51 (Usb::generation)."
+why = "Release 335743e4: Console::read_line @ 0x08011e30 inlines Wire::select (wire.rs:126): mov r0, r9 (+0x72, wire+8), bl RefCell::borrow (+0x74, 0x080120a4), mov r4, r1 (+0x78), physical bl 0x08015284 <OUTLINED_FUNCTION_53> at +0x7a (0x08011eaa) whose helper body executes ldrd r0, r1, [r0] (0x08015284), ldr r1, [r1,#20] (0x08015288), physical bx r1 at 0x0801528a (bound.py expands this helper inline at +0x7a as the register call). Release sole Cdc vtable 0x0801bb1c+20 (0x0801bb30) = 0x0800dcb9 (Usb::generation|1). Companion 6511fe07: physical bl 0x08015270 <OUTLINED_FUNCTION_51> at 0x08011eae (bx r1 at 0x08015276), Cdc vtable 0x0801bb20+20 = 0x0800dc51."
 [site."<vna_core::console::Console>::read_line+0x140"]
 targets = ["<nanovna_h4::peripherals::Serial as vna_core::console::wire::Serial>::read"]
-why = "Console::read_line @ 0x8011e30 inlines Wire::try_read (wire.rs:274) after PendingCommand tail-splitting moved the cold Some(pending) refusal to +0x1f4..+0x21c (shifting the loop -0x2e bytes from +0x16e): Connection::Serial arm (cmp r0, #1 at +0x122) executes add r0, r10, #20 (+0x126), bl RefCell::borrow_mut (+0x12a), ldrd r0, r1, [r0] (+0x12e), ldr r5, [r1,#20] (+0x136), blx r5 at +0x140 (0x8011f70). Sole Serial vtable 0x801bb40+20 = 0x800bf8d (Serial::read)."
+why = "Release 335743e4: Console::read_line @ 0x08011e30 inlines Wire::try_read (wire.rs:274) after PendingCommand tail-splitting moved the cold Some(pending) refusal to +0x1f4..+0x21c (shifting the loop -0x2e bytes from +0x16e): Connection::Serial arm (cmp r0, #1 at +0x122) executes add.w r0, sl, #20 (+0x126), bl RefCell::borrow_mut (+0x12a, 0x080121f0), physical bl 0x0801530c <OUTLINED_FUNCTION_67> (+0x12e: mov r4, r1; ldrd r0, r1, [r0]; bx lr; bound.py expands inline at +0x12e), ldr r5, [r1,#20] (+0x136), physical blx r5 at +0x140 (0x08011f70). Release sole Serial vtable 0x0801bb3c+20 (0x0801bb50) = 0x0800bf8d (Serial::read|1). Companion 6511fe07: OUTLINED_FUNCTION_67 @ 0x08015310, blx r5 at 0x08011f74, Serial vtable 0x0801bb40+20 = 0x0800bf8d."
 [site."<vna_core::console::Console>::read_line+0x15c"]
 targets = ["<nanovna_h4::peripherals::Usb as vna_hal::Cdc>::read"]
-why = "Console::read_line @ 0x8011e30 inlines Wire::try_read (wire.rs:273, shifted -0x2e bytes from +0x18a): Connection::Usb arm executes add r0, r10, #8 (+0x148), bl RefCell::borrow_mut (+0x14c), ldrd r0, r1, [r0] (+0x150), ldr r3, [r1,#24] (+0x154), blx r3 at +0x15c (0x8011f8c). Sole Cdc vtable 0x801bb20+24 = 0x800dc5d (Usb::read)."
+why = "Release 335743e4: Console::read_line @ 0x08011e30 inlines Wire::try_read (wire.rs:273, shifted -0x2e bytes from +0x18a): Connection::Usb arm executes add.w r0, sl, #8 (+0x148), bl RefCell::borrow_mut (+0x14c, 0x080121f0), physical bl 0x0801530c <OUTLINED_FUNCTION_67> (+0x150: mov r4, r1; ldrd r0, r1, [r0]; bx lr; bound.py expands inline at +0x150), ldr r3, [r1,#24] (+0x154), physical blx r3 at +0x15c (0x08011f8c). Release sole Cdc vtable 0x0801bb1c+24 (0x0801bb34) = 0x0800dcc5 (Usb::read|1). Companion 6511fe07: OUTLINED_FUNCTION_67 @ 0x08015310, blx r3 at 0x08011f90, Cdc vtable 0x0801bb20+24 = 0x0800dc5d."
 
 [site."vna_core::console::handlers::capture+0x28"]
 targets = ["<vna_app::commands::Device<nanovna_h4::plain::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::dimensions"]
@@ -325,13 +327,13 @@ why = "handlers::data @ 0x800f174 (console/handlers.rs:55-74) loads (backend_dat
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
 callers = ["<vna_core::console::Console>::poll_once"]
-why = "console::run @ 0x801256c (console/mod.rs, sole caller Console::poll_once @ 0x8012464 +0xb0 = 0x8012514 via inlined Console::admit::<false>, 0 non-.text address-taken refs) invokes CommandSpec::run (dispatch.rs:158-160, blx r4 at +0x2a 0x8012596); every CommandSpec comes from COMMANDS."
+why = "Release 335743e4: console::run @ 0x0801256c (console/mod.rs:376-394, sole caller Console::poll_once @ 0x08012464 +0xb0 = 0x08012514 via inlined Console::admit::<false>, 0 non-.text address-taken refs) invokes CommandSpec::run (dispatch.rs:160-162, physical blx r4 at +0x2a 0x08012596); every CommandSpec comes from COMMANDS (44 distinct handlers in 47 rows). Companion 6511fe07: console::run @ 0x08012570, poll_once @ 0x08012468 +0xb0 = 0x08012518, physical blx r4 at +0x2a 0x0801259a."
 
 [site."<vna_app::sweep_port::Port<nanovna_h4::plain::TargetHal, 401: usize>>::service_at::<false: bool>"]
 calls = 1
 tables = ["vna_core::console::dispatch::COMMANDS"]
 callers = ["vna_rust_main"]
-why = "Sole caller vna_rust_main+0x134 (0x800ec48, 0 non-.text refs): Console::dispatch is inlined into service_at::<false> @ 0x8002258 (size 440 B) and invokes the pending CommandSpec's handler at +0x106 (0x800235e, blx r12); every pending CommandSpec comes from COMMANDS. (The direct-arm run stays out of line in Console::poll_once -> console::run.)"
+why = "Release 335743e4: sole caller vna_rust_main @ 0x0800eb14 +0x134 = 0x0800ec48 (0 non-.text refs): Console::dispatch is inlined into service_at::<false> @ 0x08002258 (size 440 B) and invokes the pending CommandSpec's handler via physical ldr.w ip, [r9] (+0xe4) and physical blx ip at +0x106 (0x0800235e); every pending CommandSpec comes from COMMANDS (44 distinct handlers in 47 rows). Companion 6511fe07: vna_rust_main @ 0x0800eb18 +0x134 = 0x0800ec4c, service_at::<false> @ 0x08002258, physical blx ip at +0x106 0x0800235e. (The direct-arm run stays out of line in Console::poll_once -> console::run.)"
 
 [site."vna_core::console::run_script_line::{closure#0}"]
 calls = 1
