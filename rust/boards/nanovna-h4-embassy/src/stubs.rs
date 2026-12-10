@@ -2,9 +2,9 @@
 //!
 //! Every `vna-hal` trait gets a production-shaped implementation so the
 //! P3 release link keeps the real `vna-app` call paths live (plan M0 P3).
-//! Bodies are return-default stubs, except where a raw register read is
-//! the whole job today: the TIM2 counter, the factory unique ID and the
-//! flash views.  Each stub names the lane that replaces it with the real
+//! Bodies are return-default stubs, except the M1 platform types
+//! (clock, flash, RTC, system) re-exported from their real modules.
+//! Each remaining stub names the lane that replaces it with the real
 //! driver; the README P3 arithmetic table carries the byte allowance for
 //! that replacement.  Nothing here has run on hardware.
 use vna_core::{
@@ -13,28 +13,8 @@ use vna_core::{
 };
 use vna_hal as hal;
 
-fn reg(address: usize) -> u32 {
-    // MMIO read; the addresses below are fixed STM32F303 peripheral
-    // registers, always mapped and word-aligned.
-    unsafe { core::ptr::read_volatile(address as *const u32) }
-}
-
-/// Board clock over the free-running TIM2 counter (L4 owns its setup;
-/// plan section 3.2 keeps TIM2 native at 100 kHz for `BoardClock`).
-pub struct BoardClock;
-// TIM2 CNT register, STM32F303 TIM2 base 0x4000_0000 + 0x24.
-const TIM2_CNT: usize = 0x4000_0024;
-impl hal::Monotonic for BoardClock {
-    fn now(&self) -> hal::Ticks {
-        hal::Ticks(reg(TIM2_CNT))
-    }
-    fn delay(&self, duration: hal::Ticks) {
-        let start = self.now();
-        while self.now().elapsed_since(start).0 < duration.0 {
-            cortex_m::asm::wfi();
-        }
-    }
-}
+/// Board clock: the real M1 TIM2 port (src/clock.rs).
+pub use crate::clock::BoardClock;
 
 /// GPIO pin stub (L7 replaces with the PAC GPIO driver).
 pub struct Pin(pub u8);
@@ -89,67 +69,11 @@ impl hal::SpiBus for Spi {
     }
 }
 
-/// Flash stub (L4 replaces erase/program with the PAC halfword port).
-/// The views are real: saved data is memory-mapped flash.
-pub struct FlashPort;
-const SAVED: core::ops::Range<u32> = 0x0802_3800..0x0804_0000;
-const WHOLE: core::ops::Range<u32> = 0x0800_0000..0x0804_0000;
-fn view<'a>(range: &core::ops::Range<u32>, address: u32, len: usize) -> Result<&'a [u8], ()> {
-    let end = address.checked_add(len as u32).ok_or(())?;
-    if address < range.start || end > range.end {
-        return Err(());
-    }
-    // The range is checked against the memory-mapped flash window, so
-    // the slice is in-bounds and never mutated through this view.
-    Ok(unsafe { core::slice::from_raw_parts(address as *const u8, len) })
-}
-impl hal::Flash for FlashPort {
-    type Error = ();
-    fn view(&self, address: u32, len: usize) -> Result<&[u8], ()> {
-        view(&SAVED, address, len)
-    }
-    fn erase_page(&mut self, _page_address: u32) -> Result<(), ()> {
-        Err(())
-    }
-    fn program(&mut self, _address: u32, _halfwords: &[u16]) -> Result<(), ()> {
-        Err(())
-    }
-}
-impl hal::ProgramFlash for FlashPort {
-    fn program_view(&self, address: u32, len: usize) -> Result<&[u8], ()> {
-        view(&WHOLE, address, len)
-    }
-}
+/// Flash: the real M1 PAC port (src/flash.rs).
+pub use crate::flash::FlashPort;
 
-/// RTC stub (L4 replaces with the PAC RTC port).
-pub struct RtcPort;
-impl hal::Rtc for RtcPort {
-    type Error = ();
-    fn read(&self) -> Result<hal::Calendar, ()> {
-        Err(())
-    }
-    fn set(&mut self, _time: hal::Calendar) -> Result<(), ()> {
-        Err(())
-    }
-}
-impl hal::RtcControl for RtcPort {
-    fn trim_ppm(&self) -> f32 {
-        0.0
-    }
-    fn set_trim_ppm(&mut self, _ppm: f32) -> Result<(), ()> {
-        Err(())
-    }
-    fn output_512hz(&self) -> bool {
-        false
-    }
-    fn set_output_512hz(&mut self, _enabled: bool) {}
-    fn backup_word(&self, _index: u8) -> Result<u32, ()> {
-        Ok(0)
-    }
-    fn set_backup_word(&mut self, _index: u8, _word: u32) -> Result<(), ()> {
-        Err(())
-    }
-}
+/// RTC: the real M1 PAC port (src/rtc.rs).
+pub use crate::rtc::RtcPort;
 
 /// ADC stub (L7 replaces with the PAC ADC1/ADC2 port).
 #[derive(Clone, Copy)]
@@ -199,29 +123,8 @@ impl hal::InputEdges for Inputs {
     }
 }
 
-/// System stub (L4 replaces enter_dfu with the quiesce-and-jump port).
-pub struct System;
-// STM32F303 factory unique ID, 96 bits at 0x1FFF_F7AC.
-const UID: usize = 0x1FFF_F7AC;
-impl hal::SystemControl for System {
-    fn unique_id(&self) -> [u32; 3] {
-        [reg(UID), reg(UID + 4), reg(UID + 8)]
-    }
-    fn reset(&mut self) -> ! {
-        cortex_m::peripheral::SCB::sys_reset()
-    }
-    fn enter_dfu(&mut self) -> ! {
-        loop {
-            cortex_m::asm::wfi();
-        }
-    }
-    fn idle(&mut self) {
-        cortex_m::asm::wfi();
-    }
-    fn wait_for_interrupt(&mut self) {
-        cortex_m::asm::wfi();
-    }
-}
+/// System: the real M1 port incl. DFU quiesce/jump (src/system.rs).
+pub use crate::system::System;
 
 /// CDC stub (L5 replaces with the TIM7 Embassy USB pump rings).
 pub struct Usb;

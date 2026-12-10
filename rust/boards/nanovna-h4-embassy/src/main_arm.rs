@@ -167,7 +167,34 @@ fn transport(p: embassy_stm32::Peripherals) {
 
 #[cortex_m_rt::entry]
 fn main() -> ! {
-    let peripherals = embassy_stm32::init(embassy_stm32::Config::default());
+    use nanovna_h4_embassy::clock;
+    // Startup interrupt mask (plan section 3.1): held across the RTC
+    // resolution, HAL init (which enables the TIM4 time-driver and
+    // DMA vectors) and the priority/CH2-CH3 masking sequence.
+    cortex_m::interrupt::disable();
+    // RTC clock resolution BEFORE embassy_stm32::init (plan M1): warm
+    // LSE/LSI preserved with no BDRST, fresh domain gets the bounded
+    // LSE attempt then LSI. TIM4's P2 byte is likewise preset before
+    // the HAL enables its IRQ.
+    let ls = clock::resolve_rtc_clock();
+    clock::preset_tim4_priority();
+    let peripherals = embassy_stm32::init(clock::embassy_config(ls));
+    clock::after_init(); // PRFTBE, I2C1SW=SYSCLK, TIM2, NVIC table, RTC calendar
+    clock::vna_embassy_platform_ready();
+    // ORDERING POINT (plan M1 / section 3.1): load_config runs here,
+    // after clocks and TIM2/TIM4 exist and BEFORE USB (`transport`)
+    // or any ADC start (L7, inside `instrument`'s boot). USB serial
+    // selection in L5 also depends on the loaded config.
+    #[cfg(feature = "instrument")]
+    {
+        let app = unsafe { &mut *(&raw mut T13_APP) };
+        let flash = stubs::FlashPort;
+        vna_app::load_config::<Geometry, POINTS>(app, &flash);
+    }
+    // The startup sequence above is complete; unmask so TIM4/TIM2 and
+    // the TIM7 executor started by `transport` can run. Interrupts
+    // were disabled at the top of this function only.
+    unsafe { cortex_m::interrupt::enable() }
     transport(peripherals);
     // Keep the layout-bearing statics live even in the no-instrument
     // link, so invariants.ld always binds to real symbols.
@@ -182,9 +209,9 @@ fn main() -> ! {
 
 #[cfg(feature = "instrument")]
 fn instrument() -> ! {
+    // load_config already ran at the ordering point in `main`, before
+    // USB/ADC start; `boot` below is the first ADC-touching call.
     let app = unsafe { &mut *(&raw mut T13_APP) };
-    let flash = stubs::FlashPort;
-    vna_app::load_config::<Geometry, POINTS>(app, &flash);
     static mut CLOCK: stubs::BoardClock = stubs::BoardClock;
     static mut USB: stubs::Usb = stubs::Usb;
     static mut UART: stubs::Serial = stubs::Serial;

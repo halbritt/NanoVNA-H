@@ -11,6 +11,18 @@
 #[cfg(all(feature = "instrument", target_arch = "arm"))]
 pub mod stubs;
 
+/// M1 platform modules (L4): clocks/TIM2/NVIC, flash, RTC and system/DFU.
+/// ARM-only because they name `embassy_stm32` and F303 registers; the
+/// host build keeps compiling for the P1 probe test.
+#[cfg(target_arch = "arm")]
+pub mod clock;
+#[cfg(target_arch = "arm")]
+pub mod flash;
+#[cfg(target_arch = "arm")]
+pub mod rtc;
+#[cfg(target_arch = "arm")]
+pub mod system;
+
 /// The 8,062 B plot state (`vna_app::Graph`, retained at
 /// `rust/boards/nanovna-h/instrument.rs:121`). In the Embassy image it is
 /// the sole resident of `.ccmram`. With the `instrument` feature this is
