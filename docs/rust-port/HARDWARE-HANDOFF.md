@@ -509,7 +509,7 @@ rm -f "$f072_bak_dir/$f072_read2"
 set -euo pipefail
 F072_PREFLIGHT_ROOT="${F072_PREFLIGHT_ROOT:-$HOME/.cache/build/nanovna-rust-port/f072-headless-preflight}"
 headless_bin="$F072_PREFLIGHT_ROOT/headless-f072.bin"
-[[ -n "${f072_serial:-}" && -n "${dfu_port:-}" && -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
+[[ -n "${f072_serial:-}" && -n "${dfu_port:-}" && -n "${rtc_policy:-}" && -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
 (
   cd "$f072_bak_dir"
   test -f "$f072_bak_name" && test -f "$f072_bak_name.sha256" && test -f "$f072_bak_name.unit"
@@ -517,14 +517,15 @@ headless_bin="$F072_PREFLIGHT_ROOT/headless-f072.bin"
   sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
   sha256sum --strict -c "$f072_bak_name.sha256"
 )
-dfu_serial=$(python3 - "$f072_bak_dir/$f072_bak_name.unit" "$f072_serial" "$dfu_port" "$f072_bak_name" "$f072_bak_dir/$f072_bak_name" <<'PY'
+dfu_serial=$(python3 - "$f072_bak_dir/$f072_bak_name.unit" "$f072_serial" "$dfu_port" "$f072_bak_name" "$f072_bak_dir/$f072_bak_name" "$rtc_policy" <<'PY'
 import hashlib, re, subprocess, sys
-unit_p, want_u, port, want_name, bak_p = sys.argv[1:6]
+unit_p, want_u, port, want_name, bak_p, want_rtc = sys.argv[1:7]
 kv = dict(line.split("=", 1) for line in open(unit_p).read().splitlines() if "=" in line)
 actual_sha = hashlib.sha256(open(bak_p, "rb").read()).hexdigest()
 if kv.get("unit") != want_u or kv.get("dfu_port") != port or kv.get("geometry_bytes") != "131072" \
    or kv.get("backup_name") != want_name or kv.get("backup_sha256") != actual_sha \
-   or kv.get("rtc_policy") not in ("swd-rtc-bkp", "f072-flash-only") or not kv.get("dfu_serial"):
+   or kv.get("rtc_policy") != want_rtc or kv.get("rtc_policy") not in ("swd-rtc-bkp", "f072-flash-only") \
+   or not kv.get("dfu_serial"):
     sys.exit(f"Unit manifest mismatch against target {want_u}/{port}: {kv}")
 out = subprocess.check_output(["dfu-util", "-l"], text=True)
 hits = [l for l in out.splitlines() if "[0483:df11]" in l and "alt=0," in l and re.search(rf'path="{re.escape(port)}"', l)]
@@ -576,7 +577,7 @@ Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x0800
 ```bash
 set -euo pipefail
 [[ -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
-[[ -n "${f072_serial:-}" && -n "${dfu_port:-}" && -n "${dfu_serial:-}" && -n "${f072_rtc_policy:-}" ]]
+[[ -n "${f072_serial:-}" && -n "${dfu_port:-}" && -n "${dfu_serial:-}" && -n "${rtc_policy:-}" ]]
 python3 - "$dfu_port" "$dfu_serial" <<'PY'
 import re, subprocess, sys
 port, serial = sys.argv[1:3]
@@ -600,7 +601,7 @@ PY
   sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
   sha256sum --strict -c "$f072_bak_name.sha256"
   bak_sha=$(awk '{print $1}' "$f072_bak_name.sha256")
-  python3 - "$f072_serial" "$dfu_port" "$dfu_serial" "$f072_bak_name" "$bak_sha" "$f072_rtc_policy" <<'PY'
+  python3 - "$f072_serial" "$dfu_port" "$dfu_serial" "$f072_bak_name" "$bak_sha" "$rtc_policy" <<'PY'
 import sys
 want_u, port, serial, name, sha, rtc = sys.argv[1:7]
 kv = dict(line.split("=", 1) for line in open(name + ".unit").read().splitlines() if "=" in line)
