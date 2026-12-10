@@ -141,24 +141,35 @@ def saved_calibration(image, version):
     dev = LinkedF072(image, storage)
     with NanoVNA(dev, timeout=30) as client:
         assert client.version() == version
-        # C-layout slot 0, at its two calibration endpoints. This bypasses any
-        # need to replicate the firmware's interpolation in the independent oracle.
+        # Both sweeps land on slot-0 grid points. Each expected reading uses
+        # the archived coefficients at that index directly.
         start, stop = struct.unpack_from("<II", storage, 12)
         count, status = struct.unpack_from("<HH", storage, 34)
         assert count == 101 and status & 0x100 and not status & 0x400
         assert struct.unpack_from("<ff", storage, 156) == (0, 0)
         assert struct.unpack_from("<f", storage, 168) == (0,)
-        rows = client.sweep(start, stop, 2)
-        assert [r.frequency_hz for r in rows] == [start, stop]
-        for index, row in zip((0, count-1), rows):
-            ed, es, er, et, ex = [complex(*struct.unpack_from("<ff", storage, 208 + 8*(t*count+index)))
-                                  for t in range(5)]
-            reflection = SCAN_GAMMAS[0] - ed
-            corrected = reflection / (er + es*reflection), (SCAN_GAMMAS[1] - ex)*et
-            assert abs(row.s11-corrected[0]) < 0.0002 and abs(row.s21-corrected[1]) < 0.0002, row
-            assert abs(row.s11-SCAN_GAMMAS[0]) > 0.01 and abs(row.s21-SCAN_GAMMAS[1]) > 0.01
-        assert bytes(dev.uc.mem_read(0x08018000, len(storage))) == storage
-        print(f"Original five-slot storage restored, calibrated endpoint readings {rows}")
+        frequencies = scan_frequencies(start, stop, count)
+        endpoints = (0, count - 1)
+        for indices in (endpoints, range(count)):
+            rows = client.sweep(start, stop, len(indices))
+            assert [row.frequency_hz for row in rows] == [frequencies[i] for i in indices]
+            max_s11_error = max_s21_error = 0.0
+            for index, row in zip(indices, rows, strict=True):
+                ed, es, er, et, ex = [
+                    complex(*struct.unpack_from("<ff", storage, 208 + 8 * (term * count + index)))
+                    for term in range(5)
+                ]
+                reflection = SCAN_GAMMAS[0] - ed
+                s11_error = abs(row.s11 - reflection / (er + es * reflection))
+                s21_error = abs(row.s21 - (SCAN_GAMMAS[1] - ex) * et)
+                assert s11_error < 0.0002 and s21_error < 0.0002, (index, row, s11_error, s21_error)
+                if index in endpoints:
+                    assert abs(row.s11 - SCAN_GAMMAS[0]) > 0.01 and abs(row.s21 - SCAN_GAMMAS[1]) > 0.01
+                max_s11_error = max(max_s11_error, s11_error)
+                max_s21_error = max(max_s21_error, s21_error)
+            assert bytes(dev.uc.mem_read(0x08018000, len(storage))) == storage
+            print(f"Saved calibration verified at {len(rows)} points. Maximum absolute errors "
+                  f"S11 {max_s11_error:.6g}, S21 {max_s21_error:.6g}. Five-slot storage preserved.")
 
 
 def run(image, version):
