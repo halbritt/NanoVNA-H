@@ -31,7 +31,7 @@ pub use crate::rtc::RtcPort;
 /// ADC: the real M4 PAC ADC1/ADC2 port (src/adc.rs).
 pub use crate::adc::{AdcChannel, Analog};
 
-/// DAC: the real M4 Embassy DAC port (src/dac.rs).
+/// DAC: the real M4 PAC DAC port (src/dac.rs).
 pub use crate::dac::{DacChannel, DacPort};
 
 /// Inputs: the real M4 PAC EXTI timestamp ring (src/exti.rs).
