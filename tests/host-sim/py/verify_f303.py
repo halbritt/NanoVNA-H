@@ -13,6 +13,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import struct
@@ -187,6 +188,41 @@ _RGB_G_HI = bytes((b & 0x07) << 5 for b in range(256))
 _RGB_G_LO = bytes((b >> 3) & 0x1C for b in range(256))
 _PPM_G_HI_MASK = bytes(b & 0xE3 for b in range(256))
 _PPM_G_LO_MASK = bytes(b & 0x1C for b in range(256))
+
+
+def resolve_exec_path(path: Path | str) -> str:
+    """Resolve local/relative executable paths (including ./name) before subprocess exec."""
+    raw = os.fspath(path)
+    p = Path(raw)
+    if p.exists() or os.sep in raw or (os.altsep and os.altsep in raw):
+        return os.path.abspath(raw)
+    return raw
+
+
+def mutate_scenario_board_to_f072(scn_text: str) -> str:
+    """Switch the scenario board header from F303 to F072 independent of whitespace/comments."""
+    out, n = re.subn(r"^([ \t]*board[ \t]+)F303(?=[ \t#\r]|$)", r"\g<1>F072", scn_text, count=1, flags=re.M)
+    if n != 1:
+        raise ValueError("scenario missing F303 board header")
+    return out
+
+
+def mutate_scenario_invalid_pause_wait(scn_text: str, pause_wait_line: int | None) -> str:
+    """Corrupt the parsed run-until-console-wait line following `pause` independent of formatting."""
+    lines = scn_text.splitlines(keepends=True)
+    if pause_wait_line is None or not (1 <= pause_wait_line <= len(lines)):
+        raise ValueError(f"invalid parsed pause wait line: {pause_wait_line!r}")
+    lines[pause_wait_line - 1] = "run until console-wait unexpected-token\n"
+    return "".join(lines)
+
+
+def mutate_scenario_omit_flash(scn_text: str, flash_record_lines: list[int]) -> str:
+    """Remove all parsed expect-flash record lines independent of leading indentation/comments."""
+    lines = scn_text.splitlines(keepends=True)
+    drop = set(flash_record_lines)
+    if not drop or any(not (1 <= ln <= len(lines)) for ln in drop):
+        raise ValueError(f"invalid parsed flash record lines: {flash_record_lines!r}")
+    return "".join(line for idx, line in enumerate(lines, 1) if idx not in drop)
 
 
 def p_checksum(data: bytes) -> int:
@@ -788,7 +824,7 @@ def verify_bundle(
 
     # Independent Si5351 hardware register decode on i2c.trace: all 401 frequencies tuned at IF=12kHz.
     dec_out = subprocess.check_output(
-        [str(host_sim_bin), "decode-i2c-trace", str(bundle / "i2c.trace")],
+        [resolve_exec_path(host_sim_bin), "decode-i2c-trace", str(bundle / "i2c.trace")],
         text=True,
     )
     tuned_freqs: set[int] = set()
@@ -946,7 +982,7 @@ def run_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, work_d
     bad_mag_scn.write_text(scn_text.replace("s11=0.5 ", "s11=0.6 ", 1), "utf-8")
     bad_mag_dir = work_dir / "bad_mag_out"
     p_mag = subprocess.run(
-        [str(host_sim_bin), "run", "--spi-timing", "zero-tick", str(bad_mag_scn), str(bad_mag_dir)],
+        [resolve_exec_path(host_sim_bin), "run", "--spi-timing", "zero-tick", str(bad_mag_scn), str(bad_mag_dir)],
         capture_output=True,
         text=True,
     )
@@ -1129,7 +1165,7 @@ def parse_scenario_via_runner(
 ) -> dict[str, object]:
     """Parse and validate a scenario file using the exact nanovna-host-sim runner grammar."""
     proc = subprocess.run(
-        [str(host_sim_bin), "parse-scenario", "--json", str(scenario_path)],
+        [resolve_exec_path(host_sim_bin), "parse-scenario", "--json", str(scenario_path)],
         capture_output=True,
         text=True,
     )
@@ -1148,6 +1184,8 @@ def parse_scenario_via_runner(
     expect_flash_records: list[tuple[int, bytes, int, int, int]] = []
     expect_flash_erased: list[tuple[int, bytes, int, int]] = []
     assertion_order: list[tuple[str, int, bytes]] = []
+    pause_wait_line: int | None = None
+    flash_record_lines: list[int] = []
     waited_after_send = False
 
     for d in parsed.get("directives", []):
@@ -1158,6 +1196,8 @@ def parse_scenario_via_runner(
             waited_after_send = False
         elif kind == "run-until-console-wait":
             if sends:
+                if not waited_after_send and sends[-1] == b"pause\r" and pause_wait_line is None:
+                    pause_wait_line = int(lineno)
                 waited_after_send = True
         elif kind == "frame":
             frames.append(d["name"])
@@ -1179,6 +1219,7 @@ def parse_scenario_via_runner(
             expect_flash_records.append(
                 (len(sends) - 1, sends[-1], int(d["at"]), int(d["size"]), int(d["magic"]))
             )
+            flash_record_lines.append(int(lineno))
             assertion_order.append(("expect-flash", len(sends) - 1, sends[-1]))
         elif kind == "expect-flash-erased":
             if not sends or not waited_after_send:
@@ -1204,6 +1245,8 @@ def parse_scenario_via_runner(
         "expect_flash_records": expect_flash_records,
         "expect_flash_erased": expect_flash_erased,
         "assertion_order": assertion_order,
+        "pause_wait_line": pause_wait_line,
+        "flash_record_lines": flash_record_lines,
     }
 
 
@@ -1575,13 +1618,13 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
 
     # Live F072 substitution control on S0_h4_rle8.scn.
     scn_text = scenario_path.read_text("utf-8")
+    parsed_scn = parse_scenario_via_runner(host_sim_bin, scenario_path)
     f072_scn = work_dir / "S0_h4_rle8_on_F072.scn"
-    f072_text = scn_text.replace("board F303\n", "board F072\n", 1)
-    assert f072_text != scn_text
+    f072_text = mutate_scenario_board_to_f072(scn_text)
     f072_scn.write_text(f072_text, "utf-8")
     f072_dir = work_dir / "f072_ctrl_out"
     proc = subprocess.run(
-        [str(host_sim_bin), "run", "--spi-timing", "zero-tick", str(f072_scn), str(f072_dir)],
+        [resolve_exec_path(host_sim_bin), "run", "--spi-timing", "zero-tick", str(f072_scn), str(f072_dir)],
         capture_output=True,
         text=True,
     )
@@ -1747,19 +1790,13 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
         (d / "events.log").write_text("".join(lines), "utf-8")
 
     def scn_invalid_wait(txt: str) -> str:
-        old = 'send "pause\\r"\nrun until console-wait\n'
-        assert old in txt
-        return txt.replace(old, 'send "pause\\r"\nrun until console-wait unexpected-token\n', 1)
+        return mutate_scenario_invalid_pause_wait(txt, parsed_scn["pause_wait_line"])  # type: ignore[arg-type]
 
     def scn_board_f072(txt: str) -> str:
-        assert "board F303\n" in txt
-        return txt.replace("board F303\n", "board F072\n", 1)
+        return mutate_scenario_board_to_f072(txt)
 
     def scn_omit_flash(txt: str) -> str:
-        lines = txt.splitlines(keepends=True)
-        kept = [l for l in lines if not l.startswith("expect-flash ")]
-        assert len(lines) - len(kept) == 1
-        return "".join(kept)
+        return mutate_scenario_omit_flash(txt, parsed_scn["flash_record_lines"])  # type: ignore[arg-type]
 
     check_mut("bad_rle8_magic", mut_bad_magic, "RLE8 header signature")
     check_mut("bad_palette_size", mut_bad_pal_size, "RLE8 palette byte count")
@@ -1783,9 +1820,45 @@ def run_rle8_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, w
     check_mut("wrong_board_f072", None, "scenario board 'F072' != 'F303'", custom_scn_fn=scn_board_f072)
     check_mut("undeclared_flash_receipt", None, "scenario expect-flash records", custom_scn_fn=scn_omit_flash)
 
+    # Positive regression checks: genuine runner-produced formatted scenario (tabs, inline comment,
+    # indented expect-flash) verified via both absolute and relative (`./local-host-sim`) paths.
+    fmt_lines = scn_text.splitlines(keepends=True)
+    pw_ln = parsed_scn["pause_wait_line"]
+    fl_lns = parsed_scn["flash_record_lines"]
+    assert isinstance(pw_ln, int) and isinstance(fl_lns, list) and len(fl_lns) == 1
+    fmt_lines[pw_ln - 1] = fmt_lines[pw_ln - 1].rstrip("\r\n") + "  # pause wait comment\n"
+    fmt_lines[fl_lns[0] - 1] = "  " + fmt_lines[fl_lns[0] - 1].rstrip("\r\n") + "  # indented flash\n"
+    fmt_text, n_tab = re.subn(r"^[ \t]*board[ \t]+F303\b", "board\tF303  # tab", "".join(fmt_lines), count=1, flags=re.M)
+    assert n_tab == 1
+    fmt_scn = work_dir / "S0_h4_rle8_formatted.scn"
+    fmt_scn.write_text(fmt_text, "utf-8")
+    fmt_dir = work_dir / "fmt_ctrl_out"
+    p_fmt = subprocess.run(
+        [resolve_exec_path(host_sim_bin), "run", "--spi-timing", "zero-tick", str(fmt_scn), str(fmt_dir)],
+        capture_output=True,
+        text=True,
+    )
+    if p_fmt.returncode != 0:
+        raise SystemExit(f"RLE8 formatted scenario live run failed (exit {p_fmt.returncode}): {p_fmt.stderr}")
+    rel_link = work_dir / "local-host-sim"
+    rel_link.symlink_to(resolve_exec_path(host_sim_bin))
+    p_rel = subprocess.run(
+        [
+            sys.executable, "-I", "-B", str(Path(__file__).resolve()),
+            "--mode", "rle8", "--bundle", str(fmt_dir.resolve()),
+            "--scenario", str(fmt_scn.resolve()), "--host-sim-bin", "./local-host-sim",
+            "--expected-spi-timing", "zero-tick",
+        ],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+    )
+    if p_rel.returncode != 0:
+        raise SystemExit(f"RLE8 relative --host-sim-bin + formatted scenario check failed: {p_rel.stderr}")
+
     print(
         "verify_f303 rle8 self-check: PASS (baseline F303 RLE8 + live F072 substitution rejection "
-        "+ 21/21 re-hashed RLE8 verifier mutation controls)"
+        "+ formatted scenario & relative-bin positive control + 21/21 re-hashed RLE8 verifier mutation controls)"
     )
 
 
@@ -1793,7 +1866,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--bundle", required=True, type=Path)
     ap.add_argument("--scenario", required=True, type=Path)
-    ap.add_argument("--host-sim-bin", required=True, type=Path)
+    ap.add_argument("--host-sim-bin", required=True, type=lambda s: Path(resolve_exec_path(s)))
     ap.add_argument("--mode", choices=("s0-h4", "rle8"), default="s0-h4")
     ap.add_argument("--expected-spi-timing", default=None)
     ap.add_argument("--json-out", type=Path, default=None)

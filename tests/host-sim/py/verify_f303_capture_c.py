@@ -21,8 +21,10 @@ sys.path.insert(0, str(TESTS / "reference-c" / "arm"))
 from verify_f303 import (  # noqa: E402
     H4_CONFIG_ADDR, H4_CONFIG_PALETTE_OFFSET, H4_FLASH_START, H4_FRAME_BYTES, H4_HEIGHT, H4_WIDTH,
     PROMPT, RAMRD_RE, RLE8_HEADER_BYTES, RLE8_PALETTE_BYTES, S0_H4_COMMANDS, S0_H4_RLE8_COLOR_CMDS,
-    S0_H4_RLE8_COMMANDS, decode_rle8_to_rgb565, parse_console_replies, parse_console_replies_rle8,
-    parse_rle8_stream, rehash_bundle, verify_bundle, verify_rle8_bundle,
+    S0_H4_RLE8_COMMANDS, decode_rle8_to_rgb565, mutate_scenario_board_to_f072,
+    mutate_scenario_invalid_pause_wait, mutate_scenario_omit_flash, parse_console_replies,
+    parse_console_replies_rle8, parse_rle8_stream, parse_scenario_via_runner, rehash_bundle,
+    resolve_exec_path, verify_bundle, verify_rle8_bundle,
 )
 from armexec import ArmImage  # noqa: E402
 
@@ -505,6 +507,7 @@ def rle8_bundle_and_alias_controls(
     shutil.rmtree(tmp_root, ignore_errors=True)
     tmp_root.mkdir(parents=True)
     scn_text = scenario.read_text("utf-8")
+    parsed_scn = parse_scenario_via_runner(host_sim_bin, scenario)
     try:
         def expect_reject(name, mutate_fn, needle, *, custom_scn_fn=None):
             mdir = tmp_root / f"bundle_{name}"
@@ -601,19 +604,13 @@ def rle8_bundle_and_alias_controls(
             (d / "events.log").write_text("".join(lines), "utf-8")
 
         def scn_invalid_wait(txt):
-            old = 'send "pause\\r"\nrun until console-wait\n'
-            require(old in txt, "missing pause wait anchor")
-            return txt.replace(old, 'send "pause\\r"\nrun until console-wait unexpected-token\n', 1)
+            return mutate_scenario_invalid_pause_wait(txt, parsed_scn["pause_wait_line"])
 
         def scn_board_f072(txt):
-            require("board F303\n" in txt, "missing board F303 anchor")
-            return txt.replace("board F303\n", "board F072\n", 1)
+            return mutate_scenario_board_to_f072(txt)
 
         def scn_omit_flash(txt):
-            lines = txt.splitlines(keepends=True)
-            kept = [l for l in lines if not l.startswith("expect-flash ")]
-            require(len(lines) - len(kept) == 1, "missing expect-flash anchor")
-            return "".join(kept)
+            return mutate_scenario_omit_flash(txt, parsed_scn["flash_record_lines"])
 
         validation_results = {
             "nonempty-color6-reply": expect_reject("nonempty_color6", mut_nonempty_color6, "cmd[7] b'color 6 0x808080\\r' reply"),
@@ -821,11 +818,11 @@ def compare_rle8_bundle(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--c-elf", required=True, type=Path)
-    parser.add_argument("--arm-objcopy", required=True, type=Path)
+    parser.add_argument("--arm-objcopy", required=True, type=lambda s: Path(resolve_exec_path(s)))
     parser.add_argument("--rust-bundle", type=Path, default=None)
     parser.add_argument("--rle8-bundle", type=Path, default=None)
     parser.add_argument("--rle8-scenario", type=Path, default=None)
-    parser.add_argument("--host-sim-bin", required=True, type=Path)
+    parser.add_argument("--host-sim-bin", required=True, type=lambda s: Path(resolve_exec_path(s)))
     parser.add_argument("--expected-spi-timing", default=None)
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
@@ -834,7 +831,7 @@ def main():
     args.out.mkdir(parents=True)
 
     load_image = args.out / "stock-h4.bin"
-    subprocess.run([args.arm_objcopy, "-O", "binary", args.c_elf, load_image], check=True)
+    subprocess.run([resolve_exec_path(args.arm_objcopy), "-O", "binary", args.c_elf, load_image], check=True)
     require(sha256(load_image) == STOCK_H4_SHA256, "C ELF does not contain the pinned stock H4 image")
 
     report = {
