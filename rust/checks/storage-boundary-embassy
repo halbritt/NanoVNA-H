@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# P6 linker negative tests for the draft Embassy H4 layout
+# (EMBASSY-PORT-PLAN.md M0 P6, FEASIBILITY.md P6). Sibling of
+# checks/storage-boundary, which covers the retained packages and is
+# unchanged. Cases, all linked against boards/nanovna-h4-embassy/
+# link_f303.x + invariants.ld with small assembler stubs:
+#   positive  GRAPH alone in .ccmram, DMA buffers in main SRAM: links
+#   positive  same link through backend/retained-lld: links (proves the
+#             wrapper is a transparent rust-lld passthrough when no
+#             libretained.a is present; see the package README)
+#   (a)       loadable flash content crossing 0x08023800: fails
+#   (b)       spi_buffer forced into .ccmram: fails
+#   (c)       a non-GRAPH symbol in .ccmram: fails
+set -euo pipefail
+
+rust_root=$(cd "$(dirname "$0")/.." && pwd)
+pkg="$rust_root/boards/nanovna-h4-embassy"
+arm_bin=${ARM_GCC_BIN:-$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin}
+cc="$arm_bin/arm-none-eabi-gcc"
+nm="$arm_bin/arm-none-eabi-nm"
+[[ -x $cc ]] || { echo "missing ARM GCC at $cc" >&2; exit 1; }
+
+# Resolve rust-lld exactly as backend/retained-lld:25-37 does. Run from
+# rust/ so rustup picks the pinned toolchain (rust/rust-toolchain.toml).
+cd "$rust_root"
+sysroot=$(rustc --print sysroot)
+host=$(rustc -vV | sed -n 's/^host: //p')
+lld="$sysroot/lib/rustlib/$host/bin/rust-lld"
+[[ -x $lld ]] || { echo "missing rust-lld at $lld" >&2; exit 1; }
+
+work_root=${CARGO_TARGET_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/build/nanovna-h4-embassy-p6}
+mkdir -p "$work_root"
+probe=$(mktemp -d "$work_root/p6.XXXXXXXX")
+trap 'rm -rf "$probe"' EXIT
+
+# --- stubs ---------------------------------------------------------------
+# Common part: entry, the two DMA buffers in .bss, GRAPH in .ccmram.graph.
+cat >"$probe/base.s" <<'EOF'
+    .syntax unified
+    .thumb
+    .section .text.Reset_Handler,"ax"
+    .global Reset_Handler
+Reset_Handler:
+    b .
+    .section .bss.spi_buffer,"aw",%nobits
+    .global spi_buffer
+    .balign 4
+spi_buffer:
+    .space 4096
+    .section .bss.audio_dma,"aw",%nobits
+    .global audio_dma
+    .balign 4
+audio_dma:
+    .space 384
+    .section .ccmram.graph,"aw",%nobits
+    .global GRAPH
+    .balign 4
+GRAPH:
+    .space 8062
+EOF
+# (a) one extra loadable byte-range as large as the whole app window.
+cat >"$probe/huge.s" <<'EOF'
+    .section .rodata.control,"a"
+    .byte 0xff
+    .space 145407
+EOF
+# (b) spi_buffer claimed by a .ccmram input section instead of .bss.
+sed 's/\.bss\.spi_buffer/.ccmram.spi/' "$probe/base.s" >"$probe/dma_ccm.s"
+# (c) an unrelated symbol joins GRAPH in CCM.
+cp "$probe/base.s" "$probe/rogue.s"
+cat >>"$probe/rogue.s" <<'EOF'
+    .section .ccmram.rogue,"aw",%nobits
+    .global rogue_ccm
+    .balign 4
+rogue_ccm:
+    .space 16
+EOF
+
+cflags=(-c -mthumb -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard)
+for s in base huge dma_ccm rogue; do
+    "$cc" "${cflags[@]}" "$probe/$s.s" -o "$probe/$s.o"
+done
+
+fail=0
+expect_ok() { # expect_ok <label> <cmd...>
+    local label=$1; shift
+    if "$@" >"$probe/link.log" 2>&1; then
+        echo "PASS $label: linked"
+    else
+        echo "FAIL $label: link should have succeeded" >&2
+        cat "$probe/link.log" >&2; fail=1
+    fi
+}
+expect_reject() { # expect_reject <label> <pattern> <cmd...>
+    local label=$1 pattern=$2; shift 2
+    if "$@" >"$probe/link.log" 2>&1; then
+        echo "FAIL $label: link accepted a forbidden layout" >&2; fail=1
+    elif grep -Eq "$pattern" "$probe/link.log"; then
+        echo "PASS $label: rejected: $(grep -Eo "$pattern" "$probe/link.log" | head -1)"
+    else
+        echo "FAIL $label: rejected, but not by the expected check" >&2
+        cat "$probe/link.log" >&2; fail=1
+    fi
+}
+
+# --- positive controls ---------------------------------------------------
+expect_ok "positive/rust-lld" \
+    "$lld" -flavor gnu --entry=Reset_Handler -T"$pkg/link_f303.x" -L"$pkg" \
+        "$probe/base.o" -o "$probe/positive.elf" -Map="$probe/positive.map"
+expect_ok "positive/retained-lld-passthrough" \
+    python3 "$rust_root/backend/retained-lld" -flavor gnu \
+        --entry=Reset_Handler -T"$pkg/link_f303.x" -L"$pkg" \
+        "$probe/base.o" -o "$probe/positive2.elf" -Map="$probe/positive2.map"
+
+if [[ -f $probe/positive.elf ]]; then
+    sym=$("$nm" -P "$probe/positive.elf")
+    addr() { awk -v s="$1" '$1==s {print $3}' <<<"$sym"; }
+    check() { # check <label> <actual> <want>
+        if [[ $2 == "$3" ]]; then echo "PASS layout $1 = 0x$2";
+        else echo "FAIL layout $1 = 0x$2, want 0x$3" >&2; fail=1; fi
+    }
+    check GRAPH         "$(addr GRAPH)"         10000000
+    check __stack_base__ "$(addr __stack_base__)" 20000000
+    check __stack_end__  "$(addr __stack_end__)"  20001000
+    check __ram0_end__   "$(addr __ram0_end__)"   20009ffc
+    spi=$(addr spi_buffer)
+    if [[ $spi == 2000* && $spi != 1000* ]]; then
+        echo "PASS layout spi_buffer in main SRAM = 0x$spi"
+    else
+        echo "FAIL layout spi_buffer = 0x$spi" >&2; fail=1
+    fi
+fi
+
+# --- negative cases ------------------------------------------------------
+# (a) LLD may stop at the region overflow or at the retained assert
+# "firmware overlaps saved data"; either is a loud link failure. The
+# matched text is printed so the record shows which one fired.
+expect_reject "a/flash-crosses-0x08023800" \
+    'firmware overlaps saved data|will not fit in region|section .* overflow' \
+    "$lld" -flavor gnu --entry=Reset_Handler -T"$pkg/link_f303.x" -L"$pkg" \
+        "$probe/base.o" "$probe/huge.o" -o "$probe/a.elf"
+# (b) Caught by the GRAPH-only capture and/or the spi_buffer SRAM assert.
+expect_reject "b/dma-buffer-in-ccmram" \
+    '\.ccmram must contain only GRAPH|workspace must fit in DMA SRAM' \
+    "$lld" -flavor gnu --entry=Reset_Handler -T"$pkg/link_f303.x" -L"$pkg" \
+        "$probe/dma_ccm.o" -o "$probe/b.elf"
+# (c) Any second CCM resident breaks GRAPH-only equality.
+expect_reject "c/non-graph-in-ccmram" \
+    '\.ccmram must contain only GRAPH' \
+    "$lld" -flavor gnu --entry=Reset_Handler -T"$pkg/link_f303.x" -L"$pkg" \
+        "$probe/rogue.o" -o "$probe/c.elf"
+
+if [[ $fail -ne 0 ]]; then
+    echo "P6: FAILURES above (probe dir removed; re-run to reproduce)" >&2
+    exit 1
+fi
+echo "P6: all Embassy linker cases behaved as required"
