@@ -209,11 +209,11 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 
 | Line | Value (B) |
 |---|---:|
-| Linked slice flash (P3 ELF, `size-report`) | 125,768 (M3-only base; combined M2+M3 re-measured in the size-shrink lane) |
+| Linked slice flash (P3 ELF, `size-report`) | 132,724 |
 | + remaining allowances | 5,016 |
-| = projection | 130,784 (M3-only; combined below) |
+| = projection | 137,740 |
 | Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 130,152 while 5,016 outstanding) | combined verdict pending the post-rebase measurement; P3 not yet passed (see below) |
+| Verdict (projection <= ceiling, slice <= 130,152 while 5,016 outstanding) | **FAIL by 2,572 B**; P3 not passed (see below) |
 
 L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
 combined) are replaced by one measured release-link delta, because
@@ -255,6 +255,43 @@ in plan Q5, or savings found at integration), not an allowance
 edit in this lane. The `.stack` stays at the 4 KiB placeholder
 per the lead P4 note (bound sites are re-derived once at M6),
 so the SRAM free figure must be re-checked then.
+
+Combined M2-on-M3 re-run (2026-12-10, size-shrink lane): M2
+rebased onto the landed M3 master (`24548311`), so this is the
+first link with both the real transport and the real I2C/audio
+drivers. Remaining allowances are 9,216 - 2,300 (the three L4
+rows) - 1,900 (the two L6 rows) - 0 (M2 has no row) = **5,016 B**
+(SPI 2,000 + ADC/DAC/GPIO/EXTI 1,400 + unassigned 1,616). The
+combined linked slice is **132,724 B** (static SRAM 30,508 B,
+6,352 B free below DFU after the 4 KiB stack placeholder), so
+the projection is 132,724 + 5,016 = **137,740 B, 2,572 B over
+the ceiling**. The naive sum of the separate-base links was
+129,884 (M2) + 2,864 (M3 delta) = 132,748 B, so the two lanes
+share only 24 B; the deltas are essentially additive. This is
+the number the size-shrink lane has to beat, by shrinking
+drivers before any reserve change (plan DECISION rev6 Q5).
+
+Attribution of the transport delta on this combined base
+(132,724 - 125,768 = +6,956 B over M3; +6,980 B over M1 on its
+own base), from `arm-none-eabi-nm -S` symbol diffs between the
+M3 and combined release ELFs (net symbol delta +6,626 B, the
+rest is rodata and alignment): the joined TIM7 task poll
+future is 7,344 B and the new `transport()` setup is 2,956 B,
+replacing the polled-once W1 `transport()` at 6,924 B, for a
+net +3,376 B in the task/setup pair. The foreground
+`Cdc`/`Uart` ends and their console wrappers add about 760 B,
+the SPSC ring slice ends about 320 B, the bus-event handler
+path (`handle_bus_event` closure, delegated control-IN,
+`Builder::handler`) about 470 B, the `embassy-stm32` USB bus
+poll and stall paths about 320 B, and the USART side outside
+the task poll (`find_and_set_brr`, `BufferedUartTx/Rx` drop
+glue, atomic-ring ends) about 410 B; the `BufferedUart` async
+read/write futures and `set_baudrate` are inlined inside the
+7,344 B task poll. Removed on the other side: the W1
+pump-probe task (96 B), the stub `Cdc`/`Uart` bodies (about
+60 B) and 100 B of the USART1 IRQ handler. There is no
+`core::fmt` growth: the panic symbols are 8 B abort stubs in
+both links.
 
 #### P3 slice result (W1, 2026-12-10)
 
@@ -311,9 +348,10 @@ covered by the allowances above; the M1 platform types
 clock/flash/RTC/system are real since L4, the M2 transport types
 are real since L5, and I2C1 plus I2S2/audio are real since L6);
 and the P4 stack size. The assembly `__pre_init` landed with
-L4. **P3 is not passed**: the combined projection must be
-re-measured on this rebased link (size-shrink lane), and the
-stack size is still the placeholder.
+L4. **P3 is not passed**: the combined projection above is
+2,572 B over the ceiling with the real transport and the real
+I2C/audio drivers in the link, and the stack size is still
+the placeholder.
 Each driver landing replaces its allowance with the measured
 release-link delta (same ELF before/after, map attached); the
 milestone fails if the projection exceeds 135,168 B at any step.
