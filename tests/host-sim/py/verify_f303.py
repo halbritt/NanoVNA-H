@@ -37,6 +37,17 @@ SUMMARY_FLASH_RE = re.compile(
 H4_WIDTH = 480
 H4_HEIGHT = 320
 H4_FRAME_BYTES = H4_WIDTH * H4_HEIGHT * 2  # 307,200 B
+S0_H4_COMMANDS = [
+    b"info",
+    b"sweep 10000000 12000000 401",
+    b"sweep",
+    b"scan 10000000 12000000 401 7",
+    b"data 0",
+    b"data 1",
+    b"capture",
+    b"save 6",
+    b"saveconfig",
+]
 H4_FLASH_START = 0x0802_3800
 H4_FLASH_SIZE = 116_736  # 7 * 0x4000 + 0x0800
 H4_SLOT_SIZE = 0x4000
@@ -426,19 +437,8 @@ def verify_bundle(
     stats["lcd_ramrd_ops"] = len(ramrd_windows)
 
     # Console framing and replies against pinned C contract.
-    cmds = [
-        b"info",
-        b"sweep 10000000 12000000 401",
-        b"sweep",
-        b"scan 10000000 12000000 401 7",
-        b"data 0",
-        b"data 1",
-        b"capture",
-        b"save 6",
-        b"saveconfig",
-    ]
     console_raw = (bundle / "console.bin").read_bytes()
-    replies = parse_console_replies(console_raw, cmds, H4_FRAME_BYTES, errors)
+    replies = parse_console_replies(console_raw, S0_H4_COMMANDS, H4_FRAME_BYTES, errors)
     if 0 in replies:
         info_lines = replies[0].split(b"\r\n")
         if not info_lines or info_lines[-1] != b"":
