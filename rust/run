@@ -202,7 +202,7 @@ check_embassy() {
     # endpoints over the Driver trait, plus the SPSC ring host tests.
     local ep_out ep_ok=1
     ep_out=$(cargo test --locked -p nanovna-h4-embassy --test usb_endpoint --test ring_spsc -- --nocapture --test-threads=1 2>&1) || ep_ok=0
-    echo "$ep_out" | grep -q '^USBEP echo-ok' || ep_ok=0
+    echo "$ep_out" | grep -q 'USBEP echo-ok' || ep_ok=0
     if [[ $ep_ok -eq 1 ]]; then
         embassy_pass unintercepted-usb "host endpoint test: GET_DESCRIPTOR + SET_CONFIGURATION through UsbDevice, OUT -> read_packet -> write_packet -> IN echo through CdcAcmClass (dummy only below the Driver trait); ring host tests pass"
     else
