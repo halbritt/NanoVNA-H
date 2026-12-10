@@ -211,19 +211,64 @@ These rows extend the feature matrix with integration checks for the retained C 
 
 ### H4 board and retained C evidence
 
-The H4 build/emulation cells use `IMPLEMENTED, NOT VERIFIED` where the
-observations below do not have an active Rust test reference for the matrix
-cell. The notes identify the linked image or probe and the checks it supports.
-The host instrument simulator [accepts only F072 at execution time](../../tests/host-sim/src/runner.rs#L1425-L1427).
-F303 scenario execution is unwired. H4 hardware cells are `PENDING` under
-[the unavailable-board rule](HARDWARE-HANDOFF.md#5-nanovna-h4-stm32f303xc-blocked-hardware-checks).
+The H4 build/emulation and simulation cells keep `IMPLEMENTED, NOT VERIFIED`
+where the checks below do not have an active Rust test reference under `rust/`
+for the matrix cell. The notes identify each linked image, host-sim entry
+point, or probe and the scope it covers:
+
+- **Modeled H4 host-sim scenario execution.** The host instrument simulator
+  dispatches `BoardKind::F303` in
+  [runner.rs](../../tests/host-sim/src/runner.rs#L704-L714) (from `board F303`
+  in [run_scenario_with_options](../../tests/host-sim/src/runner.rs#L1557-L1571))
+  to `run_worker_board::<plot::H4, F303Accumulator, H4_POINTS, 2>` with `&H4`
+  and `LcdModel::new_st7796s(...)`. Run
+  `tests/host-sim/run --use-tree verify-f303` (also run by
+  `tests/host-sim/run --use-tree check`, or with `HOST_SIM_HAL_PIN=b4c28ab`
+  without `--use-tree` for the historical pre-DMA integration ABI; see
+  [tests/host-sim/run](../../tests/host-sim/run) and
+  [tests/host-sim/README.md](../../tests/host-sim/README.md)) to execute both
+  F303 scenarios — [S0_h4.scn](../../tests/host-sim/scenarios/S0_h4.scn) and
+  [S0_h4_rle8.scn](../../tests/host-sim/scenarios/S0_h4_rle8.scn) — on x86-64
+  over modeled devices and validate the Rust bundles with
+  [verify_f303.py](../../tests/host-sim/py/verify_f303.py) (`--mode s0-h4` and
+  `--mode rle8`, plus F072 substitution rejection and mutation controls). There
+  is no whole-app C host oracle for F303 and no F303 whole-app or I²C C-vs-Rust
+  parity.
+- **Compiled stock C capture-handler comparison.** Run
+  `tests/host-sim/run --use-tree verify-f303-capture-c` (or
+  `HOST_SIM_HAL_PIN=b4c28ab tests/host-sim/run verify-f303-capture-c`;
+  optional `HOST_SIM_STOCK_H4_ELF`, `ARM_GCC_BIN`, and `REFC_VENV` overrides
+  are documented in [tests/host-sim/run](../../tests/host-sim/run)) to execute
+  [verify_f303_capture_c.py](../../tests/host-sim/py/verify_f303_capture_c.py).
+  It runs compiled pinned stock F303 `H4.elf` (`cb6427c9`, checked by raw
+  load-image SHA-256 via `arm-none-eabi-objcopy`) `cmd_capture` and `cmd_color`
+  in Unicorn over modeled SPI1/GPIO/DMA1 `RAMRD` against the shared
+  Rust-rendered RGB565 frames from `S0_h4.scn` (raw `capture`) and
+  `S0_h4_rle8.scn` (raw `capture`, `capture 1`, `capture rle`, unmapped
+  fallback, and custom RLE8 captures, plus discriminating controls). That
+  comparison covers only those compiled capture and `cmd_color` handlers on
+  shared frames; stock C redraw, boot, whole-app/I²C execution, USB CDC
+  packetization, physical panel timing, ChibiOS concurrency, and Rust ARM
+  target ABI remain outside its scope.
+- **Physical H4 hardware.** Physical NanoVNA-H4 qualification remains
+  unperformed; H4 board and retained C `H4 hardware` cells stay `PENDING` under
+  [the unavailable-board rule](HARDWARE-HANDOFF.md#5-nanovna-h4-stm32f303xc-blocked-hardware-checks).
 
 #### Reproduce the linked checks
 
-The observations use the firmware and fixtures at
-`64fa214e940574e9bfa43c2b8a7979ede4c9d645`. The production instrument ELF
-used for the standalone I²C checks had SHA-256
-`5eaed3e0a7f22097f2052df02a76724554838595874faa4cb6689dd64f029aad`.
+This section and [Observations by row](#observations-by-row) below document the
+historical linked ARM ELF (Unicorn) observations, separate from the x86-64
+host-sim checks above. The initial linked-image measurements below (flash load
+end `0x0801e55c`, default boot/transport, boundary probes, the 8 shared
+per-board scenarios, and the standalone I²C production ELF with SHA-256
+`5eaed3e0a7f22097f2052df02a76724554838595874faa4cb6689dd64f029aad`) come from
+the firmware and fixtures at `64fa214e940574e9bfa43c2b8a7979ede4c9d645`. The
+later H4-only linked scenarios cited below — `dma-recovery` (`761d67b2`),
+`exFAT/LFN` (`4803e82c`), `scan` (`c9db6d08`/`f02e4e9b`, note clarified at
+`347543a7`), `touch watchdog` (`6454129e`), and `rf-recovery` / `rf-power-auto`
+/ `rf-power-stale` (`e3eaea7a`, composed into the 23-scenario suite at
+`a0486d8c`, with the `rust/` workspace unchanged since `a0486d8c`) — were added
+after `64fa214e` and reproduce on the landed tree through `rust/run instrument`.
 Run these commands from the repository root with a scratch `CARGO_TARGET_DIR`.
 Set `BOOT_PYTHON` to Python with Unicorn 2.1.4 and `ARM_GCC_BIN` to the GNU Arm
 Embedded tool directory. The default tool directory is
