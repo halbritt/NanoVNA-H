@@ -69,11 +69,11 @@ fn set_mode(port: usize, pin: u8, moder: u32, pupdr: u32, af: Option<u32>, speed
 /// selects start deasserted (VAL_GPIOB_* in board.h:250-341).
 pub(crate) fn init_spi_bus_pins() {
     enable_clock(GPIOB);
-    for pin in [3u8, 4, 5] {
+    for &pin in [3u8, 4, 5].iter() {
         set_pad(GPIOB, pin, true);
         set_mode(GPIOB, pin, 2, 1, Some(5), 3);
     }
-    for pin in [6u8, 7, 11] {
+    for &pin in [6u8, 7, 11].iter() {
         set_pad(GPIOB, pin, true);
         set_mode(GPIOB, pin, 1, 1, Some(0), 3);
     }

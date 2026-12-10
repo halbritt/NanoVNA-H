@@ -107,7 +107,7 @@ impl Inputs {
     /// bytes were set under the startup mask in clock.rs.
     pub fn new() -> Self {
         wr(RCC_APB2ENR, rd(RCC_APB2ENR) | (1 << 0)); // SYSCFGEN
-        for pin in [1u8, 2, 3] {
+        for &pin in [1u8, 2, 3].iter() {
             crate::gpio::Pin(pin).configure(hal::PinMode::InputPullDown);
             enable_channel(pin);
         }

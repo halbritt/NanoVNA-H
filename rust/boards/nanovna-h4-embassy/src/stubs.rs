@@ -80,7 +80,7 @@ impl vna_app::Hal<{ vna_core::storage::H4_POINTS }> for TargetHal {
         // DOWN, PA2 PUSH, PA3 UP, read live from GPIOA IDR.
         use vna_core::ui::input::button;
         let mut bits = 0;
-        for (pin, flag) in [(1, button::DOWN), (2, button::PUSH), (3, button::UP)] {
+        for &(pin, flag) in [(1, button::DOWN), (2, button::PUSH), (3, button::UP)].iter() {
             if crate::gpio::pad_is_high(crate::gpio::GPIOA, pin) {
                 bits |= flag;
             }
