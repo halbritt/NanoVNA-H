@@ -8,8 +8,15 @@ both records with one mechanical comparator (`py/compare.py`).
 
 ## Current status (M1 + M2 host-sim runner and comparator)
 
-Built to run standalone (`80f18a9`, without `vna-app`) and integrated against
-pinned `vna-app` revisions (`HOST_SIM_HAL_PIN=5cd5427`, etc.):
+Built to run against the current working tree (`--use-tree`,
+`vna_app_abi=integration-dma`) and against the known working historical
+pre-DMA integration pin (`HOST_SIM_HAL_PIN=b4c28ab` with pinned T12a
+`658fa92d58efebf2d3ca5ee81cb79ee78e4e5fe1`, auto-selecting
+`vna_app_abi=integration`). Earlier pre-typed-RTC pins (including default
+`HOST_SIM_HAL_PIN=80f18a9` and historical `5cd5427`) currently fail
+compilation before integration with six missing `RtcRegisters`/`RtcControl`
+BCD API errors against `SimRtc` (a separate pre-existing compatibility
+finding):
 
 - `tests/sim-models/si5351_decode.{c,h}` + `test_si5351_decode.c`: plain-C11
   Skyworks/Silicon Labs AN619 register-file decoder (`0x60` I²C writes ->
@@ -87,9 +94,14 @@ systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0 -- \
 
 By default `run` builds strictly against pinned commits (`HOST_SIM_HAL_PIN=80f18a9`,
 `HOST_SIM_T12A_PIN=658fa92d58efebf2d3ca5ee81cb79ee78e4e5fe1`) and never silently swaps in working-tree files.
-Pass `--use-tree` (or `HOST_SIM_USE_TREE=1`) to explicitly build against the
-working tree; full 40-char provenance is always logged and written to
-`$HOST_SIM_OUT/provenance.json`. Because `rust/Cargo.toml` sets `panic = "abort"`,
+Because `80f18a9` (and earlier `vna-hal` pins such as `5cd5427`) currently fail
+compilation against `SimRtc`'s typed `RtcRegisters`/`RtcControl` BCD API (a
+separate pre-existing compatibility finding), pass `--use-tree` (or
+`HOST_SIM_USE_TREE=1`) to build against the current working tree
+(`vna_app_abi=integration-dma`), or `HOST_SIM_HAL_PIN=b4c28ab` (with pinned
+T12a `658fa92d58efebf2d3ca5ee81cb79ee78e4e5fe1`) for the known working
+historical pre-DMA integration pin (`vna_app_abi=integration`); full 40-char
+provenance is always logged and written to `$HOST_SIM_OUT/provenance.json`. Because `rust/Cargo.toml` sets `panic = "abort"`,
 `run` passes `--config 'profile.dev.panic="unwind"'` so `SimAbort` and
 `vna_sim::SimExit` unwind cleanly (enforced at compile time in `src/limits.rs`).
 For staged archive builds (`HOST_SIM_HAL_PIN=...`), `run` exports
@@ -182,46 +194,79 @@ assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
 
 ### Per-scenario coverage (F303 / H4)
 
+There is no whole-app C host oracle for F303 / H4. F303 coverage combines
+independent contract verification on Rust host-sim bundles (`verify_f303.py`)
+with handler-level comparison against compiled stock F303 C (`verify_f303_capture_c.py`):
+
 - **`S0_h4`** (`scenarios/S0_h4.scn`, via `tests/host-sim/run verify-f303` and
   `check`): 401-point sweep (`10..12 MHz`, `dut tone refl=0.5 trans=0.8`),
   480×320 ST7796S framebuffer (`boot`, `main`, with non-zero H4-only pixels at
   `x >= 320` and `y >= 240`), 307,200-byte raw `capture`, `scan`/`data 0`/`data 1`
-  against analytical tone expectations, and 116,736-byte F303 flash (`save 0`,
+  against analytical tone expectations, `si5351_decode` 401-point frequency
+  grid verification on `i2c.trace`, and 116,736-byte F303 flash (`save 6`,
   `saveconfig`, `P-CHECKSUM`). Verified by `py/verify_f303.py` (default
   `--mode s0-h4`) plus live F072 substitution rejection and 10 mutation controls.
 - **`S0_h4_rle8`** (`scenarios/S0_h4_rle8.scn`, via `tests/host-sim/run verify-f303`
-  and `check`): F303 compressed capture (`capture 1` and non-numeric alias
-  `capture rle`, matching stock `__CAPTURE_RLE8__`) alongside raw `capture` on
-  three states: default palette (`default.rgb565`), custom colliding `color`
-  edits before redraw (`unmapped.rgb565`, exercising real off-palette pixels
-  falling back to index `0` and black `0x0000` matching first-match index `4`),
-  and post-redraw custom palette (`custom.rgb565`, exercising colliding index
-  selection `6 -> 2` and `saveconfig` `Config.palette` persistence). Verified by
-  `py/verify_f303.py --mode rle8` (1,600 ordered `RAMRD` rows, wire framing,
-  palette bytes/indices, PackBits decode, `color` reply check, flash palette
-  reconciliation, live F072 rejection, and 7 mutation controls).
-- **Compiled stock C H4 capture comparison** (`py/verify_f303_capture_c.py` and
-  `tests/host-sim/run verify-f303-capture-c`): runs compiled, pinned stock F303
-  `H4.elf` (`cb6427c9`, verified by raw image SHA-256 via `arm-none-eabi-objcopy`)
-  in Unicorn over `tests/reference-c/arm_emu.py` on the exact matched
-  framebuffer and effective palette (`cmd_capture(0, 0)` for raw `capture`;
-  `cmd_color` + `cmd_capture(1, argv)` -> `capture_rle8()` for `capture 1` and
-  `capture rle` on `default`, `unmapped`, and `custom`), checking framing,
+  and `check`): F303 compressed capture (`__CAPTURE_RLE8__`) across three frame
+  and palette states:
+  - Default frame (`default.rgb565`, default palette): raw `capture`,
+    `capture 1`, and non-numeric alias `capture rle`.
+  - Unmapped frame (`unmapped.rgb565`, unchanged default framebuffer after
+    `pause` and three custom colliding `color` edits before redraw):
+    `capture 1` only (exercising 1,571 real off-palette pixels falling back to
+    index `0` and black `0x0000` mapping to first-match index `4`).
+  - Custom redrawn frame (`custom.rgb565`, after `run for 500ms` redraw):
+    `capture 1` only (exercising colliding index selection `6 -> 2`), followed
+    by `color` dump and `saveconfig` (`Config.palette` persistence).
+  Verified by `py/verify_f303.py --mode rle8`: `SHA256SUMS`, manifest,
+  `events.log` command/receipt order and association (all scenario-declared
+  `expect-reply` directives — empty `pause` and three `color`-set replies plus
+  `saveconfig` — and `expect-capture`/`expect-flash`), all 3 frames/PPMs, 1,600
+  ordered `RAMRD` rows in `lcd.trace`, `console.bin` replies and RLE8
+  framing/palette/PackBits decode, `flash.bin` `Config.palette` reconciliation,
+  live F072 substitution rejection, and 16 re-hashed mutation controls. Does
+  **not** inspect `i2c.trace` (I2C/Si5351 checks live in `S0_h4` and F072
+  `compare.py`).
+- **Compiled stock C H4 capture-handler comparison** (`py/verify_f303_capture_c.py`
+  and `tests/host-sim/run verify-f303-capture-c`): Rust host-sim produces the
+  snapshots (`*.rgb565`), `lcd.trace`, `console.bin`, and `flash.bin`. Compiled,
+  pinned stock F303 `H4.elf` (`cb6427c9`, verified by raw load image SHA-256
+  via `arm-none-eabi-objcopy`) runs in a fresh Unicorn CPU per call with
+  post-init stock `.data`/`.bss` over `tests/reference-c/arm/armexec.py`,
+  reading the shared Rust-rendered RGB565 framebuffer through the modeled
+  SPI1/GPIO/DMA1 `RAMRD` peripheral endpoint. Its initial palette comes from
+  the stock ELF; for `unmapped` and `custom`, compiled `cmd_color`
+  independently replays the same three textual RGB24 edits (Rust `flash.bin`
+  `Config.palette` is a comparison target, never fed as an input to regular C
+  runs; only the private duplicate-order negative control overrides C's
+  palette). On `default.rgb565`, compares compiled `cmd_capture(0, 0)` (raw
+  `capture`), `cmd_capture(1, ["1"])` (`capture 1`), and `cmd_capture(1, ["rle"])`
+  (non-numeric alias `capture rle`); on `unmapped.rgb565` and `custom.rgb565`,
+  compares `cmd_color` + `cmd_capture(1, ["1"])` (`capture 1`). Checks framing,
   palette bytes/indices, row lengths, PackBits content, complete wire stream,
   ordered `RAMRD` row CRCs, and discriminating controls (raw `row-swap` and
   `pixel-byte-swap`; RLE8 `rle8-row-swap`, `rle8-pixel-byte-swap`,
   `rle8-palette-entry-change`, `rle8-palette-duplicate-order`,
-  `rle8-packbits-reencode-equivalent`, and 5 `rle8-framing` rejections).
-  Preserves any first mismatch without canonicalization (`rle8-mismatch-*.json`
-  and raw dumps). **Model scope limits**: executes the compiled C command
-  handlers from post-init `config` with immediate SPI1/DMA1 completion and an
-  accepting `shell_write` sink; does not cover C shell line parsing, USB CDC
-  packetization, ChibiOS interrupts/concurrency, or physical ST7796S panel
-  timing.
+  `rle8-packbits-reencode-equivalent`, 5 `rle8-framing` rejections,
+  8 `rle8-bundle-validation` reply/receipt checks, and
+  `rle8-alias-mismatch-retention`). Preserves any first mismatch without
+  canonicalization, retaining both original C and Rust streams alongside
+  structured diagnostic JSON (`rle8-mismatch-capture-rle.json` +
+  `c-rle8-capture-rle.bin`/`rust-rle8-capture-rle.bin` on the alias branch;
+  `rle8-mismatch-{default,unmapped,custom}.json` +
+  `c-rle8-{case}.bin`/`rust-rle8-{case}.bin` on the case branches;
+  `c-rle8-raw-default.bin`/`rust-rle8-raw-default.bin` on raw mismatch inside
+  `S0_h4_rle8`). **Model scope limits**: covers the compiled C capture and
+  `cmd_color` handlers and emitted bytes at an accepting `shell_write` sink
+  with immediate modeled SPI1/DMA1 completion; leaves stock C redraw, boot
+  execution, whole-app/I2C execution, shell line parsing, USB CDC
+  packetization, physical ST7796S panel timing, ChibiOS interrupts/concurrency,
+  and Rust ARM target ABI outside this result.
 
-### Common coverage and non-claims
+### Common F072 whole-app coverage (`compare.py`) and non-claims
 
-- **Checked across all scenarios**: scenario SHA-256 digest and integer
+- **Checked across all F072 whole-app comparisons (`compare.py`: `S0_m1`, `S1`,
+  `S2`)**: scenario SHA-256 digest and integer
   `exit_status == 0`; per-bundle `SHA256SUMS` self-integrity and equal file
   sets; Rust `manifest.json` `schema` and `spi_timing`; wire-framed
   `console.bin` at the configured `--data-tol` and documented in-place
@@ -244,6 +289,12 @@ assert C-vs-Rust parity on `S0_m1`, `S1`, or `S2`.
   RAMWR (`2C`) and MADCTL (`36 == 28`) invariants; and clean JSON `ok: false`
   errors on invalid UTF-8 in text traces/logs.
 - **Not proved by a PASS**:
+  - **No F303 whole-app or F303 I2C C-vs-Rust parity**: whole-app C-vs-Rust
+    comparison and `i2c.trace` equality apply only to the F072 `compare.py`
+    scenarios (`S0_m1`, `S1`, `S2`). F303 `S0_h4` checks Rust `i2c.trace`
+    against `si5351_decode` only; F303 `S0_h4_rle8` does not check `i2c.trace`;
+    and `verify_f303_capture_c.py` compares only the compiled stock C capture
+    and `cmd_color` handlers on the shared Rust-rendered framebuffer.
   - **No LCD stream equality**: raw `lcd.trace` command streams differ across C
     and Rust (only per-side RAMWR/MADCTL invariants and snapshot pixels are
     checked).

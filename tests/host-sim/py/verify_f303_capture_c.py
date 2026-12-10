@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -20,7 +22,7 @@ from verify_f303 import (  # noqa: E402
     H4_CONFIG_ADDR, H4_CONFIG_PALETTE_OFFSET, H4_FLASH_START, H4_FRAME_BYTES, H4_HEIGHT, H4_WIDTH,
     PROMPT, RAMRD_RE, RLE8_HEADER_BYTES, RLE8_PALETTE_BYTES, S0_H4_COMMANDS, S0_H4_RLE8_COLOR_CMDS,
     S0_H4_RLE8_COMMANDS, decode_rle8_to_rgb565, parse_console_replies, parse_console_replies_rle8,
-    parse_rle8_stream, verify_bundle, verify_rle8_bundle,
+    parse_rle8_stream, rehash_bundle, verify_bundle, verify_rle8_bundle,
 )
 from armexec import ArmImage  # noqa: E402
 
@@ -495,8 +497,145 @@ def rle8_controls(elf, frame, rust_default_rle8, default_palette_bytes, out):
     return results
 
 
-def compare_rle8_bundle(elf, rle8_bundle, out, expected_spi_timing=None):
-    scenario = TESTS / "host-sim" / "scenarios" / "S0_h4_rle8.scn"
+def rle8_bundle_and_alias_controls(elf, rle8_bundle, scenario, rust_default_rle8, alt_stream, out, expected_spi_timing):
+    """Exercise standalone comparator rejection on reply/receipt tampering and alias-mismatch stream retention."""
+    tmp_root = out / "_rle8_ctrl_tmp"
+    shutil.rmtree(tmp_root, ignore_errors=True)
+    tmp_root.mkdir(parents=True)
+    try:
+        def expect_reject(name, mutate_fn, needle):
+            mdir = tmp_root / f"bundle_{name}"
+            mout = tmp_root / f"out_{name}"
+            shutil.copytree(rle8_bundle, mdir)
+            mutate_fn(mdir)
+            rehash_bundle(mdir)
+            mout.mkdir(parents=True)
+            try:
+                compare_rle8_bundle(
+                    elf, mdir, mout, expected_spi_timing=expected_spi_timing,
+                    scenario=scenario, run_controls=False,
+                )
+            except ValueError as exc:
+                msg = str(exc)
+                require(needle in msg, f"rle8-bundle-validation {name} wrong error (want {needle!r}): {msg}")
+                return msg.splitlines()[0]
+            raise ValueError(f"rle8-bundle-validation {name} unexpectedly passed")
+
+        def mut_nonempty_color6(d):
+            raw = (d / "console.bin").read_bytes()
+            needle = b"ch> color 6 0x808080\r\nch> "
+            require(needle in raw, "missing color 6 prompt anchor")
+            (d / "console.bin").write_bytes(raw.replace(needle, b"ch> color 6 0x808080\r\nERROR\r\nch> ", 1))
+
+        def mut_nonempty_pause(d):
+            raw = (d / "console.bin").read_bytes()
+            needle = b"ch> pause\r\nch> "
+            require(needle in raw, "missing pause prompt anchor")
+            (d / "console.bin").write_bytes(raw.replace(needle, b"ch> pause\r\nERROR\r\nch> ", 1))
+
+        def mut_missing_empty_receipts(d):
+            lines = (d / "events.log").read_text("utf-8").splitlines(keepends=True)
+            kept = [l for l in lines if " expect-reply -> pass 0 bytes" not in l]
+            require(len(lines) - len(kept) == 4, "expected 4 empty expect-reply receipts")
+            (d / "events.log").write_text("".join(kept), "utf-8")
+
+        def mut_misassociated_receipt(d):
+            lines = (d / "events.log").read_text("utf-8").splitlines(keepends=True)
+            c6 = next(i for i, l in enumerate(lines) if ' send "color 6 0x808080\\r" ' in l)
+            moved = lines.pop(c6 + 2)
+            cap1 = next(i for i, l in enumerate(lines) if ' send "capture 1\\r" ' in l)
+            lines.insert(cap1 + 2, moved)
+            (d / "events.log").write_text("".join(lines), "utf-8")
+
+        def mut_missing_color6_receipt(d):
+            lines = (d / "events.log").read_text("utf-8").splitlines(keepends=True)
+            c6 = next(i for i, l in enumerate(lines) if ' send "color 6 0x808080\\r" ' in l)
+            require(" expect-reply -> pass 0 bytes" in lines[c6 + 2], "missing color 6 receipt")
+            lines.pop(c6 + 2)
+            (d / "events.log").write_text("".join(lines), "utf-8")
+
+        def mut_reply_receipt_before_wait(d):
+            lines = (d / "events.log").read_text("utf-8").splitlines(keepends=True)
+            c6 = next(i for i, l in enumerate(lines) if ' send "color 6 0x808080\\r" ' in l)
+            lines[c6 + 1], lines[c6 + 2] = lines[c6 + 2], lines[c6 + 1]
+            (d / "events.log").write_text("".join(lines), "utf-8")
+
+        def mut_bad_saveconfig_reply(d):
+            raw = (d / "console.bin").read_bytes()
+            needle = b"ch> saveconfig\r\nConfig saved\r\nch> "
+            require(needle in raw, "missing saveconfig reply anchor")
+            (d / "console.bin").write_bytes(raw.replace(needle, b"ch> saveconfig\r\nConfig error\r\nch> ", 1))
+
+        def mut_wrong_saveconfig_receipt_len(d):
+            ev = (d / "events.log").read_text("utf-8")
+            ev2, n = re.subn(r"expect-reply -> pass 14 bytes", "expect-reply -> pass 13 bytes", ev, count=1)
+            require(n == 1, "missing saveconfig receipt anchor")
+            (d / "events.log").write_text(ev2, "utf-8")
+
+        validation_results = {
+            "nonempty-color6-reply": expect_reject("nonempty_color6", mut_nonempty_color6, "cmd[7] b'color 6 0x808080\\r' reply"),
+            "nonempty-pause-reply": expect_reject("nonempty_pause", mut_nonempty_pause, "cmd[5] b'pause\\r' reply"),
+            "missing-empty-reply-receipts": expect_reject("missing_empty_receipts", mut_missing_empty_receipts, "expect-reply receipts mismatch at receipt#0"),
+            "missing-color6-receipt": expect_reject("missing_color6_receipt", mut_missing_color6_receipt, "expect-reply receipts mismatch at receipt#2"),
+            "reply-receipt-before-wait": expect_reject("reply_receipt_before_wait", mut_reply_receipt_before_wait, "expect-reply receipt not preceded by send + console-wait"),
+            "misassociated-reply-receipt": expect_reject("misassociated_receipt", mut_misassociated_receipt, "expect-reply receipts mismatch at receipt#0"),
+            "bad-saveconfig-reply": expect_reject("bad_saveconfig_reply", mut_bad_saveconfig_reply, "cmd[12] b'saveconfig\\r' reply"),
+            "wrong-saveconfig-receipt-len": expect_reject("wrong_saveconfig_len", mut_wrong_saveconfig_receipt_len, "expect-reply receipts mismatch at receipt#4"),
+        }
+
+        # Alias mismatch retention control: replace both default `capture 1` and `capture rle`
+        # replies with equivalent literal-only PackBits so standalone contract passes and the
+        # compiled alias comparison triggers, retaining BOTH original C and Rust streams + JSON.
+        alias_bundle = tmp_root / "bundle_alias_mismatch"
+        alias_out = out / "control-rle8-alias-mismatch"
+        shutil.rmtree(alias_out, ignore_errors=True)
+        shutil.copytree(rle8_bundle, alias_bundle)
+        raw_console = (alias_bundle / "console.bin").read_bytes()
+        for prefix in (b"ch> capture 1\r\n", b"ch> capture rle\r\n"):
+            pat = prefix + rust_default_rle8 + PROMPT
+            require(pat in raw_console, f"missing default stream anchor {prefix!r}")
+            raw_console = raw_console.replace(pat, prefix + alt_stream + PROMPT, 1)
+        (alias_bundle / "console.bin").write_bytes(raw_console)
+        rehash_bundle(alias_bundle)
+        alias_out.mkdir(parents=True)
+        try:
+            compare_rle8_bundle(
+                elf, alias_bundle, alias_out, expected_spi_timing=expected_spi_timing,
+                scenario=scenario, run_controls=False,
+            )
+        except ValueError as exc:
+            require("capture rle" in str(exc), f"alias mismatch control wrong error: {exc}")
+        else:
+            raise ValueError("rle8-alias-mismatch-retention control unexpectedly passed")
+
+        diag_path = alias_out / "rle8-mismatch-capture-rle.json"
+        rust_retained = alias_out / "rust-rle8-capture-rle.bin"
+        c_retained = alias_out / "c-rle8-capture-rle.bin"
+        require(diag_path.is_file() and rust_retained.is_file() and c_retained.is_file(),
+                "alias mismatch branch did not retain diagnostic JSON and both C/Rust streams")
+        diag = json.loads(diag_path.read_text("utf-8"))
+        require(diag.get("first_mismatched_byte") == 74 and diag.get("decoded_indices_equal") is True,
+                f"alias mismatch diagnostic unexpected: {diag}")
+        require(rust_retained.read_bytes() == alt_stream,
+                "retained rust-rle8-capture-rle.bin does not match original mutated Rust stream")
+        require(c_retained.read_bytes() == rust_default_rle8,
+                "retained c-rle8-capture-rle.bin does not match original compiled stock C stream")
+        alias_retention_result = {
+            "diagnostic": diag,
+            "rust_retained_bytes": len(alt_stream),
+            "rust_retained_sha256": sha256(rust_retained),
+            "c_retained_bytes": len(rust_default_rle8),
+            "c_retained_sha256": sha256(c_retained),
+            "retained_streams_match_inputs": True,
+        }
+        return validation_results, alias_retention_result
+    finally:
+        shutil.rmtree(tmp_root, ignore_errors=True)
+
+
+def compare_rle8_bundle(elf, rle8_bundle, out, expected_spi_timing=None, *, scenario=None, run_controls=True):
+    if scenario is None:
+        scenario = TESTS / "host-sim" / "scenarios" / "S0_h4_rle8.scn"
     errors, stats = verify_rle8_bundle(rle8_bundle, scenario, expected_spi_timing=expected_spi_timing)
     require(not errors, "\n".join(errors))
     console = (rle8_bundle / "console.bin").read_bytes()
@@ -522,8 +661,20 @@ def compare_rle8_bundle(elf, rle8_bundle, out, expected_spi_timing=None):
     # and non-numeric `capture rle` against compiled stock C cmd_capture(1, ["rle"]).
     default_frame = (rle8_bundle / "default.rgb565").read_bytes()
     c_raw_default, _ = run_stock_capture(elf, default_frame)
-    require(replies[2] == c_raw_default, "S0_h4_rle8 raw capture reply differs from compiled stock C")
+    if replies[2] != c_raw_default:
+        (out / "rust-rle8-raw-default.bin").write_bytes(replies[2])
+        (out / "c-rle8-raw-default.bin").write_bytes(c_raw_default)
+        raise ValueError("S0_h4_rle8 raw capture reply differs from compiled stock C")
     c_rle_alias, _, c_rle_alias_windows, _ = run_stock_rle8_capture(elf, default_frame, capture_arg=b"rle")
+    (out / "rust-rle8-capture-rle.bin").write_bytes(replies[4])
+    (out / "c-rle8-capture-rle.bin").write_bytes(c_rle_alias)
+    (out / "c-rle8-capture-rle-ramrd.trace").write_text(
+        "\n".join(
+            f"2E x={x0}..{x1} y={y0}..{y1} px={length // 2} crc={crc:08x}"
+            for x0, x1, y0, y1, length, crc in c_rle_alias_windows
+        ) + "\n",
+        "utf-8",
+    )
     alias_mismatch = diagnose_rle8_mismatch(replies[4], c_rle_alias)
     if alias_mismatch is not None:
         (out / "rle8-mismatch-capture-rle.json").write_text(json.dumps(alias_mismatch, indent=2) + "\n", "utf-8")
@@ -587,7 +738,18 @@ def compare_rle8_bundle(elf, rle8_bundle, out, expected_spi_timing=None):
             "used_indices": sorted({b for row in parsed["row_indices"] for b in row}),
             "unmapped_pixels": stats["rle8"][case_name]["unmapped_pixels"],
             "capture_rle_alias_identical": (replies[3] == replies[4]) if case_name == "default" else None,
+            "capture_rle_alias_stream_sha256": hashlib.sha256(c_rle_alias).hexdigest() if case_name == "default" else None,
         }
+
+    ctrl = {}
+    if run_controls:
+        ctrl = rle8_controls(elf, default_frame, replies[3], default_c_pal, out)
+        alt_stream = (out / "control-rle8-packbits-reencode.bin").read_bytes()
+        bundle_val, alias_ret = rle8_bundle_and_alias_controls(
+            elf, rle8_bundle, scenario, replies[3], alt_stream, out, expected_spi_timing
+        )
+        ctrl["rle8-bundle-validation"] = bundle_val
+        ctrl["rle8-alias-mismatch-retention"] = alias_ret
 
     return {
         "scenario_sha256": sha256(scenario),
@@ -596,8 +758,10 @@ def compare_rle8_bundle(elf, rle8_bundle, out, expected_spi_timing=None):
         "rust_lcd_trace_sha256": sha256(rle8_bundle / "lcd.trace"),
         "rust_flash_sha256": sha256(rle8_bundle / "flash.bin"),
         "raw_default_capture_sha256": hashlib.sha256(c_raw_default).hexdigest(),
+        "expect_replies_verified": stats.get("expect_replies_verified"),
+        "expect_reply_receipts_verified": stats.get("expect_reply_receipts_verified"),
         "cases": cases_report,
-        "controls": rle8_controls(elf, default_frame, replies[3], default_c_pal, out),
+        "controls": ctrl,
     }
 
 
@@ -607,6 +771,7 @@ def main():
     parser.add_argument("--arm-objcopy", required=True, type=Path)
     parser.add_argument("--rust-bundle", type=Path, default=None)
     parser.add_argument("--rle8-bundle", type=Path, default=None)
+    parser.add_argument("--rle8-scenario", type=Path, default=None)
     parser.add_argument("--host-sim-bin", required=True, type=Path)
     parser.add_argument("--expected-spi-timing", default=None)
     parser.add_argument("--out", required=True, type=Path)
@@ -680,7 +845,9 @@ def main():
 
     if args.rle8_bundle is not None:
         rle8_report = compare_rle8_bundle(
-            args.c_elf, args.rle8_bundle, args.out, expected_spi_timing=args.expected_spi_timing
+            args.c_elf, args.rle8_bundle, args.out,
+            expected_spi_timing=args.expected_spi_timing,
+            scenario=args.rle8_scenario,
         )
         report["rle8"] = rle8_report
         (args.out / "rle8-comparison.json").write_text(json.dumps(rle8_report, indent=2) + "\n")
