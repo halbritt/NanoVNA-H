@@ -1,107 +1,122 @@
-# DRAFT — NOT YET RUNNABLE. Assumptions of bound.py for the future H4 Embassy
-# instrument image (planned package nanovna-h4-embassy, --features instrument,
-# thumbv7em-none-eabihf, release), P4 in docs/rust-port/FEASIBILITY.md §7 and
-# M0/M6 in docs/rust-port/EMBASSY-PORT-PLAN.md.
+# Measured single-MSP stack profile for the H4 Embassy board ELF
+# (nanovna-h4-embassy, P3 slice).  Established by the P4 lane
+# 2026-12-10, branch wt/l9-p4 on master a459e55a.  History: this file
+# was a G1 DRAFT that never ran (retained-analog 68-site list, an
+# unresolved `HardFault` root, per-thread-era notes).  The draft is
+# superseded wholesale below; nothing in it was carried unverified.
 #
-# Status at ae6f6e50: no Embassy board package and no Embassy ELF exist
-# (rust/boards/ holds only nanovna-h, nanovna-h4, retained.rs; rust/Cargo.lock
-# has zero embassy-* entries). Every symbol name below is therefore PLANNED,
-# taken from the plan (§3.1 priority table, §3.2 transition map), not read
-# from an image. bound.py stops on the first unknown root, by design
-# (bound.py:3372-3374 "roots: unknown function"): that stop is the current
-# honest result, not a defect to widen around. Do not mark P4 passed from
-# this file. When the P3 ELF exists, re-establish every entry from that
-# image and its matching full-DWARF build, exactly as h4.toml:30-31 requires
-# for the retained profile.
+# REQUIRED STACK (for lead / L4 to apply in link_f303.x):
+#   __stack_size__ = 2344 B (0x928) = bound 2088 + 256 margin,
+#   8-byte aligned (2344 = 8 * 293).  This branch does NOT edit
+#   link_f303.x (parallel L4 lane owns it); the ELF below still
+#   places the draft 4096 B stack, which also contains the bound.
+#   Main SRAM free in ram0 after placing 2344 B:
+#     ram0 40956 B (0x9ffc, link_f303.x ram0 below DFU magic)
+#     - static .data+.bss 28404 B - stack 2344 B = 10208 B free
+#   (>= 2048 B required by EMBASSY-PORT-PLAN.md M0 P4 / sec 3.1).
 #
-# What this draft already fixes, because it does not depend on the ELF:
-#   * the single-MSP shape (below), the 4 interrupt nesting levels and their
-#     members (plan §3.1: P6 EXTI -> P4 TIM7 -> P3 audio/USB -> P2
-#     TIM2/TIM4/USART1/ADC), and the hardware exception frame sizes, which
-#     are CPU properties already evidenced in h4.toml:425 (nest 36 B basic,
-#     nest_fpu 108 B extended, each including STKALIGN padding).
-# What it cannot fix without the ELF (the exact P4 blockers):
-#   * root/handler symbol spellings (cortex-m-rt and embassy-stm32 name
-#     handlers after the interrupt, e.g. TIM7 / DMA1_CHANNEL4, where the
-#     retained image uses ChibiOS VectorXX names, h4.toml:33-40);
-#   * every [site] indirect-call entry: the retained profile resolves 181
-#     sites (h4.toml:14,25-26), of which all ChibiOS queue/USB/timer sites
-#     (iq*/oq*/ibq*/obq*, _usb_ep0*, Vector16C+..., chSysTimerHandlerI,
-#     _port_thread_start) disappear with the replaced layer, all Rust
-#     monomorphized names change with the new board crate's types
-#     (e.g. send_cmd::<nanovna_h4::spi::Selection, ...>), and new sites
-#     appear in the embassy-executor TIM7 poll chain (waker/vtable calls),
-#     embassy-usb control handling, and BufferedUart;
-#   * the .stack size: plan §3.1 sizes it as this profile's bound + >=256 B,
-#     so `size` below is a placeholder ceiling from plan §3.3
-#     ("<= 4,096 B sized by bound.py"), not a measured allocation;
-#   * [interrupts] locked: the retained regex names ChibiOS *S/*I functions
-#     run under the kernel lock (h4.toml:399). The Embassy equivalent is the
-#     PRIMASK critical-section census (P5, plan §3.1: masked copies <=128 B),
-#     whose function names are unknown until the ELF exists. The empty list
-#     below is conservative for the [stacks.msp] total-depth model, which
-#     does not use the locked/interruptible split at all (see gap note).
+# MEASURED BOUND (this ELF): msp bound 2088 B =
+#   Reset 1568 + nest 108 (foreground reaches FPU code, extended
+#   stacking) + EXTI 8 + 36 + TIM7 136 + 36 + USB_LP_CAN_RX0 72 + 36
+#   + TIM4 88.  178 register calls resolved, 0 unresolved,
+#   31 jump tables read, 59 vtables (34 named in DWARF).
 #
-# Single-MSP modelling with today's bound.py (no tool change needed for a
-# first bound, one semantic gap to record):
-#   bound.py knows only [stacks.psp] (one thread root + one interrupt
-#   allowance, bound.py:3382-3395) and [stacks.msp] (sum over priority
-#   levels of the deepest handler + nest per preemptable level,
-#   bound.py:3396-3417). The Embassy design has no PSP: Thread mode and all
-#   handlers share one MSP stack at 0x2000_0000 (plan §3.1). That is exactly
-#   [stacks.msp] with the Thread-mode root as the lowest (first) level:
-#   bound = foreground depth + sum over the 4 interrupt levels, one hardware
-#   frame per nesting. Gap: [stacks.msp] uses total depth only, so a deepest
-#   foreground frame reached inside a PRIMASK section (where no interrupt can
-#   actually nest on top) is still charged the full nesting sum. The result
-#   is an over-estimate (safe direction) until bound.py grows a
-#   locked/interruptible split for the msp path like the psp path has at
-#   bound.py:3386-3392. Record any P4 number with that caveat.
-#   Deleted vs h4.toml: the [switch."_port_switch+0xe"] thread-switch entry,
-#   SVC_Handler/_port_switch_from_isr/_idle_thread roots, and the whole
-#   [stacks.psp] section including its 104 B artificial port_extctx
-#   allowance (h4.toml:405-409) — none exists without ChibiOS threads.
-#   FP note: nest_fpu is selected when the *handler* reaches FPU
-#   instructions (bound.py:3405-3408); hardware lazy stacking sizes the
-#   frame by the interrupted context's FPCA state instead. With the
-#   foreground in level 1 reaching FPU code (vna-core DSP), level 1 is
-#   charged nest_fpu, which covers the first nesting; deeper levels charge
-#   nest unless that handler itself uses the FPU. Re-check this against the
-#   P3 ELF's FPCCR setup (retained: ASPEN|LSPEN, h4.toml:403-404).
+# ELF provenance (commands in rust/run check-embassy p4-stack-bound):
+#   release: cargo build --locked --release --target
+#     thumbv7em-none-eabihf -p nanovna-h4-embassy --features instrument
+#     sha256 16865e15c22675177d0781a63ba5ef551ee8eed1cf3b4495f55fdc3877d9147d
+#     flash 120528 B (checks/size-report, retained-lld)
+#   dwarf pair: CARGO_PROFILE_RELEASE_DEBUG=2, same command into a
+#     separate --target-dir (rust/run check-headless pattern)
+#     sha256 14e2cbb4d3c7578d2a8807363e4c0d8bf60ab66489712cb8b2e0da58d82e862f
+#     flash also 120528 B (same size-report line; DWARF does not
+#     change emitted code here)
+#   bound: python3 -B checks/size/stack/bound.py <release ELF>
+#     --dwarf <dwarf ELF> --assume checks/size/stack/h4-embassy.toml
+#
+# SCOPE CAVEATS - read before reusing this number:
+# * This bounds the P3-slice ELF as built, not the final instrument.
+#   EXTI1/EXTI2_TSC/EXTI3, DMA1_CHANNEL4, TIM2 and ADC1_2 are device.x
+#   weak aliases of DefaultHandler @ 0x08000150 (depth 8) because the
+#   M3/M4 drivers have not landed; TIM7 depth 136 covers only the
+#   pump_probe task poll; transport futures are polled once in the
+#   foreground, not pumped.  Real handlers/tasks deepen levels
+#   P6/P3/P2 and the foreground: re-derive at M3/M4 and at the M6
+#   stack gate (EMBASSY-PORT-PLAN.md).  Free SRAM above (10208 B)
+#   is the headroom for that growth, not slack to spend silently.
+# * SD send_cmd has no symbol in this ELF: over the stub Spi it is
+#   inlined into its callers, so the retained self-call entry is
+#   absent and bound.py's cycle check passes without it.  A real
+#   Spi (M3) may restore the out-of-line cycle; re-derive then.
+# * Single-MSP model with nest charged between every pair of levels
+#   overcharges preemption that PRIMASK forbids (TIM4 time-driver
+#   and USART1 critical sections): the 2088 B is an upper bound,
+#   not a tight one.  Same practice as the retained MSP model.
+#
+# HardFault decision (draft gap closed, retained practice kept):
+# the vector table in this ELF (.vector_table word 3 = 0x08000151)
+# points HardFault - like every other exception - at DefaultHandler
+# @ 0x08000150 (push {r7, lr}; wfi loop, depth 8; also a root below).
+# Like the retained h4.toml MSP levels (h4.toml [stacks.msp]), the
+# levels here charge only the four asynchronous IRQ priority levels;
+# the terminal fault handler is in no level.  The uncounted worst
+# case is an extended fault frame at deepest nesting (108 B) plus
+# DefaultHandler's 8 B = 116 B, less than the 256 B margin in the
+# required stack size, so the placed 2344 B still contains that
+# fault entry; if it did not, the push below 0x20000000 escalates
+# to lockup instead of corrupting .data/.bss (link_f303.x stack
+# placement).  Either way the fault is terminal and unrecoverable.
+#
+# Why so many manual [site] entries (178 resolved, cf retained 181):
+# stubs::Usb Cdc::write and stubs::Serial wire::Serial::write are
+# identical return-0 stub bodies (boards/nanovna-h4-embassy/src/
+# stubs.rs) merged by ICF to 0x0800c4c2 with only the Serial symbol
+# surviving.  That makes the Cdc vtable in the DWARF pair
+# (0x801a2d4) hold a Serial-named method at slot +28, which bound.py
+# records as a vtable gap for dyn Serial and, soundly, refuses
+# union resolution for every function referring to dyn Serial -
+# all console handlers via Wire.  Entries below therefore name the
+# trait or the exact targets per function/offset, each derived from
+# the slot load in this ELF's disassembly and the sole vtable of
+# its trait in the DWARF pair.  When real drivers replace the stubs
+# the merge and most of these entries should disappear; bound.py
+# stops on stale entries, which is the prompt to re-derive.
+#
+# Interrupt roots are named by IRQ (device.x names).  Weak aliases
+# resolve to DefaultHandler's body today (bound.py indexes every
+# symbol at an address); the name follows its address when a real
+# handler replaces the alias, so levels keep their meaning.
+# Priorities (embassy-stm32 left-aligned 2-bit field, plan sec 3.4):
+# EXTI P6 > TIM7 P4 > DMA1/USB P3 > TIM2/TIM4/USART1/ADC P2, all
+# strictly nested over the Reset foreground on one MSP.  USART1
+# (depth 80) and TIM4 (88) are real embassy-stm32 handlers today.
+#
+# Recursion: pattern_match = 5 re-verified on this ELF
+# (0x08016468: r6 = recur at +0xa, zero test cmp r6, #0 at +0x40,
+# subs r3, r6, #1 at +0x62 before self-call at +0x66; the only
+# external caller f_findnext passes movs r3, #4 at
+# 0x801896e - same vendored FatFs ff.c wildcmp bound as retained).
+# Lock set: locked = [] re-derived by census, not carried: the ELF
+# has 18 cpsid sites in 14 functions (critical-section entries
+# inside those functions, e.g. AtomicWaker::register, TIM4 driver),
+# but no function is entered with interrupts disabled as an ABI
+# (no ChibiOS *S/*I class exists here), and bound.py's msp model
+# does not use the lock set.  Empty is the conservative answer.
+# See bound.py header for profile format and limits.
 
-# PLANNED names (unverified, see header). Reset is the cortex-m-rt entry
-# (retained Reset_Handler has no equivalent symbol); handlers are the
-# embassy-stm32 interrupt names for the plan §3.1 assignments. DefaultHandler
-# and HardFault cover unhandled vectors (retained _unhandled_exception).
-roots = ["Reset", "HardFault", "DefaultHandler",
+roots = ["Reset", "DefaultHandler",
          "EXTI1", "EXTI2_TSC", "EXTI3", "TIM7",
          "DMA1_CHANNEL4", "USB_LP_CAN_RX0",
          "TIM2", "TIM4", "USART1", "ADC1_2"]
 
 [recursion]
-# C FatFs stays (plan §3.2 storage row), so this C symbol and its bound carry
-# over unchanged: pattern_match recurses with recur-1 from FIND_RECURS = 4
-# (ff.c:2807,2863-2868,4763), five frames — evidence in h4.toml:[recursion].
-# Re-verify the call site in the Embassy ELF; do not carry the offsets.
 pattern_match = 5
-# TODO(P4): vna_sd::sd::wire::send_cmd = 2 (self-call with CMD55, wire.rs:51-62)
-# under its Embassy monomorphized name once the SPI selection/clock types of
-# the Embassy board crate exist. The retained spelling
-# send_cmd::<nanovna_h4::spi::Selection, nanovna_h4::BoardClock, false>
-# (h4.toml:[recursion]) will not occur in the Embassy ELF.
 
 [interrupts]
-# TODO(P4/P5): PRIMASK critical-section entry points of the Embassy board
-# crate and embassy-sync, from the P5 masked-section census. Empty today:
-# no function is claimed uninterruptible (conservative, see header).
 locked = []
 
 [stacks.msp]
-# PLACEHOLDER ceiling (plan §3.3), to be replaced by bound + >=256 B at P4
-# and written into link_f303.x (plan M1). Levels are bottom-up: Thread-mode
-# foreground first, then plan §3.1 priorities P6, P4, P3, P2. One handler
-# per level is charged (bound.py:3402-3411), matching NVIC preemption.
-size = 4096
+size = 2344
 levels = [["Reset"],
           ["EXTI1", "EXTI2_TSC", "EXTI3"],
           ["TIM7"],
@@ -110,15 +125,530 @@ levels = [["Reset"],
 nest = 36
 nest_fpu = 108
 
-# TODO(P4): [site] entries for every register-indirect call bound.py cannot
-# resolve in the Embassy ELF (executor poll/waker vtables, embassy-usb
-# callbacks, BufferedUart, dyn vna-hal seams), each with `why` evidence read
-# from that ELF. None can be written before the ELF exists; bound.py's
-# unresolved-site stop is the forcing function.
-# TODO(P4): [jump] entries if the Embassy link keeps compiler-rt/libgcc
-# helpers with computed jumps (retained equivalents are the __aeabi_fdiv /
-# __aeabi_fmul tables in h.toml/h4.toml); depends on the L3 linker choice
-# (rust-lld + compiler-builtins vs libgcc, plan §3.2 storage row).
-# TODO(P4): monomorphic_dwarf_entry if the Embassy board crate gives
-# bound.py a single concrete boot entry like h-headless.toml does
-# (monomorphic_dwarf_entry = "nanovna_h::plain::headless::boot").
+
+[site."vna_core::console::handlers::bandwidth"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::cal"]
+calls = 3
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::clearconfig"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::color"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::config"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+
+[site."vna_core::console::handlers::dump"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::edelay"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::freq"]
+calls = 3
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::frequencies"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::info"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::marker_command"]
+calls = 3
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::measure"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::msg"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::offset"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::pause"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::power"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::refresh"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::remote_input"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::reset"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::resume"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::s21offset"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::saveconfig"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::scan_command"]
+calls = 4
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::sd_delete"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::sd_list"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::sd_read"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::slot"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::smooth"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::sweep_command"]
+calls = 4
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::tcxo"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::threshold"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::time_command"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::touchcal"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::touchtest"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::trace_command"]
+calls = 3
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::transform"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::usart_cfg"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::vbat"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::vbat_offset"]
+calls = 2
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+[site."vna_core::console::handlers::version"]
+calls = 1
+trait = "vna_core::console::backend::Backend"
+why = "Every register call in this handler dispatches through Context.backend: &mut dyn Backend (vna-core console/handlers.rs:27-31). Sole Backend vtable in the DWARF pair is at 0x8019d08 (Device<nanovna_h4_embassy::stubs::TargetHal, 401>). Naming the trait is required because the Serial vtable gap (profile header) poisons union resolution for every function whose DWARF traits also mention dyn Serial via Wire."
+
+# ---- TIM7 executor, boot, console dispatch (derived below in gen)
+[site."TIM7"]
+calls = 1
+targets = ["<embassy_executor::raw::TaskStorage<nanovna_h4_embassy::__pump_probe_task::__pump_probe_task_inner_function::{closure#0}>>::poll"]
+why = "TIM7 @ 0x8000158 is embassy_executor::InterruptExecutor::on_interrupt inlined (crates/embassy-executor-0.10.0/src/raw/mod.rs:479): it pops a TaskHeader from EXECUTOR_PUMP (literal at +0x30 = 0x20007d80, queue head at +64), loads the poll fn ptr ldr r1, [r0, #36] at +0x26 and calls blx r1 at +0x28 (0x8000180). The sole spawn in the image is pump_probe (boards/nanovna-h4-embassy/src/main_arm.rs:162-165) and the sole TaskStorage::poll symbol is at 0x800ba09. Re-derive when L5 adds TIM7 tasks: a new spawn adds a poll fn this entry cannot see."
+
+[site."vna_app::boot::<nanovna_h4_embassy::stubs::TargetHal, 401: usize>"]
+calls = 1
+targets = ["<nanovna_h4_embassy::stubs::Usb as vna_hal::Cdc>::generation"]
+callers = ["nanovna_h4_embassy::instrument"]
+why = "boot @ 0x80003e8 inlines Wire::new (vna-core console/wire.rs:106 usb.generation()): the Cdc fat ptr from the Hardware argument is unpacked at +0x2fa (ldmia.w sl, {r5, r9, sl} at 0x80006da, sl = fp+16), slot +20 loaded ldr.w r1, [r9, #20] at +0x2fc (0x80006e4), blx r1 at +0x30c (0x80006f4). Sole caller instrument (main_arm.rs:205-232) passes cdc = &mut stubs::Usb static; sole Cdc vtable in the DWARF pair at 0x801a2d4 has generation at slot +20."
+
+[site."<vna_app::sweep_port::Port<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::service_at::<false: bool>"]
+calls = 1
+tables = ["vna_core::console::dispatch::COMMANDS"]
+callers = ["nanovna_h4_embassy::instrument"]
+why = "Console::dispatch pending arm inlined into service_at @ 0x80017b8: ip = handler word of the pending CommandSpec row (ldr.w ip, [r9] at +0xda, 0x8001892), blx ip at +0xfc (0x80018b4). Pending specs are parsed COMMANDS rows mapped through CommandSpec::for_board, which on H4 swaps Power for the separate H4_ORDER descriptor at 0x801cfcc; in the release ELF H4_ORDER word 0 is 0x8010585 (handlers::power), identical to COMMANDS row 6 word 0 at 0x801b97c+48, so every pending handler still comes from COMMANDS (47 rows, object at 0x801b97c). Sole direct caller is the step loop inlined in instrument (bl at 0x800769e)."
+
+[site."vna_core::console::run"]
+calls = 1
+tables = ["vna_core::console::dispatch::COMMANDS"]
+callers = ["<vna_core::console::Console>::poll_once"]
+why = "run @ 0x8013670 calls CommandSpec::run on the handler fn ptr passed in r2 by sole caller poll_once (bl at 0x8013614) on the direct admission arm: mov r4, r2 at +0xe, blx r4 at +0x2a (0x801369a). Admitted specs are COMMANDS rows through for_board; H4_ORDER copies the Power handler word as for service_at, so the COMMANDS target set is complete."
+
+[site."vna_core::console::run_script_line::{closure#0}"]
+calls = 1
+tables = ["vna_core::console::dispatch::COMMANDS"]
+except = [
+  "vna_core::console::handlers::scan_command",
+  "vna_core::console::handlers::data",
+  "vna_core::console::handlers::frequencies",
+  "vna_core::console::handlers::time_command",
+  "vna_core::console::handlers::sd_list",
+  "vna_core::console::handlers::sd_read",
+  "vna_core::console::handlers::sd_delete",
+  "vna_core::console::handlers::dump",
+  "vna_core::console::handlers::touchcal",
+  "vna_core::console::handlers::touchtest",
+  "vna_core::console::handlers::msg",
+  "vna_core::console::handlers::cal",
+  "vna_core::console::handlers::capture",
+  "vna_core::console::handlers::refresh",
+  "vna_core::console::handlers::remote_input",
+  "vna_core::console::handlers::help",
+  "vna_core::console::handlers::info",
+  "vna_core::console::handlers::version",
+]
+except_rows = [0, 2, 3, 9, 10, 11, 12, 15, 16, 17, 20, 21, 28, 30, 31, 43, 44, 45]
+callers = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::ScriptHost>::with_script_wire"]
+why = "run_script_line constructs this closure only for a COMMANDS row with the SCRIPT flag (dispatch.rs:6 SCRIPT = 8) and handles msg directly before it; blx r5 at +0x36 (0x8014116) calls command.run. The 18 excluded rows are the non-SCRIPT commands plus msg; bound.py checks except_rows against the COMMANDS object in this ELF at 0x801b97c. Same derivation as the retained h4.toml entry, re-verified against this ELF by that row check."
+
+[site."vna_core::console::handlers::acquisition_reply"]
+calls = 1
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SweepControl>::acquisition_status"]
+callers = ["vna_core::console::handlers::scan_command", "vna_core::console::handlers::dump", "vna_core::console::handlers::cal"]
+why = "acquisition_reply @ 0x8012b88 (handlers.rs:33-39) is a leaf shim: blx r1 at +0x4 calls the Backend::acquisition_status method ptr its callers preload in r1 from Backend vtable slot +24. Sole Backend vtable at DWARF 0x8019d08 has SweepControl::acquisition_status at slot +24. Direct callers in this ELF are scan_command (0x8010078, 0x8010176), dump (0x8010a5c, 0x8010aec) and cal (0x8010c42, 0x8010d1e); other source callers inline it."
+
+[site."vna_core::console::handlers::time::{closure#0}"]
+calls = 1
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::System>::set_rtc_bcd"]
+callers = ["vna_core::console::handlers::time_command"]
+why = "The store closure of handlers::time (handlers.rs:984-991), outlined at 0x8012d28: blx r5 at +0xe calls the set_rtc_bcd method ptr sole caller time_command (bl at 0x80107ee, time inlined into it) preloads in r2 from Backend vtable slot +208. Sole Backend vtable at DWARF 0x8019d08 has System::set_rtc_bcd at slot +208."
+
+[site."vna_core::console::file::list"]
+calls = 1
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::list"]
+why = "file::list (vna-core console/file.rs:11-13) calls files.list(pattern, closure) on its files: &mut dyn SdFiles argument; blx r5 at +0x28 (0x8012c84). The only SdFiles vtable view in the DWARF pair is the Backend supertrait sub-vtable at 0x8019cdc (pointer at Backend slot +252), whose list method is Device::list; the caller handlers::sd_list upcasts its &mut dyn Backend to dyn SdFiles."
+
+# ---- data / capture: Backend and ScreenRead slots bound.py cannot follow
+[site."vna_core::console::handlers::data+0x2e"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SweepControl>::acquisition_status"]
+why = "handlers::data @ 0x80102dc loads Backend vtable (r9, from ldrd r4, r9, [r0] at entry) slot +24 (ldr.w r1, [r9, #24] at 0x8010304), blx r1 at +0x2e (0x801030a). Sole Backend vtable at DWARF 0x8019d08 slot +24 = SweepControl::acquisition_status. Per-offset entries for this function because the +0x6a site exceeds bound.py's 8-hop vtable chain (see there), so a function-level trait entry cannot cover it."
+[site."vna_core::console::handlers::data+0x46"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SweepControl>::point_count"]
+why = "handlers::data slot +32 (ldr.w r1, [r9, #32] at 0x8010318), blx at +0x46 (0x8010322): sole Backend vtable slot +32 = SweepControl::point_count."
+[site."vna_core::console::handlers::data+0x6a"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SweepControl>::data"]
+why = "handlers::data slot +40 (ldr.w r5, [r9, #40] at 0x801033e), blx r5 at +0x6a (0x8010346): sole Backend vtable slot +40 = SweepControl::data. LLVM shuffles the vtable pointer r9 through r6 across the point loop past bound.py's 8-hop chain trace (bound.py reports the pointer in r9 comes from a longer chain), the same shape as the retained h4.toml data+0x6a entry."
+[site."vna_core::console::handlers::capture+0x18"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::DisplayRead>::capture"]
+why = "handlers::capture @ 0x8011350: ldmia.w r0, {r1, r2, r9} at +0xa unpacks the Backend fat ptr, r0 = [r2, #260] at +0x10 is the DisplayRead supertrait pointer of the sole Backend vtable (DWARF 0x8019d08, subs +260 = 0x8019cf8), r2 = [r0, #12] at +0x14 is that sub-vtable's sole method, blx r2 at +0x18 (0x8011368): DisplayRead::capture, returning the &dyn ScreenRead view used below."
+[site."vna_core::console::handlers::capture+0x28"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::dimensions"]
+why = "capture: view.dimensions() on the ScreenRead view returned above (vtable in sl): ldr.w r1, [sl, #12] at 0x8011372, blx at +0x28 (0x8011378). Sole ScreenRead vtable at DWARF 0x801a580 slot +12 = dimensions. bound.py cannot follow it because the vtable pointer comes from a call's result (DisplayRead::capture return)."
+[site."vna_core::console::handlers::capture+0x44"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::dimensions"]
+why = "capture raw path: view.dimensions() again, ldr.w r1, [sl, #12] at 0x801138e, blx at +0x44 (0x8011394): ScreenRead slot +12 = dimensions."
+[site."vna_core::console::handlers::capture+0x6e"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::row"]
+why = "capture raw path: view.row(y), ldr.w r3, [sl, #20] at 0x80113b4, blx at +0x6e (0x80113be): ScreenRead slot +20 = row."
+[site."vna_core::console::handlers::capture+0xce"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::palette"]
+why = "capture compressed path: view.palette(), ldr.w r2, [sl, #16] at 0x8011414, blx at +0xce (0x801141e): ScreenRead slot +16 = palette."
+[site."vna_core::console::handlers::capture+0x14e"]
+targets = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::ScreenRead>::row"]
+why = "capture compressed path: view.row(y) via the slot +20 method ptr loaded ldr.w r1, [sl, #20] at 0x8011476, spilled str r1, [sp, #8] at 0x8011480 and reloaded ldr r3, [sp, #8] at 0x8011498, blx at +0x14e (0x801149e): ScreenRead slot +20 = row."
+
+# ---- Wire / Console: sole Cdc, Serial and Monotonic vtables in the DWARF pair
+# (Cdc 0x801a2d4: reset +12, connected +16, generation +20, read +24, write +28;
+#  Serial 0x801a2f4: reset +12, set_console_baud +16, read +20, write +24;
+#  Monotonic 0x8019760: now +12, delay +16). Serial-slot entries are per-offset
+# because the Serial gap (profile header) blocks the vtable rule for that trait.
+[site."<vna_core::console::wire::Wire>::write_usb::<vna_core::console::wire::Wire>+0x42"]
+targets = ["<nanovna_h4_embassy::stubs::BoardClock as vna_hal::Monotonic>::now"]
+why = "write_usb start = out.now() (vna-core console/wire.rs write_usb): the DisplayOutput receiver is Wire itself, whose now() is clock.now(); inlined as ldrd r0, r1, [r8] + ldr r1, [r1, #12] at 0x80124de over the Wire.clock fat ptr, blx at +0x42 (0x80124e8). Sole Monotonic vtable slot +12 = BoardClock::now."
+[site."<vna_core::console::wire::Wire>::write_usb::<vna_core::console::wire::Wire>+0x6a"]
+targets = ["<nanovna_h4_embassy::stubs::Serial as vna_core::console::wire::Serial>::write"]
+why = "write_usb loop: out.transmit(..) inlines to usb.borrow_mut().write(..): RefCell::borrow_mut at 0x80124fc on the usb field, ldrd r0, r1, [r0] then ldr r4, [r1, #28] at 0x8012506, blx at +0x6a (0x8012510). Sole Cdc vtable slot +28 holds 0x800c4c3 in the release ELF, whose only symbol is Serial::write: stubs::Usb Cdc::write (stubs.rs:239-241) and stubs::Serial wire::Serial::write are identical return-0 bodies merged by ICF (see profile header). The named target is that merged body, which is the correct code and depth for both."
+[site."<vna_core::console::wire::Wire>::write_usb::<vna_core::console::wire::Wire>+0xa0"]
+targets = ["<nanovna_h4_embassy::stubs::BoardClock as vna_hal::Monotonic>::now"]
+why = "write_usb timeout check: out.now() again, ldr r1, [r1, #12] at 0x8012544 over the clock fat ptr, blx at +0xa0 (0x8012546): Monotonic slot +12 = BoardClock::now."
+[site."<vna_core::console::wire::Wire>::write_serial::<vna_core::console::wire::Wire>+0x28"]
+targets = ["<nanovna_h4_embassy::stubs::Serial as vna_core::console::wire::Serial>::write"]
+why = "write_serial calls uart.borrow_mut().write(..): ldr r5, [r1, #24] at 0x80125a2 after the uart RefCell borrow, blx at +0x28 (0x80125ac): sole Serial vtable slot +24 = Serial::write."
+[site."<vna_core::console::wire::Wire>::bridge+0x5c"]
+targets = ["<nanovna_h4_embassy::stubs::Serial as vna_core::console::wire::Serial>::write"]
+why = "Wire::bridge forwards to uart.borrow_mut().write(..): ldr r4, [r1, #24] at 0x80127e4, blx at +0x5c (0x80127ec): Serial slot +24 = write."
+[site."<vna_core::console::wire::Wire>::bridge+0x90"]
+targets = ["<nanovna_h4_embassy::stubs::Serial as vna_core::console::wire::Serial>::read"]
+why = "Wire::bridge polls uart.borrow_mut().read(..): ldr r5, [r1, #20] at 0x8012818, blx at +0x90 (0x8012820): Serial slot +20 = read."
+[site."<vna_core::console::wire::Wire>::serial_baud+0x16"]
+targets = ["<nanovna_h4_embassy::stubs::Serial as vna_core::console::wire::Serial>::set_console_baud"]
+why = "serial_baud calls uart.borrow_mut().set_console_baud(baud) (wire.rs): ldr r2, [r1, #16] at 0x8012888, blx at +0x16 (0x801288c): Serial slot +16 = set_console_baud."
+[site."<vna_core::console::wire::Wire>::usb_connected"]
+calls = 1
+targets = ["<nanovna_h4_embassy::stubs::Usb as vna_hal::Cdc>::connected"]
+why = "usb_connected (wire.rs) is usb.borrow().connected(): adds r0, #8 (usb field), RefCell::borrow at 0x80125f0, OUTLINED_FUNCTION_54 fat-ptr load (ldrd r0, r1, [r0] at 0x801620a), ldr r1, [r1, #16] at 0x80125f8, blx at +0x10 (0x80125fa): Cdc slot +16 = connected."
+[site."<vna_core::console::wire::Wire as vna_core::console::wire::DisplayOutput>::generation+0xa"]
+targets = ["<nanovna_h4_embassy::stubs::Usb as vna_hal::Cdc>::generation"]
+why = "DisplayOutput::generation (wire.rs:83-85) is usb.borrow().generation(): borrow at 0x8012606, then the physical instruction at +0xa (0x801260a) is bl OUTLINED_FUNCTION_21 (0x8016088: mov r4, r1; ldrd r0, r1, [r0]; ldr r1, [r1, #20]; bx r1), which bound.py expands in place to a blx of Cdc slot +20 = generation."
+[site."<vna_core::console::wire::Wire>::session_generation+0x14"]
+targets = ["<nanovna_h4_embassy::stubs::Usb as vna_hal::Cdc>::generation"]
+why = "session_generation (wire.rs) Usb arm is usb.borrow().generation(): adds r0, #8, borrow at 0x8013352, then bl OUTLINED_FUNCTION_21 at +0x14 (0x8013356) = slot +20 tail call as above: Cdc generation."
+[site."<vna_core::console::Console>::read_line+0x4e"]
+targets = ["<nanovna_h4_embassy::stubs::Usb as vna_hal::Cdc>::reset"]
+why = "read_line @ 0x8012f44 inlines Wire::select: usb.borrow_mut().reset(..) with r9 = wire+8 (add.w r9, sl, #8 at 0x8012f74), borrow_mut at 0x8012f82, OUTLINED_FUNCTION_54 fat-ptr load, ldr r2, [r1, #12] at 0x8012f8a, blx at +0x4e (0x8012f92): Cdc slot +12 = reset."
+[site."<vna_core::console::Console>::read_line+0x62"]
+targets = ["<nanovna_h4_embassy::stubs::Serial as vna_core::console::wire::Serial>::reset"]
+why = "read_line Wire::select: uart.borrow_mut().reset() with r0 = wire+20 (add.w at 0x8012f98), borrow_mut 0x8012f9c, OUTLINED_FUNCTION_54, ldr r1, [r1, #12] at 0x8012fa4, blx at +0x62 (0x8012fa6): Serial slot +12 = reset."
+[site."<vna_core::console::Console>::read_line+0x74"]
+targets = ["<nanovna_h4_embassy::stubs::Usb as vna_hal::Cdc>::generation"]
+why = "read_line Wire::select: generation.set(usb.borrow().generation()) with r0 = r9 (wire+8), borrow at 0x8012fb4, then bl OUTLINED_FUNCTION_21 at +0x74 (0x8012fb8) = Cdc slot +20 tail call as above: generation."
+[site."<vna_core::console::Console>::read_line+0x13a"]
+targets = ["<nanovna_h4_embassy::stubs::Serial as vna_core::console::wire::Serial>::read"]
+why = "read_line Wire::try_read Serial arm: r0 = wire+20 at 0x8013064, borrow_mut, OUTLINED_FUNCTION_54, ldr r5, [r1, #20] at 0x8013074, blx at +0x13a (0x801307e): Serial slot +20 = read."
+[site."<vna_core::console::Console>::read_line+0x156"]
+targets = ["<nanovna_h4_embassy::stubs::Usb as vna_hal::Cdc>::read"]
+why = "read_line Wire::try_read Usb arm: r0 = wire+8 at 0x8013086, borrow_mut, OUTLINED_FUNCTION_54, ldr r3, [r1, #24] at 0x8013092, blx at +0x156 (0x801309a): Cdc slot +24 = read."
+
+# ---- fmt, files, FatFs hooks
+[site."vna_core::fmt::format"]
+calls = 5
+targets = [
+  "<vna_core::console::wire::FormatWriter as vna_core::fmt::Sink>::write",
+  "<vna_core::plot::text::Cursor<vna_app::display::Platform<401: usize>> as vna_core::fmt::Sink>::write",
+  "<vna_core::gfx::text::PrintChunk as vna_core::fmt::Sink>::write",
+  "<vna_core::fmt::Buffer as vna_core::fmt::Sink>::write",
+]
+callers = [
+  "<vna_core::console::wire::Wire>::print",
+  "<vna_core::plot::text::Painter<vna_app::display::Platform<401: usize>>>::print",
+  "vna_core::gfx::text::format_chunk",
+  "vna_core::fmt::format_buf",
+]
+why = "fmt::format @ 0x8011c14 calls sink.write at five sites (+0x56 0x8011c6a, +0x3c2 0x8011fd6, +0x40c 0x8012020, +0x430 0x8012044, +0x466 0x801207a) through the method ptr passed in r2 (kept in r10/sl and [sp, #28]). Its four direct callers in this ELF (Wire::print 0x8011be0, Painter::print 0x800c368, format_chunk 0x8014326, format_buf 0x8013f34) pass exactly the four Sink::write implementations in the image (0x801247d, 0x800c435, 0x8014351, 0x8013f69). Same shape and offsets as the retained h4.toml entry."
+
+[site."<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::open_browser_file::{closure#0}::{closure#0}"]
+calls = 3
+trait = "vna_core::files::OpenFile"
+why = "All three register calls in the read-only browser closure (+0x1ba 0x800700a script::stream fs.read slot +12, addr2line files/script.rs:25; +0x228 0x8007078 touchstone::load fs.seek slot +20, files/touchstone.rs:494; +0x290 0x80070e0 calibration::load fs.seek slot +20, files/calibration.rs:116) dispatch through its file: &mut dyn OpenFile argument. Sole OpenFile vtable at DWARF 0x801b964 (File<Variant303>). The trait is named because the function's DWARF trait union also mentions dyn Serial, whose gap blocks union resolution."
+
+[site."vna_core::files::touchstone::stream"]
+calls = 1
+targets = ["<vna_fatfs::fs::File<vna_fatfs::bindings::v303::Variant303> as vna_core::files::OpenFile>::read"]
+callers = ["<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::open_browser_file::{closure#0}::{closure#0}"]
+why = "touchstone::stream @ 0x80147d0 receives the OpenFile::read method ptr in r1 (mov r5, r1 at +0xa) from its two call sites in the open_browser_file closure (bl at 0x8006eb4, 0x80070a4) and calls blx r5 at +0x22 (0x80147f2). Sole OpenFile vtable at DWARF 0x801b964 slot +12 = File<Variant303>::read."
+
+[site."vna_core::files::read_full"]
+calls = 1
+targets = ["<vna_fatfs::fs::File<vna_fatfs::bindings::v303::Variant303> as vna_core::files::OpenFile>::read"]
+callers = ["vna_core::files::calibration::read_pass", "vna_core::files::image::read_image", "vna_core::files::shell::read::{closure#0}"]
+why = "read_full @ 0x80150c8 receives the OpenFile::read method ptr in r1 (mov r5, r1 at +0x4) from its three direct callers in this ELF (calibration::read_pass bl 0x8014fdc, image::read_image bl 0x80152f6, shell::read::{closure#0} bl 0x8015596) and calls blx r5 at +0xc (0x80150d4). Sole OpenFile vtable slot +12 = File<Variant303>::read."
+
+[site."<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::read"]
+calls = 1
+targets = ["vna_core::console::file::read::{closure#0}"]
+callers = ["vna_core::console::handlers::sd_read"]
+why = "SdFiles::read @ 0x800e484 (vna-app files.rs, inlined files::shell::read) calls its emit: &mut dyn FnMut(&[u8]) -> bool stack argument at slot +16: ldr r3, [r1, #16] at 0x800e5c4, blx at +0x146 (0x800e5ca); addr2line maps the site to vna-app/src/files.rs:81. The only FnMut<(&[u8]), Output=bool> vtable in the DWARF pair is at 0x801c838 with file::read::{closure#0} at slot +16, passed by handlers::sd_read through file::read."
+
+[site."vna_core::files::image::save_bmp+0x2a"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::files::image::Screen>::prepare_save"]
+why = "save_bmp @ 0x801543c loads screen: &mut dyn Screen from the stack argument (ldrd r0, r4, [r7, #8] at 0x8015460), ldr r1, [r4, #12] at 0x8015464, blx at +0x2a (0x8015466). Sole image::Screen vtable at DWARF 0x801a208 slot +12 = FileDevice::prepare_save."
+[site."vna_core::files::image::save_bmp+0x58"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::files::image::Screen>::read_row"]
+why = "save_bmp: slot +16 loaded ldr r0, [r4, #16] at 0x8015478, spilled str r0, [sp, #8] at 0x801547a, reloaded ldr r4, [sp, #8] at 0x801548a, blx at +0x58 (0x8015494): Screen slot +16 = read_row."
+[site."vna_core::files::image::save_bmp+0x7e"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::files::image::Screen>::progress"]
+why = "save_bmp: slot +24 loaded ldr r0, [r4, #24] at 0x801547c, spilled str r0, [sp, #4] at 0x801547e, used at +0x7e (0x80154ba): Screen slot +24 = progress."
+[site."vna_core::files::image::save_tiff+0x34"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::files::image::Screen>::prepare_save"]
+why = "save_tiff @ 0x8015324 loads screen (ldrd r0, r9, [r7, #8] at 0x8015350), ldr.w r1, [r9, #12] at 0x8015354, blx at +0x34 (0x8015358): Screen slot +12 = prepare_save."
+[site."vna_core::files::image::save_tiff+0x70"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::files::image::Screen>::read_row"]
+why = "save_tiff: ldr.w r6, [r9, #16] at 0x8015360 kept in r6, blx r6 at +0x70 (0x8015394): Screen slot +16 = read_row."
+[site."vna_core::files::image::save_tiff+0xec"]
+targets = ["<vna_app::browser::FileDevice<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::files::image::Screen>::progress"]
+why = "save_tiff: ldr.w r0, [r9, #24] at 0x801536c, spilled str r0, [sp, #12] at 0x801537a, reloaded ldr r2, [sp, #12] at 0x801540e, blx at +0xec (0x8015410): Screen slot +24 = progress."
+[site."vna_core::files::image::save::{closure#0}"]
+calls = 1
+targets = ["vna_core::files::image::save_bmp", "vna_core::files::image::save_tiff"]
+why = "image::save's create closure calls codec(kind).save through the Codec fn ptr: ldr r5, [r5, #0] at 0x80154f0, blx at +0x20 (0x80154fa). The only two Codec save entries are the same two functions named by the retained entry; both symbols exist in this ELF (save_bmp 0x801543c, save_tiff 0x8015324) and bound.py verifies the names."
+[site."<vna_app::measurement::Measurements as vna_core::plot::seam::Overlay<401: usize>>::prepare::<vna_core::plot::Plot<vna_core::plot::board::H4, vna_app::display::Platform<401: usize>, 401: usize>>"]
+calls = 1
+targets = ["<vna_app::measurement::Measurements as vna_core::plot::seam::Overlay<401: usize>>::prepare::<vna_core::plot::Plot<vna_core::plot::board::H4, vna_app::display::Platform<401: usize>, 401: usize>>::{closure#0}"]
+why = "Overlay::prepare constructs its sole editable View with its own move-marker closure and calls it through slot +16: ldr r6, [r0, #16] at 0x8006880, blx at +0x494 (0x8006888). Sole FnMut<(&mut AppState<401>, i8, u16), Output=()> vtable at DWARF 0x801a1b8 has that closure at slot +16. Same offset as the retained entry."
+[site."vna_core::files::fatfs::native::visit_entry"]
+calls = 1
+targets = [
+  "vna_core::files::shell::list::{closure#0}",
+  "vna_core::files::browser::page::{closure#0}",
+  "vna_core::files::browser::select::{closure#0}",
+]
+callers = ["<vna_core::files::fatfs::native::FatFs>::scan"]
+why = "visit_entry (vna-core files/fatfs/volume.rs:121, visit: &mut dyn FnMut(&Entry) -> bool), sole caller FatFs::scan (bl at 0x80159ea), calls the callback at +0x4c (0x8015ab8) through slot +16. The DWARF pair holds exactly three FnMut<(&Entry), Output=bool> vtables (0x801c7ac shell::list, 0x801c7ec browser::page, 0x801c800 browser::select), each with the named closure at slot +16. The retained profile's fourth closure (SdFiles::list inner) has Output=Result in this ELF (vtable 0x801a2ac), so it is not a candidate here."
+[site."<vna_core::files::fatfs::native::FatFs as vna_core::files::FileSystem>::with_file"]
+calls = 1
+targets = [
+  "<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::open_browser_file::{closure#0}::{closure#0}",
+  "vna_core::files::create::{closure#0}",
+  "vna_core::files::shell::read::{closure#0}",
+]
+callers = [
+  "<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::open_browser_file",
+  "<vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::read",
+  "vna_core::files::create",
+]
+why = "with_file @ 0x8015c54 calls its FnMut(&mut dyn OpenFile, u64) -> Result callback at slot +16 (ldr r3, [r1, #16] at 0x8015cb0, blx at +0x7a 0x8015cce). Its three direct callers in this ELF (open_browser_file bl 0x800b4cc, SdFiles::read bl 0x800e522, files::create bl 0x8013fe6) pass the only three FnMut<(&mut dyn OpenFile, u64), Output=Result> vtables in the DWARF pair (0x801a258, 0x801bd08, 0x801c7c0), whose slot +16 methods are the three named closures."
+[site."<vna_fatfs::hook::HookSlot>::on_disk_rw"]
+calls = 1
+targets = [
+  "<vna_fatfs::hook::SdDisk<nanovna_h4_embassy::stubs::Spi, nanovna_h4_embassy::stubs::BoardClock, <vna_app::sweep_port::Port<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::with_files_and_flash<(), <vna_app::sweep_port::Port<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::with_files<(), <vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::check_mount::{closure#0}>::{closure#0}>::{closure#0}> as vna_fatfs::hook::DiskBackend>::read",
+  "<vna_fatfs::hook::SdDisk<nanovna_h4_embassy::stubs::Spi, nanovna_h4_embassy::stubs::BoardClock, <vna_app::sweep_port::Port<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::with_files_and_flash<(), <vna_app::sweep_port::Port<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::with_files<(), <vna_app::commands::Device<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::console::backend::SdFiles>::check_mount::{closure#0}>::{closure#0}>::{closure#0}> as vna_fatfs::hook::DiskBackend>::write",
+  "<vna_app::browser::Card<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_fatfs::hook::DiskBackend>::read",
+  "<vna_app::browser::Card<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_fatfs::hook::DiskBackend>::write",
+]
+why = "on_disk_rw @ 0x8015ef0 selects DiskBackend slot +20 (read) or +24 (write) with movs r1, #20 / movne r1, #24 at 0x8015f24-2a, loads ldr.w ip, [r6, r1] at 0x8015f2c from the HOOK_303 fat ptr (ldrd r5, r6, [r8] at 0x8015f14), blx ip at +0x46 (0x8015f36). DiskBackend vtables in the DWARF pair: five SdDisk views ICF-merged to the same read (0x800c515) and write (0x800c5b5) bodies, plus Card at 0x8019ba0; the four named methods are every read/write body those vtables hold."
+
+# ---- Embassy transport and wakers
+[site."nanovna_h4_embassy::transport+0xa00"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::configured"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:470 (h.suspended(false)), a loop over the handlers slice loading slot +28 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0xa3c"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::configured"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:486 (h.enabled(true)), a loop over the handlers slice loading slot +12 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0xabc"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::reset"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:455 (h.reset()), a loop over the handlers slice loading slot +16 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0xaf4"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::set_alternate_setting"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:462 (h.set_alternate_setting(..)), a loop over the handlers slice loading slot +36 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0xb2a"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::configured"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:477 (h.suspended(true)), a loop over the handlers slice loading slot +28 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0xec8"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::control_out"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:695 (h.control_out(req, data)), a loop over the handlers slice loading slot +40 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0xff2"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::control_in"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:708 (h.control_in(req, buf)), a loop over the handlers slice loading slot +44 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0x1316"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::configured"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:510 (h.remote_wakeup_enabled(false)), a loop over the handlers slice loading slot +32 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0x1412"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::set_alternate_setting"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:598 (h.set_alternate_setting(..)), a loop over the handlers slice loading slot +36 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0x144a"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::addressed"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:526 (h.addressed(..)), a loop over the handlers slice loading slot +20 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0x147a"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::configured"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:517 (h.remote_wakeup_enabled(true)), a loop over the handlers slice loading slot +32 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0x1692"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::configured"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:544 (h.configured(true)), a loop over the handlers slice loading slot +24 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0x16ae"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::configured"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:562 (h.configured(false)), a loop over the handlers slice loading slot +24 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+[site."nanovna_h4_embassy::transport+0x16ea"]
+targets = ["<embassy_usb::class::cdc_acm::Control as embassy_usb::Handler>::get_string"]
+why = "dyn Handler dispatch in embassy-usb Inner code inlined into transport @ 0x80077a0 through the single run_until_suspend poll at main_arm.rs:146. Host addr2line on the DWARF pair maps this site to patches/embassy-usb/src/lib.rs:747 (handler.get_string(..)), a loop over the handlers slice loading slot +48 of the sole Handler vtable in the DWARF pair at 0x801a3e4 (cdc_acm::Control; trait order lib.rs:89-140 gives this slot). Per-offset entries because the slice-element vtable origin is not a verified source for bound.py's vtable rule, and the function's trait union also mentions dyn Any. Default empty Handler bodies are ICF-merged under the configured label."
+
+
+[site."_embassy_time_schedule_wake"]
+calls = 2
+targets = ["embassy_executor::raw::waker::clone", "<<core::task::wake::RawWaker>::NOOP::VTABLE::{closure#0} as core::ops::function::FnOnce<(*const (),)>>::call_once", "embassy_executor::raw::waker::drop", "<<core::task::wake::RawWaker>::NOOP::VTABLE::{closure#2} as core::ops::function::FnOnce<(*const (),)>>::call_once"]
+why = "RawWaker vtable slot call. Release .rodata holds exactly two RawWakerVTables: embassy_executor::raw::waker::VTABLE at 0x801a5a4 = [clone 0x800ec39, wake 0x800ec49, wake 0x800ec49, drop 0x800ec85] and core NOOP at 0x801a298 = [closure#0 0x800ea01, closure#2 0x800ea11 x3] (word scan of the release ELF; they are the only stored references to those five functions). Wakers in this image come only from the TIM7 executor (executor waker) and Waker::noop() in transport (main_arm.rs:132,144). Targets are the functions at this function's slot offsets in those two tables. Sites: slot +0 clone at +0x48 (ldr r1, [r1, #0] 0x800f8a6, blx 0x800f8a8) and slot +12 drop at +0x56 (ldr r1, [r1, #12] 0x800f8b4, blx 0x800f8b6), matching clone-into-queue and drop-replaced-waker in embassy-time schedule_wake."
+[site."<embassy_sync::waitqueue::waker_registration::WakerRegistration>::wake"]
+calls = 1
+targets = ["embassy_executor::raw::waker::wake", "<<core::task::wake::RawWaker>::NOOP::VTABLE::{closure#2} as core::ops::function::FnOnce<(*const (),)>>::call_once"]
+why = "RawWaker vtable slot call. Release .rodata holds exactly two RawWakerVTables: embassy_executor::raw::waker::VTABLE at 0x801a5a4 = [clone 0x800ec39, wake 0x800ec49, wake 0x800ec49, drop 0x800ec85] and core NOOP at 0x801a298 = [closure#0 0x800ea01, closure#2 0x800ea11 x3] (word scan of the release ELF; they are the only stored references to those five functions). Wakers in this image come only from the TIM7 executor (executor waker) and Waker::noop() in transport (main_arm.rs:132,144). Targets are the functions at this function's slot offsets in those two tables. Site: slot +4 wake tail call at +0x16 (ldr r1, [r2, #4] 0x800f904, bx at 0x800f90a)."
+[site."<embassy_sync::waitqueue::atomic_waker::AtomicWaker>::wake"]
+calls = 2
+targets = ["embassy_executor::raw::waker::wake", "<<core::task::wake::RawWaker>::NOOP::VTABLE::{closure#2} as core::ops::function::FnOnce<(*const (),)>>::call_once", "embassy_executor::raw::waker::drop"]
+why = "RawWaker vtable slot call. Release .rodata holds exactly two RawWakerVTables: embassy_executor::raw::waker::VTABLE at 0x801a5a4 = [clone 0x800ec39, wake 0x800ec49, wake 0x800ec49, drop 0x800ec85] and core NOOP at 0x801a298 = [closure#0 0x800ea01, closure#2 0x800ea11 x3] (word scan of the release ELF; they are the only stored references to those five functions). Wakers in this image come only from the TIM7 executor (executor waker) and Waker::noop() in transport (main_arm.rs:132,144). Targets are the functions at this function's slot offsets in those two tables. Sites: slot +8 wake_by_ref at +0x1e (ldr r1, [r6, #8] 0x800f928, blx 0x800f92c; both tables hold their wake fn at +8) and slot +12 drop at +0x2c (ldr r1, [r1, #12] 0x800f938, blx 0x800f93a)."
+[site."<embassy_sync::waitqueue::atomic_waker::AtomicWaker>::register"]
+calls = 3
+targets = ["embassy_executor::raw::waker::clone", "<<core::task::wake::RawWaker>::NOOP::VTABLE::{closure#0} as core::ops::function::FnOnce<(*const (),)>>::call_once", "embassy_executor::raw::waker::drop", "<<core::task::wake::RawWaker>::NOOP::VTABLE::{closure#2} as core::ops::function::FnOnce<(*const (),)>>::call_once"]
+why = "RawWaker vtable slot call. Release .rodata holds exactly two RawWakerVTables: embassy_executor::raw::waker::VTABLE at 0x801a5a4 = [clone 0x800ec39, wake 0x800ec49, wake 0x800ec49, drop 0x800ec85] and core NOOP at 0x801a298 = [closure#0 0x800ea01, closure#2 0x800ea11 x3] (word scan of the release ELF; they are the only stored references to those five functions). Wakers in this image come only from the TIM7 executor (executor waker) and Waker::noop() in transport (main_arm.rs:132,144). Targets are the functions at this function's slot offsets in those two tables. Sites: slot +0 clone at +0x26 (ldr r1, [r1, #0] 0x800f96a) and slot +12 drops at +0x36/+0x3e (ldr r1, [r3, #12] 0x800f97c; ldr r1, [r6, #12] 0x800f982)."
+[site."<embassy_time_queue_utils::Queue>::next_expiration"]
+calls = 2
+targets = ["embassy_executor::raw::waker::wake", "<<core::task::wake::RawWaker>::NOOP::VTABLE::{closure#2} as core::ops::function::FnOnce<(*const (),)>>::call_once", "embassy_executor::raw::waker::drop"]
+why = "RawWaker vtable slot call. Release .rodata holds exactly two RawWakerVTables: embassy_executor::raw::waker::VTABLE at 0x801a5a4 = [clone 0x800ec39, wake 0x800ec49, wake 0x800ec49, drop 0x800ec85] and core NOOP at 0x801a298 = [closure#0 0x800ea01, closure#2 0x800ea11 x3] (word scan of the release ELF; they are the only stored references to those five functions). Wakers in this image come only from the TIM7 executor (executor waker) and Waker::noop() in transport (main_arm.rs:132,144). Targets are the functions at this function's slot offsets in those two tables. Sites: slot +4 wake at +0x5e (ldr r1, [r1, #4] 0x800f9f4, blx 0x800f9f6) and slot +12 drop at +0x76 (ldr r1, [r1, #12] 0x800fa0c, blx 0x800fa0e), waking expired timer wakers from the TIM4 driver."
