@@ -244,6 +244,17 @@ below the DFU word after the 4 KiB stack placeholder, which is over
 the 2,048 B floor.  The stack size is still the placeholder, not the
 P4 `bound.py` result, so that floor must be re-checked at P4.
 
+**P4 stack bound (2026-12-10, P4 lane).** `bound.py` on this ELF
+(release sha256 `16865e15…`, DWARF pair `14e2cbb4…`) gives a
+single-MSP bound of **2,088 B**; required `.stack` is **2,344 B**
+(`0x928` = bound + 256 B, 8-aligned), recorded in
+`rust/checks/size/stack/h4-embassy.toml:1` for L4 to place as
+`__stack_size__`. At 2,344 B, main SRAM free is 40,956 − 28,404 −
+2,344 = **10,208 B**, over the 2,048 B floor. The 4 KiB placeholder
+above also contains the bound. The number covers only this P3 slice
+(stub-driver IRQs are `DefaultHandler` aliases; see the profile
+header) and must be re-derived as M3/M4 drivers land.
+
 In the link today: `embassy_stm32::init` with the TIM4 time driver,
 the real `vna_app::load_config`/`boot`/`step` and `Port::draw` call
 shapes over stub board drivers (`src/stubs.rs`), the real `GRAPH`

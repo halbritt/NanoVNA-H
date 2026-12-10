@@ -51,7 +51,7 @@ sizes() {
 # not-yet-re-pointed) without changing retained `check` semantics.
 # Hook-by-hook status: docs/rust-port/EMBASSY-HARNESS.md.
 check_embassy() {
-    local fail=0 harness
+    local fail=0 harness p4_elf_ok=0 elf size_out
     embassy_fail() { echo "check-embassy: FAIL $1 - $2"; fail=1; }
     embassy_pass() { echo "check-embassy: PASS $1 - $2"; }
     retained_pass() { echo "check-embassy: RETAINED-PASS $1 - $2 (retained backend, not Embassy evidence)"; }
@@ -102,8 +102,10 @@ check_embassy() {
         # are replaced by the measured link delta in the figure below;
         # 6,916 B of allowances remain for L5-L8 (board README table).
         # At least 2,048 B main SRAM free after the stack placeholder.
-        local elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy" size_out flash free
+        local flash free
+        elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
         if cargo build --locked --release --target "$h4" -p nanovna-h4-embassy --features instrument >/dev/null 2>&1 && [[ -f $elf ]]; then
+            p4_elf_ok=1
             size_out=$(checks/size-report "$elf" "$arm_bin" --package nanovna-h4-embassy --target "$h4" --features instrument --linker-kind retained-lld)
             echo "check-embassy: $size_out"
             flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
@@ -113,7 +115,7 @@ check_embassy() {
             else
                 embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 128,252 B with 6,916 B outstanding, >= 2,048 B free)"
             fi
-            embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound and Unicorn re-pointing still fail below by name)"
+            embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound runs below; Unicorn re-pointing still fails by name)"
         else
             embassy_fail embassy-elf "release build of nanovna-h4-embassy --features instrument failed; cannot run size-report or P3 arithmetic"
         fi
@@ -121,7 +123,35 @@ check_embassy() {
         embassy_fail embassy-board-package "boards/nanovna-h4-embassy/Cargo.toml does not exist (L3 parallel split not landed)"
         embassy_fail embassy-elf "no Embassy ELF: cannot run size-report, P3 fit (<=135,168 B), P4 bound.py, or any adapted Unicorn check"
     fi
-    embassy_fail p4-stack-bound "h4-embassy.toml is a draft with planned symbol names; P4 needs the Embassy release ELF + full-DWARF pair (see profile header)"
+    # P4: single-MSP stack bound on the ELF built above, with a
+    # full-DWARF pair in a separate target dir (check-headless pattern).
+    # PASS requires bound.py to actually run (exit 0 means every site
+    # resolved and bound <= profile size), the profile size to be the
+    # required .stack (bound + >=256 B, 8-aligned; placement is L4's
+    # __stack_size__ edit, recorded in the profile header), and the
+    # stack actually placed in this ELF (size-report MSP) to contain
+    # the bound. Any other outcome FAILs with the bound.py output.
+    if [[ $p4_elf_ok -eq 1 ]]; then
+        local p4_out="$CARGO_TARGET_DIR/embassy-p4-check" p4_dwarf bound_out p4_bound p4_size p4_placed
+        p4_dwarf="$p4_out/dwarf/$h4/release/nanovna-h4-embassy"
+        if ! CARGO_PROFILE_RELEASE_DEBUG=2 cargo build --locked --release --target "$h4" -p nanovna-h4-embassy --features instrument --target-dir "$p4_out/dwarf" >/dev/null 2>&1; then
+            embassy_fail p4-stack-bound "full-DWARF pair build failed (CARGO_PROFILE_RELEASE_DEBUG=2 into $p4_out/dwarf); bound.py not run"
+        elif bound_out=$(python3 -B checks/size/stack/bound.py "$elf" --dwarf "$p4_dwarf" --assume checks/size/stack/h4-embassy.toml --json "$p4_out/stack.json" 2>&1); then
+            echo "check-embassy: bound.py: $bound_out"
+            p4_bound=$(echo "$bound_out" | sed -n 's/.*bound \([0-9]*\) B of \([0-9]*\) B.*/\1/p' | head -1)
+            p4_size=$(echo "$bound_out" | sed -n 's/.*bound \([0-9]*\) B of \([0-9]*\) B.*/\2/p' | head -1)
+            p4_placed=$(echo "$size_out" | sed -n 's/.*MSP \([0-9]*\) B.*/\1/p' | head -1)
+            if [[ -n $p4_bound && -n $p4_size && -n $p4_placed ]] && (( p4_size >= p4_bound + 256 && p4_size % 8 == 0 && p4_placed >= p4_bound )); then
+                embassy_pass p4-stack-bound "bound.py MSP bound $p4_bound B on the Embassy ELF; required .stack $p4_size B = bound + $((p4_size - p4_bound)) B (>=256, 8-aligned) for L4 to place; placed $p4_placed B contains the bound (h4-embassy.toml header)"
+            else
+                embassy_fail p4-stack-bound "bound.py ran but arithmetic fails: bound ${p4_bound:-?} B, profile size ${p4_size:-?} B (need >= bound+256, 8-aligned), placed MSP ${p4_placed:-?} B (need >= bound)"
+            fi
+        else
+            embassy_fail p4-stack-bound "bound.py failed on the Embassy ELF (unresolved or stale h4-embassy.toml sites; re-derive, do not relax): $(echo "$bound_out" | tail -3)"
+        fi
+    else
+        embassy_fail p4-stack-bound "no Embassy ELF built in this run; bound.py not run (stale target artifacts do not count)"
+    fi
 
     # M1 boot harness: re-pointed and run on the Embassy ELF above
     # (checks/boot.py --embassy). It prints its own NOT-RUN items.

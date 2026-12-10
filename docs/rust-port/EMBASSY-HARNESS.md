@@ -339,6 +339,21 @@ but a runnable profile is not. `check-embassy` therefore reports
 `PASS p4-profile-parse` and `FAIL p4-stack-bound` in the same run, so
 the degraded state stays visible instead of reading as progress.
 
+**Outcome (2026-12-10, P4 lane).** The gaps above are closed for the
+P3-slice ELF: the profile at
+`rust/checks/size/stack/h4-embassy.toml:1`
+is now measured (178 sites resolved, 0 unresolved) and
+`check-embassy` runs it as `p4-stack-bound` on the ELF it builds,
+passing only when the bound fits the required stack (bound + ≥256 B,
+8-aligned) and the placed stack. MSP bound **2,088 B**; required
+`.stack` **2,344 B** (`0x928`) for L4 to place; main SRAM free then
+**10,208 B**. Two `bound.py` gaps the Embassy ELF exposed were fixed
+in the tool (`clrex` classification; weak-alias handler names).
+The stub-driver ICF merge that forces named site entries, the
+HardFault retained-practice decision, and the re-derivation duties
+at M3/M4 and M6 are recorded in the profile header; items 2–3 above
+re-open then by construction (`bound.py` stops on stale entries).
+
 ## The retained `check` omission gap
 
 Retained `check` is one line: it runs `c-source-guard`, `matrix`,
