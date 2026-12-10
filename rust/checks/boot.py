@@ -70,7 +70,7 @@ def elapse_sleep(uc):
     uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
 
 
-def run(path, h4, *, stop_at_instrument=False, saved_config=None):
+def run(path, h4, *, stop_at_instrument=False, saved_config=None, saved_storage=None):
     uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
     uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4 if h4 else UC_CPU_ARM_CORTEX_M0)
     for base, size in (
@@ -89,6 +89,10 @@ def run(path, h4, *, stop_at_instrument=False, saved_config=None):
     load_image(uc, path)
     if saved_config is not None:
         uc.mem_write(0x0803F800 if h4 else 0x0801F800, saved_config)
+    if saved_storage is not None:
+        # Seed the whole saved-data area (slots then config) as the only
+        # nonvolatile state carried across a modeled reset.
+        uc.mem_write(0x08023800 if h4 else 0x08018000, saved_storage)
 
     def rd(a):
         return int.from_bytes(uc.mem_read(a, 4), "little")

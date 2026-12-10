@@ -12,6 +12,24 @@ from unicorn import arm_const as reg
 
 from boot import FLASH, RTC, TIMER, elapse_sleep, run
 from boundary import I2c
+from instrument_flash import (
+    BAUD,
+    CR,
+    ERASED_SLOT,
+    GRID,
+    KEYS,
+    LOCK,
+    NEIGHBOR_GRID,
+    NEIGHBOR_SLOT,
+    PAGE,
+    SLOT,
+    THRESHOLD,
+    FlashModel,
+    check_config,
+    check_slot,
+    load_oracle,
+    programmed_halfwords,
+)
 from instrument_modal import ModalConsole, VERSION
 from instrument_rf import RfBus, RfPower, RfRecovery
 from instrument_display import DisplayRecords
@@ -260,15 +278,76 @@ def measure_audio_wait_frames(uc, symbols, h4):
 
 
 def experiment(
-    path, diagnostic=False, *, h4=False, scenario="version", capture_unavailable=False
+    path,
+    diagnostic=False,
+    *,
+    h4=False,
+    scenario="version",
+    capture_unavailable=False,
+    flash_phase=0,
+    flash_seed=None,
+    flash_defaults=None,
 ):
     dma_test = scenario == "dma-recovery"
     scan_test = scenario == "scan"
     rf_recovery_test = scenario == "rf-recovery"
     rf_power_test = scenario.startswith("rf-power-")
     rf_test = rf_recovery_test or rf_power_test
-    assert h4 or not (dma_test or scan_test or rf_test)
-    uc, symbols = run(path, h4, stop_at_instrument=True)
+    flash_test = scenario == "flash-persistence"
+    assert h4 or not (dma_test or scan_test or rf_test or flash_test)
+    if flash_test and flash_phase == 0:
+        # Save on one modeled machine, then boot fresh machines that
+        # preserve only the saved-data flash area (instrument_flash).
+        constants, layout = load_oracle()
+        size = constants["SAVE_FULL_AREA_SIZE"]
+        # Dirty (non-erased) target pages force the save path to erase:
+        # with an all-0xFF seed a missing erase would be invisible.
+        seed = bytearray(b"\xff" * size)
+        slot_bytes = constants["SAVE_PROP_CONFIG_SIZE"]
+        for dirty in (SLOT, NEIGHBOR_SLOT):
+            seed[dirty * slot_bytes : (dirty + 1) * slot_bytes] = bytes(slot_bytes)
+        seed[size - PAGE :] = bytes(PAGE)
+        saved, defaults = experiment(
+            path,
+            diagnostic,
+            h4=h4,
+            scenario=scenario,
+            flash_phase=1,
+            flash_seed=bytes(seed),
+        )
+        experiment(
+            path,
+            diagnostic,
+            h4=h4,
+            scenario=scenario,
+            flash_phase=2,
+            flash_seed=saved,
+            flash_defaults=defaults,
+        )
+        corrupted = bytearray(saved)
+        checksum_at = (
+            constants["SAVE_CONFIG_ADDR"]
+            - constants["SAVE_PROP_CONFIG_ADDR"]
+            + layout["config_t.checksum"][0]
+        )
+        corrupted[checksum_at] ^= 1
+        experiment(
+            path,
+            diagnostic,
+            h4=h4,
+            scenario=scenario,
+            flash_phase=3,
+            flash_seed=bytes(corrupted),
+            flash_defaults=defaults,
+        )
+        print("H4 flash persistence: save, reset restore and checksum fallback passed")
+        return
+    uc, symbols = run(
+        path,
+        h4,
+        stop_at_instrument=True,
+        saved_storage=flash_seed if flash_test else None,
+    )
     modal = ModalConsole(h4, scenario) if scenario in ("script-busy", "save-wait", "script-display", "script-display-uart") else None
     saved_baud = None
     if scenario == "version" or (modal and modal.serial):
@@ -295,6 +374,33 @@ def experiment(
             assert uc.mem_read(symbols["config"] + 29, 1)[0] == 18
             mode = struct.unpack_from("<H", config, 20)[0]
             uc.mem_write(RTC + 0x50, struct.pack("<5I", 37 << 25, 0, 0, 0, mode))
+
+    flash = None
+    flash_result = None
+    flash_defaults_out = None
+    flash_neighbor = None
+    flash_code = None
+    flash_stage = 0
+    if flash_test:
+        constants, layout = load_oracle()
+        storage_start = constants["SAVE_PROP_CONFIG_ADDR"]
+        config_size = layout["config_t"][1]
+        boot_config = bytes(uc.mem_read(symbols["config"], config_size))
+        baud_at = layout["config_t._serial_speed"][0]
+        threshold_at = layout["config_t._harmonic_freq_threshold"][0]
+        if flash_phase == 1:
+            flash_defaults_out = boot_config
+        elif flash_phase == 2:
+            # The constructor restored the Phase 1 record before startup.
+            saved_baud = BAUD
+            assert struct.unpack_from("<I", boot_config, baud_at)[0] == BAUD
+            assert struct.unpack_from("<I", boot_config, threshold_at)[0] == THRESHOLD
+        else:
+            # Corrupted checksum: boot keeps the default config image.
+            assert boot_config == flash_defaults
+        flash_code = bytes(uc.mem_read(FLASH, storage_start - FLASH))
+        flash = FlashModel(storage_start, flash_seed)
+        flash.install(uc)
 
     check_audio_wait_entry(uc, symbols, h4)
     if scenario == "version":
@@ -507,6 +613,9 @@ def experiment(
     ports[resumed] = "unmasked"
     ports[symbols["chVTDoSetI"]] = "arm timer"
     ports[symbols["vna_audio_timeout"]] = "deadline callback"
+    if flash_test:
+        ports[symbols["flash_erase_pages"]] = "flash erase"
+        ports[symbols["vna_flash_program"]] = "flash program"
 
     seen_bauds = []
     arms = timeouts = waits = 0
@@ -517,6 +626,7 @@ def experiment(
         nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
         nonlocal button_pass, dma_phase, late_wait_ticks, dump_start_waits, freq_start_writes
         nonlocal scan_phase, scan_queued, scan_mark, scan_swapped, scan_bus_mark, scan_wakeup_mark
+        nonlocal flash_stage, flash_result, flash_neighbor
         name = ports[pc]
         if name == "rf save notice":
             rf.save_notices += 1
@@ -562,7 +672,7 @@ def experiment(
                 elif dma_phase == 6:
                     scheduling = "sleep audio"
                     machine.emu_stop()
-            elif h4 and not dma_test and not modal and wakeups and 0 < ticks <= 100:
+            elif h4 and not dma_test and not flash_test and not modal and wakeups and 0 < ticks <= 100:
                 # The codec also runs during scheduler sleeps. After the modeled
                 # full CDC queue wait, the firmware can be waiting for a new DMA
                 # callback without entering the ordinary acquisition WFI.
@@ -666,6 +776,11 @@ def experiment(
                 assert not h4 or machine.reg_read(reg.UC_ARM_REG_BASEPRI) == 0
                 scheduling, pending_irq = pending_irq, None
                 machine.emu_stop()
+        elif name == "flash erase":
+            assert machine.reg_read(reg.UC_ARM_REG_R1) == PAGE
+            flash.erase_entries += 1
+        elif name == "flash program":
+            flash.program_entries += 1
         elif name == "vna_gpio_get":
             if pushed and machine.reg_read(reg.UC_ARM_REG_R0) == 2:
                 button_reads += 1
@@ -772,6 +887,98 @@ def experiment(
                     scheduling = "done"
                     machine.emu_stop()
                 return
+            if flash_test:
+                if passes <= flash_stage:
+                    return
+                flash_stage = passes
+                slot_size = constants["SAVE_PROP_CONFIG_SIZE"]
+                props_size = layout["properties_t"][1]
+                config_addr = constants["SAVE_CONFIG_ADDR"]
+                slot_addr = storage_start + SLOT * slot_size
+                neighbor_addr = storage_start + NEIGHBOR_SLOT * slot_size
+                if flash_phase == 1:
+                    if passes == 1:
+                        usb_input.extend(b"pause\r")
+                    elif passes == 2:
+                        usb_input.extend(
+                            f"sweep {NEIGHBOR_GRID[0]} {NEIGHBOR_GRID[1]} {NEIGHBOR_GRID[2]}\rsave {NEIGHBOR_SLOT}\r".encode()
+                        )
+                    elif passes == 3:
+                        neighbor = bytes(uc.mem_read(neighbor_addr, props_size))
+                        check_slot(neighbor, constants, layout, NEIGHBOR_GRID)
+                        flash_neighbor = bytes(uc.mem_read(neighbor_addr, slot_size))
+                        flash.reset_counters()
+                        usb_input.extend(
+                            f"sweep {GRID[0]} {GRID[1]} {GRID[2]}\rthreshold {THRESHOLD}\rusart_cfg {BAUD}\r".encode()
+                        )
+                    elif passes == 4:
+                        usb_input.extend(f"saveconfig\rsave {SLOT}\r".encode())
+                    elif passes == 5:
+                        assert not usb_input
+                        assert b"saveconfig\r\nConfig saved\r\nch> " in output, output
+                        assert b"Save failed" not in output
+                        assert f"save {SLOT}\r\nch> ".encode() in output, output
+                        config_image = bytes(uc.mem_read(config_addr, config_size))
+                        slot_image = bytes(uc.mem_read(slot_addr, props_size))
+                        check_config(config_image, constants, layout)
+                        check_slot(slot_image, constants, layout, GRID)
+                        # Erased tails past each record stay 0xFF.
+                        assert set(uc.mem_read(config_addr + config_size, PAGE - config_size)) == {0xFF}
+                        assert set(uc.mem_read(slot_addr + props_size, slot_size - props_size)) == {0xFF}
+                        # Neighbor slot and untouched slots are preserved.
+                        assert bytes(uc.mem_read(neighbor_addr, slot_size)) == flash_neighbor
+                        for other in range(constants["SAVEAREA_MAX"]):
+                            if other not in (SLOT, NEIGHBOR_SLOT):
+                                assert set(uc.mem_read(storage_start + other * slot_size, slot_size)) == {0xFF}
+                        assert bytes(uc.mem_read(FLASH, storage_start - FLASH)) == flash_code
+                        pages = (props_size + PAGE - 1) // PAGE
+                        assert flash.erases == [config_addr] + [slot_addr + PAGE * k for k in range(pages)], flash.erases
+                        assert flash.stores == programmed_halfwords((config_addr, config_image), (slot_addr, slot_image))
+                        assert flash.erase_entries == len(flash.erases) and flash.program_entries == 2
+                        assert flash.keys == list(KEYS) * (len(flash.erases) + 2)
+                        assert word(CR) & LOCK
+                        flash.check_shadow(uc)
+                        flash_result = flash.storage(uc)
+                        scheduling = "done"
+                        machine.emu_stop()
+                elif flash_phase == 2:
+                    if passes == 1:
+                        usb_input.extend(b"pause\r")
+                    elif passes == 2:
+                        usb_input.extend(f"usart_cfg\rthreshold\rrecall {SLOT}\r".encode())
+                    elif passes == 3:
+                        usb_input.extend(b"sweep\r")
+                    elif passes == 4:
+                        assert not usb_input
+                        assert f"Serial: {BAUD} baud\r\n".encode() in output, output
+                        assert f"current: {THRESHOLD}\r\n".encode() in output, output
+                        assert b"Err, default load" not in output
+                        assert f"{GRID[0]} {GRID[1]} {GRID[2]}\r\n".encode() in output, output
+                        flash.check_idle()
+                        assert flash.storage(uc) == flash_seed
+                        flash.check_shadow(uc)
+                        scheduling = "done"
+                        machine.emu_stop()
+                else:
+                    if passes == 1:
+                        usb_input.extend(b"pause\r")
+                    elif passes == 2:
+                        usb_input.extend(f"usart_cfg\rrecall {ERASED_SLOT}\rrecall {SLOT}\r".encode())
+                    elif passes == 3:
+                        usb_input.extend(b"sweep\r")
+                    elif passes == 4:
+                        assert not usb_input
+                        default_baud = struct.unpack_from("<I", flash_defaults, layout["config_t._serial_speed"][0])[0]
+                        assert default_baud != BAUD
+                        assert f"Serial: {default_baud} baud\r\n".encode() in output, output
+                        assert output.count(b"Err, default load\r\n") == 1, output
+                        assert f"{GRID[0]} {GRID[1]} {GRID[2]}\r\n".encode() in output, output
+                        flash.check_idle()
+                        assert flash.storage(uc) == flash_seed
+                        flash.check_shadow(uc)
+                        scheduling = "done"
+                        machine.emu_stop()
+                return
             # A query can yield at the first completed point. Accumulate the
             # required audio blocks before the button interrupts a later pass.
             minimum = 1 if scenario in ("capture", "sd-list") else 100
@@ -859,7 +1066,12 @@ def experiment(
             if scheduling != "sleep audio":
                 write(TIMER + 0x24, word(TIMER + 0x24) + 25)
             interrupt("i2s_lld_serve_rx_interrupt", 2 if half else 4, 14 if h4 else 11)
-            if not modal and not (dma_test or scan_test or rf_test) and scenario != "version" and not command_sent:
+            if (
+                not modal
+                and not (dma_test or scan_test or rf_test or flash_test)
+                and scenario != "version"
+                and not command_sent
+            ):
                 # The WFI was reached inside the instrument's audio acquisition wait.
                 if scenario == "queue-full":
                     filling_queue = True
@@ -927,6 +1139,13 @@ def experiment(
     if rf:
         assert scheduling == "done" and not usb_input
         return
+    if flash_test:
+        assert scheduling == "done" and not usb_input and display_cells
+        print(
+            f"H4 flash phase {flash_phase}: {len(flash.erases)} modeled page erases, "
+            f"{len(flash.stores)} halfword program stores, audio {wakeups}"
+        )
+        return (flash_result, flash_defaults_out) if flash_phase == 1 else None
     if dma_test:
         assert scheduling == "done" and not usb_input and wakeups > 2 and display_cells
         print(f"H4 missing DMA bounded; late retry waited {late_wait_ticks} ticks; restored DMA published 21 points")
@@ -1060,7 +1279,8 @@ if __name__ == "__main__":
         "--scenario",
         choices=("version", "capture", "queue-full", "sd-list", "script-busy",
                  "save-wait", "script-display", "script-display-uart", "dma-recovery",
-                 "scan", "rf-recovery", "rf-power-auto", "rf-power-stale"),
+                 "scan", "rf-recovery", "rf-power-auto", "rf-power-stale",
+                 "flash-persistence"),
         default="version",
     )
     args.add_argument(
