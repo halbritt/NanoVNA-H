@@ -11,6 +11,8 @@
 #   (a)       loadable flash content crossing 0x08023800: fails
 #   (b)       spi_buffer forced into .ccmram: fails
 #   (c)       a non-GRAPH symbol in .ccmram: fails
+#   (d)       a rogue symbol inside .ccmram.graph itself: fails
+#             (the section then holds more than GRAPH's 8,062 B)
 set -euo pipefail
 
 rust_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -75,9 +77,18 @@ cat >>"$probe/rogue.s" <<'EOF'
 rogue_ccm:
     .space 16
 EOF
+# (d) a rogue symbol inside GRAPH's own input section.
+cp "$probe/base.s" "$probe/rogue_graph.s"
+cat >>"$probe/rogue_graph.s" <<'EOF'
+    .section .ccmram.graph,"aw",%nobits
+    .global rogue_in_graph
+    .balign 4
+rogue_in_graph:
+    .space 16
+EOF
 
 cflags=(-c -mthumb -mcpu=cortex-m4 -mfpu=fpv4-sp-d16 -mfloat-abi=hard)
-for s in base huge dma_ccm rogue; do
+for s in base huge dma_ccm rogue rogue_graph; do
     "$cc" "${cflags[@]}" "$probe/$s.s" -o "$probe/$s.o"
 done
 
@@ -132,11 +143,11 @@ if [[ -f $probe/positive.elf ]]; then
 fi
 
 # --- negative cases ------------------------------------------------------
-# (a) LLD may stop at the region overflow or at the retained assert
-# "firmware overlaps saved data"; either is a loud link failure. The
-# matched text is printed so the record shows which one fired.
+# (a) Must be rejected by the named retained assert, not merely by a
+# generic region-overflow message: with the assert deleted this case
+# fails, so it cannot pass on overflow text alone.
 expect_reject "a/flash-crosses-0x08023800" \
-    'firmware overlaps saved data|will not fit in region|section .* overflow' \
+    'firmware overlaps saved data' \
     "$lld" -flavor gnu --entry=Reset_Handler -T"$pkg/link_f303.x" -L"$pkg" \
         "$probe/base.o" "$probe/huge.o" -o "$probe/a.elf"
 # (b) Caught by the GRAPH-only capture and/or the spi_buffer SRAM assert.
@@ -149,6 +160,12 @@ expect_reject "c/non-graph-in-ccmram" \
     '\.ccmram must contain only GRAPH' \
     "$lld" -flavor gnu --entry=Reset_Handler -T"$pkg/link_f303.x" -L"$pkg" \
         "$probe/rogue.o" -o "$probe/c.elf"
+# (d) A rogue symbol in .ccmram.graph itself breaks the exact-size
+# assert, even though it passes the (c) equality.
+expect_reject "d/rogue-in-ccmram-graph" \
+    '\.ccmram\.graph must hold exactly GRAPH' \
+    "$lld" -flavor gnu --entry=Reset_Handler -T"$pkg/link_f303.x" -L"$pkg" \
+        "$probe/rogue_graph.o" -o "$probe/d.elf"
 
 if [[ $fail -ne 0 ]]; then
     echo "P6: FAILURES above (probe dir removed; re-run to reproduce)" >&2

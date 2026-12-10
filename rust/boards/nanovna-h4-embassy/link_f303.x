@@ -122,6 +122,10 @@ SECTIONS
         . = ALIGN(4);
         __ccmram_start__ = .;
         *(.ccmram.graph);
+        /* Raw end before alignment padding (GRAPH is 8,062 B, so the
+           aligned end is 8,064): invariants.ld asserts the raw span
+           is exactly GRAPH, which an aligned symbol cannot express. */
+        __ccmram_graph_raw_end__ = .;
         . = ALIGN(4);
         __ccmram_graph_end__ = .;
         *(.ccmram .ccmram.*);

@@ -42,7 +42,7 @@ Invariant diff, line by line (`rust/backend/invariants.ld` → this dir):
 | 8 `audio_dma` aligned, in main SRAM | same | none |
 | 9–11 SPI staging bytes in main SRAM | same | none |
 | 7 `__vna_runtime_selected` must exist | **inverted**: must NOT exist | the wrapper defines it only for retained links (`rust/backend/retained-lld:23-24`); its presence here means a retained object reached the Embassy link |
-| — | `.ccmram` GRAPH-only, `GRAPH` first and 8,062 B inside `ram4` | new; `.ccmram` captures every other `.ccmram*` input so the test is exact — P6 cases (b),(c) |
+| — | `.ccmram` GRAPH-only, `GRAPH` first and 8,062 B inside `ram4` | new; exact because the `.ccmram*` capture rejects other sections **and** the raw `.ccmram.graph` span must equal 8,062 B, so a rogue symbol inside GRAPH's own section also fails — P6 cases (b),(c),(d) |
 | — | `__stack_base__ == ORIGIN(ram0)`, stack non-empty, end 8-aligned | new; replaces ChibiOS `.mstack`/`.pstack` (NOLOAD-patched at `rust/boards/build.rs:166-174`) with one `.stack` |
 | — | `config`, if defined, in main SRAM (116 B) | partial, see below |
 
@@ -133,13 +133,18 @@ PASS layout spi_buffer in main SRAM = 0x20001000
 PASS a/flash-crosses-0x08023800: rejected: firmware overlaps saved data
 PASS b/dma-buffer-in-ccmram: rejected: workspace must fit in DMA SRAM
 PASS c/non-graph-in-ccmram: rejected: .ccmram must contain only GRAPH
+PASS d/rogue-in-ccmram-graph: rejected: .ccmram.graph must hold exactly GRAPH
 P6: all Embassy linker cases behaved as required
 ```
 
-All three plan cases fail loudly today. Case (a) is caught by the
-ported retained assert, not merely by region overflow. Case (b) is
-caught first by the retained `spi_buffer` SRAM assert (the GRAPH-only
-assert would also fire). Not yet covered: the Unicorn half of
+All three plan cases fail loudly today, plus case (d). Case (a) now
+requires the named ported retained assert in the linker output, so
+it would fail if that assert were deleted and only a generic region
+overflow remained. Case (b) is caught first by the retained
+`spi_buffer` SRAM assert (the GRAPH-only assert would also fire).
+Case (d) is the red-team addition: a rogue symbol in GRAPH's own
+`.ccmram.graph` section passes the case (c) equality but breaks the
+exact 8,062 B span assert. Not yet covered: the Unicorn half of
 FEASIBILITY P6 (GRAPH zero after `pre_init`) — blocked on L4's
 `__pre_init`, item 3 above. The retained `checks/storage-boundary` is
 unchanged and still covers both retained boards.
