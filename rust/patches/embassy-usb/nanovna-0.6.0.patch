@@ -1,0 +1,124 @@
+diff -ruN a/src/builder.rs b/src/builder.rs
+--- a/src/builder.rs	2006-07-23 18:21:28.000000000 -0700
++++ b/src/builder.rs	2026-12-10 12:35:43.313921735 -0800
+@@ -12,6 +12,8 @@
+ #[non_exhaustive]
+ /// Allows Configuring the Bcd USB version below 2.1
+ pub enum UsbVersion {
++    /// Usb version 1.1 (NanoVNA patch: pinned usbcfg.c bcdUSB 0x0110)
++    OneOne = 0x0110,
+     /// Usb version 2.0
+     Two = 0x0200,
+     /// Usb version 2.1
+diff -ruN a/src/class/cdc_acm.rs b/src/class/cdc_acm.rs
+--- a/src/class/cdc_acm.rs	2006-07-23 18:21:28.000000000 -0700
++++ b/src/class/cdc_acm.rs	2026-12-10 12:35:55.828910225 -0800
+@@ -10,7 +10,7 @@
+ use embassy_sync::waitqueue::WakerRegistration;
+ 
+ use crate::control::{self, InResponse, OutResponse, Recipient, Request, RequestType};
+-use crate::driver::{Driver, Endpoint, EndpointError, EndpointIn, EndpointOut};
++use crate::driver::{Driver, Endpoint, EndpointAddress, EndpointError, EndpointIn, EndpointOut};
+ use crate::types::InterfaceNumber;
+ use crate::{Builder, Handler};
+ 
+@@ -23,6 +23,7 @@
+ 
+ const CS_INTERFACE: u8 = 0x24;
+ const CDC_TYPE_HEADER: u8 = 0x00;
++const CDC_TYPE_CALL_MANAGEMENT: u8 = 0x01;
+ const CDC_TYPE_ACM: u8 = 0x02;
+ const CDC_TYPE_UNION: u8 = 0x06;
+ 
+@@ -241,6 +242,41 @@
+     /// Creates a new CdcAcmClass with the provided UsbBus and `max_packet_size` in bytes. For
+     /// full-speed devices, `max_packet_size` has to be one of 8, 16, 32 or 64.
+     pub fn new(builder: &mut Builder<'d, D>, state: &'d mut State<'d>, max_packet_size: u16) -> Self {
++        Self::new_inner(builder, state, max_packet_size, None, None, None)
++    }
++
++    /// Creates a new CdcAcmClass with explicit endpoint addresses.
++    ///
++    /// NanoVNA patch: stock `new` passes `None` and lets the driver pick
++    /// addresses in allocation order. Devices that must keep a fixed wire
++    /// identity pass `Some(..)` for the interrupt IN, bulk OUT and bulk IN
++    /// endpoints instead (for example 0x82, 0x01 and 0x81).
++    pub fn new_with_endpoints(
++        builder: &mut Builder<'d, D>,
++        state: &'d mut State<'d>,
++        max_packet_size: u16,
++        comm_ep_addr: Option<EndpointAddress>,
++        read_ep_addr: Option<EndpointAddress>,
++        write_ep_addr: Option<EndpointAddress>,
++    ) -> Self {
++        Self::new_inner(
++            builder,
++            state,
++            max_packet_size,
++            comm_ep_addr,
++            read_ep_addr,
++            write_ep_addr,
++        )
++    }
++
++    fn new_inner(
++        builder: &mut Builder<'d, D>,
++        state: &'d mut State<'d>,
++        max_packet_size: u16,
++        comm_ep_addr: Option<EndpointAddress>,
++        read_ep_addr: Option<EndpointAddress>,
++        write_ep_addr: Option<EndpointAddress>,
++    ) -> Self {
+         assert!(builder.control_buf_len() >= 7);
+ 
+         let mut func = builder.function(USB_CLASS_CDC, CDC_SUBCLASS_ACM, CDC_PROTOCOL_NONE);
+@@ -259,6 +295,17 @@
+                 0x01, // bcdCDC (1.10)
+             ],
+         );
++        // NanoVNA patch: Call Management functional descriptor (5 bytes on
++        // the wire), between Header and ACM as in the pinned C descriptor
++        // set. bmCapabilities 0x00: no call management over the data class.
++        alt.descriptor(
++            CS_INTERFACE,
++            &[
++                CDC_TYPE_CALL_MANAGEMENT, // bDescriptorSubtype
++                0x00,                     // bmCapabilities
++                data_if,                  // bDataInterface
++            ],
++        );
+         alt.descriptor(
+             CS_INTERFACE,
+             &[
+@@ -278,14 +325,14 @@
+             ],
+         );
+ 
+-        let comm_ep = alt.endpoint_interrupt_in(None, 8, 255);
++        let comm_ep = alt.endpoint_interrupt_in(comm_ep_addr, 8, 255);
+ 
+         // Data interface
+         let mut iface = func.interface();
+         let data_if = iface.interface_number();
+         let mut alt = iface.alt_setting(USB_CLASS_CDC_DATA, 0x00, CDC_PROTOCOL_NONE, None);
+-        let read_ep = alt.endpoint_bulk_out(None, max_packet_size);
+-        let write_ep = alt.endpoint_bulk_in(None, max_packet_size);
++        let read_ep = alt.endpoint_bulk_out(read_ep_addr, max_packet_size);
++        let write_ep = alt.endpoint_bulk_in(write_ep_addr, max_packet_size);
+ 
+         drop(func);
+ 
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2006-07-23 18:21:28.000000000 -0700
++++ b/src/lib.rs	2026-12-10 12:35:43.430921624 -0800
+@@ -720,6 +720,10 @@
+         let (dtype, index) = req.descriptor_type_index();
+ 
+         match dtype {
++            // NanoVNA patch: BOS does not exist below USB 2.1. Stall the
++            // request instead of returning the BOS that Builder::new wrote,
++            // so a bcdUSB 0x0110 device matches a stack with no BOS at all.
++            descriptor_type::BOS if (self.config.bcd_usb as u16) < 0x0201 => InResponse::Rejected,
+             descriptor_type::BOS => InResponse::Accepted(self.bos_descriptor),
+             descriptor_type::DEVICE => InResponse::Accepted(&self.device_descriptor),
+             descriptor_type::CONFIGURATION => InResponse::Accepted(self.config_descriptor),
