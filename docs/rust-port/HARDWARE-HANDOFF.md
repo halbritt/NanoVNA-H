@@ -382,7 +382,7 @@ Per the settled decision (`INDEX.md:14,21-23,46`), **`NanoVNA-H` (`STM32F072xB`)
 
 **Status:** Offline emulation ready on `48e16fab650fa0f7f98ba8e1bd1ff6160f2b442e` (`7f0b1c4c755fd6ef0d08aeaadbf0549c8488579b` `INDEX.md` tip; unchanged `rust/` and `tools/nanovna-serial/`); **physical F072 bench flashing remains BLOCKED** (`hw-rust-write-auth`, `INDEX.md:11,15,46,48`). Before flashing any F072 unit, obtain explicit written owner authorization naming the physical `NanoVNA-H` (`STM32F072xB`) unit, exact revision (`48e16fab` / `7f0b1c4c`), and `.bin` digest `71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311`.
 
-> **F072 vs H4 hard boundary:** `nanovna-h --features headless` targets `STM32F072xB` (`131,072 B` = `128 KiB` total flash = `64*02Kg`, `0x08000000..0x0801FFFF`, `98,304 B` app + `32,768 B` five-slot storage at `0x08018000..0x0801FFFF`). It has **no LCD UI**, **no ASCII shell**, **no SD card**, **no FatFs** (`build.rs:212-213`), and **no F303 `RTC->BKP0R..4R` preservation prerequisite** in the stock F072 path. Never use any H4 (`256 KiB` / `128*02Kg` / `0x08023800`) artifact or check here, and never flash this `F072` image onto H4.
+> **F072 vs H4 hard boundary & backup-domain scope:** `nanovna-h --features headless` targets `STM32F072xB` (`131,072 B` = `128 KiB` total internal flash, `64` × `2 KiB` pages, `0x08000000..0x0801FFFF`: `98,304 B` app + `32,768 B` five-slot storage at `0x08018000..0x0801FFFF`). It has **no LCD UI**, **no ASCII shell**, **no SD card**, and **no FatFs** (`build.rs:212-213`). Both stock F072 C (`nanovna.h:52-55` `__USE_BACKUP__`, `hardware.h:138-150`, `main.c:1101-1123`) and `headless` (`headless.rs:282-288`) **do** read `RTC->BKP0R..BKP4R` (which carry the remembered active calibration slot, point count, sweep bounds, and mode flags), and F072 `rtc_v2.c:97-119` resets the backup domain (`RCC_BDCR_BDRST`) when the selected LSE/LSI clock source changes. A `131,072 B` DFU backup/restore covers **internal flash only (`0x08000000..0x0801FFFF`)** and does **not** save or restore `RTC->BKP0R..4R` or RTC calendar (`TR`/`DR`). Never use any H4 (`256 KiB` / `128*02Kg` / `0x08023800`) artifact or check here, and never flash this `F072` image onto H4.
 
 ### 8.1 Reviewed artifacts & protocol identity (`48e16fab` / `7f0b1c4c`, `a2fc86b3` v1)
 - **Firmware crate/profile ([rust/boards/nanovna-h/Cargo.toml:17](../../rust/boards/nanovna-h/Cargo.toml), [rust/boards/nanovna-h/headless.rs](../../rust/boards/nanovna-h/headless.rs)):** `cargo build --locked --release --target thumbv6m-none-eabi -p nanovna-h --features headless`. No `SOURCE_DATE_EPOCH` timestamp is embedded (`VERSION` `"1.2.50-h1"` is fixed unless `VERSION` is overridden; unset and `SOURCE_DATE_EPOCH=0` build identical outputs):
@@ -433,55 +433,122 @@ printf '%s  %s\n' \
 - `check-headless`: `27,160 B` flash / `12,472 B` static SRAM; static `bound.py` (`h-headless.toml`) `PSP 1,140/1,792 B` (`1,072 + 68`), `MSP 380/640 B`, `28/28` indirect calls resolved (`7` jump tables); `headless_interop.py` verifies `rom_recovery` (`0x20003FF0=0xdeadbeef` and `GPIOA` `PA2` hold/release -> `0x1FFFC800`), `1/9/101`-pt sweeps, swapped S11/S21, `600 Hz..2 GHz` bounds, malformed/oversize/bad-version/CRC/truncated frames, `BUSY (3)`, RF NACK/stalled DMA (`4`), short write, USB generation-fence reconnect, `DamagedReply` (`ProtocolError`/`ResponseTimeout`), stack paint `PSP 1,072` / `MSP 280` (`exception depth 360`), and read-only `tests/reference-c/evidence/F072/storage-area.bin` (`16d85628...`) calibrated endpoints (`50 kHz`, `900 MHz`).
 - `tools/nanovna-serial`: `16/16` offline unit tests (`python3`) and `linked_f072.py` (`FragmentedLink` 3-byte writes, `101` pts `10–12 MHz` `S11 ≈ 0.500019`, `S21 ≈ 0.249997j`, CRC/truncated/acquisition faults, `8` distinct request IDs). Separately, review `a2fc86b3` v1 exercised the installed `nanovna-serial` CLI over a Linux PTY + `pyserial` `3.5` bridge to `LinkedF072`.
 
-### 8.3 Board binding, `131,072 B` backup, authorized flash, and slice verification
-Follow the exact §2.2/§2.3 safety model adapted to `STM32F072xB` (`128 KiB`, no `rtc-bkp.bin` precondition, physical power-cycle DFU exit):
-1. **Bind physical F072 across CDC and ROM DFU:** Attach only the target `NanoVNA-H`, verify OS topology (`dfu_port`) and `info` contains `STM32F072xB` (`101` pts, `320x240`), record unit serial (e.g. `f072-sn400` for bench serial `400`, USB DFU serial `FFFFFFFEFFFF`), enter DFU (`reset dfu`), and require `dfu-util -l` on `path="$dfu_port"` to report `alt=0`, `name="@Internal Flash  /0x08000000/64*02Kg"`. **Abort immediately if H4 `128*02Kg` (`256 KiB`) appears.**
-2. **Capture immutable two-read `131,072 B` backup (reuse §2.3 `cmp` + `chmod a-w` pattern):**
+### 8.3 Board binding, `131,072 B` unit-bound backup, authorized flash, and slice verification
+Adapt §2.2/§2.3 to `STM32F072xB` (`128 KiB`), separating internal-flash recovery from F072 backup-domain state:
+1. **Bind physical F072 runtime state, active calibration slot & backup-domain policy (while stock C runs):**
+   - Attach only the target `NanoVNA-H`, record OS USB port topology, open CDC (`0483:5740`), and capture exact runtime identity & calibration state: `version` (note §7 serial-400 archive shows `1.2.50` while later C `4837afc` on F072 recorded `1.2.50-h1`), full `info` banner (`STM32F072xB`, `p:101, IF:12k, ADC:192k, Lcd:320x240`), `sweep`, `cal`, `bandwidth`, active calibration slot index (`0..4`; slots begin at `0x08018000 + slot * 0x1800`, `settings.rs:130-159`, `storage/mod.rs:62-67`), and `time` (`RTC->TR`/`DR`).
+   - **RTC / `RTC->BKP0R..4R` policy gate:** Internal DFU transfers do **not** capture `RTC->BKP0R..4R` or calendar registers. If remembered backup-domain state (`__USE_BACKUP__`) or calendar must be preserved verbatim, capture `RTC->BKP0R..4R` via SWD (`0x40002850..0x40002860`) into `"$f072_bak_dir/rtc-bkp.bin"` **before** reboot/write (`rtc_policy="swd-rtc-bkp"`); if SWD is unavailable, either STOP (`pending-pre-write`) or require explicit owner/bench authorization for **internal-flash-only restoration** (`rtc_policy="f072-flash-only"`, re-establishing remembered settings and `time` after stock restore).
+   - Enter DFU (`reset dfu`) and confirm `dfu-util -l` on `path="$dfu_port"` shows **one** `alt=0` Internal Flash entry at `0x08000000` summing numerically to `131072` B (`64` × `2048 B`, `0483:df11`). Note archived logs (`arch-bench-3602/backup-dfu.log`) confirm `alt=0`, `"Internal Flash  "`, and `2,048`-byte transfers, while no archived physical F072 log preserves the raw full `dfu-util -l` geometry line (literal `64*02Kg` vs `64*2Kg`), so every gate below parses sector count × size **numerically** rather than matching a literal string.
+2. **Capture unit-bound, immutable two-read `131,072 B` internal-flash backup:**
 ```bash
 set -euo pipefail
 f072_serial="f072-<serial>"
-dfu_port="<usb-bus-port>"   # from dfu-util -l path="..." on bound F072 (@Internal Flash  /0x08000000/64*02Kg)
+dfu_port="<usb-bus-port>"            # from dfu-util -l path="..." on bound F072
+runtime_version="<version-reply>"    # exact pre-flash C `version` output (e.g. 1.2.50 or 1.2.50-h1)
+runtime_info="<info-target-line>"    # exact pre-flash `info` line containing STM32F072xB
+active_slot="<0..4-or-none>"         # observed active slot on runtime stock C (slot_addr = 0x08018000 + slot*0x1800)
+rtc_policy="<swd-rtc-bkp|f072-flash-only>"  # explicit decision before any DFU write
 f072_bak_dir="$HOME/nanovna-backups/$f072_serial"
 f072_bak_name="F072-$f072_serial-prerust-full-$(date +%F).bin"
 f072_read2="${f072_bak_name%.bin}.read2.bin"
 mkdir -p "$f072_bak_dir"
+if [[ "$rtc_policy" == "swd-rtc-bkp" ]]; then test -s "$f072_bak_dir/rtc-bkp.bin"; fi
 
-dfu-util -l   # STOP unless path="$dfu_port" has alt=0 "@Internal Flash .../64*02Kg"
-dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:131072 -U "$f072_bak_dir/$f072_bak_name"
-dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:131072 -U "$f072_bak_dir/$f072_read2"
+dfu_serial=$(python3 - "$dfu_port" <<'PY'
+import re, subprocess, sys
+port = sys.argv[1]
+out = subprocess.check_output(["dfu-util", "-l"], text=True)
+hits = [l for l in out.splitlines() if "[0483:df11]" in l and "alt=0," in l and re.search(rf'path="{re.escape(port)}"', l)]
+if len(hits) != 1:
+    sys.exit(f"Expected 1 alt=0 Internal Flash on path={port!r}, got {len(hits)}: {hits}")
+l = hits[0]
+mg = re.search(r'name="@Internal Flash\s*/(0x[0-9a-fA-F]+)/(\d+)\*(\d+)([KM])?[a-zA-Z]*"', l)
+if not mg or int(mg.group(1), 16) != 0x08000000:
+    sys.exit(f"Unexpected DfuSe geometry: {l!r}")
+total = int(mg.group(2)) * int(mg.group(3)) * {"": 1, "K": 1024, "M": 1048576}[mg.group(4) or ""]
+if total != 131072:
+    sys.exit(f"Refusing non-F072 geometry ({total} B != 131072 B): {l!r}")
+ms = re.search(r'serial="([^"]+)"', l)
+if not ms or not ms.group(1):
+    sys.exit(f"Missing DFU USB serial on {l!r}")
+print(ms.group(1))
+PY
+)
+
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000:131072 -U "$f072_bak_dir/$f072_bak_name"
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000:131072 -U "$f072_bak_dir/$f072_read2"
 cmp "$f072_bak_dir/$f072_bak_name" "$f072_bak_dir/$f072_read2"
 rm -f "$f072_bak_dir/$f072_read2"
 (
   cd "$f072_bak_dir"
   test "$(wc -c < "$f072_bak_name")" -eq 131072
   sha256sum -- "$f072_bak_name" > "$f072_bak_name.sha256"
-  chmod a-w "$f072_bak_name" "$f072_bak_name.sha256"
+  bak_sha=$(sha256sum -- "$f072_bak_name" | awk '{print $1}')
+  stg_sha=$(dd if="$f072_bak_name" bs=1 skip=$((0x18000)) count=32768 status=none | sha256sum | awk '{print $1}')
+  {
+    printf 'unit=%s\n' "$f072_serial"
+    printf 'dfu_port=%s\n' "$dfu_port"
+    printf 'dfu_serial=%s\n' "$dfu_serial"
+    printf 'geometry_bytes=131072\n'
+    printf 'backup_name=%s\n' "$f072_bak_name"
+    printf 'backup_sha256=%s\n' "$bak_sha"
+    printf 'storage_sha256=%s\n' "$stg_sha"
+    printf 'runtime_version=%s\n' "$runtime_version"
+    printf 'runtime_info=%s\n' "$runtime_info"
+    printf 'active_slot=%s\n' "$active_slot"
+    printf 'rtc_policy=%s\n' "$rtc_policy"
+  } > "$f072_bak_name.unit"
+  chmod a-w "$f072_bak_name" "$f072_bak_name.sha256" "$f072_bak_name.unit"
   sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
   sha256sum --strict -c "$f072_bak_name.sha256"
+  printf '%s  %s[0x18000..0x20000]\n' "$stg_sha" "$f072_bak_name" | tee baseline-storage.sha256
 )
-# Record storage region digest (for bench serial 400 compare against §7 16d85628... / full eed19df3...)
-dd if="$f072_bak_dir/$f072_bak_name" bs=1 skip=$((0x18000)) count=32768 status=none | sha256sum | tee "$f072_bak_dir/baseline-storage.sha256"
 ```
-3. **Authorized write (`27,160 B` app window) & readback of BOTH app and `32,768 B` storage (`0x08018000..0x0801FFFF`):**
+3. **Authorized write (`27,160 B` app window) — verifies geometry, unit manifest & live pre-write `cmp`, then reads back BOTH app & `32,768 B` storage:**
 ```bash
 set -euo pipefail
 F072_PREFLIGHT_ROOT="${F072_PREFLIGHT_ROOT:-$HOME/.cache/build/nanovna-rust-port/f072-headless-preflight}"
 headless_bin="$F072_PREFLIGHT_ROOT/headless-f072.bin"
-[[ -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
+[[ -n "${f072_serial:-}" && -n "${dfu_port:-}" && -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
 (
   cd "$f072_bak_dir"
-  test -f "$f072_bak_name" && test -f "$f072_bak_name.sha256"
+  test -f "$f072_bak_name" && test -f "$f072_bak_name.sha256" && test -f "$f072_bak_name.unit"
   test "$(wc -c < "$f072_bak_name")" -eq 131072
   sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
   sha256sum --strict -c "$f072_bak_name.sha256"
 )
-attempt_dir=$(mktemp -d "$f072_bak_dir/install.XXXXXXXX")
+dfu_serial=$(python3 - "$f072_bak_dir/$f072_bak_name.unit" "$f072_serial" "$dfu_port" "$f072_bak_name" "$f072_bak_dir/$f072_bak_name" <<'PY'
+import hashlib, re, subprocess, sys
+unit_p, want_u, port, want_name, bak_p = sys.argv[1:6]
+kv = dict(line.split("=", 1) for line in open(unit_p).read().splitlines() if "=" in line)
+actual_sha = hashlib.sha256(open(bak_p, "rb").read()).hexdigest()
+if kv.get("unit") != want_u or kv.get("dfu_port") != port or kv.get("geometry_bytes") != "131072" \
+   or kv.get("backup_name") != want_name or kv.get("backup_sha256") != actual_sha \
+   or kv.get("rtc_policy") not in ("swd-rtc-bkp", "f072-flash-only") or not kv.get("dfu_serial"):
+    sys.exit(f"Unit manifest mismatch against target {want_u}/{port}: {kv}")
+out = subprocess.check_output(["dfu-util", "-l"], text=True)
+hits = [l for l in out.splitlines() if "[0483:df11]" in l and "alt=0," in l and re.search(rf'path="{re.escape(port)}"', l)]
+if len(hits) != 1:
+    sys.exit(f"Expected 1 alt=0 Internal Flash on path={port!r}, got {len(hits)}: {hits}")
+l = hits[0]
+ms = re.search(r'serial="([^"]+)"', l)
+mg = re.search(r'name="@Internal Flash\s*/(0x[0-9a-fA-F]+)/(\d+)\*(\d+)([KM])?[a-zA-Z]*"', l)
+total = int(mg.group(2)) * int(mg.group(3)) * {"": 1, "K": 1024, "M": 1048576}[mg.group(4) or ""] if mg else -1
+if not ms or ms.group(1) != kv["dfu_serial"] or not mg or int(mg.group(1), 16) != 0x08000000 or total != 131072:
+    sys.exit(f"Live DFU identity/geometry mismatch (expected 131072 B serial={kv['dfu_serial']}): {l!r}")
+print(kv["dfu_serial"])
+PY
+)
 printf '%s  %s\n' \
   '71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311' "$headless_bin" \
   | sha256sum --strict -c -
-dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000 -D "$headless_bin"
-dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:27160 -U "$attempt_dir/postflash-app.bin"
-dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08018000:32768 -U "$attempt_dir/postflash-storage.bin"
+attempt_dir=$(mktemp -d "$f072_bak_dir/install.XXXXXXXX")
+# On first install (or after §8.5 full restore), require live flash matches the unit-bound backup before erasing!
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000:131072 -U "$attempt_dir/preinstall-live.bin"
+cmp "$f072_bak_dir/$f072_bak_name" "$attempt_dir/preinstall-live.bin"
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000 -D "$headless_bin"
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000:27160 -U "$attempt_dir/postflash-app.bin"
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08018000:32768 -U "$attempt_dir/postflash-storage.bin"
 printf '%s  %s\n' \
   '71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311' "$attempt_dir/postflash-app.bin" \
   | sha256sum --strict -c -
@@ -497,28 +564,62 @@ Because `LinkedF072` emulates USB CDC queues, ADC/I2S codec tones, I2C ACK/NACKs
 1. **Wire `v1` version & calibrated dual-channel sweeps (with `nanovna-serial` wheel in clean Python `>= 3.10` venv, exclusive CDC port):**
    - `nanovna-serial --port "$cdc_port" version` -> prints `1.2.50-h1` (`HELLO` `max_points = 101`).
    - `nanovna-serial --port "$cdc_port" sweep 1000000 5000000 101 > "$attempt_dir/sweep.csv"` -> header `frequency_hz,s11_real,s11_imag,s21_real,s21_imag`, `101` finite rows, distinct `s11` and `s21`.
-   - Using `NanoVNA.open(cdc_port, timeout=10)`, verify `1`, `9`, and `101` points over calibrated `50 kHz..900 MHz` (`slot 0` or RTC-selected slot at `0x08018000`) and full `600 Hz..2 GHz` bounds, plus local/`DeviceError(2)` rejection on invalid args (`count=0|102`, `start > stop`).
-2. **Physical USB & disconnect handling (`UNQUALIFIED` offline):** Real `0483:5740` CDC enumeration, no host `ModemManager` port contention, mid-sweep USB cable disconnect (`TransportError`/`ResponseTimeout` cleanly aborting without partial sweep return, close + reopen + new `HELLO`/`SWEEP`), `WRITE_TIMEOUT` (`100 ms`) stall recovery, and `DeviceError(3)` busy behavior under overlapping client requests.
-3. **Physical RF accuracy (`UNQUALIFIED` offline):** Compare headless `v1` `s11`/`s21` against stock C `cb6427c` (`H.bin`) across verified SMA OSLT / check standards on the same active calibration slot (`0x08018000`), verifying harmonic transitions (`threshold`) and real ADC/Si5351 signal behavior.
-4. **Physical ROM DFU recovery without wire `reset dfu` (`UNQUALIFIED` offline):** Because wire `v1` omits `reset dfu` and `--features headless` omits the ASCII shell, prove on hardware that holding **center lever push (`PA2`, released on DFU enumeration)** at power-on and/or asserting PCB **`BOOT0`** cleanly returns the flashed F072 headless unit to STM32 ROM DFU (`0483:df11`, `64*02Kg`) for restore.
+   - Using `NanoVNA.open(cdc_port, timeout=10)`, verify `1`, `9`, and `101` points over calibrated `50 kHz..900 MHz` on the unit's captured `active_slot` (`0..4` from RTC backup word `0`, address `0x08018000 + slot * 0x1800`, `rust/crates/vna-core/src/app/settings.rs:130-159`, `rust/crates/vna-core/src/storage/mod.rs:62-67`) & verified `cal`, and full `600 Hz..2 GHz` bounds, plus local/`DeviceError(2)` rejection on invalid args (`count=0|102`, `start > stop`).
+2. **Physical USB, disconnect handling & pipelined `BUSY (3)` (`UNQUALIFIED` offline):** Real `0483:5740` CDC enumeration, no host `ModemManager` port contention, mid-sweep USB cable disconnect (`TransportError`/`ResponseTimeout` cleanly aborting without partial sweep return, close + reopen + new `HELLO`/`SWEEP`), and `WRITE_TIMEOUT` (`100 ms`) stall recovery. Test `DeviceError(3)` (`BUSY`) by sending two pipelined `v1` COBS frames with distinct `request_id`s (`SWEEP` then `HELLO` or `SWEEP`) on **one raw owned `SerialStream` (`serial.Serial`)** (not `NanoVNA`, which acquires `self._lock` and serializes `.hello()`/`.sweep()`, `tools/nanovna-serial/src/nanovna_serial/client.py:86-95,151-178`; cf. `rust/checks/headless_interop.py:104-109`).
+3. **Physical RF accuracy (`UNQUALIFIED` offline):** Compare headless `v1` `s11`/`s21` against stock C `cb6427c` (`H.bin`) / the unit's captured baseline across verified SMA OSLT / check standards on that same recorded `active_slot` (`0x08018000 + slot * 0x1800`) and calibration, verifying harmonic transitions (`threshold`) and real ADC/Si5351 signal behavior.
+4. **Physical ROM DFU recovery without wire `reset dfu` (`UNQUALIFIED` offline):** Because wire `v1` omits `reset dfu` and `--features headless` omits the ASCII shell, prove on hardware both recovery paths (`NANOVNA_STM32_F072/board.c:65-82,95-108`, where `needDFU()` spins `while (GPIOA->IDR & (1<<GPIOA_PUSH)) {}` before `__set_MSP(0x20002250)` and jumping to `0x1FFFC800`):
+   - **Normal flash-reachable path (`PA2` center lever):** Hold `PA2` center lever high through power-on/reset sampling, **release** `PA2` so `needDFU()` exits the loop and jumps to `0x1FFFC800`, and **then** wait for `0483:df11` ROM enumeration (`dfu-util -l` passing the numeric `131072 B` `@Internal Flash` check; archived physical logs do not preserve literal `64*02Kg` vs `64*2Kg` formatting).
+   - **Bricked / pre-`__early_init` hardware path (`BOOT0`):** For images that fail before `__early_init`, bridge inspected PCB **`BOOT0`** to **`VDD`** through power-on/reset so STM32 hardware boots directly into `0x1FFFC800` (`0483:df11`), then clear the strap after restore.
 
-### 8.5 F072 full `131,072 B` restore plan & failure boundaries
-Apply the §2.3 boundaries to F072 (`131,072 B` target): **pre-write abort** leaves flash untouched (no write needed); **corrupt/mismatched backup or wrong basename/size** aborts before erase/write; **any interrupted write, failed `postflash` app/storage comparison, failed bench check, or end of session** requires full `131,072 B` restore from the immutable verified backup (`H.bin` `87858bc2...` restores app `0x08000000..0x08017FFF` only, not `0x08018000..` storage):
+### 8.5 F072 full `131,072 B` internal-flash restore plan & failure boundaries
+Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`): **pre-write abort** leaves flash untouched (no write needed); **corrupt/mismatched backup, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong geometry, or wrong basename/size** aborts before erase/write; **any interrupted write, failed `postflash` app/storage comparison, failed bench check, or end of session** requires full `131,072 B` restore from the unit-bound immutable verified backup (`H.bin` `87858bc2...` restores app `0x08000000..0x08017FFF` only, not `0x08018000..` storage), plus enforcing the unit's `rtc_policy` (`swd-rtc-bkp` restores/verifies `RTC->BKP0R..4R` + calendar; explicit `f072-flash-only` requires re-applying remembered settings and `time` after stock restore):
 ```bash
 set -euo pipefail
 [[ -n "${f072_bak_dir:-}" && -n "${f072_bak_name:-}" && "$f072_bak_name" != */* && "$f072_bak_name" != .* ]]
+[[ -n "${f072_serial:-}" && -n "${dfu_port:-}" && -n "${dfu_serial:-}" && -n "${f072_rtc_policy:-}" ]]
+python3 - "$dfu_port" "$dfu_serial" <<'PY'
+import re, subprocess, sys
+port, serial = sys.argv[1:3]
+out = subprocess.check_output(["dfu-util", "-l"], text=True)
+hits = [l for l in out.splitlines() if "[0483:df11]" in l and "alt=0," in l and re.search(rf'path="{re.escape(port)}"', l)]
+if len(hits) != 1:
+    sys.exit(f"expected 1 F072 Internal Flash target on path={port!r}, got {len(hits)}: {hits}")
+l = hits[0]
+ms = re.search(r'serial="([^"]+)"', l)
+if not ms or ms.group(1) != serial:
+    sys.exit(f"dfu serial mismatch (expected {serial!r}): {l!r}")
+mg = re.search(r'name="@Internal Flash\s*/(0x[0-9a-fA-F]+)/(\d+)\*(\d+)([KM])?[a-zA-Z]*"', l)
+total = int(mg.group(2)) * int(mg.group(3)) * {"": 1, "K": 1024, "M": 1048576}[mg.group(4) or ""] if mg else -1
+if not mg or int(mg.group(1), 16) != 0x08000000 or total != 131072:
+    sys.exit(f"refusing restore: geometry {total} B != 131072 B ({l!r})")
+PY
 (
   cd "$f072_bak_dir"
-  test -f "$f072_bak_name" && test -f "$f072_bak_name.sha256"
+  test -f "$f072_bak_name" && test -f "$f072_bak_name.sha256" && test -f "$f072_bak_name.unit"
   test "$(wc -c < "$f072_bak_name")" -eq 131072
   sha256sum -- "$f072_bak_name" | cmp - "$f072_bak_name.sha256"
   sha256sum --strict -c "$f072_bak_name.sha256"
+  bak_sha=$(awk '{print $1}' "$f072_bak_name.sha256")
+  python3 - "$f072_serial" "$dfu_port" "$dfu_serial" "$f072_bak_name" "$bak_sha" "$f072_rtc_policy" <<'PY'
+import sys
+want_u, port, serial, name, sha, rtc = sys.argv[1:7]
+kv = dict(line.split("=", 1) for line in open(name + ".unit").read().splitlines() if "=" in line)
+for k, v in [("unit", want_u), ("dfu_port", port), ("dfu_serial", serial), ("backup_name", name), ("backup_sha256", sha), ("rtc_policy", rtc)]:
+    if kv.get(k) != v:
+        sys.exit(f".unit mismatch on {k}: {kv.get(k)!r} != {v!r}")
+if kv.get("rtc_policy") not in ("swd-rtc-bkp", "f072-flash-only"):
+    sys.exit(f"invalid rtc_policy in .unit: {kv.get('rtc_policy')!r}")
+if kv.get("geometry_bytes") != "131072":
+    sys.exit(f"unexpected geometry_bytes: {kv.get('geometry_bytes')!r}")
+PY
 )
 restore_dir=$(mktemp -d "$f072_bak_dir/restore.XXXXXXXX")
-dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000 -D "$f072_bak_dir/$f072_bak_name"
-dfu-util -d 0483:df11 -p "$dfu_port" -a 0 -s 0x08000000:131072 -U "$restore_dir/restored-full.bin"
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000 -D "$f072_bak_dir/$f072_bak_name"
+dfu-util -d 0483:df11 -p "$dfu_port" -S "$dfu_serial" -a 0 -s 0x08000000:131072 -U "$restore_dir/restored-full.bin"
 cmp "$f072_bak_dir/$f072_bak_name" "$restore_dir/restored-full.bin"
-# Hold in DFU on cmp mismatch and retry into a fresh $restore_dir.
-# Only AFTER full 131,072 B cmp passes: perform physical OFF/ON power cycle (BOOT0 normal / lever released),
-# then confirm stock C restoration (`info` reports Version 1.2.50 STM32F072xB, LCD active, `cal`/`sweep` & storage match).
+# Hold in DFU on cmp mismatch and retry into a fresh $restore_dir (and retry aborted installs only AFTER full restore passes).
+# Only AFTER full 131,072 B cmp passes: perform physical OFF/ON power cycle (BOOT0 normal / PA2 lever released),
+# confirm stock C `version` & `info` match the captured `runtime_version`/`runtime_info` in `"$f072_bak_name.unit"`
+# (archived `arch-bench-3602` original reports `1.2.50`; later physical C `4837afc` reported `1.2.50-h1`), active LCD,
+# `cal`/`sweep` & storage match, and complete the selected `rtc_policy` (`RTC->BKP0R..4R` verify or re-apply settings/`time`).
 ```
