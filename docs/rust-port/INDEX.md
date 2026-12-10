@@ -1,5 +1,7 @@
 # Rust port campaign index
 
+**Archon bench update, 2026-12-10.** The owner authorized flashing the headless F072 on Archon. Unit 400 now runs the verified headless image and has returned physical 1-, 9- and 101-point sweeps. The offline campaign snapshot below predates this run. [Bench evidence, §8.4](HARDWARE-HANDOFF.md#84-bench-checks-required-on-physical-f072-nanovna-serial-v1--unmodeled-hardware)
+
 **Latest status page:** https://artifact.harm.org/whs2dv/index.html (public snapshot, 2026-12-10 02:26 PST)
 
 Cairn campaign: `nanovna-rust-port`. Lead: `role/nanovna-rust-port/root`.
