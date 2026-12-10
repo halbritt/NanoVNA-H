@@ -1,0 +1,215 @@
+# nanovna-h4-embassy — draft Embassy board package (L3 skeleton)
+
+Status: skeleton for probes P6 (done, see below) and P3 (not yet
+linkable). This package is **not** a member of the `rust/` workspace
+(`Cargo.toml` carries an empty `[workspace]` table), no `rust/run` build
+verb builds it, and the retained `nanovna-h4` entrypoint is untouched.
+L1 wires it into the workspace when the Embassy dependency pins land.
+
+## Contents and provenance
+
+| File | Role | Derived from |
+|---|---|---|
+| `link_f303.x` | Draft M1 linker script | `NANOVNA_STM32_F303/STM32F303xC.ld:20-38,92-95` as patched by `rust/boards/build.rs:124-176`; plan M1 |
+| `invariants.ld` | Link-time layout asserts | `rust/backend/invariants.ld:2-11`, ported below |
+| `src/lib.rs` | Layout-bearing statics only | `GRAPH` (`rust/boards/nanovna-h/instrument.rs:121`), `spi_buffer` (`rust/boards/retained.rs:104`), `audio_dma` (`rust/backend/board_glue.c:18`) |
+| `build.rs` | Copies the scripts to `OUT_DIR`, adds `-L`; `-T` wiring switches on when `src/main.rs` exists | cortex-m-rt convention; retained forces at `rust/boards/build.rs:194-208` |
+
+## Linker layout vs the retained patched script
+
+Memory windows are identical in effect:
+
+- `flash0`: retained `142k @ 0x08000000` (`STM32F303xC.ld:22`) is
+  145,408 B; the draft writes `len = 145408`.
+- `flash7`: retained `0x0801C800` (`STM32F303xC.ld:29`) is rewritten to
+  `0x08023800` by `rust/boards/build.rs:137`; the draft starts there.
+  Both give saved data `0x08023800..0x08040000` (7×16 KiB + 2 KiB config,
+  `hardware.h:191,208-213`). There is no extra "gap" (FEASIBILITY C8).
+- `ram0`: retained `40k` is shortened to `0x9ffc` by
+  `rust/boards/build.rs:130` to exclude the DFU word at `0x20009FFC`;
+  the draft uses `0x9ffc` directly.
+- `ram4`: `8k @ 0x10000000` unchanged (`STM32F303xC.ld:34`).
+
+Invariant diff, line by line (`rust/backend/invariants.ld` → this dir):
+
+| Retained line | Draft | Change |
+|---|---|---|
+| 2 flash windows contiguous | same | none |
+| 3 `.data` LMA ≤ saved data | same | none — this is P6 case (a) |
+| 4 `__ram0_free__` below DFU | same | symbol now defined in `link_f303.x` after `.uninit` instead of ChibiOS `rules_data.ld` |
+| 5–6 `spi_buffer` aligned, in DMA SRAM | same | none — fires in P6 case (b) |
+| 8 `audio_dma` aligned, in main SRAM | same | none |
+| 9–11 SPI staging bytes in main SRAM | same | none |
+| 7 `__vna_runtime_selected` must exist | **inverted**: must NOT exist | the wrapper defines it only for retained links (`rust/backend/retained-lld:23-24`); its presence here means a retained object reached the Embassy link |
+| — | `.ccmram` GRAPH-only, `GRAPH` first and 8,062 B inside `ram4` | new; `.ccmram` captures every other `.ccmram*` input so the test is exact — P6 cases (b),(c) |
+| — | `__stack_base__ == ORIGIN(ram0)`, stack non-empty, end 8-aligned | new; replaces ChibiOS `.mstack`/`.pstack` (NOLOAD-patched at `rust/boards/build.rs:166-174`) with one `.stack` |
+| — | `config`, if defined, in main SRAM (116 B) | partial, see below |
+
+Retained behaviour **not reproduced**, and where it must come back:
+
+1. `config == T13_APP + AppState::CONFIG_OFFSET` cannot be a linker
+   assert: `T13_APP` is a mangled Rust static. The retained build never
+   asserted it in the linker either; it is an assembler `.set` in
+   `rust/boards/nanovna-h/instrument.rs:127` over the const at
+   `rust/crates/vna-core/src/app/mod.rs:136`. The Embassy board crate
+   must repeat that `.set` (M6 wiring, plan §3.1 table). The draft only
+   checks a defined `config` lands in main SRAM.
+2. Separate MSP/PSP stacks, heap section and ChibiOS RAM-init tables
+   are gone by design (single-MSP, plan §3.1). `size-report` still reads
+   `__process_stack_*`/`__main_stack_*` (`rust/checks/size-report:63-64`),
+   so the draft aliases them (PSP = 0) until L1/L9 teach it
+   `__stack_base__`/`__stack_end__` plus provenance.
+3. Entry is still ChibiOS `Reset_Handler` with `--wrap=Vector78`
+   (`rust/boards/build.rs:178-183`) in the retained build. The draft
+   emits a vector table whose first word is `__stack_end__` and expects
+   cortex-m-rt sections, but the names are unverified against the
+   pinned cortex-m-rt 0.7.7 and there is no `__pre_init` yet (stack
+   paint `0x55555555`, CCM zero). That is L4/M1, and until it lands the
+   FEASIBILITY P6 clause "GRAPH reads zero after pre_init" is unproven.
+4. `.stack` size is the 4 KiB placeholder from plan §3.3
+   (`PROVIDE(__stack_size__ = 0x1000)`), not the P4 `bound.py` result.
+5. The F072-only A24 budget assert (`rust/boards/build.rs:157`) has no
+   H4 counterpart, correctly.
+
+## Parallel split: plan of record
+
+Problem: `rust/.cargo/config.toml:5-7` hard-codes
+`linker = "backend/retained-lld"` for `thumbv7em-none-eabihf`, but the
+plan wants Embassy binaries on plain `rust-lld` and retained binaries
+on the wrapper, green on every commit.
+
+**Chosen mechanism (Phase A, until retained deletion at M9): keep the
+config; rely on the wrapper already being conditional.**
+`rust/backend/retained-lld:10-24` only changes behaviour when an
+argument is named `libretained.a`: it then strips
+`libcompiler_builtins-*.rlib` (so ARM libgcc wins) and appends
+`--defsym=__vna_runtime_selected=1`. With no `libretained.a` on the
+line it is a byte-for-byte passthrough to the pinned `rust-lld`
+(`retained-lld:36-37`). So an Embassy binary built under today's config
+already links with effective `rust-lld` semantics, keeps
+compiler-builtins (which Embassy wants; it links no libgcc), and the
+two invariant files cross-check the marker in opposite directions
+(retained `invariants.ld:7` requires it, this dir forbids it), so a
+mixed link fails loudly instead of silently. Evidence: P6 runs the
+same positive link through raw `rust-lld` and through
+`backend/retained-lld`; both pass.
+
+Binding constraints that make Phase A sound:
+
+- The Embassy FatFs C archive (Q4/L8) must **not** be named
+  `libretained.a`; use e.g. `libfatfs-embassy.a`, or the wrapper will
+  strip compiler-builtins and trip the marker assert — which is the
+  intended loud failure, not a silent wrong link.
+- No Embassy object may come from `rust/backend/Makefile`
+  `retained-objects`; the marker assert enforces the observable half.
+
+**Phase B (M9, after M8 hardware passes):** delete the retained
+packages and the wrapper, set `linker = "rust-lld"` in
+`rust/.cargo/config.toml`, drop the marker asserts. No intermediate
+state is needed.
+
+Rejected alternatives: a per-package `.cargo/config.toml` (Cargo
+discovers config from the working directory, so it silently stops
+applying when a verb runs from `rust/`); `RUSTFLAGS=-C linker=...` in a
+run verb (precedence against target config is order-dependent and
+invisible to `size-report` provenance); a custom JSON target (forks
+every existing command and fixture for one linker path).
+
+## P6 evidence (2026-12-10, this branch)
+
+`rust/checks/storage-boundary-embassy` (also `rust/run
+negative-embassy`) assembles small stubs and links them against
+`link_f303.x` + `invariants.ld` with the pinned `rust-lld`:
+
+```text
+PASS positive/rust-lld: linked
+PASS positive/retained-lld-passthrough: linked
+PASS layout GRAPH = 0x10000000
+PASS layout __stack_base__ = 0x20000000
+PASS layout __stack_end__ = 0x20001000
+PASS layout __ram0_end__ = 0x20009ffc
+PASS layout spi_buffer in main SRAM = 0x20001000
+PASS a/flash-crosses-0x08023800: rejected: firmware overlaps saved data
+PASS b/dma-buffer-in-ccmram: rejected: workspace must fit in DMA SRAM
+PASS c/non-graph-in-ccmram: rejected: .ccmram must contain only GRAPH
+P6: all Embassy linker cases behaved as required
+```
+
+All three plan cases fail loudly today. Case (a) is caught by the
+ported retained assert, not merely by region overflow. Case (b) is
+caught first by the retained `spi_buffer` SRAM assert (the GRAPH-only
+assert would also fire). Not yet covered: the Unicorn half of
+FEASIBILITY P6 (GRAPH zero after `pre_init`) — blocked on L4's
+`__pre_init`, item 3 above. The retained `checks/storage-boundary` is
+unchanged and still covers both retained boards.
+
+## P3 readiness: what is still missing
+
+The P3 command (plan M0) is:
+
+```sh
+cd rust && cargo build --locked --release --target thumbv7em-none-eabihf \
+    -p nanovna-h4-embassy --features instrument
+```
+
+It cannot run yet. Missing, in dependency order:
+
+1. **L1 pins.** No Embassy crate is in `rust/Cargo.toml` or
+   `rust/Cargo.lock` (workspace deps end at `cortex-m`/`critical-section`,
+   `rust/Cargo.toml:14-21`). Needed pins per plan M0:
+   `embassy-executor 0.10.0`, `embassy-stm32 0.6.0`
+   (`time-driver-tim4`, `tick-hz-1_000_000`), `embassy-time 0.5.2`,
+   `embassy-sync 0.8.0`, patched `embassy-usb 0.6.0` (L2/P1),
+   `embassy-futures 0.1.2`, `stm32-metapac 21.0.0`,
+   `cortex-m-rt 0.7.7`, plus one online `cargo fetch`
+   (`embassy-time-queue-utils`) so `--locked` works offline.
+2. **Workspace wiring.** Remove this package's `[workspace]` table, add
+   it to `rust/Cargo.toml` members, and make `instrument` mean
+   `dep:vna-app` as in `rust/boards/nanovna-h4/Cargo.toml:14-19`.
+3. **Board implementation with real call shapes** (FEASIBILITY P3):
+   every `vna-hal` trait implemented with production buffer sizes and
+   PAC register touches (return-default bodies allowed); the transport
+   slice (TIM7 `InterruptExecutor`, CDC-ACM, `BufferedUart`, rings)
+   from L5 over L2's patched USB; TIM2 board clock from L4. The byte
+   arrays in `src/lib.rs` are replaced by the real `GRAPH`, `T13_APP`
+   and the `config` `.set`.
+4. **Entry (L4).** `src/main.rs` with `#[cortex_m_rt::entry]`, the
+   assembly `__pre_init`, and a check of `link_f303.x` section names
+   against pinned cortex-m-rt 0.7.7. Adding `src/main.rs` switches on
+   the `-Tlink_f303.x` wiring in `build.rs`.
+5. **P4 stack size** replacing the 4 KiB `PROVIDE`, then re-check main
+   SRAM: `__ram0_end__ - __ram0_free__ >= 2,048 B` after the stack.
+6. **Size provenance (L1/L9)** so the P3 number is attributable to
+   package/target/features/linker kind.
+
+### P3 arithmetic template (fill at each milestone, plan M0/M3–M5)
+
+Ceiling: 145,408 − 10,240 reserve = **135,168 B**. Pass rule:
+`linked flash + remaining allowances <= 135,168`. Starting allowance
+total is **9,216 B**, so with everything outstanding the linked slice
+must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
+§3.3 current-cost figures at the 2× PAC re-implementation end:
+
+| Stub replaced by | Allowance (B) | Measured delta (B) | Remaining (B) |
+|---|---:|---:|---:|
+| I2C1 (L6) | 1,200 | — | 1,200 |
+| SPI1+DMA (L7) | 2,000 | — | 2,000 |
+| I2S/audio (L6) | 700 | — | 700 |
+| ADC/DAC/GPIO/EXTI (L7) | 1,400 | — | 1,400 |
+| RTC (L4) | 1,000 | — | 1,000 |
+| Flash port (L4) | 500 | — | 500 |
+| Clock/system/DFU (L4) | 800 | — | 800 |
+| Unassigned margin | 1,616 | — | 1,616 |
+| **Total** | **9,216** | | **9,216** |
+
+| Line | Value (B) |
+|---|---:|
+| Linked slice flash (P3 ELF, `size-report`) | — not yet linkable |
+| + remaining allowances | 9,216 |
+| = projection | — |
+| Ceiling | 135,168 |
+| Verdict (projection <= ceiling, slice <= 125,952 while 9,216 outstanding) | — |
+
+Each driver landing replaces its allowance with the measured
+release-link delta (same ELF before/after, map attached); the
+milestone fails if the projection exceeds 135,168 B at any step.
