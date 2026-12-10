@@ -4,6 +4,7 @@
 
 pub mod adapters;
 pub mod ffi;
+pub mod lcd_st7796s;
 pub mod limits;
 pub mod record;
 #[cfg(feature = "instrument")]
@@ -32,7 +33,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use vna_hal::board::{DisplayController, H};
+    use vna_hal::board::{DisplayController, H, H4};
     use vna_hal::{
         Address7, AudioBlock, AudioBlockSink, Cdc, Flash, GpioPin, I2c, I2cError, Monotonic,
         ProgramFlash, SpiBus, SpiMode, SpiTransaction, SystemControl, Ticks, Uart,
@@ -108,6 +109,68 @@ mod tests {
         });
         assert!(matches!(madctl_abort, Err(LimitExceeded::ModelError { model: "lcd_ili9341", .. })));
         assert!(lcd.borrow().error().is_some());
+    }
+
+    #[test]
+    fn lcd_st7796s_480x320_ramwr_ramrd_16bit_and_madctl_facts() {
+        let clock = Rc::new(SimClock::default());
+        let lcd = Rc::new(RefCell::new(LcdModel::new_st7796s(Some(0x28), 1024 * 1024)));
+        let raw_spi = SimDisplaySpi::new(lcd.clone(), clock.clone());
+        let mut spi = TimedSpi::new(raw_spi, clock.virtual_clock(), &H4);
+        let mut reset = SimLcdResetPin::new(lcd.clone());
+
+        assert_eq!(lcd.borrow().width(), 480);
+        assert_eq!(lcd.borrow().height(), 320);
+
+        // Write pixels strictly outside F072's 320x240 bounds: x=478..479, y=319.
+        reset.set_high(false);
+        reset.set_high(true);
+        {
+            let mut tx = spi.select(SpiMode::DisplayWrite);
+            tx.set_display_data(false); tx.write(&[0x36]);
+            tx.set_display_data(true);  tx.write(&[0x28]);
+            tx.set_display_data(false); tx.write(&[0x2A]);
+            tx.set_display_data(true);  tx.write(&[0x01, 0xDE, 0x01, 0xDF]); // x=478..479
+            tx.set_display_data(false); tx.write(&[0x2B]);
+            tx.set_display_data(true);  tx.write(&[0x01, 0x3F, 0x01, 0x3F]); // y=319..319
+            tx.set_display_data(false); tx.write(&[0x2C]);
+            tx.set_display_data(true);  tx.fill(0xF800, 1);
+            tx.fill(0x07E0, 1);
+        }
+        assert!(lcd.borrow().error().is_none());
+        let fb = lcd.borrow().frame_bytes();
+        assert_eq!(fb.len(), 480 * 320 * 2);
+        let off = (319 * 480 + 478) * 2;
+        assert_eq!(&fb[off..off + 4], &[0xF8, 0x00, 0x07, 0xE0]);
+
+        // ST7796S RAMRD datasheet fact: 1 dummy byte + 2 raw RGB565 bytes per pixel.
+        let mut readback = [0u8; 5];
+        {
+            let mut tx = spi.select(SpiMode::DisplayRead(DisplayController::St7796s));
+            tx.set_display_data(false); tx.write(&[0x2E]);
+            tx.set_display_data(true);  tx.read(&mut readback);
+        }
+        assert_eq!(&readback[1..5], &[0xF8, 0x00, 0x07, 0xE0]);
+
+        // Wrong MADCTL must abort via SimAbort(ModelError).
+        let madctl_abort = catch_sim_abort(|| {
+            let mut tx = spi.select(SpiMode::DisplayWrite);
+            tx.set_display_data(false); tx.write(&[0x36]);
+            tx.set_display_data(true);  tx.write(&[0x48]);
+        });
+        assert!(matches!(madctl_abort, Err(LimitExceeded::ModelError { model: "lcd_st7796s", .. })));
+        assert!(lcd.borrow().error().is_some());
+
+        // Trace cap abort must fire without partial trace lines.
+        let tiny_lcd = Rc::new(RefCell::new(LcdModel::new_st7796s(Some(0x28), 8)));
+        let mut tiny_spi = SimDisplaySpi::new(tiny_lcd, clock);
+        let cap_abort = catch_sim_abort(|| {
+            let mut tx = tiny_spi.select(SpiMode::DisplayWrite);
+            tx.set_display_data(false); tx.write(&[0x36]);
+            tx.set_display_data(true);  tx.write(&[0x28]);
+            tx.set_display_data(false); tx.write(&[0x01]);
+        });
+        assert!(matches!(cap_abort, Err(LimitExceeded::TraceBytes { kind: "lcd", .. })));
     }
 
     #[test]

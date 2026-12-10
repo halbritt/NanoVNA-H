@@ -1,0 +1,48 @@
+nanovna-scenario 1
+scenario S0_h4
+board F303
+dut tone refl=0.5 trans=0.8
+
+frame boot
+run until console-wait
+run for 1s
+
+send "info\r"
+run until console-wait
+
+send "sweep 10000000 12000000 401\r"
+run until console-wait
+send "sweep\r"
+run until console-wait
+expect-reply "10000000 12000000 401\r\n"
+
+send "scan 10000000 12000000 401 7\r"
+run until console-wait
+expect-magnitude scan s11=0.5 s21=0.8 tol=1e-4
+
+send "data 0\r"
+run until console-wait
+expect-magnitude data s=0.5 points=401 tol=1e-4
+
+send "data 1\r"
+run until console-wait
+expect-magnitude data s=0.8 points=401 tol=1e-4
+
+run for 500ms
+frame main
+
+send "capture\r"
+run until console-wait
+expect-capture
+
+send "save 6\r"
+run until console-wait
+expect-reply ""
+expect-flash record at=0x0803b800 size=16252 magic=0x434f4e54
+
+send "saveconfig\r"
+run until console-wait
+expect-reply "Config saved\r\n"
+expect-flash record at=0x0803f800 size=116 magic=0x434f4e56
+
+end

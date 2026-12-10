@@ -1033,15 +1033,37 @@ impl AdcWatchdog for SimAdc {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DacSnapshot {
+    pub last_channel: Option<u8>,
+    pub last_code: u16,
+    pub writes: u64,
+}
+
 #[derive(Default)]
 pub struct SimDac {
     pub last_code: u16,
+    snapshot: Option<Rc<Cell<DacSnapshot>>>,
+}
+
+impl SimDac {
+    pub fn with_snapshot(snapshot: Rc<Cell<DacSnapshot>>) -> Self {
+        Self { last_code: 0, snapshot: Some(snapshot) }
+    }
 }
 
 impl Dac for SimDac {
     type Channel = u8;
-    fn write(&mut self, _channel: Self::Channel, code: u16) {
-        self.last_code = code & 0x0FFF;
+    fn write(&mut self, channel: Self::Channel, code: u16) {
+        let masked = code & 0x0FFF;
+        self.last_code = masked;
+        if let Some(snap) = &self.snapshot {
+            let mut s = snap.get();
+            s.last_channel = Some(channel);
+            s.last_code = masked;
+            s.writes = s.writes.saturating_add(1);
+            snap.set(s);
+        }
     }
 }
 

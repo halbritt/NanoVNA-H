@@ -4,6 +4,7 @@
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::NonNull;
 
+use crate::lcd_st7796s::St7796sModel;
 use crate::limits::LimitExceeded;
 
 unsafe extern "C" {
@@ -234,15 +235,19 @@ impl Drop for I2cBusModel {
 pub const LCD_F072_WIDTH: usize = 320;
 pub const LCD_F072_HEIGHT: usize = 240;
 pub const LCD_F072_FRAME_BYTES: usize = LCD_F072_WIDTH * LCD_F072_HEIGHT * 2;
+pub use crate::lcd_st7796s::{
+    LCD_F303_FRAME_BYTES as LCD_H4_FRAME_BYTES, LCD_F303_HEIGHT as LCD_H4_HEIGHT,
+    LCD_F303_WIDTH as LCD_H4_WIDTH,
+};
 
-pub struct LcdModel {
+struct Ili9341Model {
     ptr: NonNull<c_void>,
     max_trace_bytes: usize,
     limit_hit: Option<LimitExceeded>,
 }
 
-impl LcdModel {
-    pub fn new(madctl_expected: Option<u8>, max_trace_bytes: usize) -> Self {
+impl Ili9341Model {
+    fn new(madctl_expected: Option<u8>, max_trace_bytes: usize) -> Self {
         let exp = madctl_expected.map_or(-1, c_int::from);
         // SAFETY: `shim_lcd_new` allocates and initializes an owned `lcd_ili9341`.
         let ptr = NonNull::new(unsafe { shim_lcd_new(exp, max_trace_bytes) }).expect("lcd_ili9341 alloc");
@@ -267,31 +272,31 @@ impl LcdModel {
         }
         Ok(())
     }
-    pub fn xfer(&mut self, tick: u64, data: bool, mosi: u8) -> Result<u8, LimitExceeded> {
+    fn xfer(&mut self, tick: u64, data: bool, mosi: u8) -> Result<u8, LimitExceeded> {
         // SAFETY: `self.ptr` is exclusively owned and initialized.
         let r = unsafe { shim_lcd_xfer(self.ptr.as_ptr(), tick, c_int::from(data), mosi) };
         self.check_c_error()?;
         Ok(r)
     }
-    pub fn deselect(&mut self) -> Result<(), LimitExceeded> {
+    fn deselect(&mut self) -> Result<(), LimitExceeded> {
         // SAFETY: `self.ptr` is exclusively owned and initialized.
         unsafe { shim_lcd_deselect(self.ptr.as_ptr()) };
         self.check_c_error()
     }
-    pub fn reset(&mut self) -> Result<(), LimitExceeded> {
+    fn reset(&mut self) -> Result<(), LimitExceeded> {
         // SAFETY: `self.ptr` is exclusively owned and initialized.
         unsafe { shim_lcd_reset(self.ptr.as_ptr()) };
         self.check_c_error()
     }
-    pub fn width(&self) -> usize {
+    fn width(&self) -> usize {
         // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_lcd_width(self.ptr.as_ptr()) }
     }
-    pub fn height(&self) -> usize {
+    fn height(&self) -> usize {
         // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_lcd_height(self.ptr.as_ptr()) }
     }
-    pub fn frame_bytes(&self) -> Vec<u8> {
+    fn frame_bytes(&self) -> Vec<u8> {
         // SAFETY: `self.ptr` is valid and initialized; C reports exact frame byte length.
         let len = unsafe { shim_lcd_frame_len(self.ptr.as_ptr()) };
         let mut out = vec![0u8; len];
@@ -299,34 +304,116 @@ impl LcdModel {
         unsafe { shim_lcd_frame_bytes(self.ptr.as_ptr(), out.as_mut_ptr()) };
         out
     }
-    pub fn error(&self) -> Option<String> {
+    fn error(&self) -> Option<String> {
         // SAFETY: `shim_lcd_error` returns null or a valid static/model NUL-terminated string.
         unsafe { opt_c_error(shim_lcd_error(self.ptr.as_ptr())) }
     }
-    pub fn trace_bytes(&self) -> &[u8] {
+    fn trace_bytes(&self) -> &[u8] {
         let mut len = 0usize;
         // SAFETY: `self.ptr` is valid; `&mut len` is a valid out-pointer.
         let ptr = unsafe { shim_lcd_trace(self.ptr.as_ptr(), &mut len) };
         // SAFETY: returned buffer is owned by `self` and lives for `&self`.
         unsafe { slice_from_c_text(ptr, len) }
     }
-    pub fn commands(&self) -> u64 {
+    fn commands(&self) -> u64 {
         // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_lcd_commands(self.ptr.as_ptr()) }
     }
-    pub fn pixels_written(&self) -> u64 {
+    fn pixels_written(&self) -> u64 {
         // SAFETY: `self.ptr` is valid and initialized.
         unsafe { shim_lcd_pixels_written(self.ptr.as_ptr()) }
     }
-    pub fn limit_error(&self) -> Option<&LimitExceeded> {
+    fn limit_error(&self) -> Option<&LimitExceeded> {
         self.limit_hit.as_ref()
     }
 }
 
-impl Drop for LcdModel {
+impl Drop for Ili9341Model {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` was allocated by `shim_lcd_new` and is freed once.
         unsafe { shim_lcd_free(self.ptr.as_ptr()) };
+    }
+}
+
+enum LcdBackend {
+    Ili9341(Ili9341Model),
+    St7796s(St7796sModel),
+}
+
+pub struct LcdModel(LcdBackend);
+
+impl LcdModel {
+    pub fn new(madctl_expected: Option<u8>, max_trace_bytes: usize) -> Self {
+        Self(LcdBackend::Ili9341(Ili9341Model::new(madctl_expected, max_trace_bytes)))
+    }
+    pub fn new_st7796s(madctl_expected: Option<u8>, max_trace_bytes: usize) -> Self {
+        Self(LcdBackend::St7796s(St7796sModel::new(madctl_expected, max_trace_bytes)))
+    }
+    pub fn xfer(&mut self, tick: u64, data: bool, mosi: u8) -> Result<u8, LimitExceeded> {
+        match &mut self.0 {
+            LcdBackend::Ili9341(m) => m.xfer(tick, data, mosi),
+            LcdBackend::St7796s(m) => m.xfer(tick, data, mosi),
+        }
+    }
+    pub fn deselect(&mut self) -> Result<(), LimitExceeded> {
+        match &mut self.0 {
+            LcdBackend::Ili9341(m) => m.deselect(),
+            LcdBackend::St7796s(m) => m.deselect(),
+        }
+    }
+    pub fn reset(&mut self) -> Result<(), LimitExceeded> {
+        match &mut self.0 {
+            LcdBackend::Ili9341(m) => m.reset(),
+            LcdBackend::St7796s(m) => m.reset(),
+        }
+    }
+    pub fn width(&self) -> usize {
+        match &self.0 {
+            LcdBackend::Ili9341(m) => m.width(),
+            LcdBackend::St7796s(m) => m.width(),
+        }
+    }
+    pub fn height(&self) -> usize {
+        match &self.0 {
+            LcdBackend::Ili9341(m) => m.height(),
+            LcdBackend::St7796s(m) => m.height(),
+        }
+    }
+    pub fn frame_bytes(&self) -> Vec<u8> {
+        match &self.0 {
+            LcdBackend::Ili9341(m) => m.frame_bytes(),
+            LcdBackend::St7796s(m) => m.frame_bytes(),
+        }
+    }
+    pub fn error(&self) -> Option<String> {
+        match &self.0 {
+            LcdBackend::Ili9341(m) => m.error(),
+            LcdBackend::St7796s(m) => m.error(),
+        }
+    }
+    pub fn trace_bytes(&self) -> &[u8] {
+        match &self.0 {
+            LcdBackend::Ili9341(m) => m.trace_bytes(),
+            LcdBackend::St7796s(m) => m.trace_bytes(),
+        }
+    }
+    pub fn commands(&self) -> u64 {
+        match &self.0 {
+            LcdBackend::Ili9341(m) => m.commands(),
+            LcdBackend::St7796s(m) => m.commands(),
+        }
+    }
+    pub fn pixels_written(&self) -> u64 {
+        match &self.0 {
+            LcdBackend::Ili9341(m) => m.pixels_written(),
+            LcdBackend::St7796s(m) => m.pixels_written(),
+        }
+    }
+    pub fn limit_error(&self) -> Option<&LimitExceeded> {
+        match &self.0 {
+            LcdBackend::Ili9341(m) => m.limit_error(),
+            LcdBackend::St7796s(m) => m.limit_error(),
+        }
     }
 }
 

@@ -133,10 +133,16 @@ impl RecordBundle<'_> {
         fs::write(out_dir.join("SHA256SUMS"), &sums)
             .map_err(|e| format!("write SHA256SUMS: {e}"))?;
 
+        let float_note = if self.board == "F303" {
+            "Host x86-64 IEEE-754 floats; ARM F303 Cortex-M4F FPU bit-exactness is owned by T12 Unicorn"
+        } else {
+            "Host x86-64 IEEE-754 floats; ARM F072 libgcc bit-exactness is owned by T12 Unicorn"
+        };
         let manifest = format!(
-            "{{\n  \"board\": \"{}\",\n  \"exit_status\": {},\n  \"float_note\": \"Host x86-64 IEEE-754 floats; ARM F072 libgcc bit-exactness is owned by T12 Unicorn\",\n  \"limits\": {{\n    \"max_console_bytes\": {},\n    \"max_interrupts_per_directive\": {},\n    \"max_loop_steps\": {},\n    \"max_trace_bytes\": {},\n    \"max_virtual_ticks\": {}\n  }},\n  \"scenario\": \"{}\",\n  \"scenario_sha256\": \"{}\",\n  \"schema\": \"nanovna-host-sim/1\",\n  \"spi_timing\": \"{}\",\n  \"tick_unit\": \"10us\"\n}}\n",
+            "{{\n  \"board\": \"{}\",\n  \"exit_status\": {},\n  \"float_note\": \"{}\",\n  \"limits\": {{\n    \"max_console_bytes\": {},\n    \"max_interrupts_per_directive\": {},\n    \"max_loop_steps\": {},\n    \"max_trace_bytes\": {},\n    \"max_virtual_ticks\": {}\n  }},\n  \"scenario\": \"{}\",\n  \"scenario_sha256\": \"{}\",\n  \"schema\": \"nanovna-host-sim/1\",\n  \"spi_timing\": \"{}\",\n  \"tick_unit\": \"10us\"\n}}\n",
             self.board,
             self.exit_status,
+            float_note,
             self.limits.max_console_bytes,
             self.limits.max_interrupts_per_directive,
             self.limits.max_loop_steps,

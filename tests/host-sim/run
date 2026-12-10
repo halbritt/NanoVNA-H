@@ -10,6 +10,8 @@
 #   tests/host-sim/run compare-rust SCN       run C oracle + Rust host-sim on SCN and compare
 #   tests/host-sim/run compare --c-dir C_DIR --rust-dir R_DIR --scenario SCN
 #                                             compare C and Rust records
+#   tests/host-sim/run verify-f303            run F303 S0_h4, independent contract
+#                                             verifier, and F072-rejection controls
 #   tests/host-sim/run mutants                run compare.py reporting-site mutant check
 #
 # Environment variables:
@@ -503,6 +505,39 @@ PY
     rm -rf "$abi_stage"
 }
 
+verify_f303_scenario() {
+    [ "$HAS_VNA_APP" = "1" ] || die "verify-f303 requires crates/vna-app (pass --use-tree or HOST_SIM_HAL_PIN with vna-app)"
+    [ "$VNA_APP_ABI" = "integration" ] || die "verify-f303 requires HOST_SIM_VNA_APP_ABI=integration (got $VNA_APP_ABI)"
+    local bin
+    bin=$(cat "$OUT/host-sim-bin.path")
+    local scn="$here/scenarios/S0_h4.scn"
+    local d_t1="$OUT/f303-S0_h4-timed-1" d_t2="$OUT/f303-S0_h4-timed-2" d_zt="$OUT/f303-S0_h4-zero-tick"
+    rm -rf "$d_t1" "$d_t2" "$d_zt"
+    "$bin" run --spi-timing timed "$scn" "$d_t1"
+    "$bin" run --spi-timing timed "$scn" "$d_t2"
+    diff -u "$d_t1/SHA256SUMS" "$d_t2/SHA256SUMS" || die "S0_h4 timed run non-deterministic"
+    "$bin" run --spi-timing zero-tick "$scn" "$d_zt"
+    python3 -I -B "$here/py/verify_f303.py" \
+        --bundle "$d_t1" \
+        --scenario "$scn" \
+        --host-sim-bin "$bin" \
+        --expected-spi-timing timed \
+        --json-out "$OUT/f303-S0_h4-timed.json"
+    python3 -I -B "$here/py/verify_f303.py" \
+        --bundle "$d_zt" \
+        --scenario "$scn" \
+        --host-sim-bin "$bin" \
+        --expected-spi-timing zero-tick \
+        --json-out "$OUT/f303-S0_h4-zero-tick.json"
+    python3 -I -B "$here/py/verify_f303.py" \
+        --self-check \
+        --bundle "$d_t1" \
+        --scenario "$scn" \
+        --host-sim-bin "$bin" \
+        --work-dir "$OUT/f303-controls"
+    say "F303 S0_h4 verified (timed x2 deterministic + zero-tick + independent C contract + F072-rejection & mutation controls)"
+}
+
 case "${1:-}" in
     test)
         record_provenance
@@ -548,6 +583,11 @@ case "${1:-}" in
         shift
         exec python3 -I -B "$here/py/compare.py" "$@"
         ;;
+    verify-f303)
+        record_provenance
+        build_and_test_rust
+        verify_f303_scenario
+        ;;
     mutants)
         record_provenance
         [ -d "$OUT/c-S0_m1-O2-1" ] || run_c_oracle_s0_m1
@@ -579,9 +619,12 @@ case "${1:-}" in
             --scenario "$here/scenarios/S0_m1.scn" \
             --work-dir "$OUT/mutant-check" \
             --host-sim-bin "$bin"
+        if [ "$HAS_VNA_APP" = "1" ] && [ "$VNA_APP_ABI" = "integration" ]; then
+            verify_f303_scenario
+        fi
         say "ALL HOST-SIM CHECKS PASSED"
         ;;
     *)
-        die "usage: $0 [--use-tree] {check|test|mutants|c-oracle SCN OUTDIR|run-rust SCN OUTDIR|compare-rust SCN|compare ...}"
+        die "usage: $0 [--use-tree] {check|test|verify-f303|mutants|c-oracle SCN OUTDIR|run-rust SCN OUTDIR|compare-rust SCN|compare ...}"
         ;;
 esac

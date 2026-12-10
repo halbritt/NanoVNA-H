@@ -1,0 +1,665 @@
+#!/usr/bin/env python3
+"""Independent F303 (NanoVNA-H4) host-sim contract verifier and controls.
+
+Standard library only; invoke with `python3 -I -B`.
+
+Verifies a Rust `nanovna-host-sim` bundle produced from `scenarios/S0_h4.scn`
+against an independent contract derived from pinned C baseline `cb6427c`
+(`nanovna.h`, `hardware.h`, `main.c`, `dsp.c`, `lcd.c`), version `4837afc`
+(`1.2.50-h1`), `tests/sim-models/tone_dut.c`, and `si5351_decode`.
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import shutil
+import struct
+import subprocess
+import sys
+from pathlib import Path
+
+PROMPT = b"ch> "
+FIXED_FLOAT_RE = re.compile(rb"^-?(?:0|[1-9]\d*)\.\d+$")
+INT_RE = re.compile(rb"^\d+$")
+BUILD_TIME_RE = re.compile(rb"^Build Time: [A-Z][a-z]{2} [ 0-3]\d \d{4} - \d{2}:\d{2}:\d{2}$")
+
+# Pinned C baseline cb6427c + 4837afc H4 constants (independent of Rust crates).
+H4_WIDTH = 480
+H4_HEIGHT = 320
+H4_FRAME_BYTES = H4_WIDTH * H4_HEIGHT * 2  # 307,200 B
+H4_FLASH_START = 0x0802_3800
+H4_FLASH_SIZE = 116_736  # 7 * 0x4000 + 0x0800
+H4_SLOT_SIZE = 0x4000
+H4_SLOTS = 7
+H4_CONFIG_ADDR = 0x0803_F800
+H4_CONFIG_SIZE = 116
+H4_CONFIG_MAGIC = 0x434F_4E56
+H4_PROPS_SIZE = 16_252  # properties_t with SWEEP_POINTS_MAX=401
+H4_PROPS_MAGIC = 0x434F_4E54
+H4_TOUCH_CAL = (380, 665, 3600, 3450)  # cb6427c:nanovna.h:1184 (F072 is 530,795,3460,3350)
+H4_DEFAULT_BRIGHTNESS = 70
+
+H4_INFO_PREFIX = [
+    b"Board: NanoVNA-H 4",
+    b"2019-2026 Copyright NanoVNA.com",
+    b"based on  @DiSlord @edy555 ... source",
+    b"Licensed under GPL.",
+    b"Version: 1.2.50-h1 [p:401, IF:12k, ADC:384k, Lcd:480x320]",
+]
+H4_INFO_SUFFIX = [
+    b"Architecture: ARMv7E-M Core Variant: Cortex-M4F",
+    b"Platform: STM32F303xC Analog & DSP",
+]
+
+# cb6427c:lcd.c ST7796S init commands expected in lcd.trace (in order).
+ST7796S_INIT_CMDS = [
+    "01",
+    "28",
+    "B0 00",
+    "B1 0A",
+    "B4 02",
+    "B6 02 02 3B",
+    "B7 C6",
+    "C0 17 15",
+    "C1 41",
+    "C5 00 12 80",
+    "36 28",
+    "3A 55",
+    "51 FF",
+    "11",
+    "29",
+]
+
+SWEEP_START_HZ = 10_000_000
+SWEEP_STOP_HZ = 12_000_000
+SWEEP_POINTS = 401
+SWEEP_STEP_HZ = (SWEEP_STOP_HZ - SWEEP_START_HZ) // (SWEEP_POINTS - 1)  # 5,000 Hz
+REFL_MAG = 0.5
+TRANS_MAG = 0.8
+COMPLEX_TOL = 2e-4
+
+_RGB_R_HI = bytes(b & 0xF8 for b in range(256))
+_RGB_B_LO = bytes((b << 3) & 0xF8 for b in range(256))
+_RGB_G_HI = bytes((b & 0x07) << 5 for b in range(256))
+_RGB_G_LO = bytes((b >> 3) & 0x1C for b in range(256))
+_PPM_G_HI_MASK = bytes(b & 0xE3 for b in range(256))
+_PPM_G_LO_MASK = bytes(b & 0x1C for b in range(256))
+
+
+def p_checksum(data: bytes) -> int:
+    acc = 0
+    for (word,) in struct.iter_unpack("<I", data):
+        acc = ((((acc << 1) | (acc >> 31)) & 0xFFFFFFFF) + word) & 0xFFFFFFFF
+    return acc
+
+
+def rgb565_matches_ppm(rgb565: bytes, ppm: bytes, w: int, h: int) -> bool:
+    header = f"P6\n{w} {h}\n255\n".encode("ascii")
+    if len(rgb565) != w * h * 2 or len(ppm) != len(header) + w * h * 3:
+        return False
+    if not ppm.startswith(header):
+        return False
+    body = ppm[len(header) :]
+    hi = rgb565[0::2]
+    lo = rgb565[1::2]
+    pg = body[1::3]
+    return (
+        body[0::3] == hi.translate(_RGB_R_HI)
+        and body[2::3] == lo.translate(_RGB_B_LO)
+        and pg.translate(_PPM_G_HI_MASK) == hi.translate(_RGB_G_HI)
+        and pg.translate(_PPM_G_LO_MASK) == lo.translate(_RGB_G_LO)
+    )
+
+
+def verify_sha256sums(bundle: Path, errors: list[str]) -> set[str]:
+    sums_path = bundle / "SHA256SUMS"
+    if not sums_path.is_file():
+        errors.append("missing SHA256SUMS")
+        return set()
+    hashed: set[str] = set()
+    for lineno, line in enumerate(sums_path.read_text("utf-8").splitlines(), 1):
+        m = re.fullmatch(r"([0-9a-f]{64})  ([^/\r\n]+)", line)
+        if not m:
+            errors.append(f"SHA256SUMS:{lineno}: malformed line {line!r}")
+            continue
+        digest, name = m.group(1), m.group(2)
+        if name in hashed:
+            errors.append(f"SHA256SUMS:{lineno}: duplicate entry {name}")
+            continue
+        hashed.add(name)
+        fp = bundle / name
+        if not fp.is_file():
+            errors.append(f"SHA256SUMS:{lineno}: missing file {name}")
+            continue
+        got = hashlib.sha256(fp.read_bytes()).hexdigest()
+        if got != digest:
+            errors.append(f"SHA256SUMS:{lineno}: hash mismatch for {name}")
+    actual = {
+        p.name for p in bundle.iterdir() if p.is_file() and p.name not in ("SHA256SUMS", "manifest.json")
+    }
+    extra = sorted(actual - hashed)
+    if extra:
+        errors.append(f"unhashed bundle files: {extra}")
+    return hashed
+
+
+def parse_console_replies(raw: bytes, cmds: list[bytes], capture_len: int, errors: list[str]) -> dict[int, bytes]:
+    idx = raw.find(PROMPT)
+    if idx < 0:
+        errors.append("console.bin: missing initial 'ch> ' prompt")
+        return {}
+    pos = idx + len(PROMPT)
+    replies: dict[int, bytes] = {}
+    for cidx, cmd in enumerate(cmds):
+        echo = cmd + b"\r\n"
+        if not raw.startswith(echo, pos):
+            errors.append(
+                f"console.bin: cmd[{cidx}] {cmd!r} echo mismatch at byte {pos}: got {raw[pos:pos+40]!r}"
+            )
+            return replies
+        pos += len(echo)
+        if cmd == b"capture":
+            if pos + capture_len + len(PROMPT) > len(raw):
+                errors.append(
+                    f"console.bin: capture payload truncated (need {capture_len} B + prompt at {pos}, len={len(raw)})"
+                )
+                return replies
+            replies[cidx] = raw[pos : pos + capture_len]
+            pos += capture_len
+            if not raw.startswith(PROMPT, pos):
+                errors.append(f"console.bin: capture not followed by 'ch> ' at byte {pos}")
+                return replies
+            pos += len(PROMPT)
+        else:
+            nxt = raw.find(PROMPT, pos)
+            if nxt < 0:
+                errors.append(f"console.bin: cmd[{cidx}] {cmd!r} missing terminating 'ch> ' prompt")
+                return replies
+            replies[cidx] = raw[pos:nxt]
+            pos = nxt + len(PROMPT)
+    if pos != len(raw):
+        errors.append(f"console.bin: {len(raw) - pos} trailing bytes after last prompt")
+    return replies
+
+
+def expected_gamma(freq_hz: int, mag: float, denom: float) -> tuple[float, float]:
+    # Independent analytical contract from tests/sim-models/tone_dut.c + cb6427c:dsp.c:
+    # ref[n] = A*cos(w_n), samp[n] = A*mag*cos(w_n + phi) with phi = -f_rf / denom.
+    # High-side LO (LO = RF + 12 kHz) -> gamma = [mag*cos(phi), -mag*sin(phi)] = mag*exp(+j*f_rf/denom).
+    phi = -float(freq_hz) / denom
+    return (mag * math.cos(phi), -mag * math.sin(phi))
+
+
+def check_complex_rows(
+    label: str,
+    reply: bytes,
+    *,
+    with_freq: bool,
+    channels: list[tuple[str, float, float]],
+    errors: list[str],
+    stats: dict[str, float],
+) -> None:
+    lines = reply.split(b"\r\n")
+    if not lines or lines[-1] != b"":
+        errors.append(f"{label}: reply does not end with CRLF")
+        return
+    rows = lines[:-1]
+    if len(rows) != SWEEP_POINTS:
+        errors.append(f"{label}: expected {SWEEP_POINTS} rows, got {len(rows)}")
+        return
+    max_err = 0.0
+    for k, row in enumerate(rows):
+        expected_hz = SWEEP_START_HZ + k * SWEEP_STEP_HZ
+        if with_freq:
+            if not row.endswith(b" "):
+                errors.append(f"{label}: row {k} missing trailing space (C scan format)")
+                return
+            parts = row[:-1].split(b" ")
+        else:
+            parts = row.split(b" ")
+        want_cols = (1 if with_freq else 0) + 2 * len(channels)
+        if len(parts) != want_cols:
+            errors.append(f"{label}: row {k} expected {want_cols} fields, got {len(parts)}")
+            return
+        col = 0
+        if with_freq:
+            if not INT_RE.match(parts[0]):
+                errors.append(f"{label}: row {k} frequency {parts[0]!r} not integer")
+                return
+            got_hz = int(parts[0])
+            if got_hz != expected_hz:
+                errors.append(f"{label}: row {k} freq {got_hz} != expected {expected_hz}")
+                return
+            col = 1
+        for cname, mag, denom in channels:
+            re_b, im_b = parts[col], parts[col + 1]
+            col += 2
+            if not FIXED_FLOAT_RE.match(re_b) or not FIXED_FLOAT_RE.match(im_b):
+                errors.append(f"{label}: row {k} {cname} non-fixed-point ({re_b!r}, {im_b!r})")
+                return
+            got_re = float(re_b)
+            got_im = float(im_b)
+            exp_re, exp_im = expected_gamma(expected_hz, mag, denom)
+            err = math.hypot(got_re - exp_re, got_im - exp_im)
+            if err > max_err:
+                max_err = err
+            if not (err <= COMPLEX_TOL):
+                errors.append(
+                    f"{label}: row {k} ({expected_hz} Hz) {cname} complex error {err:.3e} > {COMPLEX_TOL:.1e} "
+                    f"(got=({got_re:.6f},{got_im:.6f}), exp=({exp_re:.6f},{exp_im:.6f}))"
+                )
+                return
+    stats[f"{label}_max_complex_err"] = max_err
+
+
+def verify_bundle(
+    bundle: Path,
+    scenario_path: Path,
+    host_sim_bin: Path,
+    expected_spi_timing: str | None = None,
+) -> tuple[list[str], dict[str, object]]:
+    errors: list[str] = []
+    stats: dict[str, object] = {}
+
+    verify_sha256sums(bundle, errors)
+
+    man_path = bundle / "manifest.json"
+    if not man_path.is_file():
+        errors.append("missing manifest.json")
+        return errors, stats
+    man = json.loads(man_path.read_text("utf-8"))
+    scn_sha = hashlib.sha256(scenario_path.read_bytes()).hexdigest()
+    if man.get("schema") != "nanovna-host-sim/1":
+        errors.append(f"manifest schema {man.get('schema')!r} != 'nanovna-host-sim/1'")
+    if man.get("board") != "F303":
+        errors.append(f"manifest board {man.get('board')!r} != 'F303'")
+    if type(man.get("exit_status")) is not int or man.get("exit_status") != 0:
+        errors.append(f"manifest exit_status {man.get('exit_status')!r} != 0")
+    if man.get("scenario_sha256") != scn_sha:
+        errors.append(f"manifest scenario_sha256 {man.get('scenario_sha256')!r} != {scn_sha}")
+    if expected_spi_timing is not None and man.get("spi_timing") != expected_spi_timing:
+        errors.append(f"manifest spi_timing {man.get('spi_timing')!r} != {expected_spi_timing!r}")
+
+    ev_lines = (bundle / "events.log").read_text("utf-8").splitlines()
+    if not any(l == "0 board F303" for l in ev_lines):
+        errors.append("events.log missing '0 board F303'")
+    for idx, line in enumerate(ev_lines, 1):
+        if not re.match(r"^\d+ ", line):
+            errors.append(f"events.log:{idx}: missing numeric tick prefix")
+        if " FAIL " in line or line.endswith(" FAIL") or "-> FAIL" in line:
+            errors.append(f"events.log:{idx}: failure recorded: {line}")
+
+    # Frames (480x320 ST7796S) + H4-only canvas coverage (x >= 320 and y >= 240).
+    for fname in ("boot", "main"):
+        rgb = (bundle / f"{fname}.rgb565").read_bytes()
+        ppm = (bundle / f"{fname}.ppm").read_bytes()
+        if len(rgb) != H4_FRAME_BYTES:
+            errors.append(f"{fname}.rgb565 size {len(rgb)} != {H4_FRAME_BYTES} (480x320)")
+        elif not rgb565_matches_ppm(rgb, ppm, H4_WIDTH, H4_HEIGHT):
+            errors.append(f"{fname}.ppm does not match {fname}.rgb565 (480x320)")
+    main_rgb = (bundle / "main.rgb565").read_bytes()
+    if len(main_rgb) == H4_FRAME_BYTES:
+        right_nonzero = 0
+        bottom_nonzero = 0
+        for y in range(H4_HEIGHT):
+            row_off = y * H4_WIDTH * 2
+            for x in range(H4_WIDTH):
+                off = row_off + x * 2
+                if main_rgb[off] != 0 or main_rgb[off + 1] != 0:
+                    if x >= 320:
+                        right_nonzero += 1
+                    if y >= 240:
+                        bottom_nonzero += 1
+        stats["h4_only_right_nonzero_px"] = right_nonzero
+        stats["h4_only_bottom_nonzero_px"] = bottom_nonzero
+        if right_nonzero == 0 or bottom_nonzero == 0:
+            errors.append(
+                f"main.rgb565 did not draw into H4-only region (x>=320: {right_nonzero} px, y>=240: {bottom_nonzero} px)"
+            )
+
+    # lcd.trace: ST7796S init sequence, MADCTL=28, RAMWR reaching H4 bounds, RAMRD present.
+    lcd_lines = (bundle / "lcd.trace").read_text("utf-8").splitlines()
+    cmd_seqs: list[str] = []
+    ramwr_count = 0
+    ramrd_count = 0
+    madctl_count = 0
+    max_x = -1
+    max_y = -1
+    for line in lcd_lines:
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            errors.append(f"lcd.trace malformed line: {line!r}")
+            break
+        body = parts[1]
+        cmd_seqs.append(body)
+        if body.startswith("36 "):
+            madctl_count += 1
+            if body != "36 28":
+                errors.append(f"lcd.trace unexpected MADCTL: {body!r}")
+        elif body.startswith("2C "):
+            ramwr_count += 1
+            m = re.search(r"x=(\d+)\.\.(\d+) y=(\d+)\.\.(\d+)", body)
+            if m:
+                max_x = max(max_x, int(m.group(2)))
+                max_y = max(max_y, int(m.group(4)))
+        elif body.startswith("2E "):
+            ramrd_count += 1
+    if madctl_count == 0 or ramwr_count == 0 or ramrd_count == 0:
+        errors.append(
+            f"lcd.trace missing expected traffic (madctl={madctl_count}, ramwr={ramwr_count}, ramrd={ramrd_count})"
+        )
+    if max_x < 320 or max_y < 240:
+        errors.append(f"lcd.trace RAMWR window stayed within F072 bounds (max_x={max_x}, max_y={max_y})")
+    init_idx = 0
+    for seq in cmd_seqs:
+        if init_idx < len(ST7796S_INIT_CMDS) and seq == ST7796S_INIT_CMDS[init_idx]:
+            init_idx += 1
+    if init_idx != len(ST7796S_INIT_CMDS):
+        errors.append(
+            f"lcd.trace missing ST7796S init command #{init_idx} ({ST7796S_INIT_CMDS[init_idx]!r})"
+        )
+    stats["lcd_max_window"] = [max_x, max_y]
+    stats["lcd_ramwr_ops"] = ramwr_count
+    stats["lcd_ramrd_ops"] = ramrd_count
+
+    # Console framing and replies against pinned C contract.
+    cmds = [
+        b"info",
+        b"sweep 10000000 12000000 401",
+        b"sweep",
+        b"scan 10000000 12000000 401 7",
+        b"data 0",
+        b"data 1",
+        b"capture",
+        b"save 6",
+        b"saveconfig",
+    ]
+    console_raw = (bundle / "console.bin").read_bytes()
+    replies = parse_console_replies(console_raw, cmds, H4_FRAME_BYTES, errors)
+    if 0 in replies:
+        info_lines = replies[0].split(b"\r\n")
+        if not info_lines or info_lines[-1] != b"":
+            errors.append("info reply does not end in CRLF")
+        else:
+            info_rows = info_lines[:-1]
+            if (
+                len(info_rows) != 8
+                or info_rows[:5] != H4_INFO_PREFIX
+                or not BUILD_TIME_RE.match(info_rows[5])
+                or info_rows[6:] != H4_INFO_SUFFIX
+            ):
+                errors.append(f"info reply does not match pinned C H4 contract: {info_rows!r}")
+    if 2 in replies and replies[2] != b"10000000 12000000 401\r\n":
+        errors.append(f"sweep reply {replies[2]!r} != b'10000000 12000000 401\\r\\n'")
+    if 3 in replies:
+        check_complex_rows(
+            "scan",
+            replies[3],
+            with_freq=True,
+            channels=[("S11", REFL_MAG, 1e6), ("S21", TRANS_MAG, 2e6)],
+            errors=errors,
+            stats=stats,
+        )
+    if 4 in replies:
+        check_complex_rows(
+            "data0",
+            replies[4],
+            with_freq=False,
+            channels=[("S11", REFL_MAG, 1e6)],
+            errors=errors,
+            stats=stats,
+        )
+    if 5 in replies:
+        check_complex_rows(
+            "data1",
+            replies[5],
+            with_freq=False,
+            channels=[("S21", TRANS_MAG, 2e6)],
+            errors=errors,
+            stats=stats,
+        )
+    if 6 in replies and replies[6] != main_rgb:
+        errors.append("capture reply bytes != main.rgb565 (480x320 ST7796S readback)")
+    if 7 in replies and replies[7] != b"":
+        errors.append(f"save 6 reply {replies[7]!r} != b''")
+    if 8 in replies and replies[8] != b"Config saved\r\n":
+        errors.append(f"saveconfig reply {replies[8]!r} != b'Config saved\\r\\n'")
+
+    # Independent Si5351 hardware register decode on i2c.trace: all 401 frequencies tuned at IF=12kHz.
+    dec_out = subprocess.check_output(
+        [str(host_sim_bin), "decode-i2c-trace", str(bundle / "i2c.trace")],
+        text=True,
+    )
+    tuned_freqs: set[int] = set()
+    for line in dec_out.splitlines():
+        m = re.search(r"rf_hz=([0-9.]+) if_hz=([0-9.-]+) mul=(\d+)/(\d+)", line)
+        if not m:
+            continue
+        rf, iff = float(m.group(1)), float(m.group(2))
+        if abs(iff - 12000.0) < 5.0:
+            tuned_freqs.add(round(rf))
+    expected_freqs = {SWEEP_START_HZ + k * SWEEP_STEP_HZ for k in range(SWEEP_POINTS)}
+    missing_freqs = sorted(expected_freqs - tuned_freqs)
+    if missing_freqs:
+        errors.append(
+            f"i2c.trace si5351_decode missed {len(missing_freqs)}/401 grid points (first: {missing_freqs[:5]})"
+        )
+    stats["si5351_matched_401_grid"] = len(expected_freqs - set(missing_freqs))
+
+    # H4 flash layout (116,736 B = 7 x 16 KiB + 2 KiB config) & P-CHECKSUM records.
+    flash = (bundle / "flash.bin").read_bytes()
+    if len(flash) != H4_FLASH_SIZE:
+        errors.append(f"flash.bin size {len(flash)} != {H4_FLASH_SIZE}")
+    else:
+        # Slots 0..5 unused and remain erased (0xFF).
+        for slot in range(6):
+            off = slot * H4_SLOT_SIZE
+            if any(b != 0xFF for b in flash[off : off + H4_SLOT_SIZE]):
+                errors.append(f"flash.bin unused slot {slot} is not erased (0xFF)")
+        # Slot 6 (0x0803b800): Properties<401> (16,252 B).
+        slot6_off = 6 * H4_SLOT_SIZE
+        props = flash[slot6_off : slot6_off + H4_PROPS_SIZE]
+        magic, f_start, f_stop = struct.unpack_from("<III", props, 0)
+        (pts,) = struct.unpack_from("<H", props, 26)
+        (stored_csum,) = struct.unpack_from("<I", props, H4_PROPS_SIZE - 4)
+        calc_csum = p_checksum(props[:-4])
+        if magic != H4_PROPS_MAGIC:
+            errors.append(f"flash slot 6 magic 0x{magic:08x} != 0x{H4_PROPS_MAGIC:08x}")
+        if (f_start, f_stop, pts) != (SWEEP_START_HZ, SWEEP_STOP_HZ, SWEEP_POINTS):
+            errors.append(
+                f"flash slot 6 grid ({f_start}, {f_stop}, {pts}) != ({SWEEP_START_HZ}, {SWEEP_STOP_HZ}, {SWEEP_POINTS})"
+            )
+        if stored_csum != calc_csum:
+            errors.append(f"flash slot 6 checksum 0x{stored_csum:08x} != P-CHECKSUM 0x{calc_csum:08x}")
+        # Config page (0x0803f800): Config (116 B) with H4 DEFAULT_TOUCH_CONFIG.
+        cfg_off = H4_CONFIG_ADDR - H4_FLASH_START
+        cfg = flash[cfg_off : cfg_off + H4_CONFIG_SIZE]
+        c_magic, _hthr, if_freq = struct.unpack_from("<IIi", cfg, 0)
+        touch_cal = struct.unpack_from("<hhhh", cfg, 12)
+        brightness = cfg[29]
+        (c_stored,) = struct.unpack_from("<I", cfg, H4_CONFIG_SIZE - 4)
+        c_calc = p_checksum(cfg[:-4])
+        if c_magic != H4_CONFIG_MAGIC:
+            errors.append(f"flash config magic 0x{c_magic:08x} != 0x{H4_CONFIG_MAGIC:08x}")
+        if if_freq != 12_000:
+            errors.append(f"flash config if_frequency {if_freq} != 12000")
+        if touch_cal != H4_TOUCH_CAL:
+            errors.append(f"flash config touch_calibration {touch_cal} != H4 {H4_TOUCH_CAL}")
+        if brightness != H4_DEFAULT_BRIGHTNESS:
+            errors.append(f"flash config brightness {brightness} != {H4_DEFAULT_BRIGHTNESS}")
+        if c_stored != c_calc:
+            errors.append(f"flash config checksum 0x{c_stored:08x} != P-CHECKSUM 0x{c_calc:08x}")
+
+    return errors, stats
+
+
+def rehash_bundle(bundle: Path) -> None:
+    lines = []
+    for p in sorted(bundle.iterdir(), key=lambda x: x.name):
+        if p.is_file() and p.name not in ("SHA256SUMS", "manifest.json"):
+            digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            lines.append(f"{digest}  {p.name}\n")
+    (bundle / "SHA256SUMS").write_text("".join(lines), "utf-8")
+
+
+def run_self_check(bundle: Path, scenario_path: Path, host_sim_bin: Path, work_dir: Path) -> None:
+    shutil.rmtree(work_dir, ignore_errors=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Baseline F303 bundle must pass cleanly.
+    base_errs, _ = verify_bundle(bundle, scenario_path, host_sim_bin)
+    if base_errs:
+        raise SystemExit(f"verify_f303 self-check: baseline F303 bundle failed: {base_errs}")
+
+    # 2. Live F072-board substitution control: same S0_h4 directives on `board F072`.
+    scn_text = scenario_path.read_text("utf-8")
+    f072_scn = work_dir / "S0_h4_on_F072.scn"
+    f072_text = scn_text.replace("board F303\n", "board F072\n", 1)
+    assert f072_text != scn_text, "S0_h4.scn missing 'board F303'"
+    f072_scn.write_text(f072_text, "utf-8")
+    f072_dir = work_dir / "f072_ctrl_out"
+    proc = subprocess.run(
+        [str(host_sim_bin), "run", "--spi-timing", "zero-tick", str(f072_scn), str(f072_dir)],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 1:
+        raise SystemExit(
+            f"F072 substitution control expected exit 1, got {proc.returncode}\n{proc.stderr}"
+        )
+    f072_ev = (f072_dir / "events.log").read_text("utf-8")
+    f072_console = (f072_dir / "console.bin").read_bytes()
+    for needle in (
+        "0 board F072",
+        'expect-reply -> FAIL got "10000000 12000000 101\\r\\n"',
+        "expect-magnitude scan -> FAIL",
+        "expect-magnitude data -> FAIL 101 rows, expected 401",
+        'expect-reply -> FAIL got "usage: save 0..4\\r\\n"',
+        "expect-flash record at=0x0803b800 size=16252 magic=0x434f4e54 -> FAIL outside save area",
+        "expect-flash record at=0x0803f800 size=116 magic=0x434f4e56 -> FAIL outside save area",
+    ):
+        if needle not in f072_ev:
+            raise SystemExit(f"F072 substitution control missing expected rejection {needle!r} in:\n{f072_ev}")
+    if b"sweep points exceeds range 101\r\n" not in f072_console:
+        raise SystemExit("F072 substitution control console missing 'sweep points exceeds range 101'")
+    if len((f072_dir / "main.rgb565").read_bytes()) != 320 * 240 * 2:
+        raise SystemExit("F072 substitution control main.rgb565 was not 320x240")
+    if len((f072_dir / "flash.bin").read_bytes()) != 32_768:
+        raise SystemExit("F072 substitution control flash.bin was not 32768 B")
+    # Independent verifier must also reject the F072 bundle.
+    f072_errs, _ = verify_bundle(f072_dir, f072_scn, host_sim_bin)
+    if len(f072_errs) < 5:
+        raise SystemExit(f"F072 substitution bundle produced too few verifier errors: {f072_errs}")
+
+    # 3. Live runner negative control: mutated S11 magnitude expectation on F303 fails with exit 1.
+    bad_mag_scn = work_dir / "S0_h4_bad_mag.scn"
+    bad_mag_scn.write_text(scn_text.replace("s11=0.5 ", "s11=0.6 ", 1), "utf-8")
+    bad_mag_dir = work_dir / "bad_mag_out"
+    p_mag = subprocess.run(
+        [str(host_sim_bin), "run", "--spi-timing", "zero-tick", str(bad_mag_scn), str(bad_mag_dir)],
+        capture_output=True,
+        text=True,
+    )
+    if p_mag.returncode != 1:
+        raise SystemExit(f"bad-magnitude F303 control expected exit 1, got {p_mag.returncode}")
+
+    # 4. Mutation controls against verify_f303.py itself (all properly re-hashed).
+    def check_mutant(name: str, mutate_fn, expected_needle: str) -> None:
+        mdir = work_dir / f"mut_{name}"
+        shutil.copytree(bundle, mdir)
+        mutate_fn(mdir)
+        rehash_bundle(mdir)
+        errs, _ = verify_bundle(mdir, scenario_path, host_sim_bin)
+        if not errs or not any(expected_needle in e for e in errs):
+            raise SystemExit(
+                f"verify_f303 mutant {name!r} failed to trigger {expected_needle!r}; got {errs}"
+            )
+
+    def mut_f072_frame(d: Path) -> None:
+        (d / "main.rgb565").write_bytes((d / "main.rgb565").read_bytes()[: 320 * 240 * 2])
+
+    def mut_f072_touch_cal(d: Path) -> None:
+        fb = bytearray((d / "flash.bin").read_bytes())
+        cfg_off = H4_CONFIG_ADDR - H4_FLASH_START
+        # Replace H4 touch cal (380,665,3600,3450) with F072 (530,795,3460,3350) and re-seal checksum.
+        struct.pack_into("<hhhh", fb, cfg_off + 12, 530, 795, 3460, 3350)
+        new_csum = p_checksum(bytes(fb[cfg_off : cfg_off + H4_CONFIG_SIZE - 4]))
+        struct.pack_into("<I", fb, cfg_off + H4_CONFIG_SIZE - 4, new_csum)
+        (d / "flash.bin").write_bytes(bytes(fb))
+
+    def mut_scan_phase_flip(d: Path) -> None:
+        # Flip the imaginary sign on row 0 (10000000 Hz) while keeping |S11| == 0.5 unchanged!
+        c = (d / "console.bin").read_bytes()
+        m = re.search(rb"(10000000 -?\d+\.\d+ )(-?)(\d+\.\d+)", c)
+        assert m, "failed to locate first scan row"
+        flipped = b"" if m.group(2) == b"-" else b"-"
+        c2 = c[: m.start(2)] + flipped + c[m.end(2) :]
+        (d / "console.bin").write_bytes(c2)
+
+    def mut_f072_info(d: Path) -> None:
+        c = (d / "console.bin").read_bytes()
+        c2 = c.replace(b"Board: NanoVNA-H 4", b"Board: NanoVNA-H  ", 1)
+        assert c2 != c
+        (d / "console.bin").write_bytes(c2)
+
+    check_mutant("f072_frame_size", mut_f072_frame, "main.rgb565 size")
+    check_mutant("f072_touch_cal", mut_f072_touch_cal, "touch_calibration")
+    check_mutant("scan_phase_flip", mut_scan_phase_flip, "complex error")
+    check_mutant("f072_info", mut_f072_info, "info reply does not match pinned C H4 contract")
+
+    print(
+        "verify_f303 self-check: PASS (baseline F303 + live F072 substitution rejection "
+        "+ bad-mag F303 control + 4/4 re-hashed verifier mutation controls)"
+    )
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--bundle", required=True, type=Path)
+    ap.add_argument("--scenario", required=True, type=Path)
+    ap.add_argument("--host-sim-bin", required=True, type=Path)
+    ap.add_argument("--expected-spi-timing", default=None)
+    ap.add_argument("--json-out", type=Path, default=None)
+    ap.add_argument("--self-check", action="store_true")
+    ap.add_argument("--work-dir", type=Path, default=None)
+    args = ap.parse_args()
+
+    if args.self_check:
+        if args.work_dir is None:
+            raise SystemExit("--self-check requires --work-dir")
+        run_self_check(args.bundle, args.scenario, args.host_sim_bin, args.work_dir)
+        return 0
+
+    errors, stats = verify_bundle(
+        args.bundle,
+        args.scenario,
+        args.host_sim_bin,
+        expected_spi_timing=args.expected_spi_timing,
+    )
+    report = {"ok": not errors, "errors": errors, "stats": stats}
+    if args.json_out is not None:
+        args.json_out.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", "utf-8")
+    if errors:
+        print(f"verify_f303: FAIL ({len(errors)} error(s)):", file=sys.stderr)
+        for e in errors:
+            print(f"  - {e}", file=sys.stderr)
+        return 1
+    print(
+        "verify_f303: PASS ("
+        f"si5351={stats.get('si5351_matched_401_grid')}/401, "
+        f"scan_err={stats.get('scan_max_complex_err', 0.0):.3e}, "
+        f"data0_err={stats.get('data0_max_complex_err', 0.0):.3e}, "
+        f"data1_err={stats.get('data1_max_complex_err', 0.0):.3e}, "
+        f"lcd_max={stats.get('lcd_max_window')}, "
+        f"h4_px_right={stats.get('h4_only_right_nonzero_px')}, "
+        f"h4_px_bottom={stats.get('h4_only_bottom_nonzero_px')})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

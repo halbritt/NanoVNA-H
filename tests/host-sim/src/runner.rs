@@ -14,11 +14,11 @@ use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread;
 
 use vna_core::app::{self, AppState};
-use vna_core::dsp::{Accumulate, F072Accumulator, SinCosTable};
+use vna_core::dsp::{Accumulate, F072Accumulator, F303Accumulator, SinCosTable};
 use vna_core::plot;
-use vna_core::storage::H_POINTS;
+use vna_core::storage::{H_POINTS, H4_POINTS};
 use vna_core::sweep::{self, Acquisition};
-use vna_hal::board::H;
+use vna_hal::board::{Capabilities, H, H4};
 use vna_hal::workspace::HWorkspace;
 use vna_hal::{
     AUDIO_FRAMES, AudioBlock, AudioBlockSink, Cdc, Monotonic, SpiBus, SpiMode, SpiTransaction,
@@ -27,7 +27,7 @@ use vna_hal::{
 use vna_sim::{SimExit, TimedSpi};
 
 use crate::adapters::{
-    BoundedSystem, FlashSnapshot, SimAdc, SimAudioSource, SimCdc, SimClock, SimDac,
+    BoundedSystem, DacSnapshot, FlashSnapshot, SimAdc, SimAudioSource, SimCdc, SimClock, SimDac,
     SimDisplaySpi, SimFlash, SimI2c, SimInputs, SimLcdResetPin, SimPin, SimRtc, SimScheduler,
     SimUart, TimeGate,
 };
@@ -45,9 +45,9 @@ thread_local! {
 }
 
 #[derive(Clone, Copy)]
-struct SimSums(F072Accumulator);
+struct SimSums<A>(A);
 
-impl sweep::Accumulator for SimSums {
+impl<A: Accumulate + Copy> sweep::Accumulator for SimSums<A> {
     fn reset(&mut self) {
         self.0.reset();
     }
@@ -65,23 +65,25 @@ struct DumpState {
     lane: usize,
 }
 
-struct SimAudioState {
-    gate: Acquisition<SimSums>,
-    irq_sums: RefCell<SimSums>,
+struct SimAudioState<A: Accumulate + Copy> {
+    gate: Acquisition<SimSums<A>>,
+    irq_sums: RefCell<SimSums<A>>,
     dump: RefCell<DumpState>,
 }
 
-struct SimAudio {
-    state: Rc<SimAudioState>,
+struct SimAudio<A: Accumulate + Copy> {
+    state: Rc<SimAudioState<A>>,
     #[cfg(not(feature = "legacy-vna-app"))]
-    audio_src: Rc<RefCell<SimAudioSource<SimAudioSink>>>,
+    audio_src: Rc<RefCell<SimAudioSource<SimAudioSink<A>>>>,
     #[cfg(not(feature = "legacy-vna-app"))]
     clock: Rc<SimClock>,
     #[cfg(not(feature = "legacy-vna-app"))]
     start_calls: Rc<Cell<u32>>,
+    #[cfg(not(feature = "legacy-vna-app"))]
+    bound_dma: bool,
 }
 
-impl SimAudio {
+impl<A: Accumulate + Copy> SimAudio<A> {
     fn capture_into_dump(
         &mut self,
         now: u32,
@@ -90,7 +92,7 @@ impl SimAudio {
         lane: Option<bool>,
         count: usize,
         system: &mut impl SystemControl,
-    ) {
+    ) -> bool {
         {
             let mut d = self.state.dump.borrow_mut();
             d.buf.clear();
@@ -99,26 +101,45 @@ impl SimAudio {
                 d.lane = usize::from(ch);
             }
         }
-        self.state.gate.start_blocks(
-            now,
-            delay,
-            bandwidth.wrapping_add(2),
-            (count / AUDIO_FRAMES) as u16,
-        );
+        let blocks = (count / AUDIO_FRAMES) as u16;
+        self.state.gate.start_blocks(now, delay, bandwidth.wrapping_add(2), blocks);
+        #[cfg(not(feature = "legacy-vna-app"))]
+        let deadline = if self.bound_dma { sweep::dma_deadline(now, delay, blocks) } else { 0 };
         while self.state.dump.borrow().remaining != 0 {
+            #[cfg(not(feature = "legacy-vna-app"))]
+            if self.bound_dma {
+                let cur = self.clock.now().0;
+                if sweep::deadline_reached(cur, deadline) {
+                    let mut d = self.state.dump.borrow_mut();
+                    if d.remaining == 0 {
+                        return true;
+                    }
+                    self.state.gate.cancel_pending();
+                    d.remaining = 0;
+                    return false;
+                }
+                let rem = deadline.wrapping_sub(cur);
+                if rem <= 100 {
+                    system.sleep_dma_ticks(Ticks(rem.min(sweep::H4_DMA_BUFFER_TICKS)));
+                } else {
+                    system.wait_for_interrupt();
+                }
+                continue;
+            }
             system.wait_for_interrupt();
         }
+        true
     }
 }
 
-impl vna_app::Audio for SimAudio {
-    type Sums = SimSums;
+impl<A: Accumulate + Copy> vna_app::Audio for SimAudio<A> {
+    type Sums = SimSums<A>;
     #[cfg(not(feature = "legacy-vna-app"))]
     fn start(&mut self) {
         self.start_calls.set(self.start_calls.get().saturating_add(1));
         self.audio_src.borrow_mut().set_enabled(true, self.clock.now_us());
     }
-    fn gate(&self) -> &Acquisition<SimSums> {
+    fn gate(&self) -> &Acquisition<SimSums<A>> {
         &self.state.gate
     }
     fn reference(&mut self, offset: i32) {
@@ -128,9 +149,9 @@ impl vna_app::Audio for SimAudio {
     }
     // Explicit ABI selection via Cargo features (no build.rs text probing):
     // default `--features instrument` requires `Audio::start`, `Hal::start_console`,
-    // and byte-slice `Audio::capture(&mut [[u8; 2]; 192])`; `--features legacy-vna-app`
-    // selects the pre-boot-hooks `i16` capture ABI and fails compilation (E0034)
-    // if the pinned `vna-app` crate defines either boot hook.
+    // and fallible byte-slice `Audio::capture(&mut [[u8; 2]; 192]) -> bool`;
+    // `--features legacy-vna-app` selects the pre-boot-hooks `i16` capture ABI
+    // and fails compilation (E0034) if the pinned `vna-app` crate defines either hook.
     #[cfg(not(feature = "legacy-vna-app"))]
     fn capture(
         &mut self,
@@ -140,12 +161,15 @@ impl vna_app::Audio for SimAudio {
         lane: Option<bool>,
         samples: &mut [[u8; 2]; 192],
         system: &mut impl SystemControl,
-    ) {
-        self.capture_into_dump(now, delay, bandwidth, lane, samples.len(), system);
+    ) -> bool {
+        if !self.capture_into_dump(now, delay, bandwidth, lane, samples.len(), system) {
+            return false;
+        }
         let d = self.state.dump.borrow();
         for (dst, &sample) in samples.iter_mut().zip(&d.buf[..192]) {
             *dst = sample.to_le_bytes();
         }
+        true
     }
     #[cfg(feature = "legacy-vna-app")]
     fn capture(
@@ -157,18 +181,25 @@ impl vna_app::Audio for SimAudio {
         samples: &mut [i16; 192],
         system: &mut impl SystemControl,
     ) {
-        self.capture_into_dump(now, delay, bandwidth, lane, samples.len(), system);
+        let _ = self.capture_into_dump(now, delay, bandwidth, lane, samples.len(), system);
         samples.copy_from_slice(&self.state.dump.borrow().buf[..192]);
     }
 }
 
-struct SimAudioSink {
-    state: Rc<SimAudioState>,
+struct SimAudioSink<A: Accumulate + Copy> {
+    state: Rc<SimAudioState<A>>,
     clock: Rc<SimClock>,
+    #[cfg(not(feature = "legacy-vna-app"))]
+    bound_dma: bool,
 }
 
-impl AudioBlockSink for SimAudioSink {
+impl<A: Accumulate + Copy> AudioBlockSink for SimAudioSink<A> {
     fn samples(&mut self, _seq: u32, _disc: bool, block: &AudioBlock) {
+        #[cfg(not(feature = "legacy-vna-app"))]
+        if self.bound_dma && self.state.gate.pending() == 0 {
+            self.state.gate.note_idle_callback();
+            return;
+        }
         let now = self.clock.now().0;
         let counted = {
             let mut sums = self.state.irq_sums.borrow_mut();
@@ -285,10 +316,15 @@ impl<'b> SpiBus for HostSpi<'b> {
     }
 }
 
-struct HostHal<'a>(PhantomData<&'a ()>);
+struct HostHal<'a, B, A, const BACKLIGHT: u8>(PhantomData<(&'a (), B, A)>);
 
-impl<'a> vna_app::Hal<H_POINTS> for HostHal<'a> {
-    type Board = plot::H;
+impl<'a, B, A, const N: usize, const BACKLIGHT: u8> vna_app::Hal<N>
+    for HostHal<'a, B, A, BACKLIGHT>
+where
+    B: vna_app::Profile<N>,
+    A: Accumulate + Copy + 'static,
+{
+    type Board = B;
     type Pin = SimPin;
     type Spi = HostSpi<'a>;
     type I2c = SimI2c;
@@ -296,7 +332,7 @@ impl<'a> vna_app::Hal<H_POINTS> for HostHal<'a> {
     type Rtc = SimRtc;
     type Adc = SimAdc;
     type Dac = SimDac;
-    const BACKLIGHT_CHANNEL: u8 = 0;
+    const BACKLIGHT_CHANNEL: u8 = BACKLIGHT;
     type System = BoundedSystem;
     type Inputs = SimInputs;
     fn input_request(input: u8) -> u8 {
@@ -312,7 +348,7 @@ impl<'a> vna_app::Hal<H_POINTS> for HostHal<'a> {
         }
     }
     type Clock = SimClock;
-    type Audio = SimAudio;
+    type Audio = SimAudio<A>;
     #[cfg(not(feature = "legacy-vna-app"))]
     fn start_console(clock: &Self::Clock) {
         // Matches retained board_glue.c::vna_start_console (100 ms USB bus reconnect).
@@ -342,10 +378,10 @@ const _: () = {
     }
 
     #[allow(dead_code, unused_imports)]
-    fn assert_no_vna_app_boot_hooks(audio: &mut SimAudio, clock: &SimClock) {
+    fn assert_no_vna_app_boot_hooks(audio: &mut SimAudio<F072Accumulator>, clock: &SimClock) {
         use vna_app::{Audio as _, Hal as _};
         audio.start();
-        HostHal::start_console(clock);
+        HostHal::<'_, plot::H, F072Accumulator, 0>::start_console(clock);
     }
 };
 
@@ -622,33 +658,84 @@ struct WorkerArtifacts {
 }
 
 fn run_worker(
+    board: BoardKind,
     dut: ToneDutModel,
     limits: SimLimits,
     spi_timing: SpiTiming,
     wall_timeout_ms: Option<u64>,
     ch: Arc<SyncChannel>,
 ) -> WorkerArtifacts {
+    match board {
+        BoardKind::F072 => run_worker_board::<plot::H, F072Accumulator, H_POINTS, 0>(
+            &H,
+            LcdModel::new(Some(0x28), limits.max_trace_bytes),
+            F072Accumulator::new(),
+            false,
+            dut,
+            limits,
+            spi_timing,
+            wall_timeout_ms,
+            ch,
+        ),
+        BoardKind::F303 => run_worker_board::<plot::H4, F303Accumulator, H4_POINTS, 2>(
+            &H4,
+            LcdModel::new_st7796s(Some(0x28), limits.max_trace_bytes),
+            F303Accumulator::new(),
+            true,
+            dut,
+            limits,
+            spi_timing,
+            wall_timeout_ms,
+            ch,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker_board<B, A, const N: usize, const BACKLIGHT: u8>(
+    board_caps: &'static Capabilities,
+    lcd_model: LcdModel,
+    acc_init: A,
+    bound_dma: bool,
+    dut: ToneDutModel,
+    limits: SimLimits,
+    spi_timing: SpiTiming,
+    wall_timeout_ms: Option<u64>,
+    ch: Arc<SyncChannel>,
+) -> WorkerArtifacts
+where
+    B: vna_app::Profile<N>,
+    A: Accumulate + Copy + 'static,
+{
     let _close_guard = WorkerCloseGuard(Arc::clone(&ch));
+    #[cfg(feature = "legacy-vna-app")]
+    let _ = bound_dma;
     REFERENCE_TABLE.with(|t| *t.borrow_mut() = SinCosTable::ZERO);
     #[cfg(not(feature = "legacy-vna-app"))]
     START_CONSOLE_CALLS.with(|c| c.set(0));
     let clock = Rc::new(SimClock::with_limit(limits.max_virtual_ticks));
     clock.set_wall_timeout_ms(wall_timeout_ms);
     let scheduler = Rc::new(RefCell::new(SimScheduler::new(limits)));
-    let lcd = Rc::new(RefCell::new(LcdModel::new(Some(0x28), limits.max_trace_bytes)));
+    let lcd = Rc::new(RefCell::new(lcd_model));
     let i2c_bus = Rc::new(RefCell::new(I2cBusModel::new(limits.max_trace_bytes)));
     let si5351 = Rc::new(RefCell::new(Si5351Decode::new(26_000_000)));
     let cdc_pipe = Rc::new(RefCell::new(CdcPipeModel::new(limits.max_console_bytes)));
     let uart_pipe = Rc::new(RefCell::new(CdcPipeModel::new(limits.max_console_bytes)));
-    let flash = SimFlash::for_board(&H);
+    let flash = SimFlash::for_board(board_caps);
     let flash_snap = flash.snapshot();
+    let dac_snap = Rc::new(Cell::new(DacSnapshot::default()));
 
     let audio_state = Rc::new(SimAudioState {
-        gate: Acquisition::new(SimSums(F072Accumulator::new())),
-        irq_sums: RefCell::new(SimSums(F072Accumulator::new())),
+        gate: Acquisition::new(SimSums(acc_init)),
+        irq_sums: RefCell::new(SimSums(acc_init)),
         dump: RefCell::new(DumpState { buf: Vec::with_capacity(192), remaining: 0, lane: 0 }),
     });
-    let audio_sink = SimAudioSink { state: Rc::clone(&audio_state), clock: Rc::clone(&clock) };
+    let audio_sink = SimAudioSink {
+        state: Rc::clone(&audio_state),
+        clock: Rc::clone(&clock),
+        #[cfg(not(feature = "legacy-vna-app"))]
+        bound_dma,
+    };
     let audio_src = Rc::new(RefCell::new(SimAudioSource::new(
         dut,
         Rc::clone(&i2c_bus),
@@ -681,18 +768,18 @@ fn run_worker(
         // Pause at tick 0 before boot() so the driver initiates the first directive.
         bridge.service_driver(None);
 
-        let mut app = Box::new(AppState::<H_POINTS>::zeroed());
+        let mut app = Box::new(AppState::<N>::zeroed());
         let mut measurements = Box::new(vna_app::Measurements::new());
-        let mut graph = Box::new(vna_app::Graph::<plot::H, H_POINTS>::zeroed());
+        let mut graph = Box::new(vna_app::Graph::<B, N>::zeroed());
         let mut workspace = Box::new(HWorkspace::new());
 
         // Hardware .init_array runs load_config before USB/I2S startup.
-        vna_app::load_config::<plot::H, H_POINTS>(&mut app, &flash);
+        vna_app::load_config::<B, N>(&mut app, &flash);
 
         // Legacy pins (`--features legacy-vna-app`, e.g. 58405c5) ran the 100 ms USB wait
         // and enabled I2S DMA in board_glue.c before entering vna_rust_main. Default
-        // integration pins (`--features instrument`, e.g. 5cd5427) drive both via
-        // Hal::start_console and Audio::start inside boot().
+        // integration pins (`--features instrument`) drive both via Hal::start_console
+        // and Audio::start inside boot().
         #[cfg(feature = "legacy-vna-app")]
         {
             clock.delay(Ticks::from_ms(100));
@@ -701,7 +788,9 @@ fn run_worker(
 
         let raw_spi = SimDisplaySpi::new(Rc::clone(&lcd), Rc::clone(&clock));
         let spi = match spi_timing {
-            SpiTiming::Timed => HostSpi::Timed(TimedSpi::new(raw_spi, clock.virtual_clock(), &H)),
+            SpiTiming::Timed => {
+                HostSpi::Timed(TimedSpi::new(raw_spi, clock.virtual_clock(), board_caps))
+            }
             SpiTiming::ZeroTick => HostSpi::ZeroTick(raw_spi),
         };
         let i2c = SimI2c::new(Rc::clone(&i2c_bus), Rc::clone(&si5351), Rc::clone(&clock));
@@ -724,11 +813,13 @@ fn run_worker(
             clock: Rc::clone(&clock),
             #[cfg(not(feature = "legacy-vna-app"))]
             start_calls: Rc::clone(&audio_start_calls),
+            #[cfg(not(feature = "legacy-vna-app"))]
+            bound_dma,
         };
 
         let mut port = vna_app::boot(
             &mut app,
-            vna_app::Hardware::<HostHal<'_>, H_POINTS> {
+            vna_app::Hardware::<HostHal<'_, B, A, BACKLIGHT>, N> {
                 measurements: &mut measurements,
                 graph: &mut graph,
                 workspace: &mut workspace,
@@ -739,7 +830,7 @@ fn run_worker(
                 flash,
                 rtc: SimRtc::default(),
                 adc: SimAdc::default(),
-                dac: SimDac::default(),
+                dac: SimDac::with_snapshot(Rc::clone(&dac_snap)),
                 system,
                 inputs: SimInputs::default(),
                 clock: &*clock,
@@ -761,6 +852,23 @@ fn run_worker(
                 as_calls, 1,
                 "vna_app::boot must invoke Audio::start once (got {as_calls})"
             );
+            let dac_state = dac_snap.get();
+            if board_caps.backlight_dac {
+                assert!(
+                    dac_state.writes >= 1,
+                    "backlight_dac board must program DAC brightness during boot"
+                );
+                assert_eq!(
+                    dac_state.last_channel,
+                    Some(BACKLIGHT),
+                    "backlight DAC write targeted wrong channel"
+                );
+            } else {
+                assert_eq!(
+                    dac_state.writes, 0,
+                    "board without backlight_dac must not write DAC during boot"
+                );
+            }
         }
         // P3 (58405c5): board wrapper calls port.draw once after vna_app::boot returns.
         port.draw(&mut app);
@@ -1422,9 +1530,11 @@ pub fn run_scenario_with_options(
     let text = String::from_utf8(raw)
         .map_err(|e| format!("utf8 {}: {e}", scenario_path.display()))?;
     let sc = parse_scenario(&text)?;
-    if sc.board != BoardKind::F072 {
-        return Err(format!("board {:?} not yet wired in host-sim runner (M2 slice 1 supports F072)", sc.board));
-    }
+    let board = sc.board;
+    let board_str = match board {
+        BoardKind::F072 => "F072",
+        BoardKind::F303 => "F303",
+    };
 
     let limits = SimLimits::default();
     let dut = ToneDutModel { refl_mag: sc.dut.refl, trans_mag: sc.dut.trans };
@@ -1433,12 +1543,12 @@ pub fn run_scenario_with_options(
     let worker = thread::Builder::new()
         .name("host-sim-firmware".into())
         .stack_size(8 * 1024 * 1024)
-        .spawn(move || run_worker(dut, limits, spi_timing, wall_timeout_ms, ch_worker))
+        .spawn(move || run_worker(board, dut, limits, spi_timing, wall_timeout_ms, ch_worker))
         .map_err(|e| format!("spawn firmware thread: {e}"))?;
 
     let mut events = format!(
-        "0 nanovna-scenario 1\n0 scenario {}\n0 board F072\n0 dut tone refl={} trans={}\n",
-        sc.name, sc.dut.refl, sc.dut.trans
+        "0 nanovna-scenario 1\n0 scenario {}\n0 board {}\n0 dut tone refl={} trans={}\n",
+        sc.name, board_str, sc.dut.refl, sc.dut.trans
     );
     let mut frames: Vec<(String, Vec<u8>)> = Vec::new();
     let (exit_status, worker_paused) = execute_directives(&sc, &ch, &mut events, &mut frames);
@@ -1470,7 +1580,7 @@ pub fn run_scenario_with_options(
     let bundle = RecordBundle {
         scenario_name: &sc.name,
         scenario_sha256: &scenario_sha256,
-        board: "F072",
+        board: board_str,
         frame_width: art.lcd_width,
         frame_height: art.lcd_height,
         console: &art.console,
@@ -1601,5 +1711,73 @@ mod tests {
         handle.join().unwrap();
         // Subsequent requests after closure also return immediately without blocking.
         assert!(matches!(ch.request(DriverCmd::Shutdown), WorkerReply::WorkerClosed));
+    }
+
+    #[test]
+    fn s0_h4_runs_deterministically_in_timed_and_zero_tick_modes() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let scn = manifest_dir.join("scenarios/S0_h4.scn");
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| manifest_dir.join("target"))
+            .join("runner-h4-det-test");
+        let _ = fs::remove_dir_all(&base);
+
+        let mut last_tick = [0u64; 2];
+        for (idx, timing) in [SpiTiming::Timed, SpiTiming::ZeroTick].into_iter().enumerate() {
+            let d1 = base.join(format!("{}-1", timing.as_str()));
+            let d2 = base.join(format!("{}-2", timing.as_str()));
+            assert_eq!(run_scenario_with_timing(&scn, &d1, timing).unwrap(), 0);
+            assert_eq!(run_scenario_with_timing(&scn, &d2, timing).unwrap(), 0);
+            let s1 = fs::read_to_string(d1.join("SHA256SUMS")).unwrap();
+            let s2 = fs::read_to_string(d2.join("SHA256SUMS")).unwrap();
+            assert_eq!(s1, s2, "two Rust S0_h4 runs ({timing:?}) must be bit-identical");
+            assert_eq!(fs::read(d1.join("flash.bin")).unwrap().len(), 116_736);
+            assert_eq!(fs::read(d1.join("main.rgb565")).unwrap().len(), 480 * 320 * 2);
+            let man = fs::read_to_string(d1.join("manifest.json")).unwrap();
+            assert!(man.contains("\"board\": \"F303\""));
+            assert!(man.contains(&format!("\"spi_timing\": \"{}\"", timing.as_str())));
+            let ev = fs::read_to_string(d1.join("events.log")).unwrap();
+            assert!(ev.contains("0 board F303"));
+            assert!(ev.contains("expect-capture -> pass 307200 bytes equal the framebuffer"));
+            let summary = ev.lines().rev().find(|l| l.contains(" summary ")).unwrap();
+            last_tick[idx] = summary.split_whitespace().next().unwrap().parse().unwrap();
+        }
+        assert!(
+            last_tick[1] < last_tick[0],
+            "zero-tick SPI ({}) must finish strictly earlier than timed SPI ({})",
+            last_tick[1],
+            last_tick[0]
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn f072_board_rejects_h4_401_point_and_flash_contract() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let scn_text = fs::read_to_string(manifest_dir.join("scenarios/S0_h4.scn")).unwrap();
+        let f072_text = scn_text.replacen("board F303\n", "board F072\n", 1);
+        assert_ne!(f072_text, scn_text);
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| manifest_dir.join("target"))
+            .join("runner-h4-f072-ctrl");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let f072_scn = base.join("S0_h4_on_F072.scn");
+        fs::write(&f072_scn, f072_text).unwrap();
+        let out = base.join("out");
+        let rc = run_scenario_with_timing(&f072_scn, &out, SpiTiming::ZeroTick).unwrap();
+        assert_eq!(rc, 1, "F072 must reject the H4 401-point and flash scenario");
+        let ev = fs::read_to_string(out.join("events.log")).unwrap();
+        assert!(ev.contains("expect-reply -> FAIL got \"10000000 12000000 101\\r\\n\""));
+        assert!(ev.contains("expect-magnitude scan -> FAIL"));
+        assert!(ev.contains("expect-magnitude data -> FAIL 101 rows, expected 401"));
+        assert!(ev.contains("expect-reply -> FAIL got \"usage: save 0..4\\r\\n\""));
+        assert!(ev.contains("expect-flash record at=0x0803b800 size=16252 magic=0x434f4e54 -> FAIL outside save area"));
+        assert!(ev.contains("expect-flash record at=0x0803f800 size=116 magic=0x434f4e56 -> FAIL outside save area"));
+        assert_eq!(fs::read(out.join("main.rgb565")).unwrap().len(), 320 * 240 * 2);
+        assert_eq!(fs::read(out.join("flash.bin")).unwrap().len(), 32 * 1024);
+        let _ = fs::remove_dir_all(&base);
     }
 }
