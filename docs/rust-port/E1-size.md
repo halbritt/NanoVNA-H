@@ -1,5 +1,61 @@
 # F072 fixed-cost and stack measurements
 
+## M0 baseline re-pin at `ae6f6e50` (2026-12-10, L1)
+
+Re-pin of all sizes at `HEAD` for Embassy plan M0
+([EMBASSY-PORT-PLAN.md](EMBASSY-PORT-PLAN.md) §4 M0, which quotes
+127,448 B H4 and 27,160 B headless from builds at `9ee62288`).
+Toolchain: Rust 1.99.1 (`rust/rust-toolchain.toml`), GNU Arm Embedded
+8-2018-q4 (GCC 8.2.1) under `~/.cache/toolchains/`,
+`BOOT_PYTHON=$HOME/.cache/nanovna-rust-feasibility/link-probe/venv/bin/python`
+(Unicorn 2.1.4; only needed by Unicorn verbs, not by these size builds),
+`CARGO_TARGET_DIR=$HOME/.cache/build/nanovna-rust-port/l1-governance`
+(set by `rust/run` from the worktree name). Each flash figure is
+corroborated by `arm-none-eabi-objcopy -O binary` length.
+
+| Image | Command | Flash B | Plan B | Static SRAM B | Stacks B | Free below DFU B |
+|---|---|---:|---:|---:|---|---:|
+| H4 instrument | `cargo build --locked --release --target thumbv7em-none-eabihf -p nanovna-h4 --features instrument` (from `rust/`), then `rust/checks/size-report <elf> $ARM_GCC_BIN` | 127,448 | 127,448 | 37,176 | PSP 2,304 + MSP 640 | 836 |
+| H headless | `rust/run build-headless`, then `rust/checks/size-report` on `thumbv6m-none-eabi/release/nanovna-h` | 27,160 | 27,160 | 12,472 | PSP 1,792 + MSP 640 | 1,464 |
+| H/H4 plain (not firmware) | `rust/run size` | 23,088 / 23,632 | 23,088 / 23,632 ([FEASIBILITY.md](FEASIBILITY.md) §3.1) | 5,688 / 6,000 | as above | 8,248 / 32,012 |
+| F072 full boundary (E1) | `rust/run e1` | 29,048 | — (see below) | 5,736 | PSP 1,792 + MSP 640 | 8,200 |
+| F303 full boundary (E1) | `rust/run e1-h4` | 30,064 | — | 6,048 | PSP 2,304 + MSP 640 | 31,964 |
+
+Raw outputs:
+
+```text
+$ rust/run size
+nanovna-h: flash 23088 B; static SRAM with alignment 5688 B; PSP 1792 B; MSP 640 B; free below DFU 8248 B
+nanovna-h4: flash 23632 B; static SRAM with alignment 6000 B; PSP 2304 B; MSP 640 B; free below DFU 32012 B
+$ checks/size-report $CARGO_TARGET_DIR/thumbv7em-none-eabihf/release/nanovna-h4 $ARM_GCC_BIN   # after the instrument build
+nanovna-h4: flash 127448 B; static SRAM with alignment 37176 B; PSP 2304 B; MSP 640 B; free below DFU 836 B
+$ checks/size-report $CARGO_TARGET_DIR/thumbv6m-none-eabi/release/nanovna-h $ARM_GCC_BIN       # after rust/run build-headless
+nanovna-h: flash 27160 B; static SRAM with alignment 12472 B; PSP 1792 B; MSP 640 B; free below DFU 1464 B
+$ rust/run e1    # first line; full --map attribution follows in the gate output
+nanovna-h: flash 29048 B; static SRAM with alignment 5736 B; PSP 1792 B; MSP 640 B; free below DFU 8200 B
+$ rust/run e1-h4
+nanovna-h4: flash 30064 B; static SRAM with alignment 6048 B; PSP 2304 B; MSP 640 B; free below DFU 31964 B
+```
+
+Both plan numbers reproduce exactly at `ae6f6e50`, so no re-baselining
+delta is needed. The headless raw binary hashes to
+`71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311`,
+identical to the Archon-authorized digest in
+[HARDWARE-HANDOFF.md](HARDWARE-HANDOFF.md) §8, so this build is the
+same image that was flashed. The H4 instrument raw binary hashes to
+`06cfe356e53a1d2f107cbf0639c96859e4e6246775ece8bdb76ddb46a8a92aef`
+(size is the comparable quantity; this build did not pin
+`SOURCE_DATE_EPOCH`/`VERSION`). The E1 full-boundary links above are
+the current `size-probe` images, not the historical F figure below:
+re-deriving F still needs the line-table probe subtraction described
+under "Historical R11" and was not repeated here. The F072 full
+instrument still fails to link at `HEAD`:
+`cargo build --locked --release --target thumbv6m-none-eabi -p nanovna-h --features instrument`
+reports `section '.data' will not fit in region 'flash0': overflowed by 28716 bytes`,
+matching the +28,716 B overflow in [FEASIBILITY.md](FEASIBILITY.md)
+§1.2/§3.1 (the F072-full stop record). `rust/run test` (host tests,
+retained backend) passed in the same session.
+
 ## Pre-wait board package with T09a
 
 This package combines the R11c HAL interface at `851471c`, the retained boards at `e888ed9` and the approved T09a code at `45a0896`. The production configuration and the oracles use C at `cb6427c9c20002ebe26efd55808e50daee837bce`. Both targets keep a 1,792-byte process stack and a 640-byte interrupt stack.
