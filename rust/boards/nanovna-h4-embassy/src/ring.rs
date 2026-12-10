@@ -110,6 +110,30 @@ impl<const N: usize> Ring<N> {
         count
     }
 
+    /// Producer end: store one byte if a slot is free.
+    pub fn push_byte(&self, byte: u8) -> bool {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) as usize >= N {
+            return false;
+        }
+        self.bytes[Self::mask(head)].store(byte, Ordering::Relaxed);
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        true
+    }
+
+    /// Consumer end: take one byte if one is queued.
+    pub fn pop_byte(&self) -> Option<u8> {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if head == tail {
+            return None;
+        }
+        let byte = self.bytes[Self::mask(tail)].load(Ordering::Relaxed);
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+        Some(byte)
+    }
+
     /// Discard every queued byte by moving `tail` to `head`.
     ///
     /// This writes the consumer index, so the caller must quiesce

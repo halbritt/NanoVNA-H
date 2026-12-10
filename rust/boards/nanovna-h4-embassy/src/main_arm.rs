@@ -44,9 +44,10 @@ core::arch::global_asm!(
     size = const core::mem::size_of::<vna_core::storage::Config>(),
 );
 
+// USART1 is not bound here: its handler is the board PAC IRQ
+// in src/usart.rs, enabled by `usart::init`.
 embassy_stm32::bind_interrupts!(struct Irqs {
     USB_LP_CAN_RX0 => embassy_stm32::usb::InterruptHandler<embassy_stm32::peripherals::USB>;
-    USART1 => embassy_stm32::usart::BufferedInterruptHandler<embassy_stm32::peripherals::USART1>;
 });
 
 static EXECUTOR_PUMP: embassy_executor::InterruptExecutor = embassy_executor::InterruptExecutor::new();
@@ -88,31 +89,27 @@ type UsbDriver = embassy_stm32::usb::Driver<'static, embassy_stm32::peripherals:
 static USB_DEVICE: Handoff<embassy_usb::UsbDevice<'static, UsbDriver>> = Handoff::new();
 static USB_SENDER: Handoff<embassy_usb::class::cdc_acm::Sender<'static, UsbDriver>> = Handoff::new();
 static USB_RECEIVER: Handoff<embassy_usb::class::cdc_acm::Receiver<'static, UsbDriver>> = Handoff::new();
-static UART_TXH: Handoff<embassy_stm32::usart::BufferedUartTx<'static>> = Handoff::new();
-static UART_RXH: Handoff<embassy_stm32::usart::BufferedUartRx<'static>> = Handoff::new();
 
 /// The one TIM7 task. It is the only task spawned from the
 /// entry thread (through the `SendSpawner`, with no arguments),
 /// claims the handoff objects on the TIM7 executor, and joins
-/// the device future with the four pumps. `join` polls each
+/// the device future with the two CDC pumps. `join` polls each
 /// future once per executor poll, and each pump yields or
 /// waits after at most one packet, which is the plan's
 /// 1 packet per poll bound (lines 145 and 223) with one task
-/// storage instead of five.
+/// storage instead of three. USART1 needs no pump futures:
+/// its PAC IRQ moves bytes on the rings directly
+/// (src/usart.rs).
 #[embassy_executor::task]
 async fn transport_task() {
-    use nanovna_h4_embassy::{usart, usb};
+    use nanovna_h4_embassy::usb;
     let device = USB_DEVICE.take();
     let usb_receiver = USB_RECEIVER.take();
     let usb_sender = USB_SENDER.take();
-    let uart_rx = UART_RXH.take();
-    let uart_tx = UART_TXH.take();
-    embassy_futures::join::join5(
+    embassy_futures::join::join3(
         usb::device_run(device),
         usb::rx_pump(usb_receiver),
         usb::tx_pump(usb_sender),
-        usart::rx_pump(uart_rx),
-        usart::tx_pump(uart_tx),
     )
     .await;
 }
@@ -121,7 +118,7 @@ async fn transport_task() {
 /// lines 221-226): PA12 low for 100 ms before `Driver::new`,
 /// patched `embassy-usb` CDC-ACM at the explicit endpoints
 /// `0x82`/`0x01`/`0x81` over 72/12/64 B builder buffers, and
-/// `BufferedUart` USART1 on PA9/PA10 with 64 B internal rings
+/// PAC-IRQ USART1 on PA9/PA10 over its 64 B foreground rings
 /// at the boot baud chosen from the loaded config. The TIM7
 /// executor (priority P4, set in src/clock.rs) is started here,
 /// before `vna_app::boot()` runs in `instrument()`, as plan
@@ -137,8 +134,6 @@ fn transport(p: embassy_stm32::Peripherals, serial: &'static str, baud: u32) {
     static mut CONTROL: [u8; 64] = [0; 64];
     static mut CDC_STATE: State = State::new();
     static mut HANDLER: usb::BusHandler = usb::BusHandler;
-    static mut UART_TX: [u8; 64] = [0; 64];
-    static mut UART_RX: [u8; 64] = [0; 64];
 
     usb::disconnect_pulse();
     let driver = embassy_stm32::usb::Driver::new(p.USB, Irqs, p.PA12, p.PA11);
@@ -174,19 +169,10 @@ fn transport(p: embassy_stm32::Peripherals, serial: &'static str, baud: u32) {
     let device = builder.build();
     let (usb_sender, usb_receiver) = class.split();
 
-    let (tx_buf, rx_buf) = unsafe { (&mut *(&raw mut UART_TX), &mut *(&raw mut UART_RX)) };
-    let mut uart_config = embassy_stm32::usart::Config::default();
-    uart_config.baudrate = baud;
-    let uart = embassy_stm32::usart::BufferedUart::new(
-        p.USART1, p.PA10, p.PA9, tx_buf, rx_buf, Irqs, uart_config,
-    );
-    // The baud passed `baud_divisor` validation, so the config cannot
-    // fail for a divisor-range reason; any other failure is fatal here.
-    let uart = match uart {
-        Ok(uart) => uart,
-        Err(_) => loop { cortex_m::asm::wfi() },
-    };
-    let (uart_tx, uart_rx) = uart.split();
+    // The baud passed `baud_divisor` validation at the boot
+    // selection above, so the PAC setup has no failure case
+    // left; it enables the USART1 IRQ before TIM7 starts.
+    usart::init(p.PA9, p.PA10, baud);
 
     // Keep the C-ABI harness seam of usb.rs and usart.rs in the
     // link for `rust/checks/transport.py --embassy`.
@@ -209,9 +195,6 @@ fn transport(p: embassy_stm32::Peripherals, serial: &'static str, baud: u32) {
     USB_DEVICE.store(device);
     USB_SENDER.store(usb_sender);
     USB_RECEIVER.store(usb_receiver);
-    UART_TXH.store(uart_tx);
-    UART_RXH.store(uart_rx);
-    usart::mark_pumps_started(baud);
     let spawner = EXECUTOR_PUMP.start(stm32_metapac::Interrupt::TIM7);
     if let Ok(token) = transport_task() {
         let _ = spawner.spawn(token);

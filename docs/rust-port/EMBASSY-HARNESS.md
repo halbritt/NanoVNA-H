@@ -93,7 +93,7 @@ rename.
 | queue discovery `ibq*`, `obq*`, `iq*`, `oq*`, `rust/checks/transport.py:79` | four concrete ChibiOS queue objects prove both streams | two SPSC rings per stream (64 B RX, 128 B TX for USB; 64 B RX/TX for USART1) with single-writer indices | DIRECT |
 | `USBD1` state byte, `rust/checks/transport.py:92` | `usbstate_t` first in `USBDriver`, `USB_ACTIVE` is 4, suspend is 5 | `embassy-usb` device state plus board `usb_generation`; no driver struct layout to poke | DIRECT |
 | `vna_stream_read/write` calls, `rust/checks/transport.py:94` | retained `board_glue.c` stream ABI is the unit under test | foreground `Cdc` and `Uart` trait impls over the rings; keep byte, timeout and partial-transfer cases | DIRECT |
-| USART1 vector by table index, `rust/checks/transport.py:161` | retained vector layout, IRQ 37 on H4 | same IRQ number, handler owned by `BufferedUart` or board USART1 code at priority P2 (§3.1) | DIRECT |
+| USART1 vector by table index, `rust/checks/transport.py:161` | retained vector layout, IRQ 37 on H4 | same IRQ number, handler owned by board USART1 PAC code at priority P2 (§3.1) | DIRECT |
 | `TIMER+0x24` copy-timing hook, `rust/checks/transport.py:166` | TIM2 `CNT` advances the retained timeout budget | unchanged, because TIM2 stays the application clock (§3.2 time row) | PROD |
 
 Landed with L5/M2: `rust/checks/transport.py --embassy <elf>` boots
@@ -106,9 +106,10 @@ output). It covers CDC echo via the rings, `Cdc::reset` flush,
 the full-ring 100 ms timeout and generation recovery, the
 USART1 unbounded write, and baud validation with exact BRR
 values. NOT-RUN there, by name in its output: the real TIM7
-executor and peripheral IRQs, the serialized BRR update through
-the running TX pump, the PA12 pulse timing, WFI wake delivery,
-and recall of TX bytes already accepted by `BufferedUart`. The
+executor and peripheral IRQs (the USART1 PAC IRQ handler runs
+only through its simulated ring ends), the IRQ-masked direct
+BRR write as the sole baud path, the PA12 pulse timing, WFI
+wake delivery, and recall of a TX byte already in TDR. The
 one un-intercepted endpoint-level USB path is the host test
 `rust/boards/nanovna-h4-embassy/tests/usb_endpoint.rs` (real
 `embassy-usb` control machine and CDC data endpoints over the

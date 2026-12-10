@@ -118,7 +118,7 @@ pub use crate::system::System;
 /// CDC: the real M2 TIM7 Embassy USB pump rings (src/usb.rs).
 pub use crate::usb::Usb;
 
-/// USART1: the real M2 BufferedUart pump rings (src/usart.rs).
+/// USART1: the real M2 PAC-IRQ foreground rings (src/usart.rs).
 pub use crate::usart::Serial;
 
 /// Audio: the real M3 I2S2+DMA port, gate and dump capture

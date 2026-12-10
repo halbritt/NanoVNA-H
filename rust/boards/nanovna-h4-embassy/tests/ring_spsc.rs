@@ -38,6 +38,24 @@ fn tx_ring_holds_full_128_and_partial_counts() {
 }
 
 #[test]
+fn byte_ends_fill_drain_and_mix_with_slices() {
+    let ring: Ring<64> = Ring::new();
+    assert_eq!(ring.pop_byte(), None);
+    for byte in 0u8..64 {
+        assert!(ring.push_byte(byte));
+    }
+    assert!(!ring.push_byte(64), "full ring must not overwrite");
+    assert_eq!(ring.pop_byte(), Some(0));
+    // A byte pushed after slice traffic keeps FIFO order.
+    assert!(ring.push_byte(64));
+    let mut out = [0u8; 64];
+    assert_eq!(ring.pop_slice(&mut out), 64);
+    assert_eq!(out[0], 1);
+    assert_eq!(out[63], 64);
+    assert_eq!(ring.pop_byte(), None);
+}
+
+#[test]
 fn flush_discards_and_indices_stay_monotonic() {
     let ring: Ring<64> = Ring::new();
     assert_eq!(ring.push_slice(b"junk"), 4);

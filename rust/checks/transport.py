@@ -203,7 +203,8 @@ def embassy_transport(path):
     Boots the Embassy ELF to the platform marker (PROD, as in
     boot.py --embassy), then calls the real foreground `Cdc` and
     `Uart` ends through their C-ABI wrappers (DIRECT). The TIM7
-    ring ends, bus events and TIM2 counting are harness-driven
+    (CDC) and USART1-IRQ ring ends, bus events and TIM2 counting
+    are harness-driven
     because Unicorn has no USB, USART-IRQ or timer model (SEAM,
     named per case below). USART bytes and baud go to the real
     register addresses and the real register file model.
@@ -340,7 +341,7 @@ def embassy_transport(path):
     model["advance"] = 0
     done.append("DIRECT USART1 read timeout: empty ring, 50 ms budget expired before return (modeled TIM2)")
 
-    # --- USART1 unbounded transmit_serial: drains only via the pump ---
+    # --- USART1 unbounded transmit_serial: drains only via the IRQ end ---
     assert call("vna_embassy_uart_write", scratch, 64, 0) == 64
     drained = []
     def drain_tx():
@@ -349,9 +350,9 @@ def embassy_transport(path):
     assert call("vna_embassy_uart_write", scratch, 4, 0xFFFF_FFFF) == 4, "unbounded write must queue all bytes once space frees"
     assert drained == [64]
     assert call("vna_embassy_uart_tx_pop", scratch + 64, 64) == 4
-    done.append("DIRECT USART1 unbounded write (Ticks::MAX): waited in the TIM2 WFI loop until the TIM7-end drain freed space, then queued all bytes")
+    done.append("DIRECT USART1 unbounded write (Ticks::MAX): waited in the TIM2 WFI loop until the IRQ-end drain freed space, then queued all bytes")
 
-    # --- Baud validation + BRR (DIRECT, pre-pump register path) ---
+    # --- Baud validation + BRR (DIRECT, direct register path) ---
     usart1_brr = 0x4001380C
     for baud, want_ok, want_brr in (
         (0, 0, None),
@@ -377,11 +378,11 @@ def embassy_transport(path):
     print(
         "embassy-transport: NOT-RUN real TIM7 executor and USB/USART peripheral "
         "interrupts (no Unicorn model; pump futures are host-exercised only for "
-        "USB in tests/usb_endpoint.rs); serialized BRR update through the "
-        "running TIM7 TX pump (this boot stops before the pumps start, so the "
-        "pre-pump direct BRR path is what ran); PA12 100 ms disconnect pulse "
-        "timing; WFI wake delivery; BufferedUart internal-buffer flush of "
-        "already-accepted TX bytes on reset"
+        "USB in tests/usb_endpoint.rs, and the USART1 PAC IRQ handler itself "
+        "does not run here, only its ring ends through the seam); the direct "
+        "BRR write above is the only baud path, taken with the IRQ masked in "
+        "the firmware; PA12 100 ms disconnect pulse timing; WFI wake "
+        "delivery; recall of a TX byte already in TDR on reset"
     )
 
 
