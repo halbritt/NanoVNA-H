@@ -84,7 +84,9 @@ def main():
                                 '--scenario', scenario, *flags], check=True)
     subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', h4,
                     '--scenario', 'dma-recovery', '--h4'], check=True)
-    print(f'Instrument links and 17 linked scenarios passed in {monotonic()-start:.1f} s')
+    subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', h4,
+                    '--scenario', 'flash-persistence', '--h4'], check=True)
+    print(f'Instrument links and 18 linked scenarios passed in {monotonic()-start:.1f} s')
 
 
 if __name__ == '__main__':
