@@ -25,6 +25,17 @@ impl<'a, 'io, H: Hal<N>, const N: usize> Device<'a, 'io, H, N> {
             draw: crate::display::DrawScratch::Full,
         }
     }
+
+    pub(super) fn request_power(&mut self, value: u8) {
+        let changed = self.state.set_power(value);
+        // H4 can pause after changing the stored drive without tuning the
+        // hardware. The driver cache determines whether the drive is current.
+        let paused_h4 = N == vna_core::storage::H4_POINTS
+            && self.state.sweep_mode() & sweep_mode::ENABLE == 0;
+        if let Some(drive) = changed.or(paused_h4.then_some(self.state.props.power)) {
+            self.port.set_rf_power(drive);
+        }
+    }
 }
 
 pub(super) fn connection<const N: usize>(state: &AppState<N>) -> Connection {
@@ -131,15 +142,7 @@ impl<H: Hal<N>, const N: usize> SweepControl for Device<'_, '_, H, N> {
                 .state
                 .set_sweep_points(self.port, n.min(N as u32) as u16),
             SweepChange::Bandwidth(n) => self.state.set_bandwidth(n),
-            SweepChange::Power(p) => {
-                if let Some(strength) = self.state.set_power(p) {
-                    let _ = self.port.synth.set_power(
-                        &mut self.port.i2c,
-                        self.port.clock,
-                        vna_drivers::si5351::DriveStrength::from_raw(strength),
-                    );
-                }
-            }
+            SweepChange::Power(p) => self.request_power(p),
             SweepChange::Smoothing(n) => self.state.set_smooth_factor(n.min(8) as u8),
             SweepChange::ElectricalDelay { channel, seconds } => {
                 self.state.set_electrical_delay(channel.into(), seconds)
@@ -163,6 +166,9 @@ impl<H: Hal<N>, const N: usize> SweepControl for Device<'_, '_, H, N> {
     fn dump(&mut self, lane: Option<bool>) -> Option<&[[u8; 2]; 192]> {
         use sweep::Instrument;
         self.port.select_channel(0);
+        if self.port.rf_failed() {
+            return None;
+        }
         let (scratch, _) = self.port.workspace.as_deref_mut()?.cells();
         let (pairs, _) = scratch.as_chunks_mut::<2>();
         let samples = pairs.first_chunk_mut::<192>()?;

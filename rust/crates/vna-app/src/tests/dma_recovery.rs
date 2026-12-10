@@ -468,3 +468,159 @@ fn queued_break_keeps_the_healthy_sweeps_current_point() {
         },
     );
 }
+
+#[test]
+fn rf_nack_during_calibration_keeps_every_previous_term_and_status() {
+    use vna_core::cal;
+
+    with_board::<H4, H4_POINTS>(
+        |app, flash| {
+            app.load_default_properties();
+            app.props.sweep_start = 10_000_000;
+            app.props.sweep_stop = 12_000_000;
+            app.props.sweep_points = 21;
+            app.props.set_calibration_grid(cal::Grid {
+                start: 9_000_000,
+                stop: 13_000_000,
+                points: H4_POINTS as u16,
+            });
+            app.props.calibration_power = 2;
+            app.props.calibration_status = cal::LOAD
+                | cal::SOURCE_MATCH
+                | cal::REFLECTION_TRACKING
+                | cal::TRANSMISSION_TRACKING
+                | cal::APPLY;
+            for (term, samples) in app.props.calibration_data.iter_mut().enumerate() {
+                for (point, sample) in samples.iter_mut().enumerate() {
+                    let phase = (point + 1) as f32 / 4096.0;
+                    *sample = if [2, 3].contains(&term) {
+                        [1.0 + phase, -phase]
+                    } else {
+                        [phase, -(term as f32 + 1.0) / 64.0]
+                    };
+                }
+            }
+            Storage::new(storage::H4)
+                .save_slot(flash, 0, &mut app.props)
+                .unwrap();
+        },
+        |app, port, io| {
+            app.pause_sweep();
+            app.config.bandwidth = 3;
+            let terms = app.props.calibration_data;
+            let status = app.props.calibration_status;
+            let grid = app.props.calibration_grid();
+            assert_eq!(
+                status & (cal::APPLY | cal::INTERPOLATED),
+                cal::APPLY | cal::INTERPOLATED
+            );
+            let waits = io.dma_waits.get();
+            io.codec_select_nack.set(true);
+            assert_eq!(
+                shell(app, port, io, b"cal open"),
+                b"cal open\r\nTrace unavailable\r\nch> "
+            );
+            assert_eq!(io.codec_selections.borrow().len(), 1);
+            assert_eq!(io.dma_waits.get(), waits);
+            assert!(port.rf_failed);
+            assert_eq!(app.props.calibration_data, terms);
+            assert_eq!(app.props.calibration_status, status);
+            assert_eq!(app.props.calibration_grid(), grid);
+            assert_eq!(app.props.calibration_power, 2);
+            assert_eq!(app.config.bandwidth, 3);
+        },
+    );
+}
+
+#[test]
+fn paused_rf_export_uses_ch0_and_refuses_reacquisition_before_sd_io() {
+    with_board::<H4, H4_POINTS>(
+        |_, _| {},
+        |app, port, io| {
+            app.pause_sweep();
+            app.props.mode &= !props_mode::DOMAIN_MODE;
+            app.set_sweep_points(port, 21);
+            assert!(sweep::sweep(app, port, false, vna_core::app::sweep_mask::CH0_MEASURE));
+            assert_eq!(app.capture_flags(), capture::CH0);
+
+            io.bus_down.set(true);
+            assert_eq!(shell(app, port, io, b"freq 40000000"), b"freq 40000000\r\nch> ");
+            io.bus_down.set(false);
+            io.dma_budget.set(Some(0));
+            step(app, port);
+            assert_eq!(app.dma_recovery(), DmaRecovery::Verify);
+            assert_eq!(app.capture_flags(), capture::CH0);
+
+            let disk = Fat12Disk::new();
+            io.card.replace(Some(ImageSpiCard::new(disk.bytes)));
+            let sd_before = io.sd_bytes.get();
+            let waits_before = io.dma_waits.get();
+            let wakes_before = io.dma_callbacks.get();
+            let mut name = [0; ui::FILE_NAME_BYTES];
+            assert_eq!(
+                Device::new(app, port).save_file(format::S2P, false, &mut name),
+                FileSaved::TraceUnavailable
+            );
+            app.props.mode |= props_mode::DOMAIN_TIME;
+            assert_eq!(
+                Device::new(app, port).save_file(format::S1P, false, &mut name),
+                FileSaved::TraceUnavailable
+            );
+            assert_eq!(io.sd_bytes.get(), sd_before);
+            assert_eq!(io.dma_waits.get(), waits_before);
+            assert_eq!(io.dma_callbacks.get(), wakes_before);
+            assert_eq!(app.dma_recovery(), DmaRecovery::Verify);
+
+            app.props.mode &= !props_mode::DOMAIN_MODE;
+            assert!(matches!(
+                Device::new(app, port).save_file(format::S1P, false, &mut name),
+                FileSaved::Name(_)
+            ));
+            assert!(io.sd_bytes.get() > sd_before);
+            assert_eq!(io.dma_waits.get(), waits_before);
+            assert_eq!(io.dma_callbacks.get(), wakes_before);
+            assert_eq!(app.measured[0][0], [0.5, -0.25]);
+        },
+    );
+}
+
+#[test]
+fn h4_power_is_queued_with_break_and_dispatches_before_rf_recovery() {
+    use sweep::{Frontend, Instrument};
+    use vna_core::console::{dispatch::Command, input::Tokens, script_command};
+
+    with_board::<H4, H4_POINTS>(
+        |_, _| {},
+        |app, port, io| {
+            io.bus_down.set(true);
+            shell(app, port, io, b"freq 40000000");
+            assert!(port.rf_failed);
+            io.bus_down.set(false);
+            app.set_sweep_mode(sweep_mode::ENABLE);
+            app.props.power = 0;
+            io.input.borrow_mut().extend(b"power 2\r");
+            assert!(port.poll_console(app));
+            assert!(port.console_break_pending());
+            assert!(!port.yield_after_point());
+            assert_eq!(app.props.power, 0);
+            assert!(port.command_break);
+            let waits = io.dma_waits.get();
+            let writes = io.synth_writes.get();
+            let scan_leds = io.scan_led_levels.borrow().len();
+
+            step(app, port);
+            assert_eq!(app.props.power, 2);
+            assert!(!port.console_break_pending());
+            assert!(port.rf_failed);
+            assert_eq!(io.synth_writes.get(), writes);
+            assert_eq!(io.dma_waits.get(), waits);
+            assert_eq!(io.scan_led_levels.borrow().len(), scan_leds);
+
+            let mut tokens = Tokens::default();
+            assert!(matches!(
+                script_command(b"power 2", &mut tokens).map(|spec| spec.command),
+                Some(Command::Power)
+            ));
+        },
+    );
+}

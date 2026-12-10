@@ -218,3 +218,79 @@ fn claimed_workspace_and_remote_modal_still_cancel_ordinary_wait() {
         );
     }
 }
+
+#[test]
+fn queued_power_replies_before_the_first_healthy_point() {
+    for run_mode in [sweep_mode::ENABLE, sweep_mode::ONCE] {
+        with_board::<H4, H4_POINTS>(
+            |_, _| {},
+            |app, port, io| {
+                app.set_sweep_points(port, 21);
+                app.clear_sweep_mode(sweep_mode::ENABLE | sweep_mode::ONCE);
+                app.set_sweep_mode(run_mode | sweep_mode::UI_MODE);
+                app.props.power = 0;
+                prime_console(port, app, io);
+                io.input.borrow_mut().extend(b"power 2\r");
+                ui::message(&mut Device::new(app, port), 2000, None, None);
+                assert!(port.idle_console().unwrap().0.wait_break_pending());
+                assert_eq!(app.props.power, 0);
+                assert_eq!(&*io.output.borrow(), b"power 2\r\n");
+                port.process_input(app);
+                assert!(!port.command_break);
+                app.clear_sweep_mode(sweep_mode::UI_MODE);
+
+                let before = (io.codec_selections.borrow().len(), io.dma_callbacks.get());
+                let waits = io.dma_waits.get();
+                let point = app.sweep_point();
+                step(app, port);
+                assert_eq!(app.props.power, 2);
+                assert_eq!(&*io.output.borrow(), b"power 2\r\nch> ");
+                assert_eq!(io.acquisition_at_prompt.get(), before);
+                assert_eq!(
+                    (io.codec_selections.borrow().len(), io.dma_callbacks.get()),
+                    before
+                );
+                assert_eq!(io.dma_waits.get(), waits);
+                assert_eq!(app.sweep_point(), point);
+                assert_ne!(app.sweep_mode() & run_mode, 0);
+                std::println!("queued power in mode {run_mode} replied before any DMA wait or codec selection");
+
+                step(app, port);
+                assert!(io.codec_selections.borrow().len() > before.0);
+                assert!(io.dma_callbacks.get() > before.1);
+                assert!(app.sweep_point() > point);
+            },
+        );
+    }
+}
+
+#[test]
+fn power_admitted_during_acquisition_replies_after_both_channels_of_one_point() {
+    with_board::<H4, H4_POINTS>(
+        |_, _| {},
+        |app, port, io| {
+            app.set_sweep_points(port, 21);
+            app.props.power = 0;
+            prime_console(port, app, io);
+            assert!(!port.idle_console().unwrap().0.has_pending());
+            io.input.borrow_mut().extend(b"power 2\r");
+            let selections = io.codec_selections.borrow().len();
+            let callbacks = io.dma_callbacks.get();
+
+            step(app, port);
+
+            let after = (io.codec_selections.borrow().len(), io.dma_callbacks.get());
+            assert_eq!(after.0 - selections, 2);
+            assert!(after.1 > callbacks);
+            assert_eq!(io.acquisition_at_prompt.get(), after);
+            assert_eq!(app.measured[0][0], [0.5, -0.25]);
+            assert_eq!(app.measured[1][0], [0.5, -0.25]);
+            assert_eq!(app.props.power, 2);
+            assert_eq!(&*io.output.borrow(), b"power 2\r\nch> ");
+            std::println!(
+                "mid-point power replied after {} codec selections and {} DMA callbacks",
+                after.0 - selections, after.1 - callbacks
+            );
+        },
+    );
+}

@@ -11,7 +11,7 @@ use vna_core::{
     storage::{self, Properties},
     ui::{self, Host, TouchAxis, TouchLine},
 };
-use vna_drivers::si5351::{BandMode, DriveStrength};
+use vna_drivers::si5351::BandMode;
 use vna_hal::{
     Adc, AdcWatchdog, Dac, EdgeEvent, Flash, GpioPin, InputEdges, Monotonic, PinMode, RtcControl,
     Ticks,
@@ -346,11 +346,10 @@ impl<'io, H: Hal<N>, const N: usize> Host<N> for Device<'_, 'io, H, N> {
         self.port.storage.detach();
     }
     fn synth_power(&mut self, drive: u8) {
-        let _ = self.port.synth.set_power(
-            &mut self.port.i2c,
-            self.port.clock,
-            DriveStrength::from_raw(drive),
-        );
+        self.port.set_rf_power(drive);
+    }
+    fn request_power(&mut self, value: u8) {
+        Device::request_power(self, value);
     }
     fn set_frequency_offset(&mut self, offset: i32) {
         SynthControl::set_offset(self, offset);

@@ -2482,10 +2482,12 @@ fn nested_service_admits_only_input_for_every_command_and_activity() {
                 let denied = state.intersects(Activity::MEASUREMENT_IO)
                     || spec.admission(state) == Admission::Busy;
                 let input = matches!(spec.command, Command::Touch | Command::Release) && !denied;
+                let h4_power = caps.max_points == H4.max_points && spec.command == Command::Power;
                 let busy = !input
                     && (denied
                         || state.intersects(Activity::WORKSPACE_BUSY | Activity::REMOTE_MODAL)
                         || (state.intersects(Activity::INPUT_WAIT)
+                            && !h4_power
                             && matches!(spec.admission(state), Admission::Direct { .. })));
                 if busy {
                     expected.extend_from_slice(b"err: busy\r\n");
@@ -2557,7 +2559,19 @@ fn nested_service_preserves_split_input_and_cancels_a_waiter_on_reconnect() {
             .poll(&mut fixture, &wire, caps)
             .ok()
             .expect("console transfer");
+        if caps.max_points == H4.max_points {
+            assert_eq!(fixture.mutations.get(), 0);
+            assert!(console.break_pending());
+            assert_eq!(&*host.output.borrow(), b"power 2\r\n");
+            console
+                .dispatch(&mut fixture, &wire, caps)
+                .ok()
+                .expect("console transfer");
+        } else {
+            assert!(!console.has_pending());
+        }
         assert_eq!(fixture.mutations.get(), 1);
+        assert_eq!(&*host.output.borrow(), b"power 2\r\nch> ");
 
         fixture.activity = Activity::UI;
         host.output.borrow_mut().clear();
