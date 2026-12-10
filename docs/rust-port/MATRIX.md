@@ -341,16 +341,21 @@ python3 -B "$oracle_dir/py/verify.py" \
 - **`CMD-scan`, `CMD-scan_bin`, `ACQ-SWEEP`.** The linked H4-only `scan`
   scenario in [instrument_stack.py](../../rust/checks/instrument_stack.py)
   drives the production console on the linked ELF with modeled I2S audio:
-  `scan` and `scan_bin` at explicit start, stop, points and output mask 7 on
-  21-point and 401-point grids. It checks the frequency grid and order, text
-  and binary values against gamma computed in the scenario from the fed
-  integer samples with the C `dsp.c` accumulation and `calculate_gamma`
-  definitions (tolerance 5e-4, dominated by the int16 DSP table scale; the
-  T02 target-function bound applies to identical accumulator inputs), the
-  exact binary header and length, and the terminal prompt. The codec channel
-  select on the modeled I2C bus assigns distinguishable tones to the
-  reflection and transmission segments, and a channel-swap control scan plus
-  a swapped-expectation judge control prove the channels are not confused.
+  `scan` and `scan_bin` at explicit start, stop, points and output mask 7,
+  each on 21-point and 401-point grids, plus a channel-swap control scan.
+  It checks exact contiguous framing from the banner (echo, reply, prompt
+  per phase, nothing else), the frequency grid and order, strict CRLF
+  single-space text formatting, and text and binary values against gamma
+  computed in the scenario from the fed integer samples with the C `dsp.c`
+  int16 table truncation, F303 int64 accumulation and `calculate_gamma`
+  definitions, judged with the T02 F303 bound
+  `10.001 * 2**-24 * |gamma|` plus 1e-9 for text rounding. It also checks
+  the exact binary header and length. The codec channel select on the
+  modeled I2C bus assigns distinguishable tones to the reflection and
+  transmission segments; binary phases run with swapped tones, per-phase
+  codec-select counts equal the grid size per channel, and judge controls
+  reject swapped or stale channels, 4e-4 numeric drift, LF-only or
+  tab-delimited rows, and leading or trailing extra output.
   Scope: H4 build or emulation `set` and `effect` for `CMD-scan` and
   `CMD-scan_bin`; `admission` stays with the host cells and queued-admission
   work, and the RF-failed scan path stays with `dma-recovery`. These cells

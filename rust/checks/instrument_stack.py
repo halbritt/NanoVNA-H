@@ -3,6 +3,7 @@
 import argparse
 from collections import deque
 import math
+import re
 import struct
 from pathlib import Path
 
@@ -38,13 +39,14 @@ def listing_media():
 # The H4 scan scenario feeds pure 12 kHz IF tones (nanovna.h: AUDIO_ADC_FREQ_K
 # 192, FREQUENCY_IF_K 12), so the DSP table step is 1/16 cycle per frame and
 # each 48-frame half-buffer holds exactly three cycles. Expected gammas are
-# computed from the fed integer samples with the C definitions in dsp.c
-# (accumulate measured/reference against sin/cos; gamma = Samp/Ref in
-# calculate_gamma), not from firmware output. The firmware table entries are
-# int16 at 32700 scale while this model uses float sin/cos, which bounds the
-# gamma difference near 1e-4; SCAN_TOLERANCE keeps a fivefold margin and the
-# channel-swap control in the scenario moves gamma by 0.25 or more.
-SCAN_TOLERANCE = 5e-4
+# computed from the fed integer samples with the C definitions in dsp.c,
+# not from firmware output: the int16 table at 32700 scale (dsp.c
+# generate_DSP_Table, truncation like the C float-to-int conversion), the
+# F303 int64 accumulation (dsp_process), and gamma = Samp/Ref exactly as in
+# calculate_gamma. The 32700 scale cancels in the ratio; the firmware f32
+# division is then judged against this exact-reference gamma with the T02
+# F303 bound 10.001 * 2**-24 * |gamma| (VERIFICATION.md section 3.3), plus
+# 1e-9 on text replies for the 9-decimal %f rounding.
 SCAN_GAMMAS = (0.5 + 0.0j, 0.0 + 0.25j)  # reflection (S11), transmission (S21)
 SCAN_START, SCAN_STOP = 10_000_000, 12_000_000
 REFLECTION_SELECT = bytes([0x37, 0x04, 0x00, 0x04, 0xC0])
@@ -62,17 +64,33 @@ def scan_tone(gamma, reference=8000):
     return pairs
 
 
+def _f32(value):
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
 def expected_gamma(pairs):
-    """calculate_gamma (dsp.c) over one fed half-buffer, in float."""
-    ss = sc = rs = rc = 0.0
+    """Exact-reference gamma over one fed half-buffer (dsp.c definitions).
+
+    Table entries replicate the C int16 truncation at 32700 scale and the
+    sums are exact integers, as in the F303 int64 accumulator; only the
+    final Samp/Ref division is floating point.
+    """
+    ss = sc = rs = rc = 0
     for n, (ref, smp) in enumerate(pairs):
         angle = 2.0 * math.pi * (n + 0.5) / 16.0
-        ss += smp * math.sin(angle)
-        sc += smp * math.cos(angle)
-        rs += ref * math.sin(angle)
-        rc += ref * math.cos(angle)
+        sin_t = int(_f32(math.sin(angle)) * 32700)
+        cos_t = int(_f32(math.cos(angle)) * 32700)
+        ss += smp * sin_t
+        sc += smp * cos_t
+        rs += ref * sin_t
+        rc += ref * cos_t
     rr = rs * rs + rc * rc
     return complex((sc * rc + ss * rs) / rr, (ss * rc - sc * rs) / rr)
+
+
+def scan_bound(want, text):
+    """T02 F303 exact-reference bound, plus text %f rounding when text."""
+    return 10.001 * 2**-24 * abs(want) + (1e-9 if text else 0.0)
 
 
 def scan_frequencies(start, stop, points):
@@ -84,23 +102,32 @@ def scan_frequencies(start, stop, points):
     return [start + delta * i + (steps // 2 + error * i) // steps for i in range(points)]
 
 
-def check_scan_values(rows, points, gammas):
+SCAN_ROW_RE = re.compile(
+    rb"(\d+) (-?\d+\.\d{9}) (-?\d+\.\d{9}) (-?\d+\.\d{9}) (-?\d+\.\d{9}) "
+)
+
+
+def check_scan_values(rows, points, gammas, text):
     """rows: per point (frequency, (s11, s21)) parsed from a scan reply."""
     assert len(rows) == points, f"{len(rows)} rows for {points} points"
     for (freq, pair), want_freq in zip(rows, scan_frequencies(SCAN_START, SCAN_STOP, points)):
         assert freq == want_freq, (freq, want_freq)
         for got, want in zip(pair, gammas):
-            assert abs(got - want) <= SCAN_TOLERANCE, (got, want)
+            assert abs(got - want) <= scan_bound(want, text), (got, want)
 
 
 def check_scan_text(segment, points, gammas):
+    # C prints "%u %f %f %f %f \r\n" per point (main.c cmd_scan): CRLF line
+    # endings, single-space separators, one trailing space, 9 decimals.
+    assert segment.endswith(b"\r\n"), segment[-16:]
     rows = []
-    for line in segment.decode().splitlines():
-        fields = line.split()
-        assert len(fields) == 5, line
-        values = [float(v) for v in fields[1:]]
-        rows.append((int(fields[0]), (complex(*values[0:2]), complex(*values[2:4]))))
-    check_scan_values(rows, points, gammas)
+    for line in segment[:-2].split(b"\r\n"):
+        match = SCAN_ROW_RE.fullmatch(line)
+        assert match, line
+        freq, s11r, s11i, s21r, s21i = match.groups()
+        rows.append((int(freq), (complex(float(s11r), float(s11i)),
+                                 complex(float(s21r), float(s21i)))))
+    check_scan_values(rows, points, gammas, text=True)
 
 
 def check_scan_binary(segment, points, gammas):
@@ -111,7 +138,21 @@ def check_scan_binary(segment, points, gammas):
     for i in range(points):
         freq, s11r, s11i, s21r, s21i = struct.unpack_from("<Iffff", segment, 4 + i * 20)
         rows.append((freq, (complex(s11r, s11i), complex(s21r, s21i))))
-    check_scan_values(rows, points, gammas)
+    check_scan_values(rows, points, gammas, text=False)
+
+
+def check_scan_framing(stream, marks_ends, commands):
+    """Exact contiguous framing: banner, then echo + segment + prompt each."""
+    banner = b"\r\nNanoVNA Shell\r\nch> "
+    assert stream.startswith(banner), stream[:32]
+    assert marks_ends[0][0] == len(banner), marks_ends[0][0]
+    for i, ((mark, end), command) in enumerate(zip(marks_ends, commands)):
+        echo = command[:-1] + b"\r\n"
+        assert stream[mark:mark + len(echo)] == echo, (i, stream[mark:mark + 40])
+        assert stream[end:end + 4] == b"ch> ", (i, stream[end:end + 8])
+        if i + 1 < len(marks_ends):
+            assert marks_ends[i + 1][0] == end + 4, (i, marks_ends[i + 1][0], end)
+    assert marks_ends[-1][1] + 4 == len(stream), (marks_ends[-1][1], len(stream))
 
 
 def fill_output_queue(uc, symbols, serial=False):
@@ -333,9 +374,17 @@ def experiment(
         b"scan 10000000 12000000 21 7\r",
         b"scan_bin 10000000 12000000 21 7\r",
         b"scan 10000000 12000000 401 7\r",
+        b"scan_bin 10000000 12000000 401 7\r",
         b"scan 10000000 12000000 21 7\r",  # channel-swap control
     )
-    scan_points = (21, 21, 401, 21)
+    scan_points = (21, 21, 401, 401, 21)
+    scan_binary = (False, True, False, True, False)
+    # Swapped tones make every binary phase and the last text phase
+    # distinguishable from the preceding reply, so a stale dump fails.
+    scan_swap_phases = (1, 3, 4)
+    scan_phases = []  # (output mark, segment end, bus mark, wakeup mark)
+    scan_bus_mark = 0
+    scan_wakeup_mark = 0
     late_wait_ticks = 0
     dump_start_waits = 0
     freq_start_writes = 0
@@ -455,7 +504,7 @@ def experiment(
     def boundary(machine, pc, size, arg):
         nonlocal scheduling, button_reads, pending_irq, armed, arms, timeouts, waits
         nonlocal button_pass, dma_phase, late_wait_ticks, dump_start_waits, freq_start_writes
-        nonlocal scan_phase, scan_queued, scan_mark, scan_swapped
+        nonlocal scan_phase, scan_queued, scan_mark, scan_swapped, scan_bus_mark, scan_wakeup_mark
         name = ports[pc]
         if name == "output queue":
             modal.queue = machine.reg_read(reg.UC_ARM_REG_R0)
@@ -605,27 +654,41 @@ def experiment(
                 return
             if scan_test:
                 if not scan_queued:
-                    scan_swapped = scan_phase == 3
+                    if scan_phase == 0 and not bytes(output).endswith(b"\r\nNanoVNA Shell\r\nch> "):
+                        return  # queue the first scan only at the banner prompt
+                    scan_swapped = scan_phase in scan_swap_phases
                     scan_mark = len(output)
+                    scan_bus_mark = len(bus.sent)
+                    scan_wakeup_mark = wakeups
                     usb_input.extend(scan_commands[scan_phase])
                     scan_queued = True
                     return
                 echo = scan_commands[scan_phase][:-1] + b"\r\n"
-                at = bytes(output).find(echo, scan_mark)
-                if at < 0:
+                if len(output) - scan_mark < len(echo):
                     return
-                start = at + len(echo)
-                if scan_phase == 1:  # binary reply has a fixed length
-                    end = start + 4 + scan_points[1] * 20
-                    if len(output) < end + 4 or output[end:end + 4] != b"ch> ":
+                assert output[scan_mark:scan_mark + len(echo)] == echo, (
+                    f"scan phase {scan_phase}: bytes before echo "
+                    f"{output[scan_mark:scan_mark + 40]!r}")
+                start = scan_mark + len(echo)
+                if scan_binary[scan_phase]:
+                    end = start + 4 + scan_points[scan_phase] * 20
+                    if len(output) < end + 4:
                         return
+                    assert output[end:end + 4] == b"ch> ", (
+                        f"scan phase {scan_phase}: binary reply not prompt-terminated")
+                    assert len(output) == end + 4, (
+                        f"scan phase {scan_phase}: trailing bytes after prompt")
                     segment = bytes(output[start:end])
                 else:
-                    end = bytes(output).find(b"\r\nch> ", start)
-                    if end < 0:
+                    at = bytes(output).find(b"\r\nch> ", start)
+                    if at < 0:
                         return
-                    segment = bytes(output[start:end + 2])
+                    end = at + 2
+                    assert len(output) == end + 4, (
+                        f"scan phase {scan_phase}: trailing bytes after prompt")
+                    segment = bytes(output[start:end])
                 scan_segments.append(segment)
+                scan_phases.append((scan_mark, end, scan_bus_mark, scan_wakeup_mark))
                 scan_phase += 1
                 scan_queued = False
                 if scan_phase == len(scan_commands):
@@ -836,24 +899,65 @@ def experiment(
         print(f"H4 dump timed out after {waits - dump_start_waits} timer alarms; retained trace matched")
         return
     if scan_test:
-        assert scheduling == "done" and not usb_input and len(scan_segments) == 4
+        assert scheduling == "done" and not usb_input and len(scan_segments) == 5
+        check_scan_framing(bytes(output),
+                            [(mark, end) for mark, end, _, _ in scan_phases],
+                            scan_commands)
+        # Each phase freshly acquired: codec selects and audio deliveries
+        # advanced by at least one per measured point and channel.
+        bus_marks = [rec[2] for rec in scan_phases] + [len(bus.sent)]
+        wake_marks = [rec[3] for rec in scan_phases] + [wakeups]
+        select_deltas = []
+        for i, points in enumerate(scan_points):
+            span = bytes(bus.sent[bus_marks[i]:bus_marks[i + 1]])
+            delta = (span.count(REFLECTION_SELECT), span.count(TRANSMISSION_SELECT),
+                     wake_marks[i + 1] - wake_marks[i])
+            select_deltas.append(delta)
+            # Phase 0 may also finish the boot sweep's current point; after
+            # the first scan pauses the sweep, selects are exact per point.
+            if i == 0:
+                assert points <= delta[0] <= points + 1 and points <= delta[1] <= points + 1, (i, delta)
+            else:
+                assert delta[0] == points and delta[1] == points, (i, delta)
+            assert delta[2] >= points, (i, delta)
+        print(f"scan per-phase (refl selects, tran selects, audio): {select_deltas}")
         want = [expected_gamma(scan_tone(g)) for g in SCAN_GAMMAS]
         for design, replicated in zip(SCAN_GAMMAS, want):
             assert abs(design - replicated) < 1e-3, (design, replicated)
-        check_scan_text(scan_segments[0], 21, want)
-        check_scan_binary(scan_segments[1], 21, want)
-        check_scan_text(scan_segments[2], 401, want)
-        check_scan_text(scan_segments[3], 21, [want[1], want[0]])
-        # Negative control: the judge must reject swapped-channel
-        # expectations against the healthy replies.
-        for check, segment in ((check_scan_text, scan_segments[0]), (check_scan_binary, scan_segments[1])):
+        normal, swapped = want, [want[1], want[0]]
+        check_scan_text(scan_segments[0], 21, normal)
+        check_scan_binary(scan_segments[1], 21, swapped)
+        check_scan_text(scan_segments[2], 401, normal)
+        check_scan_binary(scan_segments[3], 401, swapped)
+        check_scan_text(scan_segments[4], 21, swapped)
+        # Discriminating controls: every mutated expectation or stream must
+        # be rejected (swapped/stale channels, 4e-4 numeric drift, LF-only
+        # or tab-delimited rows, leading or trailing extra output).
+        drifted = [want[0] + 4e-4, want[1]]
+        controls = (
+            lambda: check_scan_text(scan_segments[0], 21, swapped),
+            lambda: check_scan_binary(scan_segments[1], 21, normal),
+            lambda: check_scan_binary(scan_segments[3], 401, normal),
+            lambda: check_scan_text(scan_segments[0], 21, drifted),
+            lambda: check_scan_binary(scan_segments[3], 401, [drifted[1], drifted[0]]),
+            lambda: check_scan_text(scan_segments[0].replace(b"\r\n", b"\n"), 21, normal),
+            lambda: check_scan_text(scan_segments[0].replace(b" ", b"\t"), 21, normal),
+            lambda: check_scan_framing(
+                bytes(output[:scan_phases[0][0]]) + b"err: busy\r\nch> " + bytes(output[scan_phases[0][0]:]),
+                [(mark, end) for mark, end, _, _ in scan_phases], scan_commands),
+            lambda: check_scan_framing(
+                bytes(output) + b"ch> GARBAGE",
+                [(mark, end) for mark, end, _, _ in scan_phases], scan_commands),
+        )
+        for control in controls:
             try:
-                check(segment, 21, [want[1], want[0]])
+                control()
             except AssertionError:
                 pass
             else:
-                raise AssertionError("scan judge accepted swapped channels")
-        print(f"H4 scan/scan_bin at mask 7 matched independent gamma {want} on 21 and 401 points; channel-swap control distinguished S11/S21")
+                raise AssertionError("scan judge accepted a mutated control")
+        print(f"H4 scan/scan_bin at mask 7 matched C-exact gamma {want} on 21 and 401 points in both forms; "
+              "swapped binary stimuli and framing/format/drift controls distinguished fresh acquisition")
         return
     if modal:
         assert scheduling == "done" and bus.sent and not usb_input
