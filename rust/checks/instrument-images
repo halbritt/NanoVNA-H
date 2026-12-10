@@ -84,7 +84,10 @@ def main():
                                 '--scenario', scenario, *flags], check=True)
     subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', h4,
                     '--scenario', 'dma-recovery', '--h4'], check=True)
-    print(f'Instrument links and 17 linked scenarios passed in {monotonic()-start:.1f} s')
+    subprocess.run([python, '-B', ROOT / 'checks/instrument_stack.py', h4,
+                    '--scenario', 'scan', '--h4'], check=True)
+    subprocess.run([python, '-B', ROOT / 'checks/h4_exfat.py', h4], check=True)
+    print(f'Instrument links and 19 linked scenarios passed in {monotonic()-start:.1f} s')
 
 
 if __name__ == '__main__':
