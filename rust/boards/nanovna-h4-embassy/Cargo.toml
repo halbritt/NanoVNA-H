@@ -17,7 +17,9 @@ bench = false
 # Mirrors the retained H4 manifest (rust/boards/nanovna-h4/Cargo.toml:14-19)
 # so the P3 command in EMBASSY-PORT-PLAN.md M0 pulls the real vna-app.
 instrument = ["dep:vna-app"]
-size-probe = []
+# The probe link has no instrument, but src/audio.rs implements
+# vna_app::Audio unconditionally on ARM, so the crate must resolve.
+size-probe = ["dep:vna-app"]
 
 [dependencies]
 vna-app = { path = "../../crates/vna-app", optional = true }
