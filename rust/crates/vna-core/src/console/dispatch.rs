@@ -115,6 +115,7 @@ impl Activity {
     pub const MEASUREMENT_IO: Self = Self(1);
     pub const CONSOLE_COMMAND_ACTIVE: Self = Self(2);
     pub const INPUT_WAIT: Self = Self(4);
+    pub const HANDLING_INPUT: Self = Self(8);
 
     pub fn from_sweep_mode(mode: u8, measurement_io: bool, command_active: bool) -> Self {
         let ui = Self::UI | Self::WORKSPACE_BUSY | Self::REMOTE_MODAL;
@@ -198,7 +199,9 @@ impl CommandSpec {
             || (wait
                 && (activity.intersects(Activity::WORKSPACE_BUSY)
                     || (activity.intersects(Activity::UI)
-                        && (f & WORKSPACE != 0 || activity.intersects(Activity::REMOTE_MODAL)))))
+                        && (activity.intersects(Activity::REMOTE_MODAL)
+                            || (activity.intersects(Activity::HANDLING_INPUT)
+                                && f & WORKSPACE != 0)))))
         {
             Admission::Busy
         } else if wait {

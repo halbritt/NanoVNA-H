@@ -19,13 +19,19 @@ use self::{
     wire::{BUSY, ERASE, Error, GREETING, NEWLINE, PROMPT, Wire},
 };
 
+#[derive(Clone, Copy)]
+struct PendingCommand {
+    command: &'static CommandSpec,
+    wait_break: bool,
+}
+
 /// The caller owns the instrument state and both ports for each service point.
 /// One pending line is retained until the sweep loop runs it or an ownership
 /// change requires a busy reply. Reads never wait for input.
 #[derive(Default)]
 pub struct Console {
     line: RefCell<Line>,
-    pending: Cell<Option<&'static CommandSpec>>,
+    pending: Cell<Option<PendingCommand>>,
     connected: Cell<Option<Connection>>,
     generation: Cell<u32>,
 }
@@ -36,18 +42,24 @@ impl Console {
         self.pending.get().is_some()
     }
 
-    /// Whether a command admitted earlier requested a break before the next acquisition.
+    /// Whether a queued command has BREAK in its table entry, for DMA recovery.
     pub fn break_pending(&self) -> bool {
         self.pending
             .get()
-            .is_some_and(|command| command.flags & dispatch::BREAK != 0)
+            .is_some_and(|pending| pending.command.flags & dispatch::BREAK != 0)
+    }
+
+    /// Whether a queued command kept WAIT and requested BREAK when admitted.
+    /// A direct command deferred for stack safety does not qualify.
+    pub fn wait_break_pending(&self) -> bool {
+        self.pending.get().is_some_and(|pending| pending.wait_break)
     }
 
     /// A command that C admits immediately may run when the current point is complete.
     pub fn waiting_for_point(&self) -> bool {
         self.pending
             .get()
-            .is_some_and(|command| command.flags & dispatch::WAIT == 0)
+            .is_some_and(|pending| pending.command.flags & dispatch::WAIT == 0)
     }
 
     // On the hard-float H4, inlining keeps the next line parser's scratch
@@ -116,8 +128,8 @@ impl Console {
                 return Ok(false);
             }
         }
-        if let Some(command) = self.pending.get() {
-            if refuse_pending(command, backend.activity()) {
+        if let Some(pending) = self.pending.get() {
+            if refuse_pending(pending.command, backend.activity()) {
                 self.cancel_pending(backend, wire)?;
                 return Ok(false);
             }
@@ -209,7 +221,7 @@ impl Console {
         {
             return Ok(());
         }
-        while let Some(command) = self.pending.get() {
+        while let Some(PendingCommand { command, .. }) = self.pending.get() {
             if !self.same_session(backend, wire) {
                 self.clear_connection();
                 break;
@@ -254,6 +266,22 @@ impl Console {
         self.finish(backend, wire, result)
     }
 
+    /// Physical input can hold the UI open while a workspace waiter is queued.
+    pub fn cancel_pending_workspace(
+        &self,
+        backend: &dyn Backend,
+        wire: &Wire<'_>,
+    ) -> Result<(), Error> {
+        if self
+            .pending
+            .get()
+            .is_some_and(|pending| pending.command.flags & dispatch::WORKSPACE != 0)
+        {
+            self.cancel_pending(backend, wire)?;
+        }
+        Ok(())
+    }
+
     fn admit<const NESTED: bool>(
         &self,
         backend: &mut dyn Backend,
@@ -263,18 +291,22 @@ impl Console {
         wire.begin_reply_in_session();
         let mut words = Tokens::default();
         let line = self.line.borrow();
+        let activity = backend.activity();
         let result = match parse(line.bytes(), &mut words, wire) {
             Ok(Some(command)) => match if NESTED {
-                command.nested_admission(backend.activity())
+                command.nested_admission(activity)
             } else {
-                command.admission(backend.activity())
+                command.admission(activity)
             } {
                 Admission::Busy => wire.write(BUSY),
                 Admission::SweepUi { break_sweep } => {
                     if break_sweep {
                         backend.break_sweep();
                     }
-                    self.pending.set(Some(command));
+                    self.pending.set(Some(PendingCommand {
+                        command,
+                        wait_break: break_sweep && command.retains_wait(activity),
+                    }));
                     return Ok(());
                 }
                 Admission::Direct { break_sweep } => {
