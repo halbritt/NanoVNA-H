@@ -1203,8 +1203,10 @@ foreground WFI loop with rooted work. Notable probe-era findings:
 F303 USB binding requires `USB_LP_CAN_RX0`; executor 0.10 task
 macro returns `Result<SpawnToken>`; no priority is set anywhere by
 default (F6). Minor probe config caveats: `Cargo.toml` used
-`edition = "2021"` and left `embassy-time` at its default 32,768 Hz
-tick rate (rather than `tick-hz-100_000`), and `usb_task` allocated
+`edition = "2021"` and left the Embassy tick at the
+`embassy-time-driver` no-feature fallback of 1,000,000 Hz
+(`tick.rs` tail; correction in Rev 5 — an earlier edit of this
+appendix misstated it as 32,768 Hz), and `usb_task` allocated
 `config_desc: [u8; 256]` + `bos_desc: [u8; 64]` inside the future
 (inflating the 1,208 B future by ≈236 B vs NanoVNA's 72 B config /
 12 B BOS; `Builder::new` writes 5 B BOS header + 7 B USB 2.0 extension). None of these alters the ≈17.9 KiB flash conclusion. The
