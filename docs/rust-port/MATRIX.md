@@ -229,12 +229,14 @@ Set `BOOT_PYTHON` to Python with Unicorn 2.1.4 and `ARM_GCC_BIN` to the GNU Arm
 Embedded tool directory. The default tool directory is
 `$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin`.
 
-- `rust/run instrument` links the production H4 image and exercises the
+- `rust/run instrument` links the production H4 image and exercises the 20
   scenarios in [instrument-images](../../rust/checks/instrument-images): the
   eight shared scenarios on both boards plus the H4-only `dma-recovery`,
-  `scan`, and [exFAT/LFN](../../rust/checks/h4_exfat.py) scenarios.
-  For one scenario, run `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario version`
-  or `"$BOOT_PYTHON" -B rust/checks/h4_exfat.py "$elf"`.
+  `scan`, [exFAT/LFN](../../rust/checks/h4_exfat.py), and H4 touch watchdog
+  ([h4_touch.py](../../rust/checks/h4_touch.py)) checks.
+  For one scenario, run `"$BOOT_PYTHON" -B rust/checks/instrument_stack.py "$elf" --h4 --scenario version`,
+  `"$BOOT_PYTHON" -B rust/checks/h4_exfat.py "$elf"`, or
+  `"$BOOT_PYTHON" -B rust/checks/h4_touch.py "$elf"`.
   Set `elf` to
   `$CARGO_TARGET_DIR/instrument-check/thumbv7em-none-eabihf/release/nanovna-h4`.
 - `rust/run boot` and `rust/run transport` exercise the default target images.
@@ -302,9 +304,44 @@ python3 -B "$oracle_dir/py/verify.py" \
   check reaches ADC initialization and checks the H4 DAC enable bit.
   [The app's H4 host tests](../../rust/crates/vna-app/src/tests.rs) exercise
   touch line setup and DAC brightness calculations with modeled devices.
-  The boundary probe checks DAC register writes. The linked instrument
-  fixture feeds constant ADC values. The TIM3-to-ADC2 watchdog IRQ and rearm
-  sequence, ADC1 VBAT offset/cache behavior and physical analog levels are open.
+  The boundary probe checks DAC register writes.
+  [h4_touch.py](../../rust/checks/h4_touch.py) runs the production H4
+  instrument ELF under a modeled TIM3 (`PSC = 71999`, `ARR = 9`,
+  `CR2 = 0x20` Update TRGO), ADC2 (`AWD1` threshold `0..2000`, `EXTSEL = 4`,
+  W1C `ISR`, `ADSTP`), resistive touch-matrix GPIO (`PA6/PA7/PB0/PB1`), and
+  NVIC vector 34 (`Vector88`) fixture:
+  it verifies idle TIM3 ticks without touch trigger 0 IRQs; then 6 modeled
+  TIM3/ADC2 watchdog events through hardware `Vector88`,
+  `handle_touch_interrupt`, `vna_touch_mask` (`ADC2->IER` `AWD1IE` masked
+  against duplicate TRGO ticks before consumption), `touch_check` (`adc_single_read`
+  X/Y sampling in valid GPIO drive states), `touch_position` at distinct
+  screen targets (`(140, 80)`, `(450, 248)`, `(450, 182)`, `(100, 315)`,
+  `(400, 315)`), active-sweep WFI wakeup into the top menu, `CONFIG` submenu,
+  `VERSION` (`show_version`) modal 40 ms polling and post-exit rearm,
+  console modal `msg 0 CHECKPOINT` dismissed during its initial armed 50 ms
+  sleep via TIM3/ADC2 `Vector88`, post-modal rearming (`LM_FREQ_0`,
+  `LM_FREQ_1`), and four discriminating controls (`bypass-adc-irq`,
+  `suppress-rearm`, `unmasked-awd1-dup`, `swapped-coord-judge`). Modeling limits:
+  Unicorn maps NVIC registers as plain RAM and `extStart` overwrites `ISER0`
+  (`0x200` at app entry), so `TouchHardwareModel.nvic_iser0` seeds bit 18
+  (`adc_init` enables `nvicEnableVector(18, 2)` in `adc_v3.c`, verified via
+  observed `IPR[18] == 0x20` and runtime `ISER0`/`ICER0` writes), and starts
+  post-init `ADC2->ISR = 1`, `CR = 1` (real `CR` holds `0x10000001` with
+  `ADVREGEN`); TIM3 10 ms TRGO ticks are synthesized from TIM2 ticks after
+  checking firmware `PSC = 71999`, `ARR = 9`, `CR2 = 0x20`, `CR1 & 5 == 5`;
+  ADC2 sense uses two discrete levels (`3200` pressed / `150` untouched,
+  leaving near-threshold analog levels untested); `msg 0` tap enters at the
+  modeled sleep boundary; `raw_for_pixel` uses a duplicated calibration inverse
+  valid at the 5 unflipped interior targets (`< 16` edge offsets and flipped
+  display orientation are untested, and `measure_reads` count `544` is
+  returned without assertion); `bypass-adc-irq` rejects via execution budget
+  exhaustion and `swapped-coord-judge` is judge-only; no physical panel,
+  analog levels, hardware timer edges, contact bounce, drag, or long press is
+  covered. Scope: linked H4 software integration for `BRD-TOUCH` and
+  `RET-ADC` touch watchdog-to-UI and rearming; `BRD-TOUCH` / `RET-ADC` cells
+  remain `IMPLEMENTED, NOT VERIFIED` because this Unicorn check is not an
+  active Rust test reference. ADC1 VBAT offset/cache behavior and physical
+  analog levels remain open.
 - **`BRD-CONSOLE`, `BRD-USB-ID`, `BRD-USB-CDC`, `RET-CHIBIOS-HAL`,
   `RET-USBCFG`.** The production ELF contains device ID `0483:5740`, a
   67-byte configuration, 64-byte bulk endpoints `0x01`/`0x81` and the 8-byte
