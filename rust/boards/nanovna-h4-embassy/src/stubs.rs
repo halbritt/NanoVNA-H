@@ -8,8 +8,6 @@
 //! Each remaining stub names the lane that replaces it with the real
 //! driver; the README P3 arithmetic table carries the byte allowance for
 //! that replacement.  Nothing here has run on hardware.
-use vna_hal as hal;
-
 /// Board clock: the real M1 TIM2 port (src/clock.rs).
 pub use crate::clock::BoardClock;
 

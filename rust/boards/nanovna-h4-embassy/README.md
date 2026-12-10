@@ -209,11 +209,11 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 
 | Line | Value (B) |
 |---|---:|
-| Linked slice flash (P3 ELF, `size-report`) | TBD combined re-measure |
+| Linked slice flash (P3 ELF, `size-report`) | 137,968 |
 | + remaining allowances | 1,616 |
-| = projection | TBD |
+| = projection | 139,584 |
 | Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 133,552 while 1,616 outstanding) | TBD combined re-measure (shrink lane) |
+| Verdict (projection <= ceiling, slice <= 133,552 while 1,616 outstanding) | FAIL by 4,416 B; P3 not passed (see below) |
 
 L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
 combined) are replaced by one measured release-link delta, because
@@ -333,6 +333,42 @@ fresh budget) and the projection is 131,564 + 3,516 = **135,080 B,
 88 B under the ceiling**. `rust/run check-embassy` carries the
 3,516 B figure. Main SRAM free below DFU is 8,392 B at the 4 KiB
 stack placeholder.
+
+Combined M1+M2+M3+M4 re-run (2026-12-10, M4 shrink lane): M4
+rebased onto master `ff639a73` (129,676 B, reproduced exactly).
+The first combined link is **138,368 B** (static SRAM 30,020 B,
+6,840 B free below DFU), a delta of **+8,692 B** over master
+(named-symbol delta +8,659 B by `checks/size-report --map
+--functions` on both ELFs; the rest is alignment/rodata).
+Attribution of that delta, net by symbol: `vna-app`/`vna-core`
+display, input and device code that the return-default stubs
+had let the optimizer prune **+3,228 B** (largest:
+`ui::normal::lever` 620 B and `ui::keypad::click` 612 B, both
+absent in the master link, plus touch/browser/menu paths);
+symbols parameterized by `spi::Spi1Dma` **+2,290 B** and by
+`gpio::Pin` **+1,002 B** (the `vna-sd` SD-card and
+`vna-drivers` LCD generic bodies at production size, net of
+their stub instantiations); the M4 drivers' own named symbols
+**+2,224 B** (`spi.rs` 1,338 B, `adc.rs` 336 B, `dac.rs`
+192 B, `gpio.rs` 242 B, `exti.rs` 116 B, overlapping the two
+generic rows above); driver construction inlined into
+`instrument`/`boot` about **+590 B**; Embassy DAC/GPIO helpers
+only **+54 B** named, with most Embassy DAC cost inlined inside
+the 192 B `Dac::write`. So most of the delta is instrument
+code the finished device needs regardless of driver shape, not
+driver fat. Two honest shrinks followed: a PAC DAC
+transliteration for the Embassy `DacChannel` (-240 B,
+`src/dac.rs`) and slice iterators for by-value array iterators
+in the M4 init paths (-160 B). The result is **137,968 B
+linked, 6,856 B SRAM free**; projection 137,968 + 1,616 =
+**139,584 B, 4,416 B over the ceiling**. Closing that by
+reserve alone would cut the Q5 reserve from 10,240 B to
+5,824 B. No further shrink in this lane is an optimization:
+the remaining live items are the lever/keypad/touch UI, the
+SD/FatFs browser and save paths, and the LCD generic bodies,
+so removing them is a product change. `rust/run check-embassy`
+carries the 1,616 B figure and reports `p3-slice-arithmetic`
+FAIL by name at this number.
 
 #### P3 slice result (W1, 2026-12-10)
 
