@@ -1289,18 +1289,23 @@ def experiment(
 EMBASSY_SCENARIOS = (
     "version", "capture", "queue-full", "sd-list",
     "dma-recovery", "scan", "flash-persistence",
+    "rf-recovery", "rf-power-auto", "rf-power-stale",
 )
 # Not ported in this lane, with the concrete blocker each:
 # - script-busy / save-wait / script-display / script-display-uart:
 #   retained ModalConsole drives ChibiOS queue/thread hooks and
 #   retained-Device dialog state; it needs an Embassy rewrite over
 #   the ring seams and the embassy Device dialog offsets.
-# - rf-recovery / rf-power-auto / rf-power-stale: RfRecovery and
-#   RfPower read the retained C globals `config` and `T13_APP`;
-#   the Embassy ELF keeps that state inside the CONSOLE static's
-#   Device at offsets no harness derives yet.  Driver-level I2C
-#   recovery/RF-power evidence on this ELF already exists in
-#   h4_i2c.py --embassy and boot.py --embassy (M5, DIRECT).
+# The RF three run the retained RfRecovery/RfPower judges unchanged
+# (PROD step loop and I2C register model; DIRECT ring-seam console):
+# the Embassy link exports T13_APP and the config alias, and
+# instrument_rf.app_layout asserts the DWARF-derived AppState
+# offsets against them.  Passes are counted at the inlined
+# loop_step head (the AppState::sweep_mask call from instrument()),
+# the retained vna_stack_guards/BOOT_HEARTBEAT point; sleeps are
+# BoardClock Monotonic::delay entries (ticks in R1), the retained
+# chThdSleep point; audio start is I2s2Audio::start, the retained
+# initI2S point.
 
 
 def embassy_experiment(path, scenario="version", capture_unavailable=False,
@@ -1534,7 +1539,9 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
 
     wait_wfi = wfi_in(wait_fn)
     delay_wfi = wfi_in(delay_fn)
-    at = {"instr": False, "wfi": None, "passes": 0}
+    at = {"instr": False, "wfi": None, "passes": 0,
+          "steps": 0, "pass_stop": False, "pass_armed": True,
+          "last_delay": None}
 
     def hook_instr(machine, a, size, arg):
         at["instr"] = True
@@ -1558,6 +1565,44 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
     for a in (wait_wfi, delay_wfi):
         uc.hook_add(UC_HOOK_CODE, hook_wfi, begin=a, end=a)
     uc.hook_add(UC_HOOK_CODE, hook_wait_entry, begin=wait_fn, end=wait_fn)
+
+    if rf_test:
+        # RF scheduling hooks (see the EMBASSY_SCENARIOS comment):
+        # one pass per loop_step head, sleeps from delay entries,
+        # audio start and saved_notice judged by instrument_rf.
+        instr_end = min(a for a in syms.values() if a > instr)
+        mask_fn = find("8AppState", "10sweep_mask")
+
+        def hook_pass(machine, a, size, arg):
+            lr = machine.reg_read(reg.UC_ARM_REG_LR) & ~1
+            if not instr <= lr < instr_end:
+                return
+            if not at["pass_armed"]:
+                at["pass_armed"] = True  # resume hit at the same entry
+                return
+            at["pass_armed"] = False
+            at["pass_stop"] = True
+            machine.emu_stop()
+
+        def hook_delay(machine, a, size, arg):
+            at["last_delay"] = machine.reg_read(reg.UC_ARM_REG_R1)
+            bus.sleeps.append(at["last_delay"])
+
+        def hook_audio_start(machine, a, size, arg):
+            rf.audio_started()
+
+        uc.hook_add(UC_HOOK_CODE, hook_pass, begin=mask_fn, end=mask_fn)
+        uc.hook_add(UC_HOOK_CODE, hook_delay, begin=delay_fn, end=delay_fn)
+        audio_start = find("9I2s2Audio5start")
+        uc.hook_add(UC_HOOK_CODE, hook_audio_start,
+                    begin=audio_start, end=audio_start)
+        if scenario == "rf-recovery":
+            notice = find("saved_notice")
+
+            def hook_notice(machine, a, size, arg):
+                rf.save_notices += 1
+
+            uc.hook_add(UC_HOOK_CODE, hook_notice, begin=notice, end=notice)
 
     dma_handler = syms["DMA1_CHANNEL4"]
     tim2_handler = syms["TIM2"]
@@ -1589,6 +1634,7 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
     def run_slice(count=30_000_000):
         nonlocal pc, fpu, slices
         at["wfi"] = None
+        at["pass_stop"] = False
         try:
             uc.emu_start(pc | 1, FLASH, count=count)
         except UcError as exc:
@@ -1605,6 +1651,9 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
             site = at["wfi"]
             pc = site + 2
             return "wait" if site == wait_wfi else "delay"
+        if at["pass_stop"]:
+            at["steps"] += 1
+            return "pass"
         if at["instr"]:
             return "instr"
         return "count"
@@ -1673,13 +1722,54 @@ def embassy_drive(e):
     def prompt_from(mark):
         return output.find(b"ch> ", mark) >= 0 and bytes(output).endswith(b"ch> ")
 
-    # Boot sweep reaches its first acquisition wait, then the banner.
-    until(lambda: audio["wakeups"] >= 1, label="first audio wait")
-    until(lambda: b"NanoVNA Shell" in output, label="shell banner")
+    if not e["rf_test"]:
+        # Boot sweep reaches its first acquisition wait, then the banner.
+        until(lambda: audio["wakeups"] >= 1, label="first audio wait")
+        until(lambda: b"NanoVNA Shell" in output, label="shell banner")
 
     frame_bytes = 480 * 320 * 2
     scan_segments = []
-    if scenario == "version":
+    if e["rf_test"]:
+        # Retained RF scheduling, Embassy points: one rf.next_pass
+        # per completed step (pass stops at the loop_step head),
+        # audio delivered at waits only while rf.audio (else the
+        # TIM2 deadline), plus the retained short-sleep delivery.
+        rf = e["rf"]
+
+        def rf_audio():
+            rf.before_audio_interrupt()
+            deliver_audio()
+
+        for _slice in range(120000):
+            push_pending()
+            e["console_drain"]()
+            what = run_slice()
+            if what == "pass":
+                e["console_drain"]()
+                result = rf.next_pass(at["steps"] - 1, audio["wakeups"],
+                                       pending, output)
+                if result == "done":
+                    break
+                if result == "idle audio":
+                    rf_audio()
+            elif what == "wait":
+                if rf.audio:
+                    rf_audio()
+                else:
+                    deliver_tim2()
+            elif what == "delay":
+                if rf.audio and at["last_delay"] and at["last_delay"] <= 25:
+                    rf_audio()
+        else:
+            raise AssertionError(
+                f"embassy {scenario}: RF slice budget expired at pass "
+                f"{rf.pass_number}, audio={audio['wakeups']}, "
+                f"out_tail={bytes(output[-160:])!r}")
+        assert not pending, f"embassy {scenario}: unconsumed console input"
+        print(f"H4 Embassy {scenario}: retained RfRecovery/RfPower judges "
+              f"passed over {at['steps']} passes, {audio['wakeups']} audio "
+              "deliveries (PROD step loop/I2C model, DIRECT ring seams)")
+    elif scenario == "version":
         feed(b"time b 0x230229 0x123456\rtime\rtime b 0x23fa7f 0xaa6aff\rtime\r"
              b"version\rinfo\r")
         until(lambda: b"Board: NanoVNA-H" in output and not pending,

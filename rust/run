@@ -293,7 +293,25 @@ check_embassy() {
     else
         embassy_fail paint-vs-bound "dynamic paint ${paint_max:-?} B vs static P4 bound ${p4_bound:-?} B / placed ${p4_placed:-?} B: paint above the bound refutes it, paint + 104 B above placement overflows, or a scenario above did not run"
     fi
-    embassy_fail repoint-instrument_rf "checks/instrument_rf.py scenarios (rf-recovery, rf-power-auto, rf-power-stale) not run on the Embassy ELF: RfRecovery/RfPower read retained C globals config/T13_APP; the Embassy Device keeps that state inside the CONSOLE static at offsets no harness derives yet (driver-level I2C recovery and RF power are covered on this ELF by repoint-h4_i2c and boot.py --embassy, M5)"
+    local rf_ok=1 rf_out
+    if [[ -n ${elf:-} && -f ${elf:-} ]]; then
+        for embassy_scenario in rf-recovery rf-power-auto rf-power-stale; do
+            if rf_out=$("${BOOT_PYTHON:-python3}" -B checks/instrument_stack.py "$elf" --embassy --scenario "$embassy_scenario" 2>&1); then
+                echo "$rf_out"
+            else
+                echo "$rf_out"
+                rf_ok=0
+                break
+            fi
+        done
+    else
+        rf_ok=0
+    fi
+    if [[ $rf_ok -eq 1 ]]; then
+        embassy_pass repoint-instrument_rf "instrument_rf.py RfRecovery/RfPower judges ran unchanged on the Embassy instrument ELF via instrument_stack.py --embassy (rf-recovery, rf-power-auto, rf-power-stale; PROD step loop and I2C register model, DIRECT USB ring seams; AppState config/props offsets asserted against the DWARF pair by instrument_rf.app_layout)"
+    else
+        embassy_fail repoint-instrument_rf "instrument_stack.py --embassy RF scenarios failed on the Embassy instrument ELF (needs BOOT_PYTHON with unicorn): $(echo "${rf_out:-no ELF}" | tail -2)"
+    fi
     embassy_fail repoint-instrument_modal "checks/instrument_stack.py modal scenarios (script-busy, save-wait, script-display, script-display-uart) not run on the Embassy ELF: retained ModalConsole drives ChibiOS queue/thread hooks (obqWriteTimeout, _port_switch) and retained-Device dialog state; needs an Embassy rewrite over the ring seams and Device dialog offsets"
     embassy_fail repoint-h4_touch "checks/h4_touch.py not run on the Embassy ELF: its scenario driver is retained-scheduling shaped (boot.run stop_at_instrument, Vector88/ChibiOS ports, BOOT_HEARTBEAT, two-stack paint); the register-level TouchModel may transfer but the driver needs an Embassy rewrite on the instrument_stack --embassy scheduling"
     # The one un-intercepted endpoint-level USB test (plan M2): bytes
