@@ -157,6 +157,76 @@ impl Link {
     }
 }
 
+// A click belongs to the page on which it was made. Require a stable
+// press and a stable return to neutral. Rolling into another contact or
+// overflowing the interrupt queue suppresses the gesture until release.
+#[derive(Default)]
+struct Rocker {
+    contacts: u8,
+    changed: Ticks,
+    gesture: u8,
+    pressed: bool,
+    ambiguous: bool,
+}
+
+impl Rocker {
+    fn click(&mut self, inputs: &mut Inputs) -> Option<Input> {
+        unsafe extern "C" {
+            fn vna_rocker_contacts() -> u8;
+        }
+        let now = BoardClock.now();
+        while let Some(event) = inputs.poll() {
+            let bit = match event {
+                EdgeEvent::Edge {
+                    input: Input::Lever1,
+                    ..
+                } => 2,
+                EdgeEvent::Edge {
+                    input: Input::Push, ..
+                } => 4,
+                EdgeEvent::Edge {
+                    input: Input::Lever2,
+                    ..
+                } => 8,
+                EdgeEvent::Edge {
+                    input: Input::Touch,
+                    ..
+                } => continue,
+                EdgeEvent::Overflow => {
+                    self.ambiguous = true;
+                    0
+                }
+            };
+            self.gesture |= bit;
+            self.changed = now;
+        }
+        let levels = unsafe { vna_rocker_contacts() };
+        if levels != self.contacts {
+            self.changed = now;
+            self.contacts = levels;
+        }
+        self.gesture |= levels;
+        if now.elapsed_since(self.changed).0 < Ticks::from_ms(20).0 {
+            return None;
+        }
+        if levels != 0 {
+            self.pressed = true;
+            return None;
+        }
+        let gesture = core::mem::take(&mut self.gesture);
+        let pressed = core::mem::take(&mut self.pressed);
+        if core::mem::take(&mut self.ambiguous) || !pressed {
+            return None;
+        }
+        match gesture {
+            2 => Some(Input::Lever1),
+            4 => Some(Input::Push),
+            8 => Some(Input::Lever2),
+            _ => None,
+        }
+    }
+}
+
 struct Radio {
     panel: Panel,
     inputs: Inputs,
@@ -169,7 +239,8 @@ struct Radio {
     flash: FlashPort,
     storage: Storage<H_POINTS>,
     wizard: calibration_ui::Wizard,
-    last_press: Option<(Input, Ticks)>,
+    switch: Rocker,
+    local_click: Option<Input>,
     last_scan_mask: u16,
     last_scan_id: u16,
 }
@@ -208,23 +279,13 @@ impl Radio {
 
     #[inline(never)]
     fn rocker(&mut self, state: &mut State) {
-        let Some(event) = self.inputs.poll() else {
+        let Some(input) = self
+            .local_click
+            .take()
+            .or_else(|| self.switch.click(&mut self.inputs))
+        else {
             return;
         };
-        let EdgeEvent::Edge { input, at, .. } = event else {
-            while self.inputs.poll().is_some() {}
-            self.cancel_calibration(state);
-            return;
-        };
-        if input == Input::Touch {
-            return;
-        }
-        if self.last_press.is_some_and(|(prev, then)| {
-            prev == input && at.elapsed_since(then).0 < Ticks::from_ms(35).0
-        }) {
-            return;
-        }
-        self.last_press = Some((input, at));
         if self.wizard.active() {
             self.calibration_input(state, input);
         } else if input == Input::Push && self.panel.available() {
@@ -352,6 +413,12 @@ impl Instrument<H_POINTS> for Radio {
     fn poll_console(&mut self, _: &mut State) -> bool {
         if self.wizard.active() {
             self.poll_calibration_cancel();
+        } else if self.local_running {
+            // Slow local points can outlast a complete click. Keep sampling
+            // the contacts, then service the click between points.
+            if let Some(click) = self.switch.click(&mut self.inputs) {
+                self.local_click.get_or_insert(click);
+            }
         }
         if !self.local_running {
             self.link.busy();
@@ -414,7 +481,8 @@ fn boot(state: &mut State) -> Radio {
         storage,
         flash: board.flash,
         wizard: calibration_ui::Wizard::new(),
-        last_press: None,
+        switch: Rocker::default(),
+        local_click: None,
         last_scan_mask: 0,
         last_scan_id: 0,
         link: Link {

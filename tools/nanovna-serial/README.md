@@ -14,8 +14,9 @@ returns the unit to HOLD. Rocker right then runs that grid locally.
 ### Calibrate using the F072 rocker
 
 With the calibration-panel firmware, press the center of the rocker while
-the instrument is on. Left cancels. Right cycles through **S11**, **S11 +
-S21**, and **Recall saved cal**. Press the center to select. Holding the
+the instrument is on. Nudge left or right to move the highlight between
+**S11**, **S11 + S21**, **Recall slot**, and **Exit**. Press and release the
+center to activate the highlighted choice. Holding the
 center during power-on still starts the USB bootloader.
 
 1. Check the displayed start and stop frequencies and point count. Calibration
@@ -24,13 +25,17 @@ center during power-on still starts the USB bootloader.
 2. At the measurement reference plane, connect open, short and 50 Ω load to
    port 1 as prompted. Press the center once each standard is connected.
    For S11 + S21, terminate both ports for isolation, then connect a through
-   between ports 1 and 2. Right returns to the preceding standard. A failed
-   measurement stays on the same prompt for retry.
-3. The instrument suggests the first empty slot. Right cycles through slots
-   0–4. Occupied slots are marked. Press once to review the destination,
-   then press again to write it. Left cancels the session before writing.
+   between ports 1 and 2. Select **Previous** to repeat a standard. A failed
+   measurement stays on the same prompt with **Retry** highlighted. During
+   acquisition a separate center click stops the current measurement.
+3. The instrument highlights the first empty slot when available. Browse in
+   either direction and click to review a destination. An occupied slot
+   opens with **Back** highlighted. Choose **Replace** to overwrite it, or
+   **Save** for an empty slot. Click to write.
+   Select **Cancel** to leave. If you have captures, choose **Continue**
+   or **Discard**.
    The saved calibration takes effect immediately. To use it again after
-   reboot, select **Recall saved cal**, choose the slot and press the center.
+   reboot, select **Recall slot**, choose the slot and press the center.
 
 While the panel owns the calibration grid, USB sweep and calibration-status
 requests return BUSY. After saving, `cal-status` reports the applied slot

@@ -4,7 +4,7 @@ use super::{NoDisplay, Radio, State, storage, sweep};
 use crate::peripherals::Input;
 use vna_core::app::sweep_mode;
 use vna_core::cal::{self, Grid, Standard};
-use vna_hal::{EdgeEvent, Flash, InputEdges};
+use vna_hal::Flash;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -31,6 +31,10 @@ pub(super) struct Wizard {
     dirty: bool,
     pub(super) cancelled: bool,
     slot: u16,
+    focus: u16,
+    discard_prompt: bool,
+    retry: bool,
+    replace_slot: bool,
 }
 
 impl Wizard {
@@ -44,8 +48,31 @@ impl Wizard {
             dirty: false,
             cancelled: false,
             slot: 0,
+            focus: 0,
+            discard_prompt: false,
+            retry: false,
+            replace_slot: false,
         }
     }
+    fn options(&self) -> &[&'static [u8]] {
+        if self.discard_prompt {
+            return &[b"CONTINUE", b"DISCARD"];
+        }
+        match self.page {
+            Page::Home => &[],
+            Page::Choose => &[b"S11", b"S11 + S21", b"RECALL SLOT", b"EXIT"],
+            Page::Collect(Standard::Open) if self.retry => &[b"RETRY", b"CANCEL"],
+            Page::Collect(Standard::Open) => &[b"MEASURE", b"CANCEL"],
+            Page::Collect(_) if self.retry => &[b"RETRY", b"PREVIOUS", b"CANCEL"],
+            Page::Collect(_) => &[b"MEASURE", b"PREVIOUS", b"CANCEL"],
+            Page::Slot => &[
+                b"SLOT 0", b"SLOT 1", b"SLOT 2", b"SLOT 3", b"SLOT 4", b"CANCEL",
+            ],
+            Page::Confirm if self.replace_slot => &[b"BACK", b"REPLACE"],
+            Page::Confirm => &[b"BACK", b"SAVE"],
+        }
+    }
+
     pub(super) fn active(&self) -> bool {
         self.page != Page::Home
     }
@@ -82,54 +109,58 @@ impl Radio {
     #[inline(never)]
     fn draw_calibration(&mut self) {
         let w = &self.wizard;
-        match w.page {
-            Page::Home => {}
-            Page::Choose => {
-                let title: &[u8] = match w.job {
-                    Job::Reflection => b"NEW CAL: S11",
-                    Job::Both => b"NEW CAL: S11 + S21",
-                    Job::Recall => b"RECALL SAVED CAL",
-                };
-                self.panel.prompt(title, b"PRESS: SELECT", b"RIGHT: NEXT");
-                self.panel.range(w.grid);
-            }
-            Page::Collect(standard) => {
-                let title: &[u8] = match standard {
-                    Standard::Open => b"PORT 1: OPEN",
-                    Standard::Short => b"PORT 1: SHORT",
-                    Standard::Load => b"PORT 1: 50 OHM LOAD",
-                    Standard::Isolation => b"LOAD BOTH PORTS",
-                    Standard::Thru => b"THRU: PORT 1 TO 2",
-                };
-                self.panel
-                    .prompt(title, b"PRESS: MEASURE", b"RIGHT: PREVIOUS");
-                self.panel.range(w.grid);
-            }
-            Page::Slot | Page::Confirm => {
-                let mut title = *b"SLOT 0";
-                title[5] += w.slot as u8;
-                let action: &[u8] = match (w.page, w.job) {
-                    (_, Job::Recall) => b"PRESS: RECALL",
-                    (Page::Confirm, _) => b"PRESS: CONFIRM SAVE",
-                    _ => b"PRESS: REVIEW SAVE",
-                };
-                self.panel.prompt(
-                    &title,
-                    action,
-                    if w.page == Page::Confirm {
-                        b"RIGHT: BACK"
+        let mut step = *b"1/3                     ";
+        let mut replace_title = *b"REPLACE SLOT 0?";
+        let mut save_title = *b"SAVE TO SLOT 0?";
+        let title: &[u8] = if w.discard_prompt {
+            b"DISCARD CAPTURES?"
+        } else {
+            match w.page {
+                Page::Home => return,
+                Page::Choose => b"SELECT CALIBRATION",
+                Page::Collect(standard) => {
+                    let (number, instruction): (u8, &[u8]) = match standard {
+                        Standard::Open => (1, b"PORT 1: OPEN"),
+                        Standard::Short => (2, b"PORT 1: SHORT"),
+                        Standard::Load => (3, b"PORT 1: 50 OHM LOAD"),
+                        Standard::Isolation => (4, b"LOAD BOTH PORTS"),
+                        Standard::Thru => (5, b"THRU: PORT 1 TO 2"),
+                    };
+                    step[0] = b'0' + number;
+                    step[2] = if w.job == Job::Both { b'5' } else { b'3' };
+                    step[4..4 + instruction.len()].copy_from_slice(instruction);
+                    &step[..4 + instruction.len()]
+                }
+                Page::Slot if w.job == Job::Recall => b"RECALL FROM SLOT",
+                Page::Slot => b"SAVE TO SLOT",
+                Page::Confirm => {
+                    let title = if w.replace_slot {
+                        &mut replace_title
                     } else {
-                        b"RIGHT: NEXT SLOT"
-                    },
-                );
-                self.panel.message(if !self.occupied(w.slot) {
-                    b"EMPTY SLOT"
-                } else if w.job == Job::Recall {
+                        &mut save_title
+                    };
+                    title[title.len() - 2] = b'0' + w.slot as u8;
+                    title
+                }
+            }
+        };
+        self.panel.prompt(title);
+        for (i, option) in w.options().iter().enumerate() {
+            self.panel.option(i as u16, i as u16 == w.focus, option);
+        }
+        if w.discard_prompt {
+            return;
+        }
+        match w.page {
+            Page::Choose | Page::Collect(_) => self.panel.range(w.grid),
+            Page::Slot if w.focus < storage::H.slots() => {
+                self.panel.message(if self.occupied(w.focus) {
                     b"STORED DATA"
                 } else {
-                    b"REPLACES STORED DATA"
-                });
+                    b"EMPTY SLOT"
+                })
             }
+            _ => {}
         }
     }
 
@@ -167,44 +198,72 @@ impl Radio {
 
     #[inline(never)]
     pub(super) fn calibration_input(&mut self, state: &mut State, input: Input) {
-        if input == Input::Lever1 {
-            self.cancel_calibration(state);
+        let count = self.wizard.options().len() as u16;
+        if count == 0 {
             return;
         }
-        let next = input == Input::Lever2;
+        if input != Input::Push {
+            let delta = if input == Input::Lever1 { count - 1 } else { 1 };
+            self.wizard.focus = (self.wizard.focus + delta) % count;
+            self.draw_calibration();
+            return;
+        }
+        let selected = self.wizard.focus;
+        self.wizard.focus = 0;
+        if self.wizard.discard_prompt {
+            self.wizard.discard_prompt = false;
+            if selected == 1 {
+                self.cancel_calibration(state);
+            } else {
+                self.draw_calibration();
+            }
+            return;
+        }
+        if self.wizard.page != Page::Confirm && selected == count - 1 {
+            if self.wizard.dirty {
+                self.wizard.discard_prompt = true;
+                self.draw_calibration();
+            } else {
+                self.cancel_calibration(state);
+            }
+            return;
+        }
         match self.wizard.page {
             Page::Home => return,
-            Page::Choose if next => {
-                self.wizard.job = match self.wizard.job {
-                    Job::Reflection => Job::Both,
-                    Job::Both => Job::Recall,
-                    Job::Recall => Job::Reflection,
-                }
+            Page::Choose if selected == 2 => {
+                self.wizard.job = Job::Recall;
+                self.wizard.page = Page::Slot;
             }
-            Page::Choose if self.wizard.job == Job::Recall => self.wizard.page = Page::Slot,
             Page::Choose => {
+                self.wizard.job = if selected == 1 {
+                    Job::Both
+                } else {
+                    Job::Reflection
+                };
                 let grid = self.wizard.grid;
                 if grid.points < storage::MIN_SWEEP_POINTS || grid.start >= grid.stop {
+                    self.wizard.focus = selected;
                     self.panel.message(b"NEED SPAN, 21+ POINTS");
                     return;
                 }
                 self.wizard.page = Page::Collect(Standard::Open);
             }
-            Page::Collect(standard) if next => {
-                self.wizard.page = match standard {
-                    Standard::Open => Page::Collect(Standard::Open),
-                    Standard::Short => Page::Collect(Standard::Open),
-                    Standard::Load => Page::Collect(Standard::Short),
-                    Standard::Isolation => Page::Collect(Standard::Load),
-                    Standard::Thru => Page::Collect(Standard::Isolation),
-                }
+            Page::Collect(standard) if selected == 1 => {
+                self.wizard.retry = false;
+                self.wizard.page = Page::Collect(match standard {
+                    Standard::Open | Standard::Short => Standard::Open,
+                    Standard::Load => Standard::Short,
+                    Standard::Isolation => Standard::Load,
+                    Standard::Thru => Standard::Isolation,
+                });
             }
             Page::Collect(standard) => {
                 self.capture_standard(state, standard);
                 return;
             }
-            Page::Slot if next => self.wizard.slot = (self.wizard.slot + 1) % storage::H.slots(),
             Page::Slot if self.wizard.job == Job::Recall => {
+                self.wizard.slot = selected;
+                self.wizard.focus = selected;
                 // A rejected recall must preserve the currently selected slot and grid.
                 let mut candidate = storage::Storage::new(storage::H);
                 if candidate
@@ -221,8 +280,16 @@ impl Radio {
                 self.panel.message(b"SLOT RECALLED");
                 return;
             }
-            Page::Slot => self.wizard.page = Page::Confirm,
-            Page::Confirm if next => self.wizard.page = Page::Slot,
+            Page::Slot => {
+                self.wizard.slot = selected;
+                self.wizard.replace_slot = self.occupied(selected);
+                self.wizard.focus = u16::from(!self.wizard.replace_slot);
+                self.wizard.page = Page::Confirm;
+            }
+            Page::Confirm if selected == 0 => {
+                self.wizard.focus = self.wizard.slot;
+                self.wizard.page = Page::Slot;
+            }
             Page::Confirm => {
                 let grid = self.wizard.grid;
                 self.use_grid(state, grid);
@@ -232,6 +299,7 @@ impl Radio {
                     .is_err()
                 {
                     self.wizard.page = Page::Slot;
+                    self.wizard.focus = self.wizard.slot;
                     self.draw_calibration();
                     self.panel.message(b"SAVE FAILED: RETRY");
                     return;
@@ -253,39 +321,40 @@ impl Radio {
         self.last_scan_mask = 0;
     }
 
-    // Only LEFT or overflow can interrupt a measurement. Other queued edges
-    // belong to the current standard and must not confirm the following page.
     pub(super) fn poll_calibration_cancel(&mut self) {
-        while let Some(event) = self.inputs.poll() {
-            if matches!(
-                event,
-                EdgeEvent::Overflow
-                    | EdgeEvent::Edge {
-                        input: Input::Lever1,
-                        ..
-                    }
-            ) {
-                self.wizard.cancelled = true;
-            }
+        if self.switch.click(&mut self.inputs) == Some(Input::Push) {
+            self.wizard.cancelled = true;
         }
+    }
+
+    fn retry_standard(&mut self, message: &[u8]) {
+        self.wizard.retry = true;
+        self.draw_calibration();
+        self.panel.message(message);
     }
 
     #[inline(never)]
     fn capture_standard(&mut self, state: &mut State, standard: Standard) {
-        self.panel.message(b"MEASURING...");
+        self.panel.prompt(b"MEASURING STANDARD");
+        self.panel.option(0, true, b"STOP MEASUREMENT");
         if self.fault {
             self.initialize();
         }
         let grid = self.wizard.grid;
         let complete = !self.fault && sweep::acquire_standard(state, self, standard);
         self.poll_calibration_cancel();
+        // A gesture begun on the busy screen cannot activate the next prompt.
+        if self.switch.gesture != 0 {
+            self.switch.ambiguous = true;
+        }
         state.invalidate_sweep_capture();
         if self.wizard.cancelled {
-            self.cancel_calibration(state);
+            self.wizard.cancelled = false;
+            self.retry_standard(b"MEASUREMENT STOPPED");
             return;
         }
         if !complete {
-            self.panel.message(b"ACQUISITION FAILED: RETRY");
+            self.retry_standard(b"ACQUISITION FAILED");
             return;
         }
 
@@ -307,7 +376,7 @@ impl Radio {
                     dx * dx + dy * dy <= 1e-12
                 })
             {
-                self.panel.message(b"CHECK STANDARD: RETRY");
+                self.retry_standard(b"CHECK STANDARD");
                 return;
             }
         }
@@ -315,6 +384,7 @@ impl Radio {
             state.props.calibration_load = 50.0;
             state.props.calibration_status = 0;
         }
+        self.wizard.retry = false;
         self.wizard.dirty = true;
         state
             .props
@@ -342,6 +412,7 @@ impl Radio {
                 self.wizard.slot = (0..storage::H.slots())
                     .find(|&s| !self.occupied(s))
                     .unwrap_or(0);
+                self.wizard.focus = self.wizard.slot;
                 Page::Slot
             }
         };

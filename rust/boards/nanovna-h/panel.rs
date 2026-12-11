@@ -66,13 +66,24 @@ impl Panel {
         self.mode(Mode::Hold);
     }
 
-    pub(super) fn prompt(&mut self, title: &[u8], action: &[u8], right: &[u8]) {
+    pub(super) fn prompt(&mut self, title: &[u8]) {
         self.clear();
         self.mode(Mode::Calibration);
-        self.text(8, 40, title, Pixel::BLACK);
-        self.text(8, 72, action, Pixel::BLACK);
-        self.text(8, 96, right, Pixel::BLACK);
-        self.text(8, 120, b"LEFT: CANCEL", Pixel::BLACK);
+        self.text(8, 32, title, Pixel::BLACK);
+    }
+
+    pub(super) fn option(&mut self, index: u16, selected: bool, label: &[u8]) {
+        let y = 55 + index * 23;
+        let bg = if selected {
+            Pixel::from_rgb(0, 74, 126)
+        } else {
+            Pixel::BLACK
+        };
+        if selected {
+            self.lcd.fill(&mut self.spi, 4, y, 312, 21, bg.0);
+            self.text(8, y, b">", bg);
+        }
+        self.text(24, y, label, bg);
     }
 
     pub(super) fn range(&mut self, grid: vna_core::cal::Grid) {
@@ -127,7 +138,7 @@ impl Panel {
             Mode::Hold => (b"HOLD", Pixel::from_rgb(134, 77, 0)),
             Mode::Run => (b"RUN", Pixel::from_rgb(0, 110, 32)),
             Mode::Host => (b"USB SWEEP", Pixel::from_rgb(0, 84, 142)),
-            Mode::Calibration => (b"CALIBRATION", Pixel::from_rgb(50, 64, 124)),
+            Mode::Calibration => (b"CAL  L/R: MOVE  PUSH: OK", Pixel::from_rgb(50, 64, 124)),
             Mode::Fault => (b"ACQUISITION ERROR", Pixel::from_rgb(156, 35, 26)),
         };
         self.lcd.fill(&mut self.spi, 0, 0, 320, 30, bg.0);

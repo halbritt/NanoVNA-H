@@ -258,12 +258,29 @@ def panel_controls(dev, client):
     run = bytes.fromhex("0364")
     assert dev.band_colors[-1] == hold, dev.band_colors
 
-    def rocker(channel):
-        dev.interrupt("handle_button_interrupt", channel, 6)
+    rocker = dev.rocker_click
 
     dev.uc.mem_write(dev.syms["USBD1"], bytes(1))  # remove USB_ACTIVE
     before = dev.irqs
-    rocker(3)
+    # Contact bounce and a rolled side-plus-center gesture must do nothing.
+    dev.rocker_levels(8)
+    dev.rocker_wait(2)
+    dev.rocker_levels(0)
+    dev.rocker_wait(30)
+    assert dev.band_colors[-1] == hold
+    dev.rocker_levels(8)
+    dev.rocker_wait(50)
+    dev.rocker_levels(12)
+    dev.rocker_wait(50)
+    dev.rocker_levels(0)
+    dev.rocker_wait(30)
+    assert dev.band_colors[-1] == hold
+    # Even a long hold acts only once, after the stable release.
+    dev.rocker_levels(8)
+    dev.rocker_wait(800)
+    assert dev.band_colors[-1] == hold
+    dev.rocker_levels(0)
+    dev.rocker_wait(35)
     for _ in range(4):
         dev.until_output()
     assert dev.band_colors[-1] == run and dev.irqs > before and not dev.tx
@@ -291,10 +308,7 @@ def panel_calibration(image, storage):
     left, push, right = 1, 2, 3
 
     def click(key):
-        addr = TIMER + 0x24
-        dev.put(addr, dev.word(addr) + 5000)  # 50 ms between physical presses
-        dev.interrupt("handle_button_interrupt", key, 6)
-        dev.until_output()
+        dev.rocker_click(key)
 
     def stimulus(channel, gamma):
         dev.tones[channel] = b"".join(struct.pack("<hh", *x) for x in scan_tone(gamma) * 2)
@@ -307,15 +321,29 @@ def panel_calibration(image, storage):
         assert exc.code == 3
     click(push)
     click(push)  # OPEN acquired, live coefficients are now in progress
-    # Inject LEFT during the next standard's DMA wait.
+    # A separate center click stops the acquisition; previous captures survive.
     dma = dev.dma
-    def cancel_during_dma():
+    began = None
+    def stop_during_dma():
+        nonlocal began
         dma()
-        dev.dma = dma
-        dev.interrupt("handle_button_interrupt", left, 6)
-    dev.dma = cancel_during_dma
+        now = dev.word(TIMER + 0x24)
+        if began is None:
+            began = now
+            dev.rocker_levels(4)
+        elif now - began >= 3500:
+            dev.rocker_levels(0)
+            dev.dma = dma
+    dev.dma = stop_during_dma
     click(push)
     assert dev.dma == dma
+    click(left)  # select Cancel from Retry
+    click(push)
+    click(push)  # Continue is initially highlighted
+    click(left)
+    click(push)
+    click(right)
+    click(push)  # Discard confirmed
     flash.check_idle()
     assert client.calibration_status().slot == 0
     assert client.sweep(start, stop, points) == reference
@@ -339,6 +367,14 @@ def panel_calibration(image, storage):
             stimulus(1, 0.5)
             click(push)
         before = flash.storage(dev.uc)
+        # Review an occupied destination; an extra center click must choose Back.
+        for _ in range(3 if transmission else 2):
+            click(left)
+        click(push)
+        click(push)
+        assert flash.storage(dev.uc) == before
+        for _ in range(3 if transmission else 2):
+            click(right)
         click(push)  # review the suggested empty slot
         assert flash.storage(dev.uc) == before
         click(push)  # explicit save

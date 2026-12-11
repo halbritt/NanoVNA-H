@@ -164,6 +164,26 @@ class LinkedF072:
         generation = self.syms["usb_generation"]
         self.put(generation, self.word(generation) + 1)
 
+    def rocker_levels(self, mask):
+        idr = 0x48000010  # F072 GPIOA input register
+        old = self.word(idr)
+        self.put(idr, (old & ~0x0e) | mask)
+        for channel in (1, 2, 3):
+            if (mask & ~old) & (1 << channel):
+                self.interrupt("handle_button_interrupt", channel, 6)
+
+    def rocker_wait(self, ms):
+        self.until_output()
+        clock = TIMER + 0x24
+        self.put(clock, self.word(clock) + ms * 100)
+        self.until_output()
+
+    def rocker_click(self, channel):
+        self.rocker_levels(1 << channel)
+        self.rocker_wait(35)
+        self.rocker_levels(0)
+        self.rocker_wait(35)
+
     def interrupt(self, name, argument, irq):
         uc = self.uc
         psp = uc.reg_read(reg.UC_ARM_REG_PSP)
