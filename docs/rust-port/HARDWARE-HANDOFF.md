@@ -817,12 +817,24 @@ The trace and status are in `runtime.2Ucwppcn/` under the panel run directory.
 The physical display and rocker still need an operator observation.
 
 For the physical panel check, power-cycle with the lever released. Look
-for HOLD and the active calibration slot. With USB disconnected, rocker up should show RUN and update the best
-sampled SWR and its frequency after a complete sweep. Rocker down should
+for HOLD and the active calibration slot. With USB disconnected, rocker right should show RUN and update the best
+sampled SWR and its frequency after a complete sweep. Rocker left should
 show HOLD and keep the last reading. Reconnect USB and request a calibrated
 sweep. Check the returned frequencies and channels, the LCD reading against
 the minimum computed from S11, and the return to HOLD. The earlier
 cold-boot and RF results in this section were collected on the 27,512 B build.
+
+**Rocker calibration build.** The 37,500 B candidate has SHA-256
+`53adc24e09c81424884a9342ad7799d87bbb30b4b307848647975a793fe4e9fd`.
+The image and readback installer are in
+`~/nanovna-backups/f072-400/calibration.cDfhz93w/` on Archon.
+The linked test drives the three rocker inputs on modeled hardware, collects
+S11 and S11 + S21 standards with USB disconnected, saves to empty slots,
+checks neighboring flash bytes, reboots, recalls and verifies corrected
+traces. The process stack bound is 1,572 of 1,792 B. On hardware, verify
+the screen-relative left and right labels, collect the indicated standards,
+save to an empty slot and recall it. Use an independently characterized
+standard to assess accuracy. [Operating instructions](../../tools/nanovna-serial/README.md#calibrate-using-the-f072-rocker)
 
 ### 8.5 F072 full `131,072 B` internal-flash restore plan & SWD RTC recovery boundary
 Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`), keeping **emergency internal-flash recovery** unblocked by missing/corrupt RTC sidecars and reporting flash vs RTC outcomes separately: **pre-write abort** leaves flash untouched; **corrupt/mismatched flash archive, `.info`, `.unit`, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong `0x08000000 / 64*2048 B / g` layout, or wrong basename/size** aborts before erase/write; under `swd-rtc-bkp`, missing or corrupt `rtc-bkp.bin` / `rtc-cal.bin` emits **`RTC_RECOVERY=pending-or-failed`** and **still executes** the verified `131,072 B` internal-flash restore (`H.bin` `87858bc2...` restores app only, not `0x08018000..` storage):

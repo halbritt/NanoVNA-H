@@ -11,9 +11,10 @@ from pathlib import Path
 from nanovna_serial import DeviceError, NanoVNA, ProtocolError, ResponseTimeout
 from nanovna_serial.protocol import Message, SWEEP_ARGS, decode, encode
 
+from boot import TIMER
 from headless_device import LinkedF072, rom_recovery
-from instrument_flash import checksum
-from instrument_stack import REFLECTION_SELECT, SCAN_GAMMAS, scan_frequencies
+from instrument_flash import FlashModel, checksum
+from instrument_stack import REFLECTION_SELECT, SCAN_GAMMAS, scan_frequencies, scan_tone
 
 
 def frames(wire):
@@ -246,6 +247,7 @@ def saved_calibration(image, version):
             print(f"Saved calibration verified at {len(rows)} points. Maximum absolute errors "
                   f"S11 {max_s11_error:.6g}, S21 {max_s21_error:.6g}. Five-slot storage preserved.")
     rtc_slot_selection(image, storage, start, stop, count)
+    panel_calibration(image, storage)
 
 
 def panel_controls(dev, client):
@@ -277,6 +279,97 @@ def panel_controls(dev, client):
     dev.until_output()
     assert dev.band_colors[-1] == hold
     print("F072 LCD HOLD/RUN and both rocker directions passed with USB disconnected; host scan recovered.")
+
+
+def panel_calibration(image, storage):
+    dev = LinkedF072(image, storage)
+    flash = FlashModel(0x08018000, storage)
+    flash.install(dev.uc)
+    client = NanoVNA(dev, timeout=30)
+    start, stop, points = 1_000_000, 2_000_000, 21
+    reference = client.sweep(start, stop, points)
+    left, push, right = 1, 2, 3
+
+    def click(key):
+        addr = TIMER + 0x24
+        dev.put(addr, dev.word(addr) + 5000)  # 50 ms between physical presses
+        dev.interrupt("handle_button_interrupt", key, 6)
+        dev.until_output()
+
+    def stimulus(channel, gamma):
+        dev.tones[channel] = b"".join(struct.pack("<hh", *x) for x in scan_tone(gamma) * 2)
+
+    click(push)
+    try:
+        client.sweep(start, stop, 2)
+        raise AssertionError("host replaced the calibration grid")
+    except DeviceError as exc:
+        assert exc.code == 3
+    click(push)
+    click(push)  # OPEN acquired, live coefficients are now in progress
+    # Inject LEFT during the next standard's DMA wait.
+    dma = dev.dma
+    def cancel_during_dma():
+        dma()
+        dev.dma = dma
+        dev.interrupt("handle_button_interrupt", left, 6)
+    dev.dma = cancel_during_dma
+    click(push)
+    assert dev.dma == dma
+    flash.check_idle()
+    assert client.calibration_status().slot == 0
+    assert client.sweep(start, stop, points) == reference
+
+    for transmission in (False, True):
+        click(push)
+        if transmission:
+            click(right)
+        dev.uc.mem_write(dev.syms["USBD1"], bytes(1))
+        click(push)
+        stimulus(0, 0.8)
+        click(push)  # open
+        click(push)  # same reading is singular: must stay on SHORT
+        stimulus(0, -0.8)
+        click(push)
+        stimulus(0, 0.0)
+        click(push)
+        if transmission:
+            stimulus(1, 0.0)
+            click(push)
+            stimulus(1, 0.5)
+            click(push)
+        before = flash.storage(dev.uc)
+        click(push)  # review the suggested empty slot
+        assert flash.storage(dev.uc) == before
+        click(push)  # explicit save
+        dev.reconnect()
+        status = client.calibration_status()
+        slot = 3 if transmission else 2
+        assert status.slot == slot and status.calibration_enabled, status
+        assert (status.start_hz, status.stop_hz, status.points) == (start, stop, points)
+        assert bool(status.status_bits & 0x80) == transmission
+        after = flash.storage(dev.uc)
+        base = slot * 0x1800
+        assert after[:base] == before[:base] and after[base+0x1800:] == before[base+0x1800:]
+        assert before[base:base+0x1800] != after[base:base+0x1800]
+        flash.check_shadow(dev.uc)
+        stimulus(0, 0.4)
+        stimulus(1, 0.25)
+        check_rows(client.sweep(start, stop, points), start, stop, points,
+                   (0.5, 0.5 if transmission else 0.25))
+
+    # Boot from the flash that the actual save wrote, then recall slot 3 locally.
+    dev = LinkedF072(image, after)
+    client = NanoVNA(dev, timeout=30)
+    assert client.calibration_status().slot == 0
+    for key in (push, right, right, push, right, right, right, push):
+        click(key)
+    assert client.calibration_status().slot == 3
+    stimulus(0, 0.4)
+    stimulus(1, 0.25)
+    check_rows(client.sweep(start, stop, points), start, stop, points, (0.5, 0.5))
+    print("Rocker calibration passed cancel, BUSY, singular-standard retry, offline S11 and S11/S21 "
+          "capture, confirmed save, neighbor preservation, reboot, recall and corrected traces.")
 
 
 def run(image, version):

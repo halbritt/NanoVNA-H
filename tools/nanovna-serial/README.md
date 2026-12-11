@@ -5,11 +5,36 @@ binary v1 interface. Select the port assigned by your operating system
 and keep it exclusive to the client during a session.
 
 On F072 firmware with the basic LCD panel, the unit starts in HOLD. Push the
-rocker up to sweep continuously or down to hold the last reading. Both
+rocker right to sweep continuously or left to hold the last reading. Both
 controls work with USB disconnected. The panel shows the active calibration
 slot or CAL OFF. After a complete sweep it shows the lowest sampled SWR
 and its frequency. A USB sweep takes priority, uses the requested grid and
-returns the unit to HOLD. Rocker up then runs that grid locally.
+returns the unit to HOLD. Rocker right then runs that grid locally.
+
+### Calibrate using the F072 rocker
+
+With the calibration-panel firmware, press the center of the rocker while
+the instrument is on. Left cancels. Right cycles through **S11**, **S11 +
+S21**, and **Recall saved cal**. Press the center to select. Holding the
+center during power-on still starts the USB bootloader.
+
+1. Check the displayed start and stop frequencies and point count. Calibration
+   uses the current grid. A sweep from Python can set it before disconnecting
+   USB. Use 21–101 points over a nonzero span.
+2. At the measurement reference plane, connect open, short and 50 Ω load to
+   port 1 as prompted. Press the center once each standard is connected.
+   For S11 + S21, terminate both ports for isolation, then connect a through
+   between ports 1 and 2. Right returns to the preceding standard. A failed
+   measurement stays on the same prompt for retry.
+3. The instrument suggests the first empty slot. Right cycles through slots
+   0–4. Occupied slots are marked. Press once to review the destination,
+   then press again to write it. Left cancels the session before writing.
+   The saved calibration takes effect immediately. To use it again after
+   reboot, select **Recall saved cal**, choose the slot and press the center.
+
+While the panel owns the calibration grid, USB sweep and calibration-status
+requests return BUSY. After saving, `cal-status` reports the applied slot
+and its calibration grid.
 
 From the repository root, with Python 3.10 or later in a virtual environment:
 

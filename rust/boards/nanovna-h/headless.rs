@@ -1,10 +1,12 @@
 //! USB-controlled F072 instrument. The normal panel firmware has a separate entry point.
+#[path = "calibration_ui.rs"]
+mod calibration_ui;
 #[path = "panel.rs"]
 mod panel;
 use super::{State, T13_APP, audio};
 use crate::{
     Board, BoardClock,
-    peripherals::{I2cPort, Input, Inputs, System, Usb},
+    peripherals::{FlashPort, I2cPort, Input, Inputs, System, Usb},
 };
 use core::sync::atomic::Ordering;
 use panel::{Mode, Panel};
@@ -164,7 +166,10 @@ struct Radio {
     i2c: I2cPort,
     system: System,
     fault: bool,
-    loaded_slot: u16,
+    flash: FlashPort,
+    storage: Storage<H_POINTS>,
+    wizard: calibration_ui::Wizard,
+    last_press: Option<(Input, Ticks)>,
     last_scan_mask: u16,
     last_scan_id: u16,
 }
@@ -185,7 +190,13 @@ impl Radio {
     fn calibration_status(&mut self, id: u16, state: &State) {
         let grid = state.props.calibration_grid();
         let out = &mut self.link.buf.payload;
-        out[0..2].copy_from_slice(&self.loaded_slot.to_le_bytes());
+        out[0..2].copy_from_slice(
+            &self
+                .storage
+                .last_slot()
+                .unwrap_or(storage::NO_SAVE_SLOT)
+                .to_le_bytes(),
+        );
         out[2..4].copy_from_slice(&state.props.calibration_status.to_le_bytes());
         out[4..8].copy_from_slice(&grid.start.to_le_bytes());
         out[8..12].copy_from_slice(&grid.stop.to_le_bytes());
@@ -195,26 +206,36 @@ impl Radio {
         self.link.send(wire::CAL_STATUS_REPLY, id, 18);
     }
 
-    fn rocker(&mut self) {
-        while let Some(event) = self.inputs.poll() {
-            match event {
-                EdgeEvent::Edge {
-                    input: Input::Lever1,
-                    ..
-                }
-                | EdgeEvent::Overflow => {
-                    self.local_running = false;
-                    self.panel.mode(Mode::Hold);
-                }
-                EdgeEvent::Edge {
-                    input: Input::Lever2,
-                    ..
-                } => {
-                    self.local_running = true;
-                    self.panel.mode(Mode::Run);
-                }
-                _ => {}
-            }
+    #[inline(never)]
+    fn rocker(&mut self, state: &mut State) {
+        let Some(event) = self.inputs.poll() else {
+            return;
+        };
+        let EdgeEvent::Edge { input, at, .. } = event else {
+            while self.inputs.poll().is_some() {}
+            self.cancel_calibration(state);
+            return;
+        };
+        if input == Input::Touch {
+            return;
+        }
+        if self.last_press.is_some_and(|(prev, then)| {
+            prev == input && at.elapsed_since(then).0 < Ticks::from_ms(35).0
+        }) {
+            return;
+        }
+        self.last_press = Some((input, at));
+        if self.wizard.active() {
+            self.calibration_input(state, input);
+        } else if input == Input::Push && self.panel.available() {
+            self.open_calibration(state);
+        } else {
+            self.local_running = input == Input::Lever2;
+            self.panel.mode(if self.local_running {
+                Mode::Run
+            } else {
+                Mode::Hold
+            });
         }
     }
 
@@ -288,7 +309,9 @@ impl Instrument<H_POINTS> for Radio {
         false
     }
     fn rf_failed(&self) -> bool {
-        self.fault || (!self.local_running && !self.link.connected())
+        self.fault
+            || self.wizard.cancelled
+            || (!self.local_running && !self.wizard.active() && !self.link.connected())
     }
     fn yield_after_point(&self) -> bool {
         self.local_running
@@ -327,6 +350,9 @@ impl Instrument<H_POINTS> for Radio {
     fn draw_progress(&mut self, _: &mut State, _: u16, _: u16) {}
     fn erase_progress(&mut self, _: &mut State, _: u16) {}
     fn poll_console(&mut self, _: &mut State) -> bool {
+        if self.wizard.active() {
+            self.poll_calibration_cancel();
+        }
         if !self.local_running {
             self.link.busy();
         }
@@ -385,7 +411,10 @@ fn boot(state: &mut State) -> Radio {
         i2c: board.i2c,
         system: board.system,
         fault: false,
-        loaded_slot: storage.last_slot().unwrap_or(storage::NO_SAVE_SLOT),
+        storage,
+        flash: board.flash,
+        wizard: calibration_ui::Wizard::new(),
+        last_press: None,
         last_scan_mask: 0,
         last_scan_id: 0,
         link: Link {
@@ -413,12 +442,13 @@ extern "C" fn vna_rust_main() -> ! {
     loop {
         assert!(unsafe { crate::vna_stack_guards() });
         radio.link.sync();
-        radio.rocker();
+        radio.rocker(state);
         match radio.link.next() {
             Some(Request {
                 id,
                 operation: Ok(Operation::Hello),
             }) => radio.link.hello(id),
+            Some(Request { id, .. }) if radio.wizard.active() => radio.link.error(id, Error::Busy),
             Some(Request {
                 id,
                 operation: Ok(Operation::CalStatus),

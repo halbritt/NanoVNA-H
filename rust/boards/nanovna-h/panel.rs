@@ -14,6 +14,7 @@ pub(super) enum Mode {
     Run,
     Host,
     Fault,
+    Calibration,
 }
 
 pub(super) struct Panel {
@@ -34,21 +35,59 @@ impl Panel {
             result: None,
         };
         panel.available = panel.lcd.init(&mut panel.spi, &BoardClock).is_ok();
-        if panel.available {
-            panel
-                .lcd
-                .fill(&mut panel.spi, 0, 0, 320, 240, Pixel::BLACK.0);
-            panel.text(8, 44, b"UP: RUN    DOWN: HOLD", Pixel::BLACK);
-            let mut label = *b"CAL SLOT 0";
-            if let Some(slot) = slot.filter(|_| calibrated) {
-                label[9] = b'0' + slot as u8;
-                panel.text(8, 70, &label, Pixel::BLACK);
-            } else {
-                panel.text(8, 70, b"CAL OFF", Pixel::BLACK);
-            }
-            panel.mode(Mode::Hold);
-        }
+        panel.home(slot, calibrated);
         panel
+    }
+
+    pub(super) fn available(&self) -> bool {
+        self.available
+    }
+
+    fn clear(&mut self) {
+        self.lcd
+            .fill(&mut self.spi, 0, 30, 320, 210, Pixel::BLACK.0);
+        self.result = None;
+    }
+
+    pub(super) fn home(&mut self, slot: Option<u16>, calibrated: bool) {
+        if !self.available {
+            return;
+        }
+        self.clear();
+        self.text(8, 40, b"LEFT: HOLD   RIGHT: RUN", Pixel::BLACK);
+        self.text(8, 62, b"PRESS: CALIBRATION", Pixel::BLACK);
+        let mut label = *b"CAL SLOT 0";
+        if let Some(slot) = slot.filter(|_| calibrated) {
+            label[9] = b'0' + slot as u8;
+            self.text(8, 84, &label, Pixel::BLACK);
+        } else {
+            self.text(8, 84, b"CAL OFF", Pixel::BLACK);
+        }
+        self.mode(Mode::Hold);
+    }
+
+    pub(super) fn prompt(&mut self, title: &[u8], action: &[u8], right: &[u8]) {
+        self.clear();
+        self.mode(Mode::Calibration);
+        self.text(8, 40, title, Pixel::BLACK);
+        self.text(8, 72, action, Pixel::BLACK);
+        self.text(8, 96, right, Pixel::BLACK);
+        self.text(8, 120, b"LEFT: CANCEL", Pixel::BLACK);
+    }
+
+    pub(super) fn range(&mut self, grid: vna_core::cal::Grid) {
+        for (y, value) in [(150, grid.start), (172, grid.stop)] {
+            let x = self.number(8, y, value, 1);
+            self.text(x, y, b" Hz", Pixel::BLACK);
+        }
+        let x = self.number(8, 194, grid.points.into(), 1);
+        self.text(x, 194, b" POINTS", Pixel::BLACK);
+    }
+
+    pub(super) fn message(&mut self, message: &[u8]) {
+        self.lcd
+            .fill(&mut self.spi, 0, 214, 320, 26, Pixel::BLACK.0);
+        self.text(8, 216, message, Pixel::BLACK);
     }
 
     fn text(&mut self, mut x: u16, y: u16, text: &[u8], background: Pixel) -> u16 {
@@ -88,6 +127,7 @@ impl Panel {
             Mode::Hold => (b"HOLD", Pixel::from_rgb(134, 77, 0)),
             Mode::Run => (b"RUN", Pixel::from_rgb(0, 110, 32)),
             Mode::Host => (b"USB SWEEP", Pixel::from_rgb(0, 84, 142)),
+            Mode::Calibration => (b"CALIBRATION", Pixel::from_rgb(50, 64, 124)),
             Mode::Fault => (b"ACQUISITION ERROR", Pixel::from_rgb(156, 35, 26)),
         };
         self.lcd.fill(&mut self.spi, 0, 0, 320, 30, bg.0);

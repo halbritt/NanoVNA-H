@@ -59,4 +59,3 @@ why = "ChibiOS chcoreasm_v6m.s saves 36 bytes in the outgoing thread context and
 "__aeabi_fmul+0x68" = {entries=16, why="Index guarded by cmp r2,#15; bls."}
 "_usb_ep0setup+0x56" = {entries=10, why="USB request switch guard cmp r0,#9; bls."}
 "_usb_ep0in+0x12" = {entries=7, why="Endpoint state switch guard cmp r3,#6; bhi."}
-"vna_rust_main+0x11e" = {entries=5, why="Five cases from Link::next: None, Hello, CalStatus, Sweep and Err. The five byte displacements precede alignment and the literal pool."}

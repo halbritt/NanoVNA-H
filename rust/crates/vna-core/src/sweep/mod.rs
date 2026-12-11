@@ -556,18 +556,11 @@ pub fn cal_collect<const POINTS: usize, P: Instrument<POINTS> + PlotHooks>(
         return;
     }
     app.restore_sweep_grid(port);
-    let bandwidth = app.config.bandwidth;
-    if bandwidth < BANDWIDTH_100 {
-        app.config.bandwidth = BANDWIDTH_100;
-    }
-    // Load, open and short are reflection standards; thru and isolation use the transmission input.
-    let channel = usize::from(standard as u8 >= Standard::Thru as u8);
     let power = app.props.power;
-    let complete = sweep(app, port, false, sweep_mask::CH0_MEASURE << channel);
-    app.config.bandwidth = bandwidth;
-    if !complete {
+    if !acquire_standard(app, port, standard) {
         return;
     }
+    let channel = usize::from(standard as u8 >= Standard::Thru as u8);
     // The setters keep the sweep grid valid. With an invalid grid nothing of
     // the calibration changes.
     let grid = app.props.sweep();
@@ -582,6 +575,20 @@ pub fn cal_collect<const POINTS: usize, P: Instrument<POINTS> + PlotHooks>(
     // A calibration standard is not a measurement of the device under test.
     app.invalidate_sweep_capture();
     app.request_to_redraw(redraw::CAL_STATUS);
+}
+
+/// Acquire one uncorrected standard on the currently installed frequency grid.
+pub fn acquire_standard<const POINTS: usize, P: Instrument<POINTS>>(
+    app: &mut AppState<POINTS>,
+    port: &mut P,
+    standard: Standard,
+) -> bool {
+    let bandwidth = app.config.bandwidth;
+    app.config.bandwidth = bandwidth.max(BANDWIDTH_100);
+    let channel = usize::from(standard as u8 >= Standard::Thru as u8);
+    let complete = sweep(app, port, false, sweep_mask::CH0_MEASURE << channel);
+    app.config.bandwidth = bandwidth;
+    complete
 }
 
 /// What the loop calls outside the sweep: the console (T07), the UI (T09) and
