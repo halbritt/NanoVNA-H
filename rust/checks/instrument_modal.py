@@ -54,6 +54,7 @@ class ModalConsole:
                                tap(width - side // 2, height - 32 - side // 2)))
         self.stage = 0
         self.primed = False
+        self.embassy_primed = False
         self.injected = False
         self.recovery = False
         self.queue = 0
@@ -226,6 +227,31 @@ class ModalConsole:
         uc.reg_write(reg.UC_ARM_REG_R0, 0)  # MSG_OK
         uc.reg_write(reg.UC_ARM_REG_PC, uc.reg_read(reg.UC_ARM_REG_LR))
 
+    def judged_start(self, data):
+        """True when this write opens the judged (post-prime) stream.
+
+        Display scenarios capture the in-dialog bulk glyph record
+        (the transfer_record start condition); the others capture
+        the first write after the dialog injection.  The Embassy
+        driver primes the TX ring at this point, where the retained
+        driver had primed the output queue before the steps and
+        forged every earlier write at the stream seam.
+        """
+        if self.display:
+            return (self.in_dialog and self.stage == len(self.steps)
+                    and not self.expect_record
+                    and len(data) == 14 and data.startswith(b"bulk\r\n"))
+        return self.injected and not self.embassy_primed
+
+    def expected_received(self):
+        version = b"version\r\n" + VERSION + b"\r\nch> "
+        expected = (b"trace\r\nerr: busy\r\nch> touch 180 70\r\nch> release\r\nch> "
+                    if self.script else version) + version
+        if self.display:
+            assert self.expect_record and self.record_parts == 0
+            expected = bytes(self.expect_record)
+        return expected
+
     def verify(self, uc, symbols, card):
         assert self.injected and self.recovery and self.switch_depth and card.reads
         assert self.checked_reply or self.display
@@ -235,16 +261,32 @@ class ModalConsole:
         # Saturation was established with zero-filled fixture packets. Every
         # subsequent byte, from the first echo to the final prompt, is data.
         received = bytes(self.received).lstrip(b"\0")
-        version = b"version\r\n" + VERSION + b"\r\nch> "
-        expected = (b"trace\r\nerr: busy\r\nch> touch 180 70\r\nch> release\r\nch> "
-                    if self.script else version) + version
-        if self.display:
-            assert self.expect_record and self.record_parts == 0
-            expected = bytes(self.expect_record)
-        assert received == expected, (received, expected)
+        assert received == self.expected_received(), (received, self.expected_received())
         total = self.switch_depth + self.allowance
         assert total <= 1744, (self.switch_depth, self.allowance)
         assert bytes(uc.mem_read(symbols["__process_stack_base__"], 4)) == b"\x55" * 4
         transport = "USART" if self.serial else "CDC"
         print(f"Nested {transport}: {len(received)} exact bytes, context switch PSP "
               f"{self.switch_depth} + {self.allowance} = {total}/1744 B")
+
+    def verify_embassy(self, uc, symbols, card, depth):
+        """verify() with Embassy stack accounting.
+
+        Same byte and dialog judges; the retained PSP switch depth
+        has no Embassy counterpart (one MSP, no thread switch), so
+        the depth charged here is the live MSP depth observed at
+        the judged write's wait, plus the 104 B exception frame,
+        against the placed .stack the paint tail also asserts.
+        """
+        assert self.injected and self.recovery and depth and card.reads
+        assert self.checked_reply or self.display
+        if not self.script:
+            assert card.writes
+        received = bytes(self.received).lstrip(b"\0")
+        assert received == self.expected_received(), (received, self.expected_received())
+        placed = symbols["__stack_end__"] - symbols["__stack_base__"]
+        assert depth + 104 <= placed, (depth, placed)
+        assert bytes(uc.mem_read(symbols["__stack_base__"], 4)) == b"\x55" * 4
+        transport = "USART" if self.serial else "CDC"
+        print(f"Nested {transport} (embassy): {len(received)} exact bytes, "
+              f"judged-write MSP depth {depth} + 104 = {depth + 104}/{placed} B")

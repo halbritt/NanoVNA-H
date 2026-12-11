@@ -1290,12 +1290,15 @@ EMBASSY_SCENARIOS = (
     "version", "capture", "queue-full", "sd-list",
     "dma-recovery", "scan", "flash-persistence",
     "rf-recovery", "rf-power-auto", "rf-power-stale",
+    "script-busy", "save-wait", "script-display", "script-display-uart",
 )
-# Not ported in this lane, with the concrete blocker each:
-# - script-busy / save-wait / script-display / script-display-uart:
-#   retained ModalConsole drives ChibiOS queue/thread hooks and
-#   retained-Device dialog state; it needs an Embassy rewrite over
-#   the ring seams and the embassy Device dialog offsets.
+# The modal four run the retained ModalConsole judges over the
+# ring seams (see embassy_drive's modal branch): prime is a
+# DIRECT cdc/uart_write seam fill at the judged write, wake is
+# host drain at the production Cdc/Uart write wait (no forged
+# resume), dialog state is the message_box hook, display records
+# are judged at Spi1Dma::begin/GPIOB PB7, and depth is live MSP
+# depth at the judged wait against the placed .stack.
 # The RF three run the retained RfRecovery/RfPower judges unchanged
 # (PROD step loop and I2C register model; DIRECT ring-seam console):
 # the Embassy link exports T13_APP and the config alias, and
@@ -1390,7 +1393,12 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
             uc.hook_add(UC_HOOK_MEM_READ, adc_mmio, begin=base + off, end=base + off)
     write(0x1FFFF7BA, 1600)
 
-    card = SdCard(listing_media() if scenario == "sd-list" else disk_image())
+    modal_test = scenario in ("script-busy", "save-wait",
+                              "script-display", "script-display-uart")
+    modal = ModalConsole(True, scenario) if modal_test else None
+    modal_rx = bytearray()
+    card = SdCard(modal.media() if modal_test else
+                  listing_media() if scenario == "sd-list" else disk_image())
     display_cells = [0]
 
     def exchange(chip, data, receiving):
@@ -1401,6 +1409,8 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
         return card.exchange(chip, data, receiving)
 
     spi = SpiDma(uc, exchange)
+    records = (DisplayRecords(uc, syms, spi, embassy=True)
+               if modal and modal.display else None)
     rf_test = scenario in ("rf-recovery", "rf-power-auto", "rf-power-stale")
     bus = RfBus(uc, boot_nack=scenario == "rf-recovery") if rf_test else I2c(uc, 0, addresses=(0x18, 0x60))
     rf = None
@@ -1503,6 +1513,13 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
     usb_event = syms["vna_embassy_usb_bus_event"]
     usb_push = syms["vna_embassy_usb_rx_push"]
     usb_pop = syms["vna_embassy_usb_tx_pop"]
+    prime_write = syms["vna_embassy_cdc_write"]
+    if modal_test and modal.serial:
+        # Console over the USART1 rings; Wire selects Serial from
+        # the config CONNECTION bit patched at the instr stop.
+        usb_push = syms["vna_embassy_uart_rx_push"]
+        usb_pop = syms["vna_embassy_uart_tx_pop"]
+        prime_write = syms["vna_embassy_uart_write"]
     ram_in = scratch
     ram_out = scratch + 1024
 
@@ -1541,7 +1558,8 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
     delay_wfi = wfi_in(delay_fn)
     at = {"instr": False, "wfi": None, "passes": 0,
           "steps": 0, "pass_stop": False, "pass_armed": True,
-          "last_delay": None}
+          "last_delay": None, "judged_stop": False, "seam": False,
+          "write_timeout": None, "write_armed": True}
 
     def hook_instr(machine, a, size, arg):
         at["instr"] = True
@@ -1555,7 +1573,7 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
         at["passes"] += 1
         _, name = owner(machine.reg_read(reg.UC_ARM_REG_LR) & ~1)
         at["wait_caller"] = (
-            "write" if ("Cdc" in name or "7vna_hal3Cdc" in name) and "5write" in name
+            "write" if ("3Cdc5write" in name or "4Uart5write" in name)
             else "other"
         )
         if at["wait_caller"] == "write":
@@ -1566,10 +1584,11 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
         uc.hook_add(UC_HOOK_CODE, hook_wfi, begin=a, end=a)
     uc.hook_add(UC_HOOK_CODE, hook_wait_entry, begin=wait_fn, end=wait_fn)
 
-    if rf_test:
-        # RF scheduling hooks (see the EMBASSY_SCENARIOS comment):
-        # one pass per loop_step head, sleeps from delay entries,
-        # audio start and saved_notice judged by instrument_rf.
+    if rf_test or modal_test:
+        # Pass/delay scheduling hooks (see the EMBASSY_SCENARIOS
+        # comment): one pass per loop_step head, sleeps from delay
+        # entries; RF audio start/notice and modal dialog/write
+        # judges hook their production points below.
         instr_end = min(a for a in syms.values() if a > instr)
         mask_fn = find("8AppState", "10sweep_mask")
 
@@ -1586,13 +1605,18 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
 
         def hook_delay(machine, a, size, arg):
             at["last_delay"] = machine.reg_read(reg.UC_ARM_REG_R1)
-            bus.sleeps.append(at["last_delay"])
-
-        def hook_audio_start(machine, a, size, arg):
-            rf.audio_started()
+            if rf_test:
+                bus.sleeps.append(at["last_delay"])
+            if modal_test:
+                modal.on_delay(at["last_delay"], modal_rx)
 
         uc.hook_add(UC_HOOK_CODE, hook_pass, begin=mask_fn, end=mask_fn)
         uc.hook_add(UC_HOOK_CODE, hook_delay, begin=delay_fn, end=delay_fn)
+
+    if rf_test:
+        def hook_audio_start(machine, a, size, arg):
+            rf.audio_started()
+
         audio_start = find("9I2s2Audio5start")
         uc.hook_add(UC_HOOK_CODE, hook_audio_start,
                     begin=audio_start, end=audio_start)
@@ -1603,6 +1627,39 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
                 rf.save_notices += 1
 
             uc.hook_add(UC_HOOK_CODE, hook_notice, begin=notice, end=notice)
+
+    if modal_test:
+        modal.observe_dialog(uc, syms)
+        write_fn = (find("5usart", "4Uart5write", exclude=("7console",))
+                    if modal.serial else find("3Cdc5write"))
+
+        def hook_write(machine, a, size, arg):
+            if at["seam"]:
+                return
+            if not at["write_armed"]:
+                at["write_armed"] = True  # resume hit at the judged entry
+                return
+            # Board write ABIs: Cdc::write(self, ptr, len, timeout)
+            # in R0-R3; the ZST Serial elides self, shifting the
+            # slice and timeout to R0-R2 (deadline addends in both
+            # prologues confirm the timeout register).
+            regs = (reg.UC_ARM_REG_R0, reg.UC_ARM_REG_R1,
+                    reg.UC_ARM_REG_R2, reg.UC_ARM_REG_R3)
+            base = 0 if modal.serial else 1
+            src, count, timeout = (machine.reg_read(regs[base + i]) for i in range(3))
+            at["write_timeout"] = timeout
+            data = bytes(machine.mem_read(src, count))
+            start = modal.judged_start(data)
+            if records:
+                modal.transfer_record(data, records)
+            elif modal.injected:
+                modal.observe_write(data)
+            if start:
+                at["write_armed"] = False
+                at["judged_stop"] = True
+                machine.emu_stop()
+
+        uc.hook_add(UC_HOOK_CODE, hook_write, begin=write_fn, end=write_fn)
 
     dma_handler = syms["DMA1_CHANNEL4"]
     tim2_handler = syms["TIM2"]
@@ -1635,6 +1692,7 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
         nonlocal pc, fpu, slices
         at["wfi"] = None
         at["pass_stop"] = False
+        at["judged_stop"] = False
         try:
             uc.emu_start(pc | 1, FLASH, count=count)
         except UcError as exc:
@@ -1651,6 +1709,8 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
             site = at["wfi"]
             pc = site + 2
             return "wait" if site == wait_wfi else "delay"
+        if at["judged_stop"]:
+            return "judged"
         if at["pass_stop"]:
             at["steps"] += 1
             return "pass"
@@ -1665,6 +1725,13 @@ def embassy_experiment(path, scenario="version", capture_unavailable=False,
             break
         assert slices < 4000, "embassy boot never reached instrument()"
     direct(usb_event, ((reg.UC_ARM_REG_R0, 1),))  # Configured(true)
+    if modal_test and modal.serial:
+        # DIRECT: select the serial console on the production
+        # default config (retained sealed this bit in flash and
+        # rebooted; Wire reads it when boot() creates the Wire).
+        mode_addr = syms["config"] + 20
+        mode, = struct.unpack("<H", uc.mem_read(mode_addr, 2))
+        uc.mem_write(mode_addr, struct.pack("<H", mode | 4))
     at["instr"] = False
     uc.hook_del(instr_hook)
     pc = instr
@@ -1722,7 +1789,7 @@ def embassy_drive(e):
     def prompt_from(mark):
         return output.find(b"ch> ", mark) >= 0 and bytes(output).endswith(b"ch> ")
 
-    if not e["rf_test"]:
+    if not e["rf_test"] and not e["modal_test"]:
         # Boot sweep reaches its first acquisition wait, then the banner.
         until(lambda: audio["wakeups"] >= 1, label="first audio wait")
         until(lambda: b"NanoVNA Shell" in output, label="shell banner")
@@ -1769,6 +1836,125 @@ def embassy_drive(e):
         print(f"H4 Embassy {scenario}: retained RfRecovery/RfPower judges "
               f"passed over {at['steps']} passes, {audio['wakeups']} audio "
               "deliveries (PROD step loop/I2C model, DIRECT ring seams)")
+    elif e["modal_test"]:
+        # Retained ModalConsole over the ring seams: steps at pass
+        # stops, injection at dialog delay entries, prime/wake as
+        # described at EMBASSY_SCENARIOS.  Drains before the judged
+        # write go to the sink (output), as retained pre-injection
+        # writes bypassed the queue at the stream seam.
+        modal = e["modal"]
+        modal.primed = True  # Embassy primes at the judged write, below
+        depth = 0
+        to_received = False
+        # Retained gate: ModalConsole.next_pass advances only once
+        # its rx queue is consumed.  The RX ring has no occupancy
+        # seam, so push one line at a time and treat its echo in
+        # the drained stream as consumption.
+        all_drained = bytearray()
+        echo_state = {"awaiting": None, "at": 0}
+
+        def drain_to(target):
+            while True:
+                done = direct(e["usb_pop"], ((reg.UC_ARM_REG_R0, e["ram_out"]),
+                                              (reg.UC_ARM_REG_R1, 256)))
+                if not done:
+                    return
+                chunk = bytes(uc.mem_read(e["ram_out"], done))
+                target.extend(chunk)
+                all_drained.extend(chunk)
+
+        def drain_now():
+            nonlocal to_received
+            if to_received and (modal.injected or modal.expect_record):
+                drain_to(modal.received)
+                if modal.display and modal.record_parts == 0 and modal.expect_record:
+                    # The captured record's three writes are
+                    # contiguous in the FIFO right after the prime
+                    # zeros; later refresh records may already be
+                    # in the same drain batch.
+                    stripped = bytes(modal.received).lstrip(b"\0")
+                    expect = bytes(modal.expect_record)
+                    if stripped.startswith(expect):
+                        keep = len(modal.received) - len(stripped) + len(expect)
+                        del modal.received[keep:]
+                        to_received = False
+            else:
+                drain_to(output)
+
+        def push_line():
+            awaiting = echo_state["awaiting"]
+            if awaiting is not None:
+                found = bytes(all_drained).find(awaiting, echo_state["at"])
+                if found < 0:
+                    return
+                echo_state["at"] = found + len(awaiting)
+                echo_state["awaiting"] = None
+            if not pending:
+                return
+            end = pending.find(b"\r")
+            line = bytes(pending if end < 0 else pending[:end + 1])
+            del pending[:len(line)]
+            uc.mem_write(e["ram_in"], line)
+            done = direct(e["usb_push"], ((reg.UC_ARM_REG_R0, e["ram_in"]),
+                                           (reg.UC_ARM_REG_R1, len(line))))
+            assert done == len(line), "modal RX ring full on line push"
+            echo_state["awaiting"] = line[:-1] + b"\r\n" if line.endswith(b"\r") else line
+
+        def prime():
+            at["seam"] = True
+            try:
+                uc.mem_write(e["ram_in"], bytes(1024))
+                accepted = direct(e["prime_write"],
+                                  ((reg.UC_ARM_REG_R0, e["ram_in"]),
+                                   (reg.UC_ARM_REG_R1, 1024),
+                                   (reg.UC_ARM_REG_R2, 0)))
+                assert 0 < accepted < 1024, accepted
+                assert direct(e["prime_write"],
+                              ((reg.UC_ARM_REG_R0, e["ram_in"]),
+                               (reg.UC_ARM_REG_R1, 1),
+                               (reg.UC_ARM_REG_R2, 0))) == 0
+            finally:
+                at["seam"] = False
+
+        for _slice in range(200000):
+            pending.extend(e["modal_rx"])
+            e["modal_rx"].clear()
+            push_line()
+            what = run_slice()
+            if what == "delay":
+                drain_now()
+            elif what == "pass":
+                drain_now()
+                gate = pending or (bytearray(b"x") if echo_state["awaiting"] else pending)
+                if modal.next_pass(gate) == "done":
+                    break
+            elif what == "judged":
+                drain_to(output)
+                modal.received.clear()
+                prime()
+                modal.embassy_primed = True
+                to_received = True
+            elif what == "wait":
+                if at.get("wait_caller") == "write":
+                    if to_received and (modal.injected or modal.expect_record) and not depth:
+                        wait = at["write_timeout"]
+                        assert wait == 0xFFFFFFFF if modal.serial else 0 < wait <= 10000
+                        depth = syms["__stack_end__"] - uc.reg_read(reg.UC_ARM_REG_SP)
+                    drain_now()
+                    deliver_tim2()
+                else:
+                    deliver_audio()
+        else:
+            raise AssertionError(
+                f"embassy {scenario}: modal slice budget expired at stage "
+                f"{modal.stage}, injected={modal.injected}, "
+                f"out_tail={bytes(output[-160:])!r}")
+        drain_to(modal.received if to_received else output)
+        modal.verify_embassy(uc, syms, card, depth)
+        if e["records"]:
+            fills, bulks, compared = e["records"].verify()
+            print(f"Display records (embassy): {fills} fill, {bulks} bulk, "
+                  f"{compared} compared bytes")
     elif scenario == "version":
         feed(b"time b 0x230229 0x123456\rtime\rtime b 0x23fa7f 0xaa6aff\rtime\r"
              b"version\rinfo\r")

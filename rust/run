@@ -312,7 +312,25 @@ check_embassy() {
     else
         embassy_fail repoint-instrument_rf "instrument_stack.py --embassy RF scenarios failed on the Embassy instrument ELF (needs BOOT_PYTHON with unicorn): $(echo "${rf_out:-no ELF}" | tail -2)"
     fi
-    embassy_fail repoint-instrument_modal "checks/instrument_stack.py modal scenarios (script-busy, save-wait, script-display, script-display-uart) not run on the Embassy ELF: retained ModalConsole drives ChibiOS queue/thread hooks (obqWriteTimeout, _port_switch) and retained-Device dialog state; needs an Embassy rewrite over the ring seams and Device dialog offsets"
+    local modal_ok=1 modal_out
+    if [[ -n ${elf:-} && -f ${elf:-} ]]; then
+        for embassy_scenario in script-busy save-wait script-display script-display-uart; do
+            if modal_out=$("${BOOT_PYTHON:-python3}" -B checks/instrument_stack.py "$elf" --embassy --scenario "$embassy_scenario" 2>&1); then
+                echo "$modal_out" | grep -aE 'Nested|Display records|embassy (script|save)'
+            else
+                echo "$modal_out" | tail -20
+                modal_ok=0
+                break
+            fi
+        done
+    else
+        modal_ok=0
+    fi
+    if [[ $modal_ok -eq 1 ]]; then
+        embassy_pass repoint-instrument_modal "ModalConsole judges ran over the ring seams on the Embassy instrument ELF via instrument_stack.py --embassy (script-busy, save-wait, script-display, script-display-uart; PROD step loop/dialog/Cdc-Uart write waits, DIRECT prime seam fill and host drain at the judged write, display records judged at Spi1Dma::begin; MSP depth at the judged wait against the placed .stack)"
+    else
+        embassy_fail repoint-instrument_modal "instrument_stack.py --embassy modal scenarios failed on the Embassy instrument ELF (needs BOOT_PYTHON with unicorn): $(echo "${modal_out:-no ELF}" | tail -2)"
+    fi
     embassy_fail repoint-h4_touch "checks/h4_touch.py not run on the Embassy ELF: its scenario driver is retained-scheduling shaped (boot.run stop_at_instrument, Vector88/ChibiOS ports, BOOT_HEARTBEAT, two-stack paint); the register-level TouchModel may transfer but the driver needs an Embassy rewrite on the instrument_stack --embassy scheduling"
     # The one un-intercepted endpoint-level USB test (plan M2): bytes
     # through the real embassy-usb control machine and CDC-ACM data
