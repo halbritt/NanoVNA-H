@@ -742,7 +742,7 @@ grid reported calibration active and interpolation off. The client and
 independent scikit-rf reader recovered all 101 device-reported frequencies
 and S11 values exactly from the wire capture for request 32673. The maximum
 differences from the archived stock sweep were 6.97e-5 for S11 and 4.71e-5
-for S21. The fixture was unidentified. The candidate passed the 600 Hz,
+for S21. The archived stock capture does not record its fixture. The candidate passed the 600 Hz,
 2 GHz and calibrated-range checks, timeout/reopen and pipelined BUSY checks.
 The first post-install acquisition was lost when the capture script consumed
 an iterator twice during median calculation. Subsequent boot captures persist
@@ -766,11 +766,18 @@ a power cycle. The CLI then confirmed slot 0 and rejected each invalid
 sweep with exit 1 and empty stdout. See `cable-result-2.txt` and
 `after-cable-status.json` in the run directory.
 
-**RF fixture work outstanding.** The stock comparison uses the archived
-trace. A contemporaneous stock/headless pair on an identified, unchanged
-fixture and a comparison with characterized check standards remain open.
-Record standards, reference values, cables and reference plane before claiming
-absolute RF accuracy. The unit was left running headless firmware.
+**Measured load and remaining RF checks.** The owner identified the current
+fixture as a nominal 50 Ω load on port 1, with port 2 open. Two additional
+101-point S11 captures recorded a minimum return loss of 48.02 dB over
+1–5 MHz and 46.89 dB over 50 kHz–900 MHz (maximum VSWR 1.0080 and 1.0091
+respectively). The latter minimum was at 594.017 MHz. Find these traces in
+`port1-load-1-5MHz.s1p` and `port1-load-50kHz-900MHz.s1p`; the full-grid
+status is in `port1-load-cal.json`. These are measurements of the connected
+load under slot 0. The load's complex reference data and uncertainty were
+unavailable, and an open port 2 provides no transmission reference. Absolute
+S11/S21 accuracy requires characterized reflection and transmission standards
+at a recorded reference plane. A contemporaneous stock/headless A/B on that
+fixture also remains open. The unit was left running headless firmware.
 
 Use the following checks for subsequent bench qualification.
 1. **Wire `v1` version & calibrated dual-channel sweeps (with `nanovna-serial` wheel in clean Python `>= 3.10` venv, exclusive CDC port):**
