@@ -456,3 +456,46 @@ integration) breaks it again and returns to the owner.
 Each driver landing replaces its allowance with the measured
 release-link delta (same ELF before/after, map attached); the
 milestone fails if the projection exceeds 139,584 B at any step.
+
+### M6 integration record (2026-12-10)
+
+Final numbers on the current instrument ELF, against the
+FEASIBILITY budgets (`docs/rust-port/FEASIBILITY.md` and the
+owner-cut reserve, DECISION rev6 amendment):
+
+| Quantity | Measured | Budget | Verdict |
+| --- | ---: | ---: | --- |
+| Linked flash (`size-report`, retained-lld) | 137,968 B | <= 139,584 B, allowances 0 B | PASS, headroom 1,616 B |
+| Static SRAM above stack (`.data`+`.bss`) | 30,004 B | — | — |
+| P4 single-MSP stack bound (`bound.py`, current ELF + full-DWARF pair) | 3,352 B | placed stack >= bound + 256 B | see next row |
+| Placed stack `__stack_size__` (`link_f303.x`) | 3,608 B (`0xe18`) | bound + 256, 8-aligned | PASS |
+| Main SRAM free after placement | 7,344 B | >= 2,048 B | PASS |
+| Dynamic MSP paint (max of instrument scenarios, SD modal and exFAT probes) | 1,768 B | paint <= bound; paint + 104 <= placed | PASS, reported separately in `check-embassy paint-vs-bound` |
+
+The stack placement does not change flash (`.stack` is NOLOAD
+RAM at `0x20000000`): linked flash was 137,968 B before the
+placement commit and is 137,968 B after it (`size-report` on
+both links). The P4 re-derivation and its per-site evidence are
+recorded in the `rust/checks/size/stack/h4-embassy.toml` header;
+the earlier 2,344 B P3-slice figure above is historical and was
+never placed.
+
+Linked Unicorn coverage on this ELF at M6
+(`rust/checks/instrument_stack.py --embassy`, all production
+boot + step loop; console via the USB ring seams, DIRECT;
+audio/TIM2 handlers on the live MSP): version, capture,
+queue-full, sd-list, dma-recovery, scan (5-phase C-exact
+gamma judges) and flash-persistence (3 phases, C-oracle record
+judges from `instrument_flash.py`) pass, with per-scenario MSP
+paint 1,344-1,496 B. With the M5 h4_exfat executions that is 8
+of the 16 plan-M6 H4 executions green on the Embassy ELF.
+Still NOT-RUN on this ELF, FAIL by name in `check-embassy`:
+rf-recovery, rf-power-auto, rf-power-stale (need Embassy
+Device config offsets for RfRecovery/RfPower; driver-level
+evidence in `h4_i2c.py --embassy`/boot, M5), script-busy,
+save-wait, script-display, script-display-uart (ModalConsole
+is ChibiOS-shaped), and h4_touch (retained-scheduling driver).
+Retained regressions at M6: `rust/checks/instrument-images`
+24 linked scenarios pass; `tests/host-sim/run --use-tree check`
+and `verify-f303` (S0_h4 + S0_h4_rle8) pass; `rust/run test`,
+`build-h4` and `check-headless` paths are untouched by this lane.

@@ -179,6 +179,25 @@ is the checklist.
 | `config`, `T13_APP` via helpers, `rust/checks/instrument_stack.py:357` | saved-data aliases of the retained link | same addresses, re-established as linker assertions in `link_f303.x` (M1, M6) | PROD |
 | `USBD1` session setup, `rust/checks/instrument_stack.py:200` | retained callback configures endpoints for `queue-full` | generation bump plus ring flush models a new session; descriptor truth moves to P1 | DIRECT |
 
+**M6 verdict (2026-12-10).** `instrument_stack.py --embassy`
+(`embassy_experiment`/`embassy_drive` in the same file) runs the
+Embassy instrument ELF production-path: reset boot to the step
+loop on `embassy_machine` with the SpiDma/I2c/ADC register models,
+console over the `vna_embassy_usb_*` ring seams (DIRECT, harness
+scratch stack), DMA1_CH4/TIM2 handlers delivered on the live MSP
+at the firmware WFI, one MSP paint region reported separately
+from the static P4 bound in `check-embassy paint-vs-bound`.
+Green: version, capture, queue-full, sd-list, dma-recovery, scan
+(retained C-exact gamma judges) and flash-persistence (below).
+NOT-RUN, FAIL by name in check-embassy: the modal four
+(script-busy, save-wait, script-display, script-display-uart -
+ModalConsole is ChibiOS-queue/thread shaped and needs an Embassy
+rewrite over the ring seams plus Device dialog offsets) and the
+rf three via instrument_rf.py (next sections). TIM2 CNT is a
+read-advance model (+10 ticks/read), so scenario timing is
+deadline arithmetic, not a modeled clock rate; NVIC nesting and
+DMA timing stay M8 hardware items.
+
 ## instrument_flash.py
 
 `rust/checks/instrument_flash.py:1`
@@ -197,6 +216,18 @@ not the same as run.
 | erase and program entry counts, `rust/checks/instrument_flash.py:123` | counted in `instrument_stack.py` via `flash_erase_pages` and `vna_flash_program` symbols | count entries at the Embassy `FlashPort` functions; names come from the ELF | SEAM |
 | fixture oracles, `rust/checks/instrument_flash.py:42` | pinned C fixture bytes under `rust/fixtures/storage` | unchanged; never regenerate fixtures from Embassy output (plan §3.4 item 2) | PROD |
 
+**M6 verdict (2026-12-10).** Run on the Embassy ELF via
+`instrument_stack.py --embassy --scenario flash-persistence`
+(save, reset restore, checksum fallback all pass with the
+C-oracle judges unchanged). One model change was forced:
+`FlashModel`'s KEYR/CR write hooks fire inside Embassy
+`unlock()`'s Thumb-2 IT block and perturb Unicorn ITSTATE
+(observed as a skipped `ldrh` in `program()`), so the Embassy
+model accepts keys and erases at code hooks on the driver's
+`#[inline(never)]` erase/program entries and keeps only the
+saved-range store hook; the KEYR register sequence itself stays
+judged by boot.py --embassy's DIRECT flash cases.
+
 ## instrument_rf.py
 
 `rust/checks/instrument_rf.py:1`
@@ -212,6 +243,18 @@ of the file carries over.
 | TIM2 tick read, `rust/checks/instrument_rf.py:35` | `TIMER+0x24` timestamps each I2C write | unchanged; TIM2 stays the application clock | PROD |
 | wakeup counting, `rust/checks/instrument_rf.py:192` | wakeups are the virtual-timer audio callbacks counted by the parent harness | wakeups become completed audio half-buffer deliveries from the PAC DMA handler (§3.2 audio row) | SEAM |
 | I2C write model, `rust/checks/instrument_rf.py:23` | register writes of `vna_i2c_transfer` | same writes from `I2c1Port`; NACK and recovery cases keep their traces | PROD |
+
+**M6 verdict (2026-12-10): NOT-RUN on the Embassy ELF.** The
+paragraph above is wrong for Embassy in one place: `config` and
+`T13_APP` exist as C symbols in the retained link only; the
+Embassy ELF keeps that state inside the `CONSOLE` static's
+Device, and no harness derives its field offsets from the DWARF
+pair yet. rf-recovery, rf-power-auto and rf-power-stale are FAIL
+by name (`repoint-instrument_rf`) until a lane derives those
+offsets (or adds a board seam) and rewires RfRecovery/RfPower
+onto the `instrument_stack.py --embassy` scheduling. The I2C
+register model itself already ran against the Embassy driver in
+`h4_i2c.py --embassy` (M5).
 
 ## h4_exfat.py
 

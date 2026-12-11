@@ -151,10 +151,10 @@ check_embassy() {
     # full-DWARF pair in a separate target dir (check-headless pattern).
     # PASS requires bound.py to actually run (exit 0 means every site
     # resolved and bound <= profile size), the profile size to be the
-    # required .stack (bound + >=256 B, 8-aligned; placement is L4's
-    # __stack_size__ edit, recorded in the profile header), and the
-    # stack actually placed in this ELF (size-report MSP) to contain
-    # the bound. Any other outcome FAILs with the bound.py output.
+    # required .stack (bound + >=256 B, 8-aligned; placed at M6 as
+    # __stack_size__ in link_f303.x, recorded in the profile header),
+    # and the stack actually placed in this ELF (size-report MSP) to
+    # contain the bound. Any other outcome FAILs with the bound.py output.
     if [[ $p4_elf_ok -eq 1 ]]; then
         local p4_out="$CARGO_TARGET_DIR/embassy-p4-check" p4_dwarf bound_out p4_bound p4_size p4_placed
         p4_dwarf="$p4_out/dwarf/$h4/release/nanovna-h4-embassy"
@@ -165,10 +165,10 @@ check_embassy() {
             p4_bound=$(echo "$bound_out" | sed -n 's/.*bound \([0-9]*\) B of \([0-9]*\) B.*/\1/p' | head -1)
             p4_size=$(echo "$bound_out" | sed -n 's/.*bound \([0-9]*\) B of \([0-9]*\) B.*/\2/p' | head -1)
             p4_placed=$(echo "$size_out" | sed -n 's/.*MSP \([0-9]*\) B.*/\1/p' | head -1)
-            if [[ -n $p4_bound && -n $p4_size && -n $p4_placed ]] && (( p4_size >= p4_bound + 256 && p4_size % 8 == 0 && p4_placed >= p4_bound )); then
-                embassy_pass p4-stack-bound "bound.py MSP bound $p4_bound B on the Embassy ELF; required .stack $p4_size B = bound + $((p4_size - p4_bound)) B (>=256, 8-aligned) for L4 to place; placed $p4_placed B contains the bound (h4-embassy.toml header)"
+            if [[ -n $p4_bound && -n $p4_size && -n $p4_placed ]] && (( p4_size >= p4_bound + 256 && p4_size % 8 == 0 && p4_placed == p4_size )); then
+                embassy_pass p4-stack-bound "bound.py MSP bound $p4_bound B on the current Embassy instrument ELF (184 sites, full-DWARF pair); required .stack $p4_size B = bound + $((p4_size - p4_bound)) B (>=256, 8-aligned) placed as __stack_size__ in link_f303.x and present in this ELF ($p4_placed B, SRAM free $((free)) B after placement; h4-embassy.toml header)"
             else
-                embassy_fail p4-stack-bound "bound.py ran but arithmetic fails: bound ${p4_bound:-?} B, profile size ${p4_size:-?} B (need >= bound+256, 8-aligned), placed MSP ${p4_placed:-?} B (need >= bound)"
+                embassy_fail p4-stack-bound "bound.py ran but arithmetic fails: bound ${p4_bound:-?} B, profile size ${p4_size:-?} B (need >= bound+256, 8-aligned), placed MSP ${p4_placed:-?} B (need == profile size as placed in link_f303.x)"
             fi
         else
             embassy_fail p4-stack-bound "bound.py failed on the Embassy ELF (unresolved or stale h4-embassy.toml sites; re-derive, do not relax): $(echo "$bound_out" | tail -3)"
@@ -220,14 +220,21 @@ check_embassy() {
     # whose probe cases 1/17 run the SD modal through Spi1Dma.
     # They print their own NOT-RUN items (retained two-stack
     # depths; full-session exFAT evidence).
-    if [[ -f $probe_elf ]] && "${BOOT_PYTHON:-python3}" -B checks/stack.py --embassy "$probe_elf"; then
-        embassy_pass repoint-stack "stack.py --embassy ran on the size-probe Embassy ELF (FAT12 SD modal via Spi1Dma, ACMD41 10 ms retry, MSP paint high-water within .stack)"
+    local probe_paint=0 exfat_paint=0 stack_probe_out exfat_out
+    if [[ -f $probe_elf ]] && stack_probe_out=$("${BOOT_PYTHON:-python3}" -B checks/stack.py --embassy "$probe_elf" 2>&1); then
+        echo "$stack_probe_out"
+        probe_paint=$(echo "$stack_probe_out" | sed -n 's/.*MSP high-water (boot + modal, paint scan) \([0-9]*\) B.*/\1/p' | head -1)
+        embassy_pass repoint-stack "stack.py --embassy ran on the size-probe Embassy ELF (FAT12 SD modal via Spi1Dma, ACMD41 10 ms retry, MSP paint high-water ${probe_paint:-?} B within .stack)"
     else
+        [[ -n ${stack_probe_out:-} ]] && echo "$stack_probe_out"
         embassy_fail repoint-stack "stack.py --embassy failed or the size-probe ELF did not build (needs BOOT_PYTHON with unicorn)"
     fi
-    if [[ -f $probe_elf ]] && "${BOOT_PYTHON:-python3}" -B checks/h4_exfat.py --embassy "$probe_elf"; then
-        embassy_pass repoint-h4_exfat "h4_exfat.py --embassy ran on the size-probe Embassy ELF (LFN write/remount/verify/unlink on FAT12/FAT32/exFAT via Spi1Dma)"
+    if [[ -f $probe_elf ]] && exfat_out=$("${BOOT_PYTHON:-python3}" -B checks/h4_exfat.py --embassy "$probe_elf" 2>&1); then
+        echo "$exfat_out"
+        exfat_paint=$(echo "$exfat_out" | grep -o 'MSP [0-9]* B' | grep -o '[0-9]*' | sort -n | tail -1)
+        embassy_pass repoint-h4_exfat "h4_exfat.py --embassy ran on the size-probe Embassy ELF (LFN write/remount/verify/unlink on FAT12/FAT32/exFAT via Spi1Dma; max MSP paint ${exfat_paint:-?} B)"
     else
+        [[ -n ${exfat_out:-} ]] && echo "$exfat_out"
         embassy_fail repoint-h4_exfat "h4_exfat.py --embassy failed or the size-probe ELF did not build (needs BOOT_PYTHON with unicorn)"
     fi
     # M5 hook provenance: the instrument ELF must carry the FatFs
@@ -239,14 +246,56 @@ check_embassy() {
         embassy_fail retained-objects "instrument ELF missing vna-fatfs hook exports or contains retained RTOS glue symbols (libretained.a must contribute zero objects)"
     fi
     rm -f "$CARGO_TARGET_DIR/.l8-nm.$$"
-    # Linked Unicorn harnesses: still hooked to ChibiOS symbols today.
-    for harness in instrument_stack instrument_flash instrument_rf h4_touch; do
-        if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]] && grep -qi embassy "checks/$harness.py"; then
-            embassy_fail "repoint-$harness" "checks/$harness.py mentions Embassy but this verb does not yet run it on the Embassy ELF; wire it (L9 queued item)"
-        else
-            embassy_fail "repoint-$harness" "checks/$harness.py has not run on an Embassy ELF; per-hook ChibiOS status in EMBASSY-HARNESS.md"
-        fi
-    done
+    # M6 linked instrument scenarios on the Embassy instrument ELF
+    # (checks/instrument_stack.py --embassy): production boot and
+    # step loop, console over the USB ring seams (DIRECT), audio/TIM2
+    # handlers on the live MSP at the firmware WFI, MSP paint read
+    # per scenario. Retained judges reused (scan gammas, sd_list
+    # bytes, capture frame, flash oracle via the flash item below).
+    local inst_paint=0 inst_ok=1 inst_out sc_paint
+    if [[ -n ${elf:-} && -f ${elf:-} ]]; then
+        for embassy_scenario in version capture queue-full sd-list dma-recovery scan; do
+            if inst_out=$("${BOOT_PYTHON:-python3}" -B checks/instrument_stack.py "$elf" --embassy --scenario "$embassy_scenario" 2>&1); then
+                echo "$inst_out"
+                sc_paint=$(echo "$inst_out" | sed -n 's/.*MSP paint \([0-9]*\) B.*/\1/p' | head -1)
+                [[ -n $sc_paint ]] && (( sc_paint > inst_paint )) && inst_paint=$sc_paint
+            else
+                echo "$inst_out"
+                inst_ok=0
+                break
+            fi
+        done
+    else
+        inst_ok=0
+    fi
+    if [[ $inst_ok -eq 1 ]]; then
+        embassy_pass repoint-instrument_stack "instrument_stack.py --embassy ran 6 scenarios (version, capture, queue-full, sd-list, dma-recovery, scan) production-path on the Embassy instrument ELF; console via USB ring seams (DIRECT) and MSP paint max $inst_paint B"
+    else
+        embassy_fail repoint-instrument_stack "instrument_stack.py --embassy failed on the Embassy instrument ELF (needs BOOT_PYTHON with unicorn): $(echo "${inst_out:-no ELF}" | tail -2)"
+    fi
+    local flashsc_out
+    if [[ -n ${elf:-} && -f ${elf:-} ]] && flashsc_out=$("${BOOT_PYTHON:-python3}" -B checks/instrument_stack.py "$elf" --embassy --scenario flash-persistence 2>&1); then
+        echo "$flashsc_out"
+        embassy_pass repoint-instrument_flash "instrument_flash judges via instrument_stack.py --embassy flash-persistence: save/reset-restore/checksum-fallback on C-oracle record bytes (Embassy model: erase/unlock code hooks + saved-range store hook; KEYR register sequence itself judged in boot.py --embassy DIRECT flash cases)"
+    else
+        [[ -n ${flashsc_out:-} ]] && echo "$flashsc_out"
+        embassy_fail repoint-instrument_flash "instrument_stack.py --embassy --scenario flash-persistence failed on the Embassy instrument ELF (needs BOOT_PYTHON with unicorn)"
+    fi
+    # Dynamic paint vs the static P4 bound (plan M6 static+dynamic
+    # gate), reported separately: paint is observed high-water,
+    # bound is the proved worst case.  Paint above the bound would
+    # refute it; paint + 104 B exception frame must fit placement.
+    local paint_max=$inst_paint
+    (( ${probe_paint:-0} > paint_max )) && paint_max=$probe_paint
+    (( ${exfat_paint:-0} > paint_max )) && paint_max=$exfat_paint
+    if [[ $inst_ok -eq 1 && -n ${p4_bound:-} && -n ${p4_placed:-} ]] && (( paint_max > 0 && paint_max <= p4_bound && paint_max + 104 <= p4_placed )); then
+        embassy_pass paint-vs-bound "dynamic MSP paint max $paint_max B (instrument scenarios $inst_paint B, SD modal probe ${probe_paint:-?} B, exFAT probe ${exfat_paint:-?} B) <= static P4 bound $p4_bound B, and paint + 104 B exception frame fits the placed $p4_placed B stack; paint and bound reported separately per plan M6 (paint 1,344-1,496 B class on instrument scenarios at M6)"
+    else
+        embassy_fail paint-vs-bound "dynamic paint ${paint_max:-?} B vs static P4 bound ${p4_bound:-?} B / placed ${p4_placed:-?} B: paint above the bound refutes it, paint + 104 B above placement overflows, or a scenario above did not run"
+    fi
+    embassy_fail repoint-instrument_rf "checks/instrument_rf.py scenarios (rf-recovery, rf-power-auto, rf-power-stale) not run on the Embassy ELF: RfRecovery/RfPower read retained C globals config/T13_APP; the Embassy Device keeps that state inside the CONSOLE static at offsets no harness derives yet (driver-level I2C recovery and RF power are covered on this ELF by repoint-h4_i2c and boot.py --embassy, M5)"
+    embassy_fail repoint-instrument_modal "checks/instrument_stack.py modal scenarios (script-busy, save-wait, script-display, script-display-uart) not run on the Embassy ELF: retained ModalConsole drives ChibiOS queue/thread hooks (obqWriteTimeout, _port_switch) and retained-Device dialog state; needs an Embassy rewrite over the ring seams and Device dialog offsets"
+    embassy_fail repoint-h4_touch "checks/h4_touch.py not run on the Embassy ELF: its scenario driver is retained-scheduling shaped (boot.run stop_at_instrument, Vector88/ChibiOS ports, BOOT_HEARTBEAT, two-stack paint); the register-level TouchModel may transfer but the driver needs an Embassy rewrite on the instrument_stack --embassy scheduling"
     # The one un-intercepted endpoint-level USB test (plan M2): bytes
     # through the real embassy-usb control machine and CDC-ACM data
     # endpoints over the Driver trait, plus the SPSC ring host tests.
