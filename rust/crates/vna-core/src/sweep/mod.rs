@@ -516,16 +516,17 @@ pub fn prepare_touchstone_export<const POINTS: usize, P: Instrument<POINTS>>(
 /// The measurement of `cmd_scan`, main.c:1620–1643: install the temporary
 /// grid, measure it without interruption, freeze the capture and pause.
 /// `channels` and `outmask` are as in [`AppState::scan_mask`]. The caller has
-/// checked the range and the point count (main.c:1594–1604).
+/// checked the range and the point count (main.c:1594–1604). Returns the mask
+/// used for a completed scan, or zero if acquisition failed.
 pub fn scan<const POINTS: usize, P: Instrument<POINTS>>(
     app: &mut AppState<POINTS>,
     port: &mut P,
     grid: cal::Grid,
     channels: u16,
     outmask: u16,
-) {
+) -> u16 {
     if app.acquisition_unavailable() {
-        return;
+        return 0;
     }
     let mask = app.scan_mask(grid.start, grid.stop, grid.points, channels, outmask);
     app.enter_scan_grid(grid.start, grid.stop, grid.points);
@@ -534,6 +535,7 @@ pub fn scan<const POINTS: usize, P: Instrument<POINTS>>(
         app.freeze_sweep_capture();
     }
     app.pause_sweep();
+    if complete { mask } else { 0 }
 }
 
 /// `cal_collect`, main.c:2077: measure one calibration standard on the

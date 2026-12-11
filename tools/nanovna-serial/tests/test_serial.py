@@ -314,6 +314,31 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("device busy", stderr.getvalue())
 
+    def test_s1p_uses_measured_frequency_and_complex_reflection(self):
+        rows = [(1234, -0.5, 0.25, 0.75, -1.0)]
+        peer = PeerStream(lambda n, _: peer_data(n, 0, rows) + peer_done(n, 1))
+        stdout = io.StringIO()
+        with patch.object(NanoVNA, "open", return_value=NanoVNA(peer)), redirect_stdout(stdout):
+            self.assertEqual(main(["--port", "test", "sweep", "--format", "s1p", "1200", "1300", "1"]), 0)
+        self.assertEqual(stdout.getvalue().splitlines(), ["# Hz S RI R 50", "1234 -0.5 0.25"])
+
+    def test_s1p_validation_precedes_output(self):
+        for hz, imag in [(100, 0), (99, 0), (101, float("nan")), (101, float("inf"))]:
+            with self.subTest(hz=hz, imag=imag):
+                rows = [(100, 0, 0, 1, 0), (hz, 1, imag, 1, 0)]
+                peer = PeerStream(lambda n, _: peer_data(n, 0, rows) + peer_done(n, 2))
+                stdout = io.StringIO()
+                with patch.object(NanoVNA, "open", return_value=NanoVNA(peer)), redirect_stdout(stdout), redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(["--port", "test", "sweep", "100", "101", "2", "--format", "s1p"]), 1)
+                self.assertEqual(stdout.getvalue(), "")
+
+    def test_old_firmware_reports_cal_status_unsupported_and_remains_usable(self):
+        with NanoVNA(PeerStream()) as device:
+            with self.assertRaises(DeviceError) as error:
+                device.calibration_status()
+            self.assertEqual(error.exception.code, 1)
+            self.assertEqual(device.version(), "f072-v1")
+
 
 if __name__ == "__main__":
     unittest.main()

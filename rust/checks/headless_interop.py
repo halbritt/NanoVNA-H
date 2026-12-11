@@ -13,7 +13,7 @@ from nanovna_serial.protocol import Message, SWEEP_ARGS, decode, encode
 
 from headless_device import LinkedF072, rom_recovery
 from instrument_flash import checksum
-from instrument_stack import SCAN_GAMMAS, scan_frequencies
+from instrument_stack import REFLECTION_SELECT, SCAN_GAMMAS, scan_frequencies
 
 
 def frames(wire):
@@ -95,7 +95,7 @@ def wire_checks(dev):
         reply, = raw_reply(dev, hello)
         assert (reply.kind, reply.request_id) == (Message.HELLO_REPLY, 91)
     for kind, args, code in [
-        (0x7f, b"", 1), (Message.HELLO, b"?", 2), (Message.SWEEP, b"", 2),
+        (0x7f, b"", 1), (Message.CAL_STATUS, b"?", 2), (Message.HELLO, b"?", 2), (Message.SWEEP, b"", 2),
         *((Message.SWEEP, SWEEP_ARGS.pack(a, b, n), 2) for a, b, n in
           [(600, 700, 0), (600, 700, 102), (601, 600, 2),
            (599, 600, 1), (600, 2_000_000_001, 2)]),
@@ -194,6 +194,9 @@ def rtc_slot_selection(image, archive, start, stop, count):
     ):
         dev = LinkedF072(image, saved, rtc_backup=rtc)
         with NanoVNA(dev, timeout=30) as client:
+            status = client.calibration_status()
+            assert status.slot == (1 if case == "RTC selects slot 1" else 0), (case, status)
+            assert status.last_scan is None and status.calibration_enabled, (case, status)
             rows = client.sweep(start, stop, 2)
         assert [row.frequency_hz for row in rows] == [start, stop], case
         errors = [check_calibrated_point(row, want, case)
@@ -222,6 +225,14 @@ def saved_calibration(image, version):
         endpoints = (0, count - 1)
         for indices in (endpoints, range(count)):
             rows = client.sweep(start, stop, len(indices))
+            done = frames(dev.out_frames)[-1]
+            actual = client.calibration_status()
+            assert (actual.start_hz, actual.stop_hz, actual.points) == (start, stop, count), actual
+            assert actual.slot == 0 and actual.calibration_enabled, actual
+            last = actual.last_scan
+            assert done.kind == Message.DONE and last.request_id == done.request_id and last.calibration_applied
+            assert last.interpolated == (len(indices) != count), last
+            assert not (last.electrical_delay_s11 or last.electrical_delay_s21 or last.transmission_offset)
             assert [row.frequency_hz for row in rows] == [frequencies[i] for i in indices]
             max_s11_error = max_s21_error = 0.0
             for index, row in zip(indices, rows, strict=True):
@@ -241,9 +252,13 @@ def run(image, version):
     rom_recovery(image)
     print("Reset handed off to the F072 ROM vector with both DFU magic and lever press/release.")
     dev = LinkedF072(image)
+    # Before the first host request, the codec already has the CH0 route.
+    assert REFLECTION_SELECT in bytes(dev.bus.sent)
     client = NanoVNA(dev, timeout=30)
     info = client.hello()
     assert (info.firmware_version, info.max_points) == (version, 101)
+    status = client.calibration_status()
+    assert status.slot is None and not status.calibration_enabled and status.last_scan is None
     for count in (1, 9, 101):
         start, stop = 10_000_000, 12_000_037
         at = len(dev.out_frames)
@@ -265,6 +280,7 @@ def run(image, version):
         raise AssertionError("RF NACK completed a sweep")
     except DeviceError as exc:
         assert exc.code == 4
+    assert client.calibration_status().last_scan is None
     dev.bus.case = 0
     check_rows(client.sweep(1_000_000, 1_000_000, 1), 1_000_000, 1_000_000, 1, SCAN_GAMMAS)
     dev.audio = False

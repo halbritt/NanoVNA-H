@@ -158,6 +158,9 @@ struct Radio {
     i2c: I2cPort,
     system: System,
     fault: bool,
+    loaded_slot: u16,
+    last_scan_mask: u16,
+    last_scan_id: u16,
 }
 
 impl Radio {
@@ -165,12 +168,30 @@ impl Radio {
         self.synth.reset_cache();
         let mode = self.synth.band_mode();
         self.fault = self.synth.init(&mut self.i2c, &BoardClock, mode).is_err()
-            || Tlv320Aic3204::init(&mut self.i2c).is_err();
+            || Tlv320Aic3204::init(&mut self.i2c).is_err()
+            // The codec reset leaves the measurement ADC input disconnected.
+            // Establish the first route before the existing settling interval.
+            || Tlv320Aic3204::select(&mut self.i2c, Channel::Reflection).is_err();
         BoardClock.delay(Ticks::from_ms(200));
         self.i2c.use_working_timing();
     }
 
+    fn calibration_status(&mut self, id: u16, state: &State) {
+        let grid = state.props.calibration_grid();
+        let out = &mut self.link.buf.payload;
+        out[0..2].copy_from_slice(&self.loaded_slot.to_le_bytes());
+        out[2..4].copy_from_slice(&state.props.calibration_status.to_le_bytes());
+        out[4..8].copy_from_slice(&grid.start.to_le_bytes());
+        out[8..12].copy_from_slice(&grid.stop.to_le_bytes());
+        out[12..14].copy_from_slice(&grid.points.to_le_bytes());
+        out[14..16].copy_from_slice(&self.last_scan_id.to_le_bytes());
+        out[16..18].copy_from_slice(&self.last_scan_mask.to_le_bytes());
+        self.link.send(wire::CAL_STATUS_REPLY, id, 18);
+    }
+
     fn scan(&mut self, state: &mut State, id: u16, grid: Grid) {
+        self.last_scan_mask = 0;
+        self.last_scan_id = id;
         if self.fault {
             self.initialize();
         }
@@ -180,8 +201,9 @@ impl Radio {
             self.link.error(id, Error::Acquisition);
             return;
         }
-        sweep::scan(state, self, grid, channels, 0);
-        if state.capture_flags() & required == required
+        let mask = sweep::scan(state, self, grid, channels, 0);
+        if mask != 0
+            && state.capture_flags() & required == required
             && state.measured.iter().all(|channel| {
                 channel[..usize::from(grid.points)]
                     .iter()
@@ -189,6 +211,7 @@ impl Radio {
                     .all(|value| value.is_finite())
             })
         {
+            self.last_scan_mask = mask;
             self.link.measurements(id, state, grid.points);
         } else {
             self.link.error(id, Error::Acquisition);
@@ -299,6 +322,9 @@ fn boot(state: &mut State) -> Radio {
         i2c: board.i2c,
         system: board.system,
         fault: false,
+        loaded_slot: storage.last_slot().unwrap_or(storage::NO_SAVE_SLOT),
+        last_scan_mask: 0,
+        last_scan_id: 0,
         link: Link {
             generation: board.cdc.generation(),
             usb: board.cdc,
@@ -329,6 +355,10 @@ extern "C" fn vna_rust_main() -> ! {
                 id,
                 operation: Ok(Operation::Hello),
             }) => radio.link.hello(id),
+            Some(Request {
+                id,
+                operation: Ok(Operation::CalStatus),
+            }) => radio.calibration_status(id, state),
             Some(Request {
                 id,
                 operation: Ok(Operation::Sweep(grid)),

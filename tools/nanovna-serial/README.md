@@ -10,9 +10,24 @@ From the repository root, with Python 3.10 or later in a virtual environment:
 python -m pip install ./tools/nanovna-serial
 nanovna-serial --port /dev/ttyACM0 version
 nanovna-serial --port /dev/ttyACM0 sweep 1000000 5000000 101 > sweep.csv
+nanovna-serial --port /dev/ttyACM0 sweep --format s1p 1000000 5000000 101 > reflection.s1p
+nanovna-serial --port /dev/ttyACM0 cal-status
 ```
 
 Use the corresponding port on your system, for example `COM3` on Windows.
+CSV includes both measured channels. One-port Touchstone exports S11 at the
+reported frequencies in Hz, with real and imaginary components and a 50 Ω
+reference. Export requires a strictly increasing frequency grid and finite S11.
+
+`cal-status` prints JSON. `slot` identifies the loaded flash slot, or is
+`null` when no slot was loaded. `calibration_enabled`, the raw `status_bits`,
+and the calibration grid describe the current settings. `last_scan` describes
+the most recent completed acquisition, including the SWEEP request ID,
+calibration, interpolation, electrical delays, and transmission offset. It is
+`null` before the first sweep or after a failed acquisition. Keep the port
+exclusive when associating a status reply with a trace. Older firmware
+returns device error 1 for this query and supports both export formats.
+
 The `--timeout` option sets the per-request deadline in seconds.
 
 ```python
@@ -23,6 +38,7 @@ with NanoVNA.open("/dev/ttyACM0", timeout=10) as device:
     print(info.firmware_version, info.max_points)
     for point in device.sweep(1_000_000, 5_000_000, min(info.max_points, 51)):
         print(point.frequency_hz, point.s11, point.s21)
+    print(device.calibration_status())
 ```
 
 `NanoVNA(stream)` accepts an already open serial-like object for offline

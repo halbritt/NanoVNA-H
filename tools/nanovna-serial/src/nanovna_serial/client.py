@@ -9,7 +9,7 @@ from time import monotonic, sleep
 from typing import Protocol
 
 from .protocol import (
-    MAX_DATA_POINTS, MAX_ENCODED, MAX_POINTS, POINT, SWEEP_ARGS, U16,
+    CAL_STATUS_FIELDS, MAX_DATA_POINTS, MAX_ENCODED, MAX_POINTS, POINT, SWEEP_ARGS, U16,
     Frame, Message, NanoVNAError, ProtocolError, decode, encode,
 )
 
@@ -52,6 +52,27 @@ class DeviceError(NanoVNAError):
 class DeviceInfo:
     max_points: int
     firmware_version: str
+
+
+@dataclass(frozen=True, slots=True)
+class ScanCorrections:
+    request_id: int
+    calibration_applied: bool
+    interpolated: bool
+    electrical_delay_s11: bool
+    electrical_delay_s21: bool
+    transmission_offset: bool
+
+
+@dataclass(frozen=True, slots=True)
+class CalibrationStatus:
+    slot: int | None
+    status_bits: int
+    calibration_enabled: bool
+    start_hz: int
+    stop_hz: int
+    points: int
+    last_scan: ScanCorrections | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +165,25 @@ class NanoVNA:
         """Read the device's sweep limit and firmware version."""
         with self._lock:
             return self._hello()
+
+    def calibration_status(self) -> CalibrationStatus:
+        """Read the loaded calibration and corrections used for the latest scan."""
+        with self._lock:
+            request_id, deadline = self._request(Message.CAL_STATUS)
+            frame = self._response(request_id, deadline)
+            if frame.kind != Message.CAL_STATUS_REPLY or len(frame.payload) != CAL_STATUS_FIELDS.size:
+                raise ProtocolError("Invalid CAL_STATUS_REPLY")
+            slot, bits, start, stop, points, scan_id, mask = CAL_STATUS_FIELDS.unpack(frame.payload)
+            # On an unusable interpolation grid the sweep keeps identity error terms.
+            valid_grid = 1 <= points <= MAX_POINTS and start <= stop
+            applied = bool(mask & 0x20) and valid_grid
+            scan = ScanCorrections(
+                request_id=scan_id, calibration_applied=applied, interpolated=applied and bool(mask & 0x40),
+                electrical_delay_s11=bool(mask & 0x04), electrical_delay_s21=bool(mask & 0x08),
+                transmission_offset=bool(mask & 0x10),
+            ) if mask else None
+            return CalibrationStatus(None if slot == 0xFFFF else slot, bits, bool(bits & 0x100),
+                                     start, stop, points, scan)
 
     def version(self) -> str:
         return self.hello().firmware_version

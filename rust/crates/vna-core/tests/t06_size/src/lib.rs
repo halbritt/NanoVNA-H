@@ -264,7 +264,7 @@ export! {
         sweep::prepare_touchstone_export(app, &mut Board, required) as u8
     }
     t06_scan(app, start: u32, stop: u32, points: u16, channels: u16, outmask: u16) {
-        sweep::scan(app, &mut Board, Grid { start, stop, points }, channels, outmask)
+        sweep::scan(app, &mut Board, Grid { start, stop, points }, channels, outmask);
     }
     t06_cal_collect(app, standard: Standard) { sweep::cal_collect(app, &mut Board, standard) }
     t06_loop_step(app) { sweep::loop_step(app, &mut Board) }

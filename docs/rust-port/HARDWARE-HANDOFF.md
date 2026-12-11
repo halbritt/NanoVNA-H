@@ -915,6 +915,15 @@ a new owner authorization naming, at minimum:
 | 9 | Physical actions by a present operator | Power OFF/ON, `PA2` center-lever hold/release, `BOOT0`-to-`VDD` strap (only if the bricked path is in scope), mid-sweep cable pull — none can be done over SSH alone |
 | 10 | Host exclusivity | CDC port free of `ModemManager` and other clients for the whole run (8.4 item 2) |
 
+The read-only v1 extension `CAL_STATUS` (0x03, empty payload) returns
+0x84 with little-endian fields `<HHIIHHH`: loaded slot (0xffff for none),
+calibration status bits, calibration start and stop in Hz, calibration point
+count, last scan request ID, and last scan mask. A zero mask means no valid
+last acquisition. Mask bits 2–6 select S11 delay, S21 delay, transmission
+offset, calibration, and interpolation respectively. Interpolation affects
+measurements only when calibration applies. Unknown operations on older images
+return device error 1. HELLO and SWEEP keep their existing wire formats.
+
 #### 8.7.2 Setup (once per run; record every value in the run record)
 
 ```bash
@@ -927,7 +936,7 @@ python3 -m venv "$run_dir/venv"
 ```
 Expected: `version.txt` contains exactly `1.2.50-h1`. Also record
 `git rev-parse HEAD`, the on-unit `.bin` digest (8.3 readback), client
-version (`pip show nanovna-serial` -> `0.1.0`), unit serial, USB path,
+version (`pip show nanovna-serial`; `0.2.0` adds S1P and cal-status), unit serial, USB path,
 DUT/load description, and predicted active slot. Stop if `lsusb` does
 not show exactly one `0483:5740`.
 
@@ -989,9 +998,18 @@ $ns sweep 1000000 5000000 101 > "$run_dir/sweep-101pt.csv"
 $ns sweep 50000 900000000 101 > "$run_dir/sweep-cal-range.csv"   # calibrated range, 8.4 item 1
 $ns sweep 600 600 1           > "$run_dir/sweep-600hz.csv"      # v1 lower bound, 8.1
 $ns sweep 2000000000 2000000000 1 > "$run_dir/sweep-2ghz.csv"   # v1 upper bound, 8.1
-$ns sweep 1000000 5000000 0   ; echo "count0 exit=$?"           # expect exit 1, no CSV
-$ns sweep 1000000 5000000 102 ; echo "count102 exit=$?"         # expect exit 1, no CSV
-$ns sweep 5000000 1000000 9   ; echo "reversed exit=$?"         # expect exit 1, no CSV
+check_invalid() {
+  local code
+  if $ns sweep "$@" > "$run_dir/invalid-$3.csv" 2> "$run_dir/invalid-$3.err"; then
+    return 1
+  else
+    code=$?
+  fi
+  test "$code" = 1 && test ! -s "$run_dir/invalid-$3.csv" && grep -q '^nanovna-serial:' "$run_dir/invalid-$3.err"
+}
+check_invalid 1000000 5000000 0
+check_invalid 1000000 5000000 102
+check_invalid 5000000 1000000 9
 "$run_dir/venv/bin/python" - "$run_dir" <<'PY'
 import csv, math, sys
 out = sys.argv[1]
@@ -1005,6 +1023,10 @@ for name, n in [("sweep-1pt",1),("sweep-9pt",9),("sweep-101pt",101),
     assert all(math.isfinite(v) for r in vals for v in r), name
     freqs = [int(r[0]) for r in body]
     assert freqs == sorted(freqs) and len(set(freqs)) == (1 if n == 1 else n), name
+    expected = {"sweep-1pt": (1000000,1000000), "sweep-9pt": (1000000,5000000),
+                "sweep-101pt": (1000000,5000000), "sweep-cal-range": (50000,900000000),
+                "sweep-600hz": (600,600), "sweep-2ghz": (2000000000,2000000000)}
+    assert (freqs[0], freqs[-1]) == expected[name], name
     print(name, "ok", freqs[0], freqs[-1])
 PY
 ```
@@ -1030,7 +1052,10 @@ distinct and increasing); the three invalid calls each exit `1` with a
    `sweep(50_000, 900_000_000, 101)` and record the exception type.
    Expected: `ResponseTimeout` and no partial result
    (`client.py:41-42`, `242-250`). Close, reopen with `timeout=10`,
-   `hello()` and a 9-point sweep succeed. If the 0.2 s sweep completes
+   explicitly retry `hello()` on `DeviceError(3)` with 50 ms between attempts
+   for up to 10 s, then require a successful 9-point sweep. A host deadline
+   can expire while the instrument finishes its original acquisition.
+   Record the BUSY count. If the 0.2 s sweep completes
    instead, the interruption was not exercised: repeat with a smaller
    timeout and record the value that actually interrupted.
 3. **Pipelined BUSY (raw stream, per 8.4 item 2).** On one raw
