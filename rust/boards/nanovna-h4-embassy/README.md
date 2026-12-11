@@ -189,8 +189,11 @@ TIM2/UID/flash views); 4-5 remain open for L4/P4:
 
 ### P3 arithmetic template (fill at each milestone, plan M0/M3–M5)
 
-Ceiling: 145,408 − 10,240 reserve = **135,168 B**. Pass rule:
-`linked flash + remaining allowances <= 135,168`. Starting allowance
+Ceiling: 145,408 − 5,824 reserve = **139,584 B** (owner-approved
+Q5 reserve cut 2026-12-10, DECISION rev 6 amendment; the original
+10,240 B reserve gave 135,168 B and the P3 table below records the
+shrink history against it). Pass rule:
+`linked flash + remaining allowances <= 139,584`. Starting allowance
 total is **9,216 B**, so with everything outstanding the linked slice
 must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 §3.3 current-cost figures at the 2× PAC re-implementation end:
@@ -212,8 +215,8 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 | Linked slice flash (P3 ELF, `size-report`) | 137,968 |
 | + remaining allowances | 1,616 |
 | = projection | 139,584 |
-| Ceiling | 135,168 |
-| Verdict (projection <= ceiling, slice <= 133,552 while 1,616 outstanding) | FAIL by 4,416 B; P3 not passed (see below) |
+| Ceiling | 139,584 |
+| Verdict (projection <= ceiling, slice <= 137,968 while 1,616 outstanding) | PASS at the owner-approved 5,824 B reserve (failed the original 135,168 B ceiling by 4,416 B; see below) |
 
 L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
 combined) are replaced by one measured release-link delta, because
@@ -361,14 +364,16 @@ transliteration for the Embassy `DacChannel` (-240 B,
 `src/dac.rs`) and slice iterators for by-value array iterators
 in the M4 init paths (-160 B). The result is **137,968 B
 linked, 6,856 B SRAM free**; projection 137,968 + 1,616 =
-**139,584 B, 4,416 B over the ceiling**. Closing that by
-reserve alone would cut the Q5 reserve from 10,240 B to
-5,824 B. No further shrink in this lane is an optimization:
+**139,584 B, 4,416 B over the original ceiling**. The owner
+approved closing that by reserve alone on 2026-12-10, cutting
+the Q5 reserve from 10,240 B to 5,824 B (DECISION rev 6
+amendment), so the projection now passes exactly at the new
+139,584 B ceiling with zero headroom. No further shrink in this lane is an optimization:
 the remaining live items are the lever/keypad/touch UI, the
 SD/FatFs browser and save paths, and the LCD generic bodies,
 so removing them is a product change. `rust/run check-embassy`
-carries the 1,616 B figure and reports `p3-slice-arithmetic`
-FAIL by name at this number.
+carries the 1,616 B figure and the 139,584 B ceiling and
+reports `p3-slice-arithmetic` PASS at this number.
 
 #### P3 slice result (W1, 2026-12-10)
 
@@ -427,9 +432,11 @@ ADC, DAC, GPIO and EXTI drivers (`src/spi.rs`, `src/adc.rs`,
 Missing call shapes, exactly (combined M1+M2+M3+M4): the P4
 stack size is still the placeholder. The M1 platform types
 are real since L4, M2 transport since L5, I2C1/I2S2 since L6,
-and SPI/ADC/DAC/GPIO/EXTI since L7. **P3 is not passed**
-until the combined re-measure in the table above satisfies
-linked + 1,616 <= 135,168.
+and SPI/ADC/DAC/GPIO/EXTI since L7. The combined re-measure in the table above satisfies
+linked + 1,616 <= 139,584 at the owner-approved reserve, so the
+P3 arithmetic passes with zero headroom; any further growth
+(L8 storage delta beyond the 1,616 B unassigned margin, M6
+integration) breaks it again and returns to the owner.
 Each driver landing replaces its allowance with the measured
 release-link delta (same ELF before/after, map attached); the
-milestone fails if the projection exceeds 135,168 B at any step.
+milestone fails if the projection exceeds 139,584 B at any step.
