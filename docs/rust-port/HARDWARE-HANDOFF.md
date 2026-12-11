@@ -3,7 +3,7 @@
 **Status:** Executable offline preflight ready; **physical H4 bench flashing remains BLOCKED** (`hw-h4-absent`, `hw-rust-write-auth`, `INDEX.md:15,46`).
 **Production firmware split (settled by owner, `INDEX.md:14,21-23,44-48`):**
 - **`NanoVNA-H4` (`STM32F303xC`):** Production Rust target (`nanovna-h4`, `--features instrument`).
-- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. Separately, the landed experimental USB-only **headless F072 instrument + `nanovna_serial` v1 client** (`48e16fab` / `7f0b1c4c`, `27,160/98,304 B`) is handed off strictly in [§8](#8-experimental-headless-nanovna-h-f072--nanovna_serial-v1-offline-handoff--not-for-h4) below. The owner authorized the headless flash on the Archon unit. See §8.4 for physical results.
+- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. The USB-only **headless F072 instrument** runs Rust firmware and pairs with the `nanovna-serial` host client. Archon unit 400 runs the 27,512 B build at `29b112e3`. See §8.4 for sweep, calibration and recovery results.
 
 **Integration base (`origin/master`):** `cb87dfd929068d304ae42dad351fc8780a1fff6f` (leaving `rust/` tree `18701b081cf1a9fa095ff025b5064a3d4a0ccedb` unchanged from `347543a7` / `1c3d1635`, adding `tests/host-sim/` F303 host-simulator updates and `INDEX.md` refreshes).
 **Pinned H4 firmware source revision:** `347543a711b7613e6eb7b1f5906113f22685f2bb` (tree `c685dab8`, merge parent `a0486d8c`, receipt `8f292cea`; historical `1c3d1635eef3c5bd3c09976ae2a2cdef8ed4a613` `INDEX.md` pin, `INDEX.md:12,23,483`).
@@ -707,6 +707,56 @@ The programmed application read back byte-for-byte with the §8.1 binary. All 32
 
 The first one-point sweep after installation gave S21 ≈ 0.00079 + 0.02436j at 1 MHz. Repeated one-point readings clustered near zero, consistent with the stock and 101-point captures. Reproduce this from a fresh boot before attributing a cause. Physical cable-disconnect recovery, the headless-to-ROM return and full-range measurements remain open.
 
+**Archon follow-up, 2026-12-11 (serial 400, path `3-5.4`).** The earlier image
+returned finite readings at 600 Hz and 2 GHz and a complete 101-point sweep
+over the stored 50 kHz–900 MHz calibration grid. The client exported 101
+S11 points from 1–5 MHz. scikit-rf 2.3.0 read the file as a one-port, 50 Ω
+network and recovered all frequencies and complex values. A 50 ms timeout
+interrupted a wide sweep. Reopening returned seven BUSY replies while it
+finished, then a valid HELLO and nine points. A separate pipelined HELLO
+received BUSY and the original sweep completed with all 101 points.
+
+The first reading of this session on the earlier image again returned
+S11 = −0.0122470325 + 0.0045957360j, identical to the first post-install
+reading. Applying the archived slot-0 correction to a raw S11 of zero predicts
+that value within 3e-9. Warm one-point readings following tunes to 600 Hz,
+900 MHz and 2 GHz differed from their immediate repeats by less than 6.3e-5
+on either channel. This narrows the fault to the first acquisition in these
+captures. It does not establish whether the reference or measurement input
+was silent. No cold power cycle was witnessed for this earlier session.
+
+The owner entered ROM DFU with the center lever. Full-flash reads bracketed
+the application update to `29b112e3` (27,512 B, SHA-256
+`b9cd1ddd00e9a85e6408d058144dfee5bf0e6882237f1100a6481bdbd98aee01`).
+The new application read back byte-for-byte and the 32,768 saved-data bytes
+retained SHA-256 `16d85628e8c0bc283b34843a737b8e22e3a59acdfb631fc8c3646182276da0a2`.
+This build selects the reflection input before the codec's startup settling
+interval. Captures and before/after flash images are in
+`~/nanovna-backups/f072-400/workflows.e4GmngiO/` on Archon.
+
+After the DFU power cycle, the flashed unit reported slot 0, calibration
+enabled (status `0x01f1`), and the stored 101-point 50 kHz–900 MHz grid.
+A 101-point 1–5 MHz sweep reported calibration and interpolation active,
+with no electrical delay or transmission offset. A sweep on the stored
+grid reported calibration active and interpolation off. The client and
+independent scikit-rf reader recovered all 101 device-reported frequencies
+and S11 values exactly from the wire capture for request 32673. The maximum
+differences from the archived stock sweep were 6.98e-5 for S11 and 4.72e-5
+for S21. The fixture was unidentified. The candidate passed the 600 Hz,
+2 GHz and calibrated-range checks, timeout/reopen and pipelined BUSY checks.
+The first post-install acquisition was lost when the capture script consumed
+an iterator twice during median calculation. Subsequent boot captures persist
+raw readings before analysis.
+
+**First reading after cold boot, B1 passed.** The operator switched unit 400
+off for at least 10 seconds on each of three independent boots. On each
+enumeration the first measurement was one point at 1 MHz, followed by ten
+repeats and a 101-point 1–5 MHz scan. The largest complex differences across
+the three boots were 2.89e-5 (S11) and 1.63e-5 (S21) against the repeat
+medians, and 2.74e-5 (S11) and 2.17e-5 (S21) against the wide scan's first
+point. All twelve comparisons passed the 2e-4 limit. Raw samples and summaries
+are in `boot-{1,2,3}-raw.json` and `boot-{1,2,3}.json` in the run directory.
+
 Use the following checks for subsequent bench qualification.
 1. **Wire `v1` version & calibrated dual-channel sweeps (with `nanovna-serial` wheel in clean Python `>= 3.10` venv, exclusive CDC port):**
    - `nanovna-serial --port "$cdc_port" version` -> prints `1.2.50-h1` (`HELLO` `max_points = 101`).
@@ -860,9 +910,7 @@ Observed results (all exit 0; modeled Cortex-M0 emulation plus host tests,
   `MSP 640 B`, `1,464 B` free below the DFU word. The rebuilt `.bin`
   SHA-256 is again `71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311`
   and the ELF SHA-256 is again `752d0094290b5960d3bc3164896f07c1bede78fd42421be1622c3466e8c5aa54`,
-  so `ae6f6e50` reproduces the §8.1 authorized image byte-for-byte. This
-  does **not** extend the completed Archon authorization to any new flash,
-  restore, or bench run.
+  so `ae6f6e50` reproduces the §8.1 image byte-for-byte.
 - Stack bound (`bound.py`, `h-headless.toml`): `PSP 1,140/1,792 B`
   (deepest `1,072`, interruptible `1,072 + 68`), `MSP 380/640 B`,
   `28/28` register calls resolved, `7` jump tables. Stack paint
@@ -887,26 +935,25 @@ Observed results (all exit 0; modeled Cortex-M0 emulation plus host tests,
   raised the expected client error.
 
 Nothing in this subsection marks any §8.4 bench row passed. The remaining
-physical row needs the runbook in §8.7 and a new named authorization.
+physical row uses §8.7. Subsequent measurements are recorded in §8.4.
 
-### 8.7 Repeatable-bench runbook for the remaining bench row — prepared offline 2026-12-10, **NOT run**
+### 8.7 Repeatable F072 bench runbook
 
 This turns the remaining bench row (`SWARM-PROMPT.md:69`,
 `EMBASSY-PORT-PLAN.md:41`) into a copy-paste operator checklist. It was
-prepared offline by lane L10. No step below has been executed on hardware
-by this lane, and no step may start until 8.7.1 is satisfied in writing.
+prepared offline by lane L10. See §8.4 for the physical results and outstanding checks.
 
-#### 8.7.1 Authorization and hardware blockers (all must be named before the run)
+#### 8.7.1 Record the unit, write scope and equipment for the checks being run
 
-The completed 2026-12-10 authorization covered Archon unit serial `400`
-and `.bin` digest `71a94e8c...` only (8.4). It is spent. A new run needs
-a new owner authorization naming, at minimum:
+The owner authorized flashing the F072 on Archon and selected USB-only
+recovery. Bind the physical target and image at each write. Record which
+checks the available equipment supports:
 
 | # | Item that must be named | Known value / what is missing |
 |---|---|---|
 | 1 | Physical unit | `NanoVNA-H` (`STM32F072xB`) serial `400` on Archon is the only unit with prior evidence; any other unit needs its serial plus a fresh 8.3 binding and backup |
 | 2 | Host and USB path | Archon; serial 400 was on USB path `3-5.4` (8.4) — re-bind on the day, do not assume the path |
-| 3 | Headless image digest | `71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311` (27,160 B; reproduced at `ae6f6e50`, 8.6). Any different digest needs its own authorization |
+| 3 | Headless image digest | `71a94e8c7f975752b97c81806403c1b1d1e7e673a5563d4a410e350e23daf311` (27,160 B; reproduced at `ae6f6e50`, 8.6). See §8.4 for the subsequent 27,512 B image. Verify the candidate digest against its build before programming |
 | 4 | Every flash write in the run | Which writes are allowed: (a) none (unit already runs the authorized headless image; non-flash steps only), (b) headless install per 8.3, (c) stock restore per 8.5 for the A/B agreement capture; and which image the unit is left running |
 | 5 | Stock image for A/B | The sealed unit backup (`131,072 B`, SHA-256 `5e02e0b5...`, under `~/nanovna-backups/f072-400/headless.Q2273jTj/` on Archon, 8.4) or explicitly the `cb6427c` app-only rollback (`87858bc2...`, 8.1). Record the stock `version` reply (`1.2.50-h1` on serial 400) |
 | 6 | RTC policy | `f072-flash-only` (USB-only, as used on Archon) or `swd-rtc-bkp` with an ST-Link physically present (8.3 step 1); the SWD write path is physically unqualified (8.5) |
