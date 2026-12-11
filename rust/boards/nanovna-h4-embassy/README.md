@@ -499,3 +499,22 @@ Retained regressions at M6: `rust/checks/instrument-images`
 24 linked scenarios pass; `tests/host-sim/run --use-tree check`
 and `verify-f303` (S0_h4 + S0_h4_rle8) pass; `rust/run test`,
 `build-h4` and `check-headless` paths are untouched by this lane.
+
+### M6b harness closure (2026-12-11)
+
+The last eight executions above now run on this ELF and
+`rust/run check-embassy` exits 0 (16/16): rf-recovery,
+rf-power-auto and rf-power-stale run the retained
+RfRecovery/RfPower judges unchanged (the Embassy link exports
+`T13_APP` and the `config` alias; `instrument_rf.app_layout`
+asserts the DWARF-pair AppState offsets — props@28,
+config@16280, Properties 16,252 B — against them);
+script-busy, save-wait, script-display and
+script-display-uart run the retained ModalConsole judges over
+the ring seams (DIRECT prime fill at the judged write, host
+drain at the production write wait, MSP depth at that wait
+against the placed stack, display records at
+`Spi1Dma::begin`); `h4_touch.py --embassy` runs the same
+TouchHardwareModel, stages, final judges and controls with
+ADC1_2/TIM2/TIM7-class Embassy scheduling. Per-scenario paint
+for the new eight: 1,344-1,664 B.

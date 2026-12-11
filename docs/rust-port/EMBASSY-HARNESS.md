@@ -198,6 +198,22 @@ read-advance model (+10 ticks/read), so scenario timing is
 deadline arithmetic, not a modeled clock rate; NVIC nesting and
 DMA timing stay M8 hardware items.
 
+**M6b verdict (2026-12-11).** The modal four now run:
+ModalConsole's steps/injection/dialog judges are unchanged,
+with prime as a DIRECT `vna_embassy_cdc_write`/
+`vna_embassy_uart_write` ring fill at the judged write
+(`ModalConsole.judged_start`), wake as host drain at the
+production Cdc/Uart write wait (no forged resume; the retained
+queue-wait ticks judge becomes the board write timeout
+argument), depth as live MSP depth at that wait against the
+placed `.stack` (`verify_embassy`), and display records judged
+at `Spi1Dma::begin` plus the PB7 DC pad. The serial scenario
+selects the UART rings by patching the loaded config
+CONNECTION bit before `boot()` creates the Wire (DIRECT;
+retained sealed it in flash). RX lines are pushed one at a
+time gated on echo, because the ring has no occupancy seam
+and retained `next_pass` gates on unconsumed input.
+
 ## instrument_flash.py
 
 `rust/checks/instrument_flash.py:1`
@@ -256,6 +272,19 @@ onto the `instrument_stack.py --embassy` scheduling. The I2C
 register model itself already ran against the Embassy driver in
 `h4_i2c.py --embassy` (M5).
 
+**M6b verdict (2026-12-11): RUN, judges unchanged.** That
+paragraph was also wrong about the symbols: the Embassy link
+exports `T13_APP` and `config` as its `.set config, T13_APP +
+CONFIG_OFFSET` alias (`main_arm.rs`). Offsets derived from the
+full-DWARF pair (AppState props@28, config@16280,
+Properties 16,252 B, Config 116 B, DmaRecovery@5) match the
+retained assumptions and the C-oracle layout; `instrument_rf`
+now asserts them via `app_layout`. Scheduling points move to
+the loop_step head (passes), `Monotonic::delay` entries
+(sleeps, ticks in R1), `I2s2Audio::start` (audio start) and
+the `saved_notice` symbol, all on the
+`instrument_stack.py --embassy` slice loop.
+
 ## h4_exfat.py
 
 `rust/checks/h4_exfat.py:1`
@@ -294,6 +323,21 @@ plus touch-specific retained symbols. The shared entries take the
 | `handle_touch_interrupt`, `vna_touch_mask`, `vna_start_touch_timer`, `rust/checks/h4_touch.py:451` | retained `board_glue.c` touch entry points | `Analog` PAC ADC2 plus TIM3 TRGO code in the board crate (§3.2 ADC row) | SEAM |
 | TIM3 stepping against `TIMER+0x24`, `rust/checks/h4_touch.py:708` | modeled 1 kHz TRGO must not re-fire while masked | unchanged TIM3 and TIM2 registers; mask state now lives in PAC ADC registers | PROD |
 | `usb_generation` seed, `rust/checks/h4_touch.py:340` | write 1 to the retained generation word | same `AtomicU32` word by symbol, once the board crate names it | SEAM |
+
+**M6b verdict (2026-12-11): RUN (`h4_touch.py --embassy`).**
+Same `TouchHardwareModel`, stage sequence, shared
+`_final_judges` and four controls (all reject). Embassy
+points: `ADC1_2` at vector slot 34 with priority byte 0x20;
+mask-in-ISR judged by ADC2 IER/ISR state after each IRQ
+(the retained glue entries are inside that handler now);
+passes at the loop_step head; sleeps at `Monotonic::delay`
+entries with the same tick values (100/4000/5000); TIM2
+deadline via CCR2 and the board `TIM2` handler; audio via
+`DMA1_CHANNEL4`; console over the USB ring seams (DIRECT);
+single-MSP paint against the placed `.stack` replaces the
+two-stack PSP accounting. TIM3 TRGO stepping remains a
+modeled 10 ms cadence against TIM2 CNT read-advance, not a
+modeled clock rate.
 
 ## h4_i2c.py
 
