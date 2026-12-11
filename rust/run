@@ -231,12 +231,12 @@ check_embassy() {
         embassy_fail repoint-h4_exfat "h4_exfat.py --embassy failed or the size-probe ELF did not build (needs BOOT_PYTHON with unicorn)"
     fi
     # M5 hook provenance: the instrument ELF must carry the FatFs
-    # C hooks from vna-fatfs itself and no retained/ChibiOS glue
+    # C hooks from vna-fatfs itself and no retained RTOS glue
     # symbols (zero libretained.a objects in the Embassy link).
     if [[ -n ${elf:-} && -f ${elf:-} ]] && "$arm_bin/arm-none-eabi-nm" "$elf" > "$CARGO_TARGET_DIR/.l8-nm.$$" 2>/dev/null && grep -q ' T disk_initialize$' "$CARGO_TARGET_DIR/.l8-nm.$$" && grep -q ' T get_fattime$' "$CARGO_TARGET_DIR/.l8-nm.$$" && ! grep -Eq ' (chThd|chSys|_port_|vna_stream_|vna_cdc_connected)' "$CARGO_TARGET_DIR/.l8-nm.$$"; then
-        embassy_pass retained-objects "instrument ELF exports disk_*/get_fattime (vna-fatfs bindings) and contains no ChibiOS/retained glue symbols (chThd*/chSys*/_port_*/vna_stream_*)"
+        embassy_pass retained-objects "instrument ELF exports disk_*/get_fattime (vna-fatfs bindings) and contains no retained RTOS glue symbols (chThd*/chSys*/_port_*/vna_stream_*)"
     else
-        embassy_fail retained-objects "instrument ELF missing vna-fatfs hook exports or contains retained/ChibiOS glue symbols (libretained.a must contribute zero objects)"
+        embassy_fail retained-objects "instrument ELF missing vna-fatfs hook exports or contains retained RTOS glue symbols (libretained.a must contribute zero objects)"
     fi
     rm -f "$CARGO_TARGET_DIR/.l8-nm.$$"
     # Linked Unicorn harnesses: still hooked to ChibiOS symbols today.
