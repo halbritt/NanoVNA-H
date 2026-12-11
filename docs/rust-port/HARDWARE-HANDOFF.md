@@ -806,6 +806,16 @@ writes, acquisition with USB
 disconnected and a host sweep after reconnect. Stack bounds were 1,460 of
 1,792 B for the process stack and 380 of 640 B for the interrupt stack.
 
+After the panel firmware started, Archon opened unit 400 over USB. A 101-point
+sweep on the stored 50 kHz–900 MHz grid returned finite S11 and S21 at all
+expected frequencies. Slot 0 applied calibration without interpolation
+(request 44731). From the USB trace, the lowest sampled SWR was 1.000302 at
+315,032,500 Hz. The panel should round this to 1.00. The first 1 MHz sample
+observed in this session agreed with repeats and the wide sweep within
+1.70e-5 on both channels. Capture timing relative to power-on is unknown.
+The trace and status are in `runtime.2Ucwppcn/` under the panel run directory.
+The physical display and rocker still need an operator observation.
+
 For the physical panel check, power-cycle with the lever released. Look
 for HOLD and the active calibration slot. With USB disconnected, rocker up should show RUN and update the best
 sampled SWR and its frequency after a complete sweep. Rocker down should
