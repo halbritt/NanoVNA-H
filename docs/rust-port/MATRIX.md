@@ -334,6 +334,14 @@ Embedded tool directory. The default tool directory is
   `$CARGO_TARGET_DIR/thumbv7em-none-eabihf/release/nanovna-h4`.
 - `rust/run boundary` builds separate stack-probe images. Its SPI fault,
   flash-program, DAC and ROM-vector checks apply to those linked probes.
+- Since the M7 flip the offline default H4 image is the Embassy ELF from
+  `rust/run build-h4-embassy`
+  (`$CARGO_TARGET_DIR/thumbv7em-none-eabihf/release/nanovna-h4-embassy`),
+  and `rust/run check-embassy` runs the 16 H4 executions on it with the
+  retained judges. This changes no cell in the tables above, because the
+  cells cite host tests and their `// matrix:` tags and the H4 hardware
+  cells stay blocked until M8. The retained H4 image above remains the
+  shipping fallback and its checks run unchanged inside `rust/run check`.
 
 The [checked-in H4 I²Cv2 oracle](../../tests/reference-c-h4-4837afc) landed at
 `8a980db1d08fa1d045e05a8355c4cb72374e45f3` and uses later C `4837afc`.

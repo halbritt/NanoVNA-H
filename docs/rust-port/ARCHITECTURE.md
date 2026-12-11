@@ -1,6 +1,10 @@
 # Firmware boundary and execution
 
-`rust/run check` tests the host crates and links each board. The core, HAL traits and device drivers are allocation-free `no_std` crates. The host clock advances during blocking delays, SPI transfers and a paused service pass. The R11c HAL is pinned at `851471c`. The board code and simulator implement that interface on the F072 and F303.
+`rust/run check` tests the host crates and links each board. Since the M7 flip it runs the retained sequence first and the Embassy H4 gate (`rust/run check-embassy`) after it, so the offline H4 default is the Embassy board and the retained board is checked beside it as the shipping fallback. The core, HAL traits and device drivers are allocation-free `no_std` crates. The host clock advances during blocking delays, SPI transfers and a paused service pass. The R11c HAL is pinned at `851471c`. The board code and simulator implement that interface on the F072 and F303.
+
+## H4 Embassy board (offline default since M7)
+
+The Embassy board in `rust/boards/nanovna-h4-embassy/` implements the same HAL boundary below with no ChibiOS in the link. It runs one thread-mode instrument loop on a single MSP stack at the bottom of SRAM, because Embassy tasks on the TIM7 interrupt executor only move USB and USART bytes through rings and never touch application state. Its placed stack is 3,608 B over a 3,352 B static bound, and its linked flash is 137,968 B under the 139,584 B ceiling. The retained board support section below still describes the retained H and H4 builds exactly, because they stay buildable and green until M8 passes on hardware and are retired only in M9. Link-map provenance is gated in `check-embassy`, so an Embassy ELF with a retained-backend object in its map fails by name and the pinned FatFs archive is recorded beside the ELF.
 
 ## Hardware boundary
 

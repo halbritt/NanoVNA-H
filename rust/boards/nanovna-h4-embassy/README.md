@@ -1,11 +1,13 @@
-# nanovna-h4-embassy — draft Embassy board package (L3 skeleton)
+# nanovna-h4-embassy — Embassy board package (offline H4 default since M7)
 
-Status: workspace member as of the W1 wiring lane. P6 is done (see
-below); the P3 slice links and its arithmetic is filled in below, but
-P3 itself is not yet passed (missing call shapes are named there).
-`rust/run check-embassy` builds the release ELF and runs the P1 probe
-test; the retained `nanovna-h4` entrypoint is untouched and this
-package is not a production default.
+Status: offline-complete. The M7 flip made this package the offline
+default H4 build and check target (`rust/run build-h4-embassy`, and
+`rust/run check` now runs `check-embassy` after the retained gate),
+so a fresh H4 build produces this ELF first. The retained `nanovna-h4`
+entrypoint is untouched and stays the shipping fallback, because no
+hardware result exists until M8 and backend deletion is M9 only.
+The sections below keep the lane-by-lane build record (L3 to M6b);
+the M7 record is at the end.
 
 ## Contents and provenance
 
@@ -518,3 +520,33 @@ against the placed stack, display records at
 TouchHardwareModel, stages, final judges and controls with
 ADC1_2/TIM2/TIM7-class Embassy scheduling. Per-scenario paint
 for the new eight: 1,344-1,664 B.
+
+### M7 offline default flip (2026-12-11)
+
+The offline H4 default is now this board. `rust/run
+build-h4-embassy` builds the instrument ELF, `rust/run size`
+reports it beside the retained sizes, and `rust/run check` runs the
+unchanged retained sequence and then `check-embassy`, so both gates
+must pass for the default verb to pass. The retained `build-h4`,
+`check` retained steps and `check-headless` keep their old behavior,
+because the retained backend stays the shipping fallback until M8
+passes on a real H4 and deletion is M9 work only.
+
+Provenance is now a gate, not a note. `build.rs` emits the release
+link map and `rust/checks/embassy-provenance.py` reads it inside
+`check-embassy`, so the gate fails by name if any input object comes
+from the retained backend or its C glue. At the flip the map named
+16 link inputs (one LTO object, the two FatFs objects and compiler
+builtins) with zero retained-backend objects, and the pinned
+`libfatfs.a` (`ff.o` and `ffunicode.o`, SHA-256 `807c82f7…` in that
+build) was copied beside the ELF with a `.provenance` record. The
+script records the hash per build, so a later build re-records its
+own archive rather than trusting this number.
+
+Measured at the flip and unchanged from M6b: flash 137,968 B of the
+139,584 B ceiling (5,824 B reserve), P4 bound 3,352 B in a placed
+3,608 B stack, and 16 of 16 H4 executions green in `check-embassy`.
+Hardware stays blocked. M8 still owes the whole bench list (DFU,
+USB on real hosts, I2S and I2C waveforms, audio latency, stack paint
+after soak, save-while-sweeping and OSLT accuracy), and no cell in
+`docs/rust-port/MATRIX.md` moved for M7.

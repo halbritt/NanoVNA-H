@@ -1,5 +1,7 @@
 # Rust port campaign index
 
+**Embassy H4 M7 update, 2026-12-11.** The offline H4 default flipped to Embassy. `rust/run build-h4-embassy` builds the Embassy instrument ELF (137,968 B of the 139,584 B ceiling, 3,352 B stack bound in 3,608 B placed), and `rust/run check` now runs the unchanged retained gate and then `rust/run check-embassy` (16 of 16 H4 executions, link-map provenance with zero retained-backend objects, pinned FatFs archive recorded beside the ELF). The retained H4 backend stays intact, buildable and green as the shipping fallback, because hardware qualification is still blocked and backend deletion is M9 after M8 only. The campaign snapshot below predates the Embassy port, so read it as the retained-era record and use [the board README](../../rust/boards/nanovna-h4-embassy/README.md) and [EMBASSY-PORT-PLAN.md](EMBASSY-PORT-PLAN.md) for current H4 state.
+
 **Archon bench update, 2026-12-10.** The owner authorized flashing the headless F072 on Archon. Unit 400 now runs the verified headless image and has returned physical 1-, 9- and 101-point sweeps. The offline campaign snapshot below predates this run. [Bench evidence, §8.4](HARDWARE-HANDOFF.md#84-bench-checks-required-on-physical-f072-nanovna-serial-v1--unmodeled-hardware)
 
 **Latest status page:** https://artifact.harm.org/whs2dv/index.html (public snapshot, 2026-12-10 02:26 PST)
