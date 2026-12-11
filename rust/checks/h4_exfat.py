@@ -969,5 +969,59 @@ def main():
         )
 
 
+def embassy_exfat(path):
+    """Embassy probe LFN case 17 on FAT12/FAT32/exFAT images.
+
+    Each run mounts through Spi1Dma+SdCard+FatFs (stack.py
+    embassy_sd_case), writes the 20-char LFN file, remounts cold,
+    reads it back, checks the directory entry and unlinks it. The
+    retained full-session evidence (UI keypad save, sweep S1P
+    oracle, fault injection) has no Embassy probe analog yet and
+    stays NOT-RUN below.
+    """
+    from stack import disk_image, embassy_sd_case
+
+    done = []
+    with TemporaryDirectory(prefix="h4-exfat-embassy-") as scratch:
+        fat32_path = Path(scratch) / "fat32.img"
+        # 36 MiB at 1 sector/cluster stays above the 65525-cluster
+        # FAT32 floor FatFs keys on (host t09a_fatfs.rs fat32 size).
+        fat32_path.write_bytes(bytes(36 * 1024 * 1024))
+        mkfs = subprocess.run(
+            ["/usr/sbin/mkfs.vfat", "-F", "32", "-S", "512", "-s", "1",
+             "-n", "VNAH4", str(fat32_path)],
+            capture_output=True, text=True, check=False,
+        )
+        assert mkfs.returncode == 0, f"mkfs.vfat failed: {mkfs.stdout}\n{mkfs.stderr}"
+        _, exfat_media = create_exfat_image(scratch, size_mib=4)
+        images = [
+            ("FAT12", disk_image(), SdCard),
+            ("FAT32", bytearray(fat32_path.read_bytes()), ExfatSdCard),
+            ("exFAT", exfat_media, ExfatSdCard),
+        ]
+        for label, media, card_cls in images:
+            card = card_cls(media)
+            card, spi, used = embassy_sd_case(path, media, 17, card)
+            assert card.reads and card.writes and spi.submissions
+            done.append(
+                f"{label}: LFN write/remount/read/unlink via Spi1Dma "
+                f"({card.reads} reads, {card.writes} writes, MSP {used} B)"
+            )
+    for line in done:
+        print(f"embassy-h4_exfat: PASS {line}")
+    print(
+        "embassy-h4_exfat: NOT-RUN retained full-session LFN saves "
+        "(keypad/AUTO_NAME UI, 121-pt sweep S1P C-baseline oracle, "
+        "fsck.exfat of the written image, write/read fault injection, "
+        "fattime == RTC value): no Embassy instrument-session harness "
+        "yet (M6/L9); probe case 17 is the storage-layer evidence"
+    )
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+
+    if len(sys.argv) == 3 and sys.argv[1] == "--embassy":
+        embassy_exfat(Path(sys.argv[2]))
+    else:
+        main()

@@ -124,6 +124,35 @@ fn run_case(board: &mut Board, case: u32) -> bool {
 // wiring (src/sd.rs) over the real Spi1Dma. Case 17 repeats it with
 // a long file name, then remounts and reads it back before the
 // unlink, so the LFN directory entries are re-parsed cold.
+fn fat_code(e: vna_fatfs::FatError) -> u32 {
+    use vna_fatfs::FatError::*;
+    match e {
+        DiskErr => 1,
+        IntErr => 2,
+        NotReady => 3,
+        NoFile => 4,
+        NoPath => 5,
+        InvalidName => 6,
+        Denied => 7,
+        Exist => 8,
+        InvalidObject => 9,
+        WriteProtected => 10,
+        InvalidDrive => 11,
+        NotEnabled => 12,
+        NoFilesystem => 13,
+        MkfsAborted => 14,
+        Timeout => 15,
+        Locked => 16,
+        NotEnoughCore => 17,
+        TooManyOpenFiles => 18,
+        InvalidParameter => 19,
+        MountInvalidated => 20,
+        AlreadyMounted => 21,
+        FileAlreadyOpen => 22,
+        Unknown(n) => 100 + n,
+    }
+}
+
 #[inline(never)]
 fn sd_modal(board: &mut Board, file: &[u8]) -> bool {
     use vna_fatfs::{FileInfo, OpenMode};
@@ -152,14 +181,24 @@ fn sd_modal(board: &mut Board, file: &[u8]) -> bool {
             },
         )
     };
-    if write_once(board, &mut card) != Ok(true) {
-        return false;
+    match write_once(board, &mut card) {
+        Ok(true) => {}
+        other => {
+            // Stage 1 failure code for the harness assertion text.
+            let code = match other {
+                Ok(false) => 900,
+                Err(e) => 100 + fat_code(e),
+                Ok(true) => unreachable!(),
+            };
+            PROBE_VALUE.store(code, Ordering::Relaxed);
+            return false;
+        }
     }
     // Second mount (a fresh disk_initialize): read back, verify the
     // directory entry, unlink. For the 8.3 case this is the same
     // mount the retained probe verifies in; splitting it proves
     // remount for both cases.
-    crate::sd::with_mounted(
+    let second = crate::sd::with_mounted(
         &mut board.workspace.storage(),
         &mut card,
         &mut board.spi,
@@ -193,7 +232,18 @@ fn sd_modal(board: &mut Board, file: &[u8]) -> bool {
             volume.unlink(disk, file)?;
             Ok(found)
         },
-    ) == Ok(true)
+    );
+    match second {
+        Ok(true) => true,
+        Ok(false) => {
+            PROBE_VALUE.store(901, Ordering::Relaxed);
+            false
+        }
+        Err(e) => {
+            PROBE_VALUE.store(200 + fat_code(e), Ordering::Relaxed);
+            false
+        }
+    }
 }
 
 // Retained input_check (stack_probe.rs:49), with pending bits

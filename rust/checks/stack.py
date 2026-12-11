@@ -278,5 +278,103 @@ def experiment(path):
     )
 
 
+def embassy_sd_case(path, media, case, card):
+    """Run one Embassy probe SD case (src/probe.rs sd_modal) on `media`.
+
+    Boots the size-probe Embassy ELF to the probe marker, installs
+    the SpiDma register model fed by `card`, runs the case, and
+    returns (card, spi, stack_used_bytes). Stack use is the MSP
+    high-water from the 0x55555555 paint __pre_init leaves in
+    [__stack_base__, __stack_end__): boot + case together, which is
+    the honest single-MSP bound (bound.py P4 is the static twin).
+    TIM2 CNT reads advance time so BoardClock::delay (the ACMD41
+    10 ms retry) terminates; WFI is a Unicorn no-op here.
+    """
+    from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+    from boot import embassy_machine, embassy_run_to
+
+    uc, syms, state, rd, wr = embassy_machine(path)
+    # The probe constructs the M4 ADC before its marker; without the
+    # readiness model boot stalls in ADC calibration (boundary.py).
+    from boundary import AdcModel
+
+    AdcModel(uc, wr)
+    embassy_run_to(uc, syms, state, "vna_embassy_probe_ready")
+    uc.reg_write(reg.UC_ARM_REG_PC, uc.reg_read(reg.UC_ARM_REG_LR))
+    spi = SpiDma(uc, card.exchange)
+    uc.hook_add(
+        UC_HOOK_MEM_READ,
+        lambda u, a, addr, s, v, x: wr(addr, (rd(addr) + 257) & 0xFFFF_FFFF),
+        begin=TIMER + 0x24,
+        end=TIMER + 0x24,
+    )
+    uc.hook_add(
+        UC_HOOK_MEM_WRITE,
+        lambda u, *a: u.emu_stop(),
+        begin=syms["E5_RESULT"],
+        end=syms["E5_RESULT"],
+    )
+    wr(syms["E5_RESULT"], 0)
+    wr(syms["E5_COMMAND"], case)
+    # Unicorn halts emulation at WFI (BoardClock::delay waits in
+    # WFI); resume past each halt like the retained harness steps
+    # over its WFI, until the case reports or stops progressing.
+    last_pc, stalls = None, 0
+    for _ in range(200_000):
+        uc.emu_start(uc.reg_read(reg.UC_ARM_REG_PC) | 1, FLASH, count=2_000_000)
+        if rd(syms["E5_RESULT"]):
+            break
+        pc = uc.reg_read(reg.UC_ARM_REG_PC)
+        stalls = stalls + 1 if pc == last_pc else 0
+        last_pc = pc
+        if stalls > 1000:
+            break
+    result = rd(syms["E5_RESULT"])
+    assert result == 1, (
+        f"embassy SD case {case}: E5_RESULT={result} "
+        f"PROBE_VALUE={rd(syms['PROBE_VALUE'])} "
+        f"pc={uc.reg_read(reg.UC_ARM_REG_PC):#x} cmds={card.commands} "
+        f"reads={card.reads} writes={card.writes}"
+    )
+    base, end = syms["__stack_base__"], syms["__stack_end__"]
+    paint = bytes(uc.mem_read(base, end - base))
+    first_used = next(
+        (i for i in range(0, len(paint), 4) if paint[i : i + 4] != b"\x55" * 4),
+        len(paint),
+    )
+    assert first_used > 0, "stack paint fully overwritten: MSP overflowed .stack"
+    return card, spi, (end - base) - first_used
+
+
+def embassy_stack(path):
+    done = []
+    media = disk_image()
+    card = SdCard(media, init_busy_replies=1)
+    card, spi, used = embassy_sd_case(path, media, 1, card)
+    assert card.reads and card.writes and spi.submissions
+    assert card.commands.count(41) >= 3, card.commands
+    done.append(
+        f"SD modal case 1 on FAT12 through Spi1Dma+SdCard+FatFs: "
+        f"{card.reads} sector reads, {card.writes} writes, "
+        f"{len(spi.submissions)} DMA submissions"
+    )
+    done.append(
+        f"ACMD41 10 ms retry: {card.commands.count(41)} ACMD41 issued "
+        f"(1 busy reply on first mount), completed within .stack"
+    )
+    done.append(f"MSP high-water (boot + modal, paint scan) {used} B of .stack")
+    for line in done:
+        print(f"embassy-stack: PASS {line}")
+    print(
+        "embassy-stack: NOT-RUN retained direct f_* call depths and "
+        "PSP/MSP IRQ-vector maxima (ChibiOS two-stack model has no "
+        "Embassy analog; single-MSP static bound is bound.py P4 in "
+        "check-embassy), TIM2/WFI wake timing (CNT-read model only)"
+    )
+
+
 if __name__ == "__main__":
-    experiment(sys.argv[1])
+    if len(sys.argv) == 3 and sys.argv[1] == "--embassy":
+        embassy_stack(sys.argv[2])
+    else:
+        experiment(sys.argv[1])
