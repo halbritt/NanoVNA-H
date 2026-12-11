@@ -3,7 +3,7 @@
 **Status:** Executable offline preflight ready; **physical H4 bench flashing remains BLOCKED** (`hw-h4-absent`, `hw-rust-write-auth`, `INDEX.md:15,46`).
 **Production firmware split (settled by owner, `INDEX.md:14,21-23,44-48`):**
 - **`NanoVNA-H4` (`STM32F303xC`):** Production Rust target (`nanovna-h4`, `--features instrument`).
-- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. The USB-controlled **headless F072 instrument** runs Rust firmware and pairs with the `nanovna-serial` host client. Archon unit 400 has the 32,236 B basic panel firmware at `c07f05e1`. See §8.4 for sweep, calibration and recovery results.
+- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. The USB-controlled **headless F072 instrument** runs Rust firmware and pairs with the `nanovna-serial` host client. Archon unit 400 has the 37,500 B rocker-calibration firmware at `5dd4a16c`. See §8.4 for sweep, calibration and recovery results.
 
 **Integration base (`origin/master`):** `cb87dfd929068d304ae42dad351fc8780a1fff6f` (leaving `rust/` tree `18701b081cf1a9fa095ff025b5064a3d4a0ccedb` unchanged from `347543a7` / `1c3d1635`, adding `tests/host-sim/` F303 host-simulator updates and `INDEX.md` refreshes).
 **Pinned H4 firmware source revision:** `347543a711b7613e6eb7b1f5906113f22685f2bb` (tree `c685dab8`, merge parent `a0486d8c`, receipt `8f292cea`; historical `1c3d1635eef3c5bd3c09976ae2a2cdef8ed4a613` `INDEX.md` pin, `INDEX.md:12,23,483`).
@@ -824,10 +824,19 @@ sweep. Check the returned frequencies and channels, the LCD reading against
 the minimum computed from S11, and the return to HOLD. The earlier
 cold-boot and RF results in this section were collected on the 27,512 B build.
 
-**Rocker calibration build.** The 37,500 B candidate has SHA-256
+**Rocker calibration build, flashed to unit 400.** The 37,500 B application at
+`5dd4a16c` has SHA-256
 `53adc24e09c81424884a9342ad7799d87bbb30b4b307848647975a793fe4e9fd`.
 The image and readback installer are in
 `~/nanovna-backups/f072-400/calibration.cDfhz93w/` on Archon.
+On 2026-12-11 the operator entered ROM DFU on Archon path `3-5.4`.
+Before programming, the full flash matched the preceding panel build's
+readback. After programming, the application matched the release binary
+byte-for-byte, and all 32,768 bytes across the five slots and configuration
+matched the backup. Both full flash reads are in `attempt.XzqIofAq/` under
+the calibration run directory. The post-flash read has SHA-256
+`972445348916398dea0d0378a2e396b2e7f9a5a8388f2b529a815114bac30e63`.
+
 The linked test drives the three rocker inputs on modeled hardware, collects
 S11 and S11 + S21 standards with USB disconnected, saves to empty slots,
 checks neighboring flash bytes, reboots, recalls and verifies corrected
