@@ -1132,3 +1132,440 @@ then summarize into 8.4 with date, unit, and digest — following the
 2026-12-10 Archon entry format. Until such a run exists, the correct
 status remains: offline gate green (8.6), physical row open and
 blocked only on the 8.7.1 items.
+
+---
+
+## 9. H4 Embassy M8 bench runbook — **NOT RUN, hardware-blocked**
+
+**Status of this whole section: NOT RUN.** It prepares the eight M8
+bench items (`EMBASSY-PORT-PLAN.md:287-302`, items at lines 290-297;
+the same list is the hardware-gated tail of `FEASIBILITY.md:1073-1080`)
+so a future authorized operator can execute them without redesigning
+any procedure. No NanoVNA-H4 unit is available and no flash
+authorization exists (`hw-h4-absent`, `hw-rust-write-auth`, line 3
+above), so no item below has been run, probed, or passed. Sections
+1-6 qualify the **retained** H4 image (`934b1bab...`); this section
+qualifies the **Embassy** H4 image (`nanovna-h4-embassy`,
+`--features instrument`), which is a different ELF with a different
+digest. Never substitute the retained digest, length (`127,448 B`),
+or pass claims into an M8 record. Host-side parsers for items 1, 2
+and 6 exist today in `rust/checks/m8_bench.py` (offline self-test
+only; its live mode exits 2 naming both blockers and can never
+report a bench pass).
+
+### 9.1 Authorization prerequisites (all must be named in writing first)
+
+| # | Item that must be named | Known value / what is missing |
+|---|---|---|
+| 1 | Physical unit | **Missing.** A named `NanoVNA-H4` (`STM32F303xC`) with board label, serial, and inspected PCB revision plus its unbrick entry (`BOOT0` pads or SWD header), per §2.1 item 1. Must not be F072 serial `400`. Blocker: `hw-h4-absent` |
+| 2 | Flash authorization | **Missing.** Written owner approval naming the unit in row 1, the exact commit, and the Embassy `.bin` digest minted in §9.2, plus which image the unit is left running. Blocker: `hw-rust-write-auth` |
+| 3 | Host and USB path binding | The bench host (Linux; plus the Windows host for item 2) and the physical USB port path, bound per §2.2 on the day: `lsusb -t`, `dfu-util -l` `path="<usb-bus-port>"`, one device only. Runtime `0483:5740`, serial `"400"`, `0483:df11` and `alt=0` cannot identify a unit alone (§2.2). Re-bind on the day; never assume a prior path |
+| 4 | Exact Embassy candidate | Commit + `git rev-parse HEAD:rust` tree + the `.bin` SHA-256 and byte length minted by §9.2. The `.bin` must fit the `145,408 B` application window (§1.3). At the M7 flip the linked Embassy image measured `137,968 B` against the `139,584 B` ceiling (`rust/boards/nanovna-h4-embassy/README.md:194,218,221`); re-measure on the day, do not reuse that number as the authorization value |
+| 5 | Stock backup and recovery plan | Two matching full `262,144 B` DFU reads with `cmp` and a self-contained `sha256sum --strict -c` manifest outside `~/.cache`, the `RTC->BKP0R..4R` SWD-vs-flash-only decision, and the full restore procedure — all exactly as §2.2 steps 1-3 and §2.3, substituting only the candidate `.bin` path, digest, and length from row 4. No backup exists today because no unit exists |
+| 6 | Instruments per item | Item 1: `dfu-util` host only. Item 2: Linux host + Windows host (Device Manager / `pnputil`), CDC port free of `ModemManager` and other clients. Item 3: oscilloscope or logic analyzer on `PB12` WS / `PB13` CK / `PB15` SD (AF5, `rust/boards/nanovna-h4-embassy/src/audio.rs:177,182-184`), sample rate at least 10x the I2S bit clock, with a known asymmetric RF stimulus so S11 and S21 slots are distinguishable. Item 4: scope or logic analyzer with analog rise-time view on `PB8` SCL / `PB9` SDA (§4 table). Item 5: ST-Link on SWD (`PA13`/`PA14`/`GND`/`VTref` sense only, §2.3) for DWT `CYCCNT` readback, plus the load sources (CDC traffic, microSD card, live display). Item 6: same ST-Link for RAM dumps. Item 7: microSD card is not required; internal-flash `save` plus CDC host with a controllable reader. Item 8: identified SMA OSLT kit and check standards with serials, cable set, and torque practice recorded (§3.2); a microSD card holding BMP and TIFF screenshots for the viewer idle |
+| 7 | Diagnostic images (item 5) | The production Embassy ELF exposes no missed-half counter or ISR timing output (same limit as §3.3). Item 5 therefore needs a separately built, hashed diagnostic pair or an SWD DWT sampling method whose added cycles/bytes are recorded beside the production digest. **No such diagnostic Embassy image exists today**; building and naming it is part of the authorization, not an operator improvisation |
+| 8 | Operator-presence actions | Power OFF/ON, `BOOT0` strap fitting/removal, lever and touch input, cable pulls, SD card insert/eject, scope probe placement. None can be done over SSH alone. Name the present operator for the run |
+| 9 | RF acceptance limits (item 8) | Per-band C-vs-Embassy magnitude (dB) and phase (deg) limits or an agreed repeatability procedure, fixed **before** the run. None are agreed today (§3.2 item 3); T02 (`VERIFICATION.md §3.3`) bounds digital arithmetic only and supplies no analog tolerance |
+| 10 | Audio latency bound (item 5) | The offline model target is processing + max latency `<= 200 us` against the `250 us` half-buffer period (`FEASIBILITY.md:1049-1058`; period at §3.3). The F072 E2 figure `<= 150 us` is only a proposed H4 target pending lead/owner agreement (§3.3). Name which bound the run judges before it starts |
+
+### 9.2 Mint the exact Embassy candidate (offline; runnable today)
+
+Run from a clean checkout of the authorized commit. This mints the
+digest that §9.1 rows 2 and 4 must name. Capture the digest from the
+Cargo output file before copying it, as §1.2 does for the retained
+DWARF companion, because an embedded build-time string can change
+the whole-ELF digest between builds (§1.2) while `.text` stays
+identical; record `.text` too so code identity survives a rebuild.
+
+```bash
+set -euo pipefail
+export M8_ROOT="$HOME/.cache/build/nanovna-rust-port/h4-m8-bench"
+export CARGO_TARGET_DIR="$M8_ROOT/target"
+export ARM_GCC_BIN="$HOME/.cache/toolchains/gcc-arm-none-eabi-8-2018-q4-major/bin"
+run_dir="$HOME/nanovna-backups/h4-<serial>/m8-$(date +%F-%H%M%S)"
+mkdir -p "$M8_ROOT/images" "$run_dir"
+
+./rust/run build-h4-embassy
+embassy_elf="$CARGO_TARGET_DIR/thumbv7em-none-eabihf/release/nanovna-h4-embassy"
+./rust/checks/size-report "$embassy_elf" "$ARM_GCC_BIN" \
+  --package nanovna-h4-embassy --target thumbv7em-none-eabihf \
+  --features instrument --linker-kind retained-lld | tee "$run_dir/size-report.txt"
+
+embassy_bin="$M8_ROOT/images/nanovna-h4-embassy.bin"
+embassy_text="$M8_ROOT/images/nanovna-h4-embassy.text.bin"
+"$ARM_GCC_BIN/arm-none-eabi-objcopy" -O binary "$embassy_elf" "$embassy_bin"
+"$ARM_GCC_BIN/arm-none-eabi-objcopy" -O binary --only-section=.text \
+  "$embassy_elf" "$embassy_text"
+test "$(wc -c < "$embassy_bin")" -le 145408   # application window, §1.3
+{
+  echo "commit=$(git rev-parse HEAD)"
+  echo "rust_tree=$(git rev-parse 'HEAD:rust')"
+  sha256sum "$embassy_elf" "$embassy_bin" "$embassy_text"
+  wc -c "$embassy_bin"
+} | tee "$run_dir/candidate.provenance"
+./rust/run check-embassy   # offline gate on this exact ELF; must exit 0
+```
+
+Stop conditions: `size-report` flash over `139,584 B` (the M7
+ceiling) or `.bin` over `145,408 B`; `check-embassy` non-zero; or
+any digest in `candidate.provenance` differing from the digest the
+authorization names. Flashing itself then follows §2.3 verbatim
+(fresh `mktemp -d` attempt dir, `-p "$dfu_port"` on every transfer,
+no `:leave` on uploads, app + `0x08023800..` storage slice readback)
+with the retained length `127448` replaced by the minted `.bin`
+length and `934b1bab...` replaced by the minted digest. The final
+stock restore (§2.3) runs at the end of the bench day or immediately
+after any aborted or failed item, as §3.5 requires.
+
+### 9.3 Per-item procedures (plan order; every item NOT RUN today)
+
+Run the items in order. Items 1-2 need only the authorized Embassy
+image running; items 5-7 state their extra load and image needs in
+place. After any item fails, record the failure, keep its artifact,
+and stop for diagnosis before crediting a later item.
+
+#### Item 1 — DFU round-trip `0483:df11` <-> `0483:5740` (plan line 290)
+
+With the Embassy image running on the bound port (§9.1 row 3):
+
+```bash
+lsusb -d 0483:5740 | tee "$run_dir/item1-lsusb-runtime.txt"
+lsusb -d 0483:5740 -v > "$run_dir/item1-lsusb-runtime-v.txt" 2>/dev/null
+python3 -B rust/checks/m8_bench.py parse-lsusb \
+  "$run_dir/item1-lsusb-runtime.txt" > "$run_dir/item1-runtime.json"
+# on the unit console: reset dfu   (also repeat via CONFIG -> EXPERT -> >DFU)
+dfu-util -l | tee "$run_dir/item1-dfu-list.txt"
+python3 -B rust/checks/m8_bench.py parse-dfu-list \
+  "$run_dir/item1-dfu-list.txt" > "$run_dir/item1-dfu.json"
+# operator: power-cycle with BOOT0 normal (never :leave on an upload, §2.3)
+lsusb -d 0483:5740 | tee "$run_dir/item1-lsusb-back.txt"
+```
+
+Expected: runtime listing shows exactly one `0483:5740`; after
+`reset dfu`, `dfu-util -l` shows exactly one `0483:df11` on the
+bound `path="$dfu_port"` with `alt=0` and geometry `128` pages of
+`2048 B` at `0x08000000`, access `g` (the F303 `256 KiB` layout of
+§2.2 step 3 — stop if F072 `64`-page geometry appears); after the
+power-cycle, `0483:5740` returns and `info` again reports
+`Board: NanoVNA-H 4` (§3.1 item 1). The menu path
+(`CONFIG -> EXPERT -> >DFU -> RESET AND ENTER DFU`, §3.1 item 4)
+must reach the same DFU listing. Artifacts: the five files above
+plus the console transcript of `version` and `info` before and
+after. Blocked today on: `hw-h4-absent`, `hw-rust-write-auth`.
+
+#### Item 2 — USB CDC enumeration, Linux + Windows, stalled reader (plan line 291)
+
+Linux half, on the bound host:
+
+```bash
+lsusb -d 0483:5740 -v > "$run_dir/item2-linux-descriptors.txt" 2>/dev/null
+readlink -f /sys/class/tty/ttyACM*/device/.. | tee "$run_dir/item2-linux-portpath.txt"
+```
+
+Confirm the descriptor dump carries VID/PID `0483:5740`, product
+`"NanoVNA-H4"`, and the serial the unit is configured for (`"400"`
+or the 12-char UID per `USB DEVICE UID`, §3.1 item 1), and that the
+shell banner and `info` reply match §3.1 item 1. Descriptor bytes
+were proven offline against `usbcfg.c` by the P1 probe; enumeration
+on a real host stack is exactly what that proof does not cover
+(`FEASIBILITY.md:1000-1010`). Windows half: attach the same unit,
+record Device Manager / `pnputil /enum-devices /connected` output
+showing the CDC COM port with no driver error, open the COM port in
+a terminal, and capture the same `version` / `info` replies. No
+repo command exists for the Windows half; the capture is the
+operator's transcript plus a Device Manager screenshot.
+
+Stalled-reader case (both hosts where practical, Linux at minimum):
+drive sustained output (`capture`, or repeated `data 0`) while the
+host does not read, past the `100 ms` console write bound, per
+§3.1 item 2 and the deliberate difference at §6 item 1
+(`COMPAT.md:20`). Expected: the stalled reply is discarded without
+freezing the LCD sweep, later stalled replies drop without waiting,
+and draining the port (or a USB suspend/reconfigure) restores
+normal replies on the next `info`. A `150 ms` read pause on a
+single short reply does not exercise this (§3.1 item 2); record
+the actual stall duration used. Artifacts: descriptor dumps from
+both hosts, both console transcripts, the stall script or a
+verbatim description of how the reader was held, and timestamps
+showing discard and recovery. Blocked today on: both blockers,
+plus a Windows host at the bench.
+
+#### Item 3 — I2S2 capture resolving `PCMSYNC` and channel/phase (plan line 292)
+
+Probe `PB12` (WS), `PB13` (CK), `PB15` (SD) and ground at the codec
+or test points the PCB revision exposes; record the probe points
+used. The Embassy driver writes `SPI2->I2SCFGR = 0x0DB0` with the
+`PCMSYNC` bit set, byte-identical to C
+(`rust/boards/nanovna-h4-embassy/src/audio.rs:76-80,173`;
+`NANOVNA_STM32_F303/i2s.c:57-63`), but C's comment says "Short
+sync" while the set bit selects long sync, and the HAL's
+`PcmShortSync` would write the bit clear (`FEASIBILITY.md:785-790`).
+Only the wire settles which sync the TLV320AIC3204 actually frames
+against and which slot carries S11 vs S21, because channel/phase
+association depends on that bit and on DMA start alignment
+(`FEASIBILITY.md:790-792`).
+
+Capture procedure: (1) with the unit sweeping a stimulus that makes
+the two receiver channels clearly unequal (for example CH1
+terminated, CH0 open), record at least several full WS periods at
+the running IF offset; (2) measure WS pulse width in CK cycles
+(short sync: one CK; long sync: half a frame) and the SD bit
+alignment against the WS edge; (3) correlate the slot order with
+the unequal stimulus and with `dump 0` / `dump 1` output (§3.2
+item 1) to name which slot is S11 and which is S21 and whether the
+phase relation matches the stock C capture taken under the same
+setup. Take the stock C capture first while stock still runs
+(§2.2), then the Embassy capture after flashing, same probes and
+stimulus. Expected: Embassy and C waveforms agree in WS width, bit
+alignment, and slot association; any difference is an item failure,
+not a tuning note, because the register value is already identical.
+Artifacts: analyzer/scope capture files (native format plus a
+decoded CSV or screenshot) for C and Embassy, the stimulus
+description, the `dump` transcripts, and a one-line verdict naming
+the sync type observed. Blocked today on: both blockers, plus the
+analyzer and probe access on a real PCB.
+
+#### Item 4 — I2C1 timing capture `0x01545064` -> `0x00AA2841` (plan line 293)
+
+Probe `PB8` SCL / `PB9` SDA. The Embassy driver loads the init
+timing `0x01545064` and then the working timing `0x00AA2841`
+(900 kHz class), asserted in source
+(`rust/boards/nanovna-h4-embassy/src/i2c.rs:93-99`); the init value
+overflows the 4-bit `SCLDEL`/`SDADEL` fields, so its electrical
+effect cannot be derived from the register value alone
+(`tests/reference-c-h4-4837afc/README.md:51,66`). Offline,
+`h4_i2c.py --embassy` already proves the transfer semantics
+(`rust/run check-embassy`); this item proves the wire.
+
+Capture procedure: (1) trigger on the first I2C1 activity after
+reset (Si5351 `0x60` / codec `0x18` init traffic) and record SCL
+period, SCL low/high times, SDA setup/hold against SCL, and rise
+times; (2) record the same measurements on steady-state traffic
+after the working timing loads (any sweep retune generates Si5351
+writes); (3) repeat both on stock C under the same probe setup.
+Expected: Embassy and C agree on SCL rate and edge placement
+within the analyzer's resolution in both phases, ACKs complete
+with no clock-stretch timeouts, and the init-phase waveform —
+whatever the overflowed fields produce electrically — matches C,
+because both write the same register values. A rate or rise-time
+mismatch fails the item. Artifacts: capture files for init phase
+and steady state on both firmwares, a measurements table (SCL
+period, tLOW, tHIGH, rise times), and the decoded device addresses
+seen. Blocked today on: both blockers, plus the analyzer.
+
+#### Item 5 — DWT audio latency, max `PRIMASK`, >=100k blocks zero-missed (plan line 294)
+
+This item cannot run on the production ELF alone, and no repo
+command measures it today: §9.1 row 7 requires the named diagnostic
+image (or SWD DWT method) first, with its own digest recorded in
+`candidate.provenance` beside the production digest, because
+external pin observation cannot count serviced halves or ISR
+duration (§3.3, §4 table). Offline, `audio_p5.py` bounds the
+modeled path only and names real DWT timing NOT-RUN
+(`FEASIBILITY.md:1049-1058`).
+
+Procedure once the diagnostic image exists: (1) take its counter
+and max-register addresses from its own ELF symbols
+(`arm-none-eabi-nm` on the diagnostic ELF; record them in the run
+record — do not reuse addresses from any other build); (2) run the
+load combination: continuous foreground sweep at `401` points,
+live `480x320` display updates, CDC polling (`data` / `info` /
+`refresh on`), and microSD saves in rotation, as §3.3 specifies,
+for at least `100,000` audio half-buffers (at the `250 us` nominal
+period that is at least 25 s of uninterrupted acquisition per
+configuration; run minutes, not seconds, and record the count
+actually reached); (3) without resetting, read the diagnostic
+counters over SWD (ST-Link per §9.1 row 6; `openocd` `mdw` at the
+recorded addresses, or the method the diagnostic image documents);
+(4) repeat the worst cells of the §3.3 48-cell divider/offset
+matrix (`bandwidth 0|1|3|11|39|131` by `offset 4000..32000`) if
+the authorization names the full matrix for this item.
+
+Expected: missed half-buffers `0` over the whole run; maximum
+audio ISR entry-to-exit time and maximum `PRIMASK`-masked duration
+together inside the bound named at §9.1 row 10 (`<= 200 us` modeled
+target against the `250 us` period, `FEASIBILITY.md:1056-1058`),
+reported in `us` at the recorded core clock with the diagnostic
+overhead stated. Any missed half, or a counter that cannot be read
+without a reset, fails the item; an uninstrumented production-only
+run must be recorded as **unmeasured**, never as a pass (§3.3).
+Artifacts: diagnostic ELF digest and symbol addresses, the raw
+counter readbacks, the load script/transcript proving USB + SD +
+display load overlapped the counting window, and the computed
+maxima table. Blocked today on: both blockers, plus the diagnostic
+image does not exist (§9.1 row 7), plus the §9.1 row 10 bound is
+unnamed.
+
+#### Item 6 — Stack paint high-water after soak + CCM readback (plan line 295)
+
+The Embassy image has one MSP stack at the bottom of SRAM, not the
+retained PSP/MSP pair: `__pre_init` paints `[__stack_base__, SP)`
+with `0x55555555` and zeroes CCM before any stack use
+(`rust/boards/nanovna-h4-embassy/src/lib.rs:103-130`), the stack
+size comes from `__stack_size__` in the linker script
+(`link_f303.x:63-65`, `0xe18` = `3,608 B` as committed; read the
+placed symbols from the day's ELF, do not trust this number), and
+CCM `0x10000000..0x10001FFF` holds `GRAPH` alone (`8,062 B`,
+`src/lib.rs:55-64`; `link_f303.x:151-170`). Offline, `bound.py`
+inside `rust/run check-embassy` already bounds this stack
+(`3,352 B` bound in the `3,608 B` placed stack at the M7 flip,
+board README M7 record); this item observes the real paint.
+
+```bash
+"$ARM_GCC_BIN/arm-none-eabi-nm" "$embassy_elf" | \
+  grep -E '__stack_base__|__stack_end__|__ccmram_(start|end|graph_end)__' \
+  | tee "$run_dir/item6-symbols.txt"
+# after the soak below, halt over SWD WITHOUT reset and dump both regions
+# (openocd dump_image stack.bin <__stack_base__> <size>; same for
+# 0x10000000 length 8192), then:
+python3 -B rust/checks/m8_bench.py stack-paint \
+  "$run_dir/item6-stack.bin" 0x20000000 > "$run_dir/item6-stack.json"
+sha256sum "$run_dir/item6-stack.bin" "$run_dir/item6-ccm.bin" \
+  | tee "$run_dir/item6-dumps.sha256"
+```
+
+Soak first: reproduce the item 5 load (continuous `401`-point
+sweep, display refresh, CDC traffic including a `capture`, SD
+saves, a modal dialog open/close) for at least the item 5 counting
+window, then halt and dump. A reset before the dump repaints the
+stack and voids the item. Expected: `paint_exhausted` is `false`
+and `used_bytes` does not exceed the `bound.py` bound recorded by
+that day's `check-embassy` run for this ELF; report the exact
+unused tail. CCM readback: while halted, write a test pattern into
+the spare CCM tail between `__ccmram_graph_end__` and
+`0x10002000` only (never into `GRAPH` itself while the app state
+matters), read it back byte-identical, restore zeros, resume, and
+confirm the display still updates (the running proof that `GRAPH`
+in CCM is CPU-readable/writable; no DMA master reaches CCM,
+`link_f303.x:29`). Two CCM dumps around a screen change should
+differ only where plot content changed. Artifacts: symbol listing,
+both raw dumps with digests, the `stack-paint` JSON, the SWD
+session log, and the soak transcript. Blocked today on: both
+blockers, plus an ST-Link at the bench.
+
+#### Item 7 — Save-while-sweeping flash-erase stall vs the 100 ms USB contract (plan line 296)
+
+Single-bank flash erase stalls instruction fetch for every context
+while a `save` erases its pages, and how that multi-page stall
+interacts with the `100 ms` USB stall contract is the open
+hardware question (`FEASIBILITY.md:473-479,496-499`). Use one
+scratch slot named in the authorization (§9.1 row 2); the storage
+layout and slot addresses are at §1.3.
+
+Procedure: (1) start a continuous `401`-point sweep with the
+display live; (2) over CDC, start a large reply (`capture`), hold
+the host reader as in item 2 so the `100 ms` bound is engaged,
+then issue `save <scratch>` and `saveconfig` in that state,
+timestamping every host-side send and receive; (3) release the
+reader, then require: the next `info` replies normally, `data 0`
+returns `401` finite pairs (§3.2 item 1), the saved slot recalls
+cleanly, and a DFU readback of `0x08023800..0x08040000` (fresh
+attempt dir, §2.3) differs from the pre-run storage slice only in
+the scratch slot and config pages (magic and checksums per §3.5
+item 1); (4) repeat with the reader flowing normally. Expected:
+no hang in either variant; during the stall the reply-discard
+behavior of §6 item 1 still holds (discard, do not wedge), the
+sweep and audio path recover after the erase (the dma-recovery
+behavior §3.3 models), and the measured erase stall duration is
+recorded against the `100 ms` bound either way — a stall longer
+than `100 ms` is a measured finding to record, and it fails the
+item only if it also wedges the console, loses the save, or
+corrupts post-save sweep data. Artifacts: timestamped transcripts
+of both variants, the pre/post storage slices with digests and
+their byte-diff summary, and the post-save `data 0` capture.
+Blocked today on: both blockers. No repo command drives this
+today; the transcript discipline above is the procedure.
+
+#### Item 8 — OSLT accuracy vs stock C + 10-minute viewer idle (plan line 297)
+
+Follow §3.2 items 1-3 exactly, substituting the Embassy image for
+the retained Rust image: same unit, reference plane, cables and
+torque; calibrate stock C first (identified by the §2.2/§2.3
+prefix check) and Embassy after, across the same bands including
+the harmonic threshold; measure the independent check standards
+with repeated connections. Expected: `cal` reports
+`load isoln Es Er Et cal'ed` on both (§3.2 item 2), and calibrated
+`|S11|`, `|S21|`, and S21 phase-vs-delay agree inside the per-band
+limits named before the run (§9.1 row 9). **Today no limits are
+agreed, so this item cannot pass even with hardware in hand until
+row 9 is filled**; T02 digital bounds must not be presented as RF
+tolerances (§3.2 item 3). Viewer idle: from the SD browser open a
+BMP screenshot and leave the viewer untouched for 10 minutes,
+then a TIFF for 10 minutes, each once with and once without CDC
+traffic during the wait (`COMPAT.md:38`); expected: the viewer is
+still responsive at the end of every wait (lever/touch exits
+cleanly, console replies during the with-traffic waits), because
+the pinned C hang at about 2 minutes in this loop is the failure
+being excluded. Artifacts: both firmwares' calibration state
+transcripts, the per-band capture sets (`scan`/`data` plus saved
+`.cal` identifiers), the check-standard results table against the
+named limits, standard/kit serials, and a viewer timing log
+(open time, traffic sent, exit time per wait). Blocked today on:
+both blockers, plus the §9.1 row 9 limits and identified OSLT
+standards at the bench.
+
+### 9.4 M9 readiness note — prepared, explicitly gated
+
+M9 (`EMBASSY-PORT-PLAN.md:304-312`) starts only after **all eight**
+items above pass in one recorded run **and** the full offline gate
+list passes (plan line 302: `tests/reference-c/run.sh check`,
+`tests/reference-c-h4-4837afc/run.sh check`, `tests/host/run.sh`,
+`tests/sim-models/check.sh`, `tests/target-emu/run`,
+`tests/host-sim/run check`, `rust/run check-embassy`), with the
+results recorded in `MATRIX.md` hardware cells and `INDEX.md`
+(plan lines 299-302). Nothing in this note authorizes starting
+any step early; the retained backend stays the shipping fallback
+until then (plan lines 27, 182-184). When the gate clears, M9
+takes these steps in this order:
+
+1. **Record, then tag.** Land the M8 results (this section's
+   results summary, `MATRIX.md` hardware cells, `INDEX.md`), then
+   tag the final commit on which the retained backend is still
+   intact and both gates are green (`rust/run check` and
+   `rust/run check-embassy`). Record the tag name and commit in
+   `INDEX.md`. The tag is the retained fallback's last known-good
+   point; make it before any deletion commit.
+2. **Remove H4 retained dependencies only.** Delete the H4 use of
+   the retained board code and linker; update `rust/boards/build.rs`,
+   `rust/.cargo/config.toml`, and `rust/run` for the surviving
+   paths (plan line 310). Keep every shared build script, source
+   file, and linker path the F072 headless build still needs
+   (plan line 307) — when in doubt, the clean-target proof in
+   step 4 decides, not judgement at deletion time.
+3. **Preserve both `c-baseline` modes.** No-argument mode keeps
+   supplying pinned `FatFs/ff.c` + `ffunicode.c` to the production
+   H4 build; the `chibios` argument keeps unpacking the RTOS for
+   the headless F072 build and reference oracles (plan line 308).
+   Deleting either mode is out of M9 scope.
+4. **Clean-target F072 headless rebuild proof.** From empty
+   `NANOVNA_C_BASELINE_CACHE` and a fresh `CARGO_TARGET_DIR` on
+   SSD3, run `./rust/run check-headless` and confirm the headless
+   ELF still builds and gates exactly as §8.2 records. This runs
+   after the H4 retirement edits, so it proves the shared pieces
+   survived.
+5. **Clean Embassy H4 rebuild + provenance.** With the same empty
+   caches, build the Embassy H4 instrument and verify the release
+   link map contains FatFs with zero ChibiOS or retained board
+   objects (plan line 312; `rust/checks/embassy-provenance.py`
+   inside `check-embassy` is the existing judge).
+6. **Full offline suite after retirement.** `rust/run check` (or
+   its post-retirement successor sequence), `rust/checks/c-source-guard`,
+   and `rust/checks/matrix` all pass on the retirement commit
+   (plan line 312), and the port docs (`ARCHITECTURE.md`,
+   `DECISION.md`, `MATRIX.md`, `INDEX.md`, the board README)
+   are updated in the same change set so no doc still describes
+   the retained H4 path as buildable.
+
+### 9.5 Close-out condition for this section
+
+Until a run under §9.1 exists, the correct status of every item
+above is **NOT RUN — blocked on `hw-h4-absent` and
+`hw-rust-write-auth`** (items 5 and 8 additionally on §9.1 rows 7,
+9 and 10). Offline evidence (`rust/run check-embassy`,
+`m8_bench.py --self-test`, the §1.4 preflight) must never be
+recorded as an M8 bench result, and no `MATRIX.md` hardware cell
+moves on the basis of this section. When a run completes, replace
+this status with the run record: date, unit serial, both image
+digests (stock backup and Embassy candidate), per-item artifacts
+under `$run_dir`, and per-item pass/fail against the bounds named
+in §9.1 — following the §8.4 entry format.
