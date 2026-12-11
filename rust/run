@@ -331,7 +331,14 @@ check_embassy() {
     else
         embassy_fail repoint-instrument_modal "instrument_stack.py --embassy modal scenarios failed on the Embassy instrument ELF (needs BOOT_PYTHON with unicorn): $(echo "${modal_out:-no ELF}" | tail -2)"
     fi
-    embassy_fail repoint-h4_touch "checks/h4_touch.py not run on the Embassy ELF: its scenario driver is retained-scheduling shaped (boot.run stop_at_instrument, Vector88/ChibiOS ports, BOOT_HEARTBEAT, two-stack paint); the register-level TouchModel may transfer but the driver needs an Embassy rewrite on the instrument_stack --embassy scheduling"
+    local touch_out
+    if [[ -n ${elf:-} && -f ${elf:-} ]] && touch_out=$("${BOOT_PYTHON:-python3}" -B checks/h4_touch.py "$elf" --embassy 2>&1); then
+        echo "$touch_out"
+        embassy_pass repoint-h4_touch "h4_touch.py --embassy ran on the Embassy instrument ELF: same TouchHardwareModel/stages/final judges and controls (6 ADC1_2 IRQs, mask-in-ISR by IER state, rearm per tap, modal taps, exact positions; PROD TIM3/ADC2 register model, DIRECT ring-seam console and MSP handler delivery)"
+    else
+        [[ -n ${touch_out:-} ]] && echo "$touch_out" | tail -20
+        embassy_fail repoint-h4_touch "h4_touch.py --embassy failed on the Embassy instrument ELF (needs BOOT_PYTHON with unicorn)"
+    fi
     # The one un-intercepted endpoint-level USB test (plan M2): bytes
     # through the real embassy-usb control machine and CDC-ACM data
     # endpoints over the Driver trait, plus the SPSC ring host tests.
