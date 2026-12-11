@@ -207,16 +207,18 @@ must be **<= 125,952 B**. Proposed starting split, from FEASIBILITY
 | RTC (L4) | 1,000 | see combined | 0 |
 | Flash port (L4) | 500 | see combined | 0 |
 | Clock/system/DFU (L4) | 800 | see combined | 0 |
-| Unassigned margin | 1,616 | — | 1,616 |
-| **Total** | **9,216** | | **1,616** |
+| SD storage (L8/M5) | 0 (already live via M4) | 0 | 0 |
+| Unassigned margin | 1,616 | — | 0 (now headroom, below) |
+| **Total** | **9,216** | | **0** |
 
 | Line | Value (B) |
 |---|---:|
 | Linked slice flash (P3 ELF, `size-report`) | 137,968 |
-| + remaining allowances | 1,616 |
-| = projection | 139,584 |
+| + remaining allowances | 0 |
+| = projection | 137,968 |
 | Ceiling | 139,584 |
-| Verdict (projection <= ceiling, slice <= 137,968 while 1,616 outstanding) | PASS at the owner-approved 5,824 B reserve (failed the original 135,168 B ceiling by 4,416 B; see below) |
+| Headroom (ceiling − projection) | 1,616 |
+| Verdict (projection <= ceiling, 0 B allowances after M5) | PASS at the owner-approved 5,824 B reserve (failed the original 135,168 B ceiling by 2,800 B; see below) |
 
 L4/M1 re-run (2026-12-10): the three L4 allowances above (2,300 B
 combined) are replaced by one measured release-link delta, because
@@ -374,6 +376,20 @@ SD/FatFs browser and save paths, and the LCD generic bodies,
 so removing them is a product change. `rust/run check-embassy`
 carries the 1,616 B figure and the 139,584 B ceiling and
 reports `p3-slice-arithmetic` PASS at this number.
+
+L8/M5 re-run (2026-12-10): storage had no allowance row because
+`SdCard`/`SdDisk`/C FatFs were already live in the instrument
+link via `vna-app` over the M4 `Spi` Hal type (map/nm show
+`disk_*`/`get_fattime`/`f_mount` from `vna-fatfs`, no retained
+glue symbols). `src/sd.rs` spells the scoped board construction
+(`Spi1Dma` + `BoardClock` + RTC fattime, `HWorkspace::storage()`
+split) and probe cases 1/17 exercise it, so the measured M5
+delta is **0 B**: linked stays **137,968 B**, remaining
+allowances are **0 B**, and the final driver P3 is
+137,968 <= 139,584 with **1,616 B headroom** to the ceiling.
+`rust/run check-embassy` now carries the 0 B allowance figure
+and runs `stack.py --embassy`/`h4_exfat.py --embassy` as
+`repoint-stack`/`repoint-h4_exfat`.
 
 #### P3 slice result (W1, 2026-12-10)
 

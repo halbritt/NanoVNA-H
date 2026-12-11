@@ -696,7 +696,7 @@ def embassy_boundary(path):
         print(f"embassy-boundary: PASS {line}")
     print(
         "embassy-boundary: NOT-RUN retained cases 5-7 I2C (L6 lane), "
-        "case 1 SD/FatFs modal stack (L8/M5), case 11 flash program "
+        "case 1 SD/FatFs modal stack (stack.py --embassy, L8/M5), case 11 flash program "
         "(DIRECT in boot.py --embassy), DAC CH1 (no Embassy user), "
         "CH4 enabled-during-audio and EXTI/ADC NVIC delivery timing "
         "(no IRQ model in Unicorn; priorities read back, handlers are "

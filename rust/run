@@ -115,11 +115,16 @@ check_embassy() {
         # fails loudly if the projection goes over the ceiling.
         # L7/M4 then landed SPI1+DMA and ADC/DAC/GPIO/EXTI,
         # replacing their 2,000 + 1,400 = 3,400 B allowances with
-        # the measured combined delta (board README). Combined
-        # remaining allowance is now only the 1,616 B unassigned
-        # margin, so the check below is linked + 1,616 <= 139,584 (owner-approved
-        # Q5 reserve cut 2026-12-10: 5,824 B reserve, DECISION rev 6 amendment)
-        # (linked <= 133,552). It fails loudly until that holds.
+        # the measured combined delta (board README). L8/M5 storage
+        # then measured a 0 B delta: SdCard/SdDisk/C FatFs were
+        # already live in the instrument link via vna-app over the
+        # M4 Spi type, and boards/.../src/sd.rs only spells that
+        # scoped construction for the probe. No allowances remain,
+        # so the check below is the final driver P3: linked alone
+        # <= 139,584 (owner-approved Q5 reserve cut 2026-12-10:
+        # 5,824 B reserve, DECISION rev 6 amendment). The 1,616 B
+        # unassigned margin is now plain headroom inside the
+        # ceiling, not an allowance. It fails loudly on growth.
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
@@ -129,10 +134,10 @@ check_embassy() {
             echo "check-embassy: $size_out"
             flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
             free=$(echo "$size_out" | sed -n 's/.*free below DFU \([0-9]*\) B.*/\1/p' | head -1)
-            if [[ -n $flash && -n $free ]] && (( flash + 1616 <= 139584 && flash <= 137968 && free >= 2048 )); then
-                embassy_pass p3-slice-arithmetic "linked flash $flash B + 1,616 B remaining allowances = $((flash + 1616)) B <= 139,584 B (5,824 B reserve, owner-approved 2026-12-10); $free B main SRAM free (P3 not fully passed: missing call shapes are named in the board README)"
+            if [[ -n $flash && -n $free ]] && (( flash <= 137968 && flash <= 139584 && free >= 2048 )); then
+                embassy_pass p3-slice-arithmetic "linked flash $flash B + 0 B remaining allowances = $flash B <= 139,584 B ceiling (5,824 B reserve, owner-approved 2026-12-10), headroom $((139584 - flash)) B; $free B main SRAM free (driver P3 final after M5; missing call shapes are named in the board README)"
             else
-                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the P3 arithmetic (slice <= 133,552 B with 1,616 B outstanding, >= 2,048 B free)"
+                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the final driver P3 (linked <= 139,584 B ceiling with 0 B allowances and <= 137,968 B measured at M5, >= 2,048 B free)"
             fi
             embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound runs below; Unicorn re-pointing still fails by name)"
         else
@@ -210,8 +215,32 @@ check_embassy() {
     else
         embassy_fail repoint-boundary "boundary.py --embassy failed or the size-probe ELF did not build (needs BOOT_PYTHON with unicorn)"
     fi
+    # M5 storage harnesses: re-pointed (checks/stack.py --embassy,
+    # checks/h4_exfat.py --embassy) on the same size-probe ELF,
+    # whose probe cases 1/17 run the SD modal through Spi1Dma.
+    # They print their own NOT-RUN items (retained two-stack
+    # depths; full-session exFAT evidence).
+    if [[ -f $probe_elf ]] && "${BOOT_PYTHON:-python3}" -B checks/stack.py --embassy "$probe_elf"; then
+        embassy_pass repoint-stack "stack.py --embassy ran on the size-probe Embassy ELF (FAT12 SD modal via Spi1Dma, ACMD41 10 ms retry, MSP paint high-water within .stack)"
+    else
+        embassy_fail repoint-stack "stack.py --embassy failed or the size-probe ELF did not build (needs BOOT_PYTHON with unicorn)"
+    fi
+    if [[ -f $probe_elf ]] && "${BOOT_PYTHON:-python3}" -B checks/h4_exfat.py --embassy "$probe_elf"; then
+        embassy_pass repoint-h4_exfat "h4_exfat.py --embassy ran on the size-probe Embassy ELF (LFN write/remount/verify/unlink on FAT12/FAT32/exFAT via Spi1Dma)"
+    else
+        embassy_fail repoint-h4_exfat "h4_exfat.py --embassy failed or the size-probe ELF did not build (needs BOOT_PYTHON with unicorn)"
+    fi
+    # M5 hook provenance: the instrument ELF must carry the FatFs
+    # C hooks from vna-fatfs itself and no retained/ChibiOS glue
+    # symbols (zero libretained.a objects in the Embassy link).
+    if [[ -n ${elf:-} && -f ${elf:-} ]] && "$arm_bin/arm-none-eabi-nm" "$elf" > "$CARGO_TARGET_DIR/.l8-nm.$$" 2>/dev/null && grep -q ' T disk_initialize$' "$CARGO_TARGET_DIR/.l8-nm.$$" && grep -q ' T get_fattime$' "$CARGO_TARGET_DIR/.l8-nm.$$" && ! grep -Eq ' (chThd|chSys|_port_|vna_stream_|vna_cdc_connected)' "$CARGO_TARGET_DIR/.l8-nm.$$"; then
+        embassy_pass retained-objects "instrument ELF exports disk_*/get_fattime (vna-fatfs bindings) and contains no ChibiOS/retained glue symbols (chThd*/chSys*/_port_*/vna_stream_*)"
+    else
+        embassy_fail retained-objects "instrument ELF missing vna-fatfs hook exports or contains retained/ChibiOS glue symbols (libretained.a must contribute zero objects)"
+    fi
+    rm -f "$CARGO_TARGET_DIR/.l8-nm.$$"
     # Linked Unicorn harnesses: still hooked to ChibiOS symbols today.
-    for harness in stack instrument_stack instrument_flash instrument_rf h4_exfat h4_touch; do
+    for harness in instrument_stack instrument_flash instrument_rf h4_touch; do
         if [[ -f boards/nanovna-h4-embassy/Cargo.toml ]] && grep -qi embassy "checks/$harness.py"; then
             embassy_fail "repoint-$harness" "checks/$harness.py mentions Embassy but this verb does not yet run it on the Embassy ELF; wire it (L9 queued item)"
         else
