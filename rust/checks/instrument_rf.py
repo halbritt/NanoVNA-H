@@ -6,8 +6,38 @@ from pathlib import Path
 
 from boot import TIMER
 from boundary import I2c
+from instrument_flash import load_oracle
 
 SYNTH, CODEC = 0x60, 0x18
+
+# AppState layout, derived from the Embassy full-DWARF pair
+# (CARGO_PROFILE_RELEASE_DEBUG=2 build of nanovna-h4-embassy
+# --features instrument, readelf --debug-dump=info, 2026-12-11):
+# AppState<401> byte_size 22812 with sweep_mode@0, capture@1,
+# dma_recovery@5, props@28, config@16280, measured@16396;
+# Properties<401> byte_size 16252 (power@31, calibration_power@32,
+# calibration_data@208, checksum@16248); Config byte_size 116
+# (mode@20, bandwidth@26, band_mode@108); DmaRecovery Idle=0,
+# DisplayGrid=1, FrozenGrid=2, Verify=3.  The within-record offsets
+# match the C-oracle layout-F303.vec used by instrument_flash, so
+# PROPS_SIZE comes from that oracle and the two nm symbols the
+# Embassy link already exports (T13_APP, and config as the
+# `.set config, T13_APP + CONFIG_OFFSET` alias in main_arm.rs)
+# must satisfy config - T13_APP == 28 + PROPS_SIZE; the classes
+# below assert it instead of assuming the retained addresses.
+PROPS_SIZE = load_oracle()[1]["properties_t"][1]
+APP_PROPS_OFFSET = 28
+
+
+def app_layout(symbols):
+    """(T13_APP, config, properties) addresses, layout-checked."""
+    app, config = symbols["T13_APP"], symbols["config"]
+    assert config - app == APP_PROPS_OFFSET + PROPS_SIZE, (
+        f"AppState layout changed: config-T13_APP={config - app}, "
+        f"expected props@{APP_PROPS_OFFSET} + {PROPS_SIZE} B record "
+        "(re-derive from the DWARF pair, see header comment)"
+    )
+    return app, config, app + APP_PROPS_OFFSET
 
 
 class RfBus(I2c):
@@ -71,12 +101,9 @@ class RfBus(I2c):
 class RfRecovery:
     def __init__(self, bus, symbols, card):
         self.bus = bus
-        self.config = symbols["config"]
-        self.app = symbols["T13_APP"]
+        self.app, self.config, self.properties = app_layout(symbols)
         self.card = card
         self.save_notices = 0
-        # AppState places the aligned H4 Properties record immediately before Config.
-        self.properties = self.config - 16252
         self.calibration = None
         fixture = (
             Path(__file__).resolve().parents[2]  # c-source-guard: allow (checked-in RF/DMA JSON fixture only)
@@ -139,7 +166,7 @@ class RfRecovery:
         print(f"H4 CLK1 register decode: {actual:.0f} Hz, drive bits {drive}", flush=True)
 
     def calibration_snapshot(self):
-        image = self.bus.uc.mem_read(self.properties, 16252)
+        image = self.bus.uc.mem_read(self.properties, PROPS_SIZE)
         return (
             bytes(image[12:20]), bytes(image[32:33]), bytes(image[34:38]),
             bytes(image[208:-4]), bytes(self.bus.uc.mem_read(self.config + 26, 2)),
@@ -148,7 +175,7 @@ class RfRecovery:
     def seed_calibration(self):
         # Seal a valid slot at the native H4 address. The actual recall command
         # must install it, including all five 401-point coefficient arrays.
-        image = bytearray(self.bus.uc.mem_read(self.properties, 16252))
+        image = bytearray(self.bus.uc.mem_read(self.properties, PROPS_SIZE))
         struct.pack_into("<5I", image, 0, 0x434f4e54, 10_000_000, 12_000_000, 9_000_000, 13_000_000)
         struct.pack_into("<H", image, 26, 21)
         image[32] = 2
@@ -386,9 +413,7 @@ class RfPower:
 
     def __init__(self, bus, symbols, case):
         self.bus = bus
-        self.app = symbols["T13_APP"]
-        self.config = symbols["config"]
-        self.properties = self.config - 16252
+        self.app, self.config, self.properties = app_layout(symbols)
         self.case = case
         self.audio = False
         self.pass_number = -1
