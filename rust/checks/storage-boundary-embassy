@@ -132,7 +132,8 @@ if [[ -f $probe/positive.elf ]]; then
     }
     check GRAPH         "$(addr GRAPH)"         10000000
     check __stack_base__ "$(addr __stack_base__)" 20000000
-    check __stack_end__  "$(addr __stack_end__)"  20001000
+    # 0x20000000 + the M6 P4 stack size 0xe18 (3,608 B) in link_f303.x.
+    check __stack_end__  "$(addr __stack_end__)"  20000e18
     check __ram0_end__   "$(addr __ram0_end__)"   20009ffc
     spi=$(addr spi_buffer)
     if [[ $spi == 2000* && $spi != 1000* ]]; then

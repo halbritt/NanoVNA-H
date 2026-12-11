@@ -55,10 +55,14 @@ PROVIDE(SysTick = DefaultHandler);
 PROVIDE(DefaultHandler = DefaultHandler_);
 PROVIDE(HardFault = HardFault_);
 
-/* Stack size is a P4 output (bound.py on the Embassy ELF + >= 256 B,
-   plan section 3.1). 4 KiB is the generous placeholder from plan
-   section 3.3; override with --defsym=__stack_size__=0x.... */
-PROVIDE(__stack_size__ = 0x1000);
+/* Stack size is the P4 output, re-derived at M6 on the full
+   instrument ELF (rust/checks/size/stack/h4-embassy.toml header):
+   bound.py single-MSP bound 3,352 B + 256 B margin = 3,608 B,
+   8-byte aligned (plan section 3.1).  Re-derive with bound.py
+   when its profile stops on a stale entry; do not edit this
+   number by hand.  Override with --defsym=__stack_size__=0x....
+   only for what-if links. */
+PROVIDE(__stack_size__ = 0xe18);
 
 SECTIONS
 {
