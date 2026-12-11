@@ -29,6 +29,13 @@ build() {
     cargo build --locked --release --target "$1" --package "$2"
 }
 
+# M7 offline default H4 build: Embassy instrument ELF. The retained
+# build-h4 verb below is unchanged and stays the shipping fallback
+# until M8 (plan M7/M9, DECISION rev6).
+build_h4_embassy() {
+    cargo build --locked --release --target "$h4" -p nanovna-h4-embassy --features instrument "$@"
+}
+
 build_headless() {
     cargo build --locked --release --target "$h" -p nanovna-h --features headless "$@"
 }
@@ -36,8 +43,11 @@ build_headless() {
 sizes() {
     build "$h" nanovna-h
     build "$h4" nanovna-h4
+    build_h4_embassy
     checks/size-report "$CARGO_TARGET_DIR/$h/release/nanovna-h" "$arm_bin" --package nanovna-h --target "$h" --features '(none)' --linker-kind retained-lld
     checks/size-report "$CARGO_TARGET_DIR/$h4/release/nanovna-h4" "$arm_bin" --package nanovna-h4 --target "$h4" --features '(none)' --linker-kind retained-lld
+    # M7: Embassy H4 is the offline default H4 size; retained above stays.
+    checks/size-report "$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy" "$arm_bin" --package nanovna-h4-embassy --target "$h4" --features instrument --linker-kind retained-lld
 }
 
 # Embassy gate (plan M6, EMBASSY-PORT-PLAN.md): runs every Embassy-related
@@ -55,6 +65,14 @@ check_embassy() {
     embassy_fail() { echo "check-embassy: FAIL $1 - $2"; fail=1; }
     embassy_pass() { echo "check-embassy: PASS $1 - $2"; }
     retained_pass() { echo "check-embassy: RETAINED-PASS $1 - $2 (retained backend, not Embassy evidence)"; }
+
+    # Same Unicorn-python fallback as checks/instrument-images, so the
+    # M7 default `check` keeps working where only the cache venv has
+    # Unicorn. An explicit BOOT_PYTHON always wins.
+    if [[ -z ${BOOT_PYTHON:-} ]] && ! python3 -c 'import unicorn' >/dev/null 2>&1 && [[ -x $HOME/.cache/nanovna-rust-feasibility/link-probe/venv/bin/python ]]; then
+        BOOT_PYTHON=$HOME/.cache/nanovna-rust-feasibility/link-probe/venv/bin/python
+        export BOOT_PYTHON
+    fi
 
     echo "check-embassy: Embassy H4 gate; degraded/missing pieces FAIL by name below"
 
@@ -246,6 +264,14 @@ check_embassy() {
         embassy_fail retained-objects "instrument ELF missing vna-fatfs hook exports or contains retained RTOS glue symbols (libretained.a must contribute zero objects)"
     fi
     rm -f "$CARGO_TARGET_DIR/.l8-nm.$$"
+    # M7 provenance exit: release link map must name zero objects from
+    # ChibiOS/libretained.a/usbcfg/retained glue; pinned FatFs archive
+    # is copied + SHA-256-recorded beside the ELF.
+    if [[ -n ${elf:-} && -f ${elf:-} ]] && python3 -B checks/embassy-provenance.py "$elf" "$CARGO_TARGET_DIR" "$arm_bin"; then
+        embassy_pass link-map-provenance "release link map (boards/nanovna-h4-embassy/build.rs --Map) names zero retained-backend objects; pinned libfatfs.a copied and SHA-256-recorded beside the ELF (<elf>.libfatfs.a, <elf>.provenance)"
+    else
+        embassy_fail link-map-provenance "embassy-provenance.py failed: link map missing, retained-backend object present, or FatFs archive not a link input (plan M7 exit)"
+    fi
     # M6 linked instrument scenarios on the Embassy instrument ELF
     # (checks/instrument_stack.py --embassy): production boot and
     # step loop, console over the USB ring seams (DIRECT), audio/TIM2
@@ -408,6 +434,7 @@ case "${1:-}" in
             "$python" -B checks/headless_interop.py "$image"
         ;;
     build-h4) build "$h4" nanovna-h4 ;;
+    build-h4-embassy) build_h4_embassy ;;
     size) sizes ;;
     size-probes) size_probes ;;
     stack|boundary)
@@ -464,7 +491,10 @@ PYMAP
         ;;
     matrix) checks/matrix ;;
     usb-p1) "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py && "${BOOT_PYTHON:-python3}" -B checks/usb_p1.py verify-pinned ;;
-    check) checks/c-source-guard; checks/matrix; host_test; size_probes; sizes; checks/instrument-images ;;
+    # M7: default offline gate. Retained sequence first, unchanged,
+    # then the Embassy H4 gate beside it. Retained stays the shipping
+    # fallback until M8; check-embassy alone runs only the second half.
+    check) checks/c-source-guard; checks/matrix; host_test; size_probes; sizes; checks/instrument-images; check_embassy ;;
     check-embassy) check_embassy ;;
-    *) echo "usage: rust/run {test|build-h|build-headless|check-headless|build-h4|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|negative-embassy|boot|instrument|matrix|usb-p1|check|check-embassy}" >&2; exit 2 ;;
+    *) echo "usage: rust/run {test|build-h|build-headless|check-headless|build-h4|build-h4-embassy|size|size-probes|e1|e1-h4|plain|stack|boundary|transport|negative|negative-embassy|boot|instrument|matrix|usb-p1|check|check-embassy}" >&2; exit 2 ;;
 esac

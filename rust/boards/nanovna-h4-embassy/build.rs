@@ -38,5 +38,12 @@ fn main() {
         // spi_buffer (rust/boards/build.rs:194-195).
         println!("cargo::rustc-link-arg-bin=nanovna-h4-embassy=-uspi_buffer");
         println!("cargo::rustc-link-arg-bin=nanovna-h4-embassy=-uaudio_dma");
+        // M7 provenance: emit the release link map beside the build
+        // script outputs so checks/embassy-provenance.py can prove
+        // zero retained/ChibiOS objects in the Embassy link.
+        println!(
+            "cargo::rustc-link-arg-bin=nanovna-h4-embassy=--Map={}",
+            out.join("firmware.map").display()
+        );
     }
 }
