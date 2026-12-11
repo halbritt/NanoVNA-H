@@ -52,6 +52,25 @@ At `29b112e3`, both host workflows passed on Archon unit 400. The linked F072 re
 
 **Host software reference.** LibreVNA supplies working examples of S11 Touchstone export and a host-driven open/short/load sequence. The F072 client implements the export today. [LibreVNA trace export](https://github.com/jankae/LibreVNA/blob/e21e2fe218b7cc61dca85f3897a945711118389d/Documentation/UserManual/SCPI_Examples/export_s11_s1p_csv.py) · [LibreVNA calibration example](https://github.com/jankae/LibreVNA/blob/e21e2fe218b7cc61dca85f3897a945711118389d/Documentation/UserManual/SCPI_Examples/S11_calibration.py)
 
+### F072 momentary rocker and proposed calibration controls
+
+The operator reports that the lever on unit 400 springs back to center and moves left and right with the screen upright. The F072 schematics from Rev 3.4.2 through Rev 3.7 identify SW2 as K1-1502SA. On the Rev 3.7 drawing, common C connects to VDD through R5. The two direction contacts go to PA1 and PA3, and inward push T goes to PA2. The board enables input pull-downs. A press therefore has both a contact closure and a release. The exact PCB revision and switch suffix fitted to unit 400 are unverified. [Rev 3.4.2 schematic](../../doc/Schematic_nanovna-H_REV3_4_2.pdf) · [Rev 3.7 schematic](../../doc/Schematic_nanovna_H_REV3_7.pdf) · [F072 pin definitions and pull-downs](../../NANOVNA_STM32_F072/board.h)
+
+HRO's drawing for the K1-1502SA-01 variant shows a spring, lever travel of ±25°, and a separate inward push with 0.9 ± 0.1 mm travel. It gives nominal operating forces of 70 gf for the lever and 200 gf for the push. That difference favors light nudges for browsing and a deliberate press for committing an action. The stock NanoVNA menu already moves a visible highlight in both directions and invokes the selected item on a press. Its input code uses 20 ms for debounce and distinguishes a held direction after 500 ms. Those are firmware timings. Bounce on the installed switch has not been measured. [HRO mechanical drawing, variant -01](https://www.lcsc.com/datasheet/C145915.pdf) · [Stock menu and button handling](../../ui.c) · [NanoVNA user guide, Basic operations](../../doc/NanoVNA%20User%20Guide_20190711.pdf)
+
+**Interaction proposed for the next panel build.** On the installed calibration build (`5dd4a16c`), a left edge cancels the whole session, while right means next job, previous standard, next slot, or back, depending on the page. The input handler filters successive edges on the same contact within 35 ms. It does not establish a debounced neutral state between actions. [Installed wizard](https://github.com/halbritt/NanoVNA-H/blob/5dd4a16c/rust/boards/nanovna-h/calibration_ui.rs#L168-L230) · [Installed input handler](https://github.com/halbritt/NanoVNA-H/blob/5dd4a16c/rust/boards/nanovna-h/headless.rs#L210-L238)
+
+| Screen | What the operator sees and does |
+|---|---|
+| Measurement | Keep the established one-nudge run and hold shortcuts. The LCD shows the latched acquisition state after the lever returns to neutral. A center click opens the calibration menu. |
+| Calibration menu | Show S11, S11 + S21, Recall slot and Exit with a visible highlight. One left or right nudge moves one item. A center click activates it. |
+| Standard | For example, show **2 of 3 · Port 1 · Connect SHORT** with **Measure** highlighted and **Previous** and **Cancel** available. The operator changes the connector, then clicks once. Show acquisition in progress. Advance only on success. A failed step offers Retry and keeps earlier captures. Cancel after a capture offers a choice to continue or discard. |
+| Slot and save | Browse slots in either direction. Show the slot number and whether it contains data. For an occupied slot, show **Replace slot N?** with **Back** initially selected. Writing requires selecting Replace and clicking again. |
+
+Treat a physical gesture as one action across screen transitions. Debounce the contacts, accept one clean actuation, and rearm after a stable neutral interval. An ambiguous side-plus-center actuation should leave the current selection and data intact. Use discrete steps for this short menu. Keep the existing center-held-at-power-on bootloader gesture separate from runtime input.
+
+Bench acceptance on unit 400 should include a quick nudge, a held nudge, a center click held through a screen change, a release with contact bounce, and an off-axis center press. Check that each clean gesture acts once, that a held or ambiguous gesture cannot collect the next standard or confirm an overwrite, and that backing out preserves the saved slot. Replay the same input traces against the linked F072 release before testing with RF standards.
+
 ## 1. Repository & C Firmware Inventory
 
 ### 1.1 C Firmware Sources, Build System, & RTOS Tree
