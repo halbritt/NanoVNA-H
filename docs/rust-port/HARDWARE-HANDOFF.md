@@ -741,7 +741,7 @@ with no electrical delay or transmission offset. A sweep on the stored
 grid reported calibration active and interpolation off. The client and
 independent scikit-rf reader recovered all 101 device-reported frequencies
 and S11 values exactly from the wire capture for request 32673. The maximum
-differences from the archived stock sweep were 6.98e-5 for S11 and 4.72e-5
+differences from the archived stock sweep were 6.97e-5 for S11 and 4.71e-5
 for S21. The fixture was unidentified. The candidate passed the 600 Hz,
 2 GHz and calibrated-range checks, timeout/reopen and pipelined BUSY checks.
 The first post-install acquisition was lost when the capture script consumed
@@ -756,6 +756,21 @@ the three boots were 2.89e-5 (S11) and 1.63e-5 (S21) against the repeat
 medians, and 2.74e-5 (S11) and 2.17e-5 (S21) against the wide scan's first
 point. All twelve comparisons passed the 2e-4 limit. Raw samples and summaries
 are in `boot-{1,2,3}-raw.json` and `boot-{1,2,3}.json` in the run directory.
+
+**Powered USB cable disconnect, B3 passed.** During a 101-point sweep the
+operator pulled the cable while leaving the power switch on. The Python
+client raised a transport error and returned no partial sweep. Archon
+observed the serial device disappear. After reconnection, HELLO succeeded
+and a nine-point 1–5 MHz sweep returned the expected frequencies, without
+a power cycle. The CLI then confirmed slot 0 and rejected each invalid
+sweep with exit 1 and empty stdout. See `cable-result-2.txt` and
+`after-cable-status.json` in the run directory.
+
+**RF fixture work outstanding.** The stock comparison uses the archived
+trace. A contemporaneous stock/headless pair on an identified, unchanged
+fixture and a comparison with characterized check standards remain open.
+Record standards, reference values, cables and reference plane before claiming
+absolute RF accuracy. The unit was left running headless firmware.
 
 Use the following checks for subsequent bench qualification.
 1. **Wire `v1` version & calibrated dual-channel sweeps (with `nanovna-serial` wheel in clean Python `>= 3.10` venv, exclusive CDC port):**
