@@ -69,6 +69,8 @@ pub fn run_loop() -> ! {
 #[inline(never)]
 fn run_case(board: &mut Board, case: u32) -> bool {
     match case {
+        1 => sd_modal(board, b"E5STACK.BIN"),
+        17 => sd_modal(board, b"LongNameEmbassy.txt"),
         2..=4 => spi_check(board, case),
         8 => input_check(board),
         9 => {
@@ -114,6 +116,84 @@ fn run_case(board: &mut Board, case: u32) -> bool {
         }
         _ => false,
     }
+}
+
+// Retained modal file_command (stack_probe.rs:86-140) without the
+// CDC console feed: mount -> write 953 B -> sync -> read back from
+// offset 101 -> directory check -> unlink, through the M5 board
+// wiring (src/sd.rs) over the real Spi1Dma. Case 17 repeats it with
+// a long file name, then remounts and reads it back before the
+// unlink, so the LFN directory entries are re-parsed cold.
+#[inline(never)]
+fn sd_modal(board: &mut Board, file: &[u8]) -> bool {
+    use vna_fatfs::{FileInfo, OpenMode};
+    let mut card = vna_drivers::sd::SdCard::c_compat();
+    let write_once = |board: &mut Board, card: &mut vna_drivers::sd::SdCard| {
+        crate::sd::with_mounted(
+            &mut board.workspace.storage(),
+            card,
+            &mut board.spi,
+            |mounted, disk| {
+                let (volume, buf) = mounted.split();
+                let data = &mut buf[..953];
+                for (i, byte) in data.iter_mut().enumerate() {
+                    *byte = i as u8;
+                }
+                let mut written = Ok(0);
+                volume.with_file(
+                    disk,
+                    file,
+                    OpenMode::READ_WRITE_CREATE_ALWAYS,
+                    &mut |f| {
+                        written = f.write(data).and_then(|n| f.sync().map(|()| n));
+                    },
+                )??;
+                Ok(written? == data.len())
+            },
+        )
+    };
+    if write_once(board, &mut card) != Ok(true) {
+        return false;
+    }
+    // Second mount (a fresh disk_initialize): read back, verify the
+    // directory entry, unlink. For the 8.3 case this is the same
+    // mount the retained probe verifies in; splitting it proves
+    // remount for both cases.
+    crate::sd::with_mounted(
+        &mut board.workspace.storage(),
+        &mut card,
+        &mut board.spi,
+        |mounted, disk| {
+            let (volume, buf) = mounted.split();
+            let data = &mut buf[..953];
+            data.fill(0xA5);
+            let mut read = Ok(0);
+            volume.with_file(disk, file, OpenMode::READ, &mut |f| {
+                read = f.seek(101).and_then(|()| f.read(data));
+            })??;
+            let n = read?;
+            if n != 852
+                || data[..n]
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &b)| b != (i + 101) as u8)
+            {
+                return Ok(false);
+            }
+            let mut dir = volume.opendir(disk, b"")?;
+            let mut info = FileInfo::default();
+            let mut found = false;
+            while dir.read_next(disk, &mut info)? {
+                if info.name_bytes() == file && info.size == 953 {
+                    found = true;
+                    break;
+                }
+            }
+            dir.close(disk)?;
+            volume.unlink(disk, file)?;
+            Ok(found)
+        },
+    ) == Ok(true)
 }
 
 // Retained input_check (stack_probe.rs:49), with pending bits

@@ -30,6 +30,9 @@ pub mod clock;
 pub mod gpio;
 #[cfg(target_arch = "arm")]
 pub mod spi;
+/// M5 storage (L8): scoped SdDisk over Spi1Dma + RTC fattime.
+#[cfg(target_arch = "arm")]
+pub mod sd;
 #[cfg(target_arch = "arm")]
 pub mod adc;
 #[cfg(target_arch = "arm")]
