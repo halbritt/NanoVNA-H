@@ -248,6 +248,37 @@ def saved_calibration(image, version):
     rtc_slot_selection(image, storage, start, stop, count)
 
 
+def panel_controls(dev, client):
+    # A host scan selects the local grid and returns the panel to HOLD.
+    check_rows(client.sweep(1_000_000, 2_000_000, 2), 1_000_000, 2_000_000, 2, SCAN_GAMMAS)
+    dev.until_output()
+    hold = bytes.fromhex("8260")
+    run = bytes.fromhex("0364")
+    assert dev.band_colors[-1] == hold, dev.band_colors
+
+    def rocker(channel):
+        dev.interrupt("handle_button_interrupt", channel, 6)
+
+    dev.uc.mem_write(dev.syms["USBD1"], bytes(1))  # remove USB_ACTIVE
+    before = dev.irqs
+    rocker(3)
+    for _ in range(4):
+        dev.until_output()
+    assert dev.band_colors[-1] == run and dev.irqs > before and not dev.tx
+    rocker(1)
+    dev.until_output()
+    stopped = dev.irqs
+    dev.until_output()
+    assert dev.band_colors[-1] == hold and dev.irqs == stopped and not dev.tx
+    rocker(3)
+    dev.until_output()
+    dev.reconnect()
+    check_rows(client.sweep(1_000_000, 2_000_000, 2), 1_000_000, 2_000_000, 2, SCAN_GAMMAS)
+    dev.until_output()
+    assert dev.band_colors[-1] == hold
+    print("F072 LCD HOLD/RUN and both rocker directions passed with USB disconnected; host scan recovered.")
+
+
 def run(image, version):
     rom_recovery(image)
     print("Reset handed off to the F072 ROM vector with both DFU magic and lever press/release.")
@@ -306,6 +337,7 @@ def run(image, version):
         sent = frames(dev.in_frames[at:])
         assert [r.kind for r in sent] == [Message.HELLO, Message.SWEEP, Message.SWEEP]
         assert len({r.request_id for r in sent}) == 3
+    panel_controls(dev, client)
     usage = dev.stack_use()
     assert usage["PSP"] <= 1792 and usage["MSP"] <= 640 and dev.exception_depth <= 1792
     print(f"Malformed, truncated, CRC, BUSY, RF NACK, stalled DMA, short write and reconnect checks passed. "

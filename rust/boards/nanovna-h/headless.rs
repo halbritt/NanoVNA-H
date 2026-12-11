@@ -1,10 +1,13 @@
 //! USB-controlled F072 instrument. The normal panel firmware has a separate entry point.
+#[path = "panel.rs"]
+mod panel;
 use super::{State, T13_APP, audio};
 use crate::{
     Board, BoardClock,
-    peripherals::{I2cPort, System, Usb},
+    peripherals::{I2cPort, Input, Inputs, System, Usb},
 };
 use core::sync::atomic::Ordering;
+use panel::{Mode, Panel};
 use vna_app::Audio;
 use vna_core::{
     app::{PlotHooks, SettingsHooks, capture, sweep_mask},
@@ -17,7 +20,7 @@ use vna_drivers::{
     si5351::{BandMode, DriveStrength, Si5351, Target, sweep_start_delay},
     tlv320aic3204::{Channel, Tlv320Aic3204},
 };
-use vna_hal::{Cdc, Monotonic, SystemControl, Ticks};
+use vna_hal::{Cdc, EdgeEvent, InputEdges, Monotonic, SystemControl, Ticks};
 
 const _: () = assert!(vna_app::VERSION.len() + 2 <= wire::MAX_PAYLOAD);
 const WRITE_TIMEOUT: Ticks = Ticks::from_ms(100);
@@ -153,6 +156,9 @@ impl Link {
 }
 
 struct Radio {
+    panel: Panel,
+    inputs: Inputs,
+    local_running: bool,
     link: Link,
     synth: Si5351,
     i2c: I2cPort,
@@ -189,7 +195,47 @@ impl Radio {
         self.link.send(wire::CAL_STATUS_REPLY, id, 18);
     }
 
+    fn rocker(&mut self) {
+        while let Some(event) = self.inputs.poll() {
+            match event {
+                EdgeEvent::Edge {
+                    input: Input::Lever1,
+                    ..
+                }
+                | EdgeEvent::Overflow => {
+                    self.local_running = false;
+                    self.panel.mode(Mode::Hold);
+                }
+                EdgeEvent::Edge {
+                    input: Input::Lever2,
+                    ..
+                } => {
+                    self.local_running = true;
+                    self.panel.mode(Mode::Run);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Service USB and the rocker between local points, including with no host attached.
+    fn local_point(&mut self, state: &mut State) {
+        if self.fault {
+            self.initialize();
+        }
+        let mask = state.reacquire_mask();
+        if !self.fault && sweep::sweep(state, self, true, mask) {
+            self.panel.measurement(state);
+        } else if self.fault || state.sweep_point() == 0 {
+            self.local_running = false;
+            self.panel.mode(Mode::Fault);
+        }
+        self.system.idle();
+    }
+
     fn scan(&mut self, state: &mut State, id: u16, grid: Grid) {
+        self.local_running = false;
+        self.panel.mode(Mode::Host);
         self.last_scan_mask = 0;
         self.last_scan_id = id;
         if self.fault {
@@ -198,6 +244,7 @@ impl Radio {
         let channels = sweep_mask::CH0_MEASURE | sweep_mask::CH1_MEASURE;
         let required = capture::CH0 | capture::CH1 | capture::FROZEN;
         if self.fault || state.acquisition_unavailable() {
+            self.panel.mode(Mode::Fault);
             self.link.error(id, Error::Acquisition);
             return;
         }
@@ -213,7 +260,10 @@ impl Radio {
         {
             self.last_scan_mask = mask;
             self.link.measurements(id, state, grid.points);
+            self.panel.mode(Mode::Hold);
+            self.panel.measurement(state);
         } else {
+            self.panel.mode(Mode::Fault);
             self.link.error(id, Error::Acquisition);
         }
     }
@@ -238,7 +288,10 @@ impl Instrument<H_POINTS> for Radio {
         false
     }
     fn rf_failed(&self) -> bool {
-        self.fault || !self.link.connected()
+        self.fault || (!self.local_running && !self.link.connected())
+    }
+    fn yield_after_point(&self) -> bool {
+        self.local_running
     }
     fn set_frequency(&mut self, hz: u32, power: u8) -> u32 {
         match self.synth.set_frequency(
@@ -274,7 +327,9 @@ impl Instrument<H_POINTS> for Radio {
     fn draw_progress(&mut self, _: &mut State, _: u16, _: u16) {}
     fn erase_progress(&mut self, _: &mut State, _: u16) {}
     fn poll_console(&mut self, _: &mut State) -> bool {
-        self.link.busy();
+        if !self.local_running {
+            self.link.busy();
+        }
         false
     }
     fn idle(&mut self) {
@@ -313,6 +368,14 @@ fn boot(state: &mut State) -> Radio {
     audio::install(&mut board);
     unsafe { crate::vna_start_console() };
     let mut radio = Radio {
+        panel: Panel::new(
+            board.pins.lcd_reset,
+            board.spi,
+            storage.last_slot(),
+            state.props.calibration_status & vna_core::cal::APPLY != 0,
+        ),
+        inputs: board.inputs,
+        local_running: false,
         synth: Si5351::new(
             BandMode::from_raw(state.config.band_mode.into()),
             state.config.crystal_frequency,
@@ -350,6 +413,7 @@ extern "C" fn vna_rust_main() -> ! {
     loop {
         assert!(unsafe { crate::vna_stack_guards() });
         radio.link.sync();
+        radio.rocker();
         match radio.link.next() {
             Some(Request {
                 id,
@@ -367,6 +431,7 @@ extern "C" fn vna_rust_main() -> ! {
                 id,
                 operation: Err(err),
             }) => radio.link.error(id, err),
+            None if radio.local_running => radio.local_point(state),
             None => radio.system.idle(),
         }
         passes = passes.wrapping_add(1);

@@ -7,6 +7,7 @@ from unicorn import arm_const as reg
 
 from boot import FLASH, RAM, RTC, TIMER, elapse_sleep, load_image, run
 from boundary import I2c
+from spi_model import SpiDma
 from instrument_stack import REFLECTION_SELECT, TRANSMISSION_SELECT, SCAN_GAMMAS, scan_tone
 
 
@@ -82,8 +83,18 @@ class LinkedF072:
         for addr, name in addresses.items():
             self.uc.hook_add(UC_HOOK_CODE, self.boundary, name, begin=addr, end=addr)
         self.pending = None
+        self.band_colors = []
+        self.spi = SpiDma(self.uc, self.display_exchange)
+        self.put(0x40013008, 2)  # SPI_SR.TXE
         self.until_output()
         assert self.ready and not self.tx, "firmware must boot silently"
+
+    def display_exchange(self, chip, data, receiving):
+        assert chip == "display"
+        if not receiving:
+            if len(data) == 320 * 30 * 2 and data == data[:2] * (320 * 30):
+                self.band_colors.append(data[:2])
+        return bytes(len(data))
 
     def word(self, addr):
         return struct.unpack("<I", self.uc.mem_read(addr, 4))[0]

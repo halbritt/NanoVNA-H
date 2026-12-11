@@ -4,6 +4,13 @@ This package controls the headless Rust F072 over its USB CDC ACM framed
 binary v1 interface. Select the port assigned by your operating system
 and keep it exclusive to the client during a session.
 
+On F072 firmware with the basic LCD panel, the unit starts in HOLD. Push the
+rocker up to sweep continuously or down to hold the last reading. Both
+controls work with USB disconnected. The panel shows the active calibration
+slot or CAL OFF. After a complete sweep it shows the lowest sampled SWR
+and its frequency. A USB sweep takes priority, uses the requested grid and
+returns the unit to HOLD. Rocker up then runs that grid locally.
+
 From the repository root, with Python 3.10 or later in a virtual environment:
 
 ```sh
@@ -22,7 +29,7 @@ reference. Export requires a strictly increasing frequency grid and finite S11.
 `cal-status` prints JSON. `slot` identifies the loaded flash slot, or is
 `null` when no slot was loaded. `calibration_enabled`, the raw `status_bits`,
 and the calibration grid describe the current settings. `last_scan` describes
-the most recent completed acquisition, including the SWEEP request ID,
+the most recent completed host sweep, including the SWEEP request ID,
 calibration, interpolation, electrical delays, and transmission offset. It is
 `null` before the first sweep or after a failed acquisition. Keep the port
 exclusive when associating a status reply with a trace. Older firmware

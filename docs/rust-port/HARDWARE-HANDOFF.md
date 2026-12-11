@@ -3,7 +3,7 @@
 **Status:** Executable offline preflight ready; **physical H4 bench flashing remains BLOCKED** (`hw-h4-absent`, `hw-rust-write-auth`, `INDEX.md:15,46`).
 **Production firmware split (settled by owner, `INDEX.md:14,21-23,44-48`):**
 - **`NanoVNA-H4` (`STM32F303xC`):** Production Rust target (`nanovna-h4`, `--features instrument`).
-- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. The USB-only **headless F072 instrument** runs Rust firmware and pairs with the `nanovna-serial` host client. Archon unit 400 runs the 27,512 B build at `29b112e3`. See §8.4 for sweep, calibration and recovery results.
+- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. The USB-controlled **headless F072 instrument** runs Rust firmware and pairs with the `nanovna-serial` host client. Archon unit 400 runs the 27,512 B build at `29b112e3`. See §8.4 for sweep, calibration and recovery results.
 
 **Integration base (`origin/master`):** `cb87dfd929068d304ae42dad351fc8780a1fff6f` (leaving `rust/` tree `18701b081cf1a9fa095ff025b5064a3d4a0ccedb` unchanged from `347543a7` / `1c3d1635`, adding `tests/host-sim/` F303 host-simulator updates and `INDEX.md` refreshes).
 **Pinned H4 firmware source revision:** `347543a711b7613e6eb7b1f5906113f22685f2bb` (tree `c685dab8`, merge parent `a0486d8c`, receipt `8f292cea`; historical `1c3d1635eef3c5bd3c09976ae2a2cdef8ed4a613` `INDEX.md` pin, `INDEX.md:12,23,483`).
@@ -789,6 +789,23 @@ Use the following checks for subsequent bench qualification.
 4. **Physical ROM DFU recovery without wire `reset dfu` (`UNQUALIFIED` offline):** Because wire `v1` omits `reset dfu` and `--features headless` omits the ASCII shell, prove on hardware both recovery paths (`NANOVNA_STM32_F072/board.c:65-82,95-108`, where `needDFU()` spins `while (GPIOA->IDR & (1<<GPIOA_PUSH)) {}` before `__set_MSP(0x20002250)` and jumping to `0x1FFFC800`):
    - **Normal flash-reachable path (`PA2` center lever):** Hold `PA2` center lever high through power-on/reset sampling, **release** `PA2` so `needDFU()` exits the loop and jumps to `0x1FFFC800`, and **then** wait for `0483:df11` ROM enumeration (`dfu-util -l` passing the `0x08000000`, `64 × 2048 B`, access `g` `@Internal Flash` check; archived physical logs do not preserve literal `64*02Kg` vs `64*2Kg` formatting).
    - **Bricked / pre-`__early_init` hardware path (`BOOT0`):** For images that fail before `__early_init`, bridge inspected PCB **`BOOT0`** to **`VDD`** through power-on/reset so STM32 hardware boots directly into `0x1FFFC800` (`0483:df11`), then clear the strap after restore.
+
+**Basic panel build, staged for unit 400.** The 32,236 B application has
+SHA-256 `31c0fe2304451c4731a86c16317238d275837f7fd8f639ae5c15b3814664dd78`.
+Archon holds the image and readback installer in
+`~/nanovna-backups/f072-400/panel.dXpfMK6c/`. The linked release check
+exercised rocker interrupts, LCD status-band writes, acquisition with USB
+disconnected and a host sweep after reconnect. Stack bounds were 1,460 of
+1,792 B for the process stack and 380 of 640 B for the interrupt stack.
+
+The physical panel check starts after verified flash readback and a power
+cycle with the lever released. Look for HOLD and the active calibration
+slot. With USB disconnected, rocker up should show RUN and update the best
+sampled SWR and its frequency after a complete sweep. Rocker down should
+show HOLD and keep the last reading. Reconnect USB and request a calibrated
+sweep. Check the returned frequencies and channels, the LCD reading against
+the minimum computed from S11, and the return to HOLD. The physical results
+above apply to the preceding 27,512 B build.
 
 ### 8.5 F072 full `131,072 B` internal-flash restore plan & SWD RTC recovery boundary
 Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`), keeping **emergency internal-flash recovery** unblocked by missing/corrupt RTC sidecars and reporting flash vs RTC outcomes separately: **pre-write abort** leaves flash untouched; **corrupt/mismatched flash archive, `.info`, `.unit`, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong `0x08000000 / 64*2048 B / g` layout, or wrong basename/size** aborts before erase/write; under `swd-rtc-bkp`, missing or corrupt `rtc-bkp.bin` / `rtc-cal.bin` emits **`RTC_RECOVERY=pending-or-failed`** and **still executes** the verified `131,072 B` internal-flash restore (`H.bin` `87858bc2...` restores app only, not `0x08018000..` storage):
