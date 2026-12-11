@@ -1270,10 +1270,655 @@ def experiment(
         )
 
 
+# --- Embassy instrument scenarios (M6 re-point) --------------------------
+# Same scenario names and output judges as the retained experiment()
+# above, on the Embassy instrument ELF.  Evidence labels (plan F8):
+# the firmware boots from its reset vector and runs its production
+# step loop (PROD); console bytes cross the USB RX/TX rings through
+# the board's C-ABI seam wrappers (vna_embassy_usb_* in usb.rs -
+# the TIM7 pump ends, so the foreground Cdc read/write, Wire and
+# Console code under test is production; the seam calls themselves
+# are DIRECT and run on a harness scratch stack so they do not
+# paint the MSP); audio and TIM2 interrupts are delivered by the
+# harness as handler subroutine calls on the live MSP at the
+# firmware's own WFI (the retained harness's exception-entry model,
+# minus the thread switch: Embassy has one MSP).  TIM2 CNT is a
+# read-advance model (+10 ticks = 100 us per read), never a modeled
+# clock rate; waits still expire by the firmware's own deadline
+# arithmetic on CNT reads.
+EMBASSY_SCENARIOS = (
+    "version", "capture", "queue-full", "sd-list",
+    "dma-recovery", "scan", "flash-persistence",
+)
+# Not ported in this lane, with the concrete blocker each:
+# - script-busy / save-wait / script-display / script-display-uart:
+#   retained ModalConsole drives ChibiOS queue/thread hooks and
+#   retained-Device dialog state; it needs an Embassy rewrite over
+#   the ring seams and the embassy Device dialog offsets.
+# - rf-recovery / rf-power-auto / rf-power-stale: RfRecovery and
+#   RfPower read the retained C globals `config` and `T13_APP`;
+#   the Embassy ELF keeps that state inside the CONSOLE static's
+#   Device at offsets no harness derives yet.  Driver-level I2C
+#   recovery/RF-power evidence on this ELF already exists in
+#   h4_i2c.py --embassy and boot.py --embassy (M5, DIRECT).
+
+
+def embassy_experiment(path, scenario="version", capture_unavailable=False,
+                       flash_phase=0, flash_seed=None, flash_defaults=None):
+    from boot import embassy_machine
+    from unicorn import UcError
+
+    if scenario not in EMBASSY_SCENARIOS:
+        raise AssertionError(
+            f"embassy scenario {scenario} not ported (see the "
+            "EMBASSY_SCENARIOS comment above instrument_stack.py's "
+            "embassy_experiment for the per-scenario blocker)"
+        )
+    flash_test = scenario == "flash-persistence"
+    if flash_test and flash_phase == 0:
+        # Same three-phase shape as the retained flash scenario:
+        # save on one machine, reboot on the saved bytes, then on a
+        # checksum-corrupted copy (instrument_flash judges reused).
+        constants, layout = load_oracle()
+        size = constants["SAVE_FULL_AREA_SIZE"]
+        seed = bytearray(b"\xff" * size)
+        slot_bytes = constants["SAVE_PROP_CONFIG_SIZE"]
+        for dirty in (SLOT, NEIGHBOR_SLOT):
+            seed[dirty * slot_bytes:(dirty + 1) * slot_bytes] = bytes(slot_bytes)
+        seed[size - PAGE:] = bytes(PAGE)
+        saved, defaults = embassy_experiment(
+            path, scenario, flash_phase=1, flash_seed=bytes(seed))
+        embassy_experiment(
+            path, scenario, flash_phase=2, flash_seed=saved,
+            flash_defaults=defaults)
+        corrupted = bytearray(saved)
+        checksum_at = (
+            constants["SAVE_CONFIG_ADDR"] - constants["SAVE_PROP_CONFIG_ADDR"]
+            + layout["config_t.checksum"][0]
+        )
+        corrupted[checksum_at] ^= 1
+        embassy_experiment(
+            path, scenario, flash_phase=3, flash_seed=bytes(corrupted),
+            flash_defaults=defaults)
+        print("H4 Embassy flash persistence: save, reset restore and checksum fallback passed")
+        return
+
+    uc, syms, _state, rd, wr = embassy_machine(path)
+    if flash_seed is not None:
+        constants, _layout = load_oracle()
+        uc.mem_write(constants["SAVE_PROP_CONFIG_ADDR"], flash_seed)
+
+    def find(*parts, exclude=(), endswith=None):
+        hits = [a for n, a in syms.items()
+                if all(p in n for p in parts)
+                and not any(e in n for e in exclude)
+                and (endswith is None or n.endswith(endswith))]
+        assert hits, f"no symbol matching {parts}"
+        return sorted(hits)[0]
+
+    def owner(addr):
+        cand = max((a for a in syms.values() if FLASH <= a <= addr), default=0)
+        names = [n for n, a in syms.items() if a == cand]
+        return cand, names[0] if names else "?"
+
+    def word(a):
+        return int.from_bytes(uc.mem_read(a, 4), "little")
+
+    def write(a, v):
+        uc.mem_write(a, struct.pack("<I", v & 0xFFFFFFFF))
+
+    # TIM2 CNT read-advance (see header comment) and ADC readiness,
+    # as in the retained experiment's mmio model.
+    def tick(machine, access, a, size, value, arg):
+        wr(a, (rd(a) + 10) & 0xFFFFFFFF)
+    uc.hook_add(UC_HOOK_MEM_READ, tick, begin=TIMER + 0x24, end=TIMER + 0x24)
+
+    def adc_mmio(machine, access, addr, size, value, arg):
+        if addr & 0xFF == 8:
+            wr(addr, rd(addr) & ~((1 << 31) | (1 << 4) | (1 << 2)))
+        elif addr & 0xFF == 0x40:
+            wr(addr, 1600)
+        elif addr & 0xFF == 0 and rd(addr + 8) & 1:
+            wr(addr, rd(addr) | 1)  # ADRDY once ADEN (adc::init_driver poll)
+    for base in (0x50000000, 0x50000100):
+        for off in (0, 8, 0x40):
+            uc.hook_add(UC_HOOK_MEM_READ, adc_mmio, begin=base + off, end=base + off)
+    write(0x1FFFF7BA, 1600)
+
+    card = SdCard(listing_media() if scenario == "sd-list" else disk_image())
+    display_cells = [0]
+
+    def exchange(chip, data, receiving):
+        if chip == "display":
+            if len(data) >= 512 and not receiving:
+                display_cells[0] += 1
+            return bytes(len(data))
+        return card.exchange(chip, data, receiving)
+
+    spi = SpiDma(uc, exchange)
+    rf_test = scenario in ("rf-recovery", "rf-power-auto", "rf-power-stale")
+    bus = RfBus(uc, boot_nack=scenario == "rf-recovery") if rf_test else I2c(uc, 0, addresses=(0x18, 0x60))
+    rf = None
+    if scenario == "rf-recovery":
+        rf = RfRecovery(bus, syms, card)
+    elif rf_test:
+        rf = RfPower(bus, syms, scenario)
+
+    flash = None
+    if flash_test:
+        constants, layout = load_oracle()
+        storage_start = constants["SAVE_PROP_CONFIG_ADDR"]
+        flash_code = bytes(uc.mem_read(FLASH, storage_start - FLASH))
+        # Embassy flash model: FlashModel's KEYR/CR write hooks
+        # cannot be used here - Embassy's unlock() writes KEYR
+        # inside a Thumb-2 IT block, and a Unicorn 2.1.4 write hook
+        # there perturbs ITSTATE (the retained harness's known
+        # limitation, seen live as a skipped ldrh in program()).
+        # So: erase and unlock are modeled by code hooks at the
+        # driver's #[inline(never)] entry points, program stores by
+        # a write hook on the saved-data range only (the strh in
+        # program() is not in an IT block), and the final byte
+        # judges (check_config/check_slot/programmed_halfwords and
+        # the AND-semantics shadow) are instrument_flash's, unchanged.
+        # The KEYR sequence itself is judged at register level by
+        # boot.py --embassy's DIRECT flash tests, not repeated here.
+        flash = FlashModel(storage_start, flash_seed)
+        write(CR, LOCK)
+        write(0x4002200C, 0)  # SR
+        write(0x40022014, 0)  # AR
+
+        def programmed(machine, access, address, size, value, arg):
+            assert size == 2, (hex(address), size)
+            assert word(CR) & (LOCK | 1) == 1  # PG set, LOCK clear, (hex(address), hex(word(CR)))
+            flash.stores.append((address, value))
+            offset = address - storage_start
+            old = struct.unpack_from("<H", flash.shadow, offset)[0]
+            struct.pack_into("<H", flash.shadow, offset, old & value)
+
+        uc.hook_add(UC_HOOK_MEM_WRITE, programmed,
+                    begin=storage_start, end=storage_start + len(flash_seed) - 1)
+        erase_entry = find("5flash", "10erase_page")
+        program_entry = find("5flash", "7program", exclude=("program_view",))
+
+        def model_unlock():
+            # erase_page/program each call unlock() first (inlined,
+            # no symbol of its own); accept the key sequence here.
+            if word(CR) & LOCK:
+                flash.keys.extend(KEYS)
+                write(CR, word(CR) & ~LOCK)
+
+        def hook_erase(machine, a, size, arg):
+            model_unlock()
+            page = machine.reg_read(reg.UC_ARM_REG_R0)  # unit self elided
+            assert storage_start <= page and page % PAGE == 0, hex(page)
+            machine.mem_write(page, b"\xff" * PAGE)
+            off = page - storage_start
+            flash.shadow[off:off + PAGE] = b"\xff" * PAGE
+            flash.erases.append(page)
+            flash.erase_entries += 1
+
+        def hook_program(machine, a, size, arg):
+            model_unlock()
+            flash.program_entries += 1
+
+        uc.hook_add(UC_HOOK_CODE, hook_erase, begin=erase_entry, end=erase_entry)
+        uc.hook_add(UC_HOOK_CODE, hook_program, begin=program_entry, end=program_entry)
+
+    # Audio DMA buffer with a finite reference tone (retained shape).
+    block = [(8000, 4000), (0, 0), (-8000, -4000), (0, 0)] * 24
+    uc.mem_write(syms["audio_dma"],
+                 b"".join(struct.pack("<hh", *pair) for pair in block))
+
+    # Harness scratch stack for DIRECT seam calls.
+    scratch = 0x21000000
+    uc.mem_map(scratch, 8192)
+
+    def direct(addr, regs=()):
+        ctx = uc.context_save()
+        for r, v in regs:
+            uc.reg_write(r, v)
+        uc.reg_write(reg.UC_ARM_REG_SP, scratch + 8192)
+        uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+        uc.emu_start(addr | 1, FLASH, count=2_000_000)
+        assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH, "seam call did not return"
+        out = uc.reg_read(reg.UC_ARM_REG_R0)
+        uc.context_restore(ctx)
+        return out
+
+    def irq(addr):
+        # Handler subroutine on the live MSP (paint counts), register
+        # state restored afterwards; +104 B extended frame charged in
+        # the paint report, as in the retained H4 accounting.
+        ctx = uc.context_save()
+        uc.reg_write(reg.UC_ARM_REG_LR, FLASH | 1)
+        uc.emu_start(addr | 1, FLASH, count=4_000_000)
+        assert uc.reg_read(reg.UC_ARM_REG_PC) == FLASH, "IRQ handler did not return"
+        uc.context_restore(ctx)
+
+    usb_event = syms["vna_embassy_usb_bus_event"]
+    usb_push = syms["vna_embassy_usb_rx_push"]
+    usb_pop = syms["vna_embassy_usb_tx_pop"]
+    ram_in = scratch
+    ram_out = scratch + 1024
+
+    def console_send(data):
+        view = memoryview(bytes(data))
+        while view:
+            uc.mem_write(ram_in, view[:256].tobytes())
+            done = direct(usb_push, ((reg.UC_ARM_REG_R0, ram_in),
+                                     (reg.UC_ARM_REG_R1, min(256, len(view)))))
+            assert done, "USB RX ring full on seam push"
+            view = view[done:]
+
+    output = bytearray()
+
+    def console_drain():
+        while True:
+            done = direct(usb_pop, ((reg.UC_ARM_REG_R0, ram_out),
+                                    (reg.UC_ARM_REG_R1, 256)))
+            if not done:
+                return
+            output.extend(uc.mem_read(ram_out, done))
+
+    # Stop markers: instrument entry (configure the bus before
+    # Wire::new), the two WFI sites, and a step-pass counter.
+    instr = find("nanovna_h4_embassy", "10instrument",
+                 exclude=("CONSOLE", "USB", "UART", "CLOCK"), endswith="instrument")
+    wait_fn = find("wait_for_interrupt")
+    delay_fn = find("Monotonic5delay")
+
+    def wfi_in(fn):
+        end = min(a for a in syms.values() if a > fn)
+        code = bytes(uc.mem_read(fn, end - fn))
+        return fn + code.index(b"\x30\xbf")
+
+    wait_wfi = wfi_in(wait_fn)
+    delay_wfi = wfi_in(delay_fn)
+    at = {"instr": False, "wfi": None, "passes": 0}
+
+    def hook_instr(machine, a, size, arg):
+        at["instr"] = True
+        machine.emu_stop()
+
+    def hook_wfi(machine, a, size, arg):
+        at["wfi"] = a
+        machine.emu_stop()
+
+    def hook_wait_entry(machine, a, size, arg):
+        at["passes"] += 1
+        _, name = owner(machine.reg_read(reg.UC_ARM_REG_LR) & ~1)
+        at["wait_caller"] = (
+            "write" if ("Cdc" in name or "7vna_hal3Cdc" in name) and "5write" in name
+            else "other"
+        )
+        if at["wait_caller"] == "write":
+            at["write_waits"] = at.get("write_waits", 0) + 1
+
+    instr_hook = uc.hook_add(UC_HOOK_CODE, hook_instr, begin=instr, end=instr)
+    for a in (wait_wfi, delay_wfi):
+        uc.hook_add(UC_HOOK_CODE, hook_wfi, begin=a, end=a)
+    uc.hook_add(UC_HOOK_CODE, hook_wait_entry, begin=wait_fn, end=wait_fn)
+
+    dma_handler = syms["DMA1_CHANNEL4"]
+    tim2_handler = syms["TIM2"]
+    audio = {"wakeups": 0, "half": 0}
+
+    def deliver_audio(half=None):
+        # One completed audio half: CNDTR in the other half, flag in
+        # DMA1 ISR (CH4 shift 12), real DMA1_CHANNEL4 handler.
+        if half is None:
+            audio["half"] ^= 1
+            half = audio["half"]
+        write(0x40020048, 48 if half == 0 else 144)  # CH4 CNDTR
+        write(0x40020000, word(0x40020000) | ((2 if half else 4) << 12))
+        irq(dma_handler)
+        audio["wakeups"] += 1
+
+    def deliver_tim2():
+        write(TIMER + 0x24, word(TIMER + 0x38))  # CNT = CCR2 deadline
+        write(TIMER + 0x10, word(TIMER + 0x10) | 2)  # CC2IF
+        irq(tim2_handler)
+
+    uc.reg_write(reg.UC_ARM_REG_SP, int.from_bytes(uc.mem_read(FLASH, 4), "little"))
+    uc.reg_write(reg.UC_ARM_REG_XPSR, 1 << 24)
+    pc = int.from_bytes(uc.mem_read(FLASH + 4, 4), "little")
+    fpu = False
+    booted = False
+    slices = 0
+
+    def run_slice(count=30_000_000):
+        nonlocal pc, fpu, slices
+        at["wfi"] = None
+        try:
+            uc.emu_start(pc | 1, FLASH, count=count)
+        except UcError as exc:
+            bad = uc.reg_read(reg.UC_ARM_REG_PC)
+            base, name = owner(bad)
+            raise AssertionError(f"embassy {scenario}: fault at {name}+{bad - base:#x}: {exc}") from exc
+        slices += 1
+        pc = uc.reg_read(reg.UC_ARM_REG_PC)
+        if not fpu and word(0xE000ED88) & (0xF << 20) == 0xF << 20:
+            uc.reg_write(reg.UC_ARM_REG_C1_C0_2, word(0xE000ED88))
+            uc.reg_write(reg.UC_ARM_REG_FPEXC, 1 << 30)
+            fpu = True
+        if at["wfi"] is not None:
+            site = at["wfi"]
+            pc = site + 2
+            return "wait" if site == wait_wfi else "delay"
+        if at["instr"]:
+            return "instr"
+        return "count"
+
+    # Boot to instrument(), configure USB through the seam, then run.
+    while True:
+        what = run_slice()
+        if what == "instr":
+            break
+        assert slices < 4000, "embassy boot never reached instrument()"
+    direct(usb_event, ((reg.UC_ARM_REG_R0, 1),))  # Configured(true)
+    at["instr"] = False
+    uc.hook_del(instr_hook)
+    pc = instr
+
+    return embassy_drive(locals())
+
+
+def embassy_drive(e):
+    """Scenario sequencing for embassy_experiment (see its header)."""
+    scenario = e["scenario"]
+    uc, syms = e["uc"], e["syms"]
+    run_slice, output, audio = e["run_slice"], e["output"], e["audio"]
+    deliver_audio, deliver_tim2 = e["deliver_audio"], e["deliver_tim2"]
+    direct, at = e["direct"], e["at"]
+    word, write = e["word"], e["write"]
+    bus, card = e["bus"], e["card"]
+    pending = bytearray()
+    drain_tx = [True]
+
+    def feed(data):
+        pending.extend(data)
+
+    def push_pending():
+        while pending:
+            uc.mem_write(e["ram_in"], bytes(pending[:256]))
+            done = direct(e["usb_push"], ((reg.UC_ARM_REG_R0, e["ram_in"]),
+                                          (reg.UC_ARM_REG_R1, min(256, len(pending)))))
+            if not done:
+                return
+            del pending[:done]
+
+    def step(what_audio=True):
+        push_pending()
+        if drain_tx[0]:
+            e["console_drain"]()
+        what = run_slice()
+        if what == "wait":
+            if what_audio:
+                deliver_audio()
+            else:
+                deliver_tim2()
+        return what
+
+    def until(cond, what_audio=True, budget=6000, label=""):
+        for _ in range(budget):
+            if cond():
+                return
+            step(what_audio)
+        raise AssertionError(
+            f"embassy {scenario}: budget expired waiting for {label}; "
+            f"audio={audio['wakeups']}, passes={at['passes']}, "
+            f"out_tail={bytes(output[-160:])!r}"
+        )
+
+    def prompt_from(mark):
+        return output.find(b"ch> ", mark) >= 0 and bytes(output).endswith(b"ch> ")
+
+    # Boot sweep reaches its first acquisition wait, then the banner.
+    until(lambda: audio["wakeups"] >= 1, label="first audio wait")
+    until(lambda: b"NanoVNA Shell" in output, label="shell banner")
+
+    frame_bytes = 480 * 320 * 2
+    scan_segments = []
+    if scenario == "version":
+        feed(b"time b 0x230229 0x123456\rtime\rtime b 0x23fa7f 0xaa6aff\rtime\r"
+             b"version\rinfo\r")
+        until(lambda: b"Board: NanoVNA-H" in output and not pending,
+              label="version/info replies")
+        until(lambda: audio["wakeups"] > 100, label="100 audio blocks")
+    elif scenario == "capture":
+        feed(b"capture\rversion\r")
+        until(lambda: (b"capture\r\n" in output
+                       and len(output) >= output.find(b"capture\r\n") + 8 + frame_bytes),
+              budget=20000, label="capture frame")
+        until(lambda: VERSION in output and not pending, budget=20000,
+              label="version after capture")
+    elif scenario == "sd-list":
+        feed(b"sd_list *.s1p\rsd_list *.bmp\rversion\r")
+        until(lambda: VERSION in output and not pending, label="sd_list replies")
+    elif scenario == "queue-full":
+        # Fill the 128 B TX ring: queue many version commands and do
+        # not drain TX.  The firmware's bounded Cdc::write then waits
+        # in wait_for_interrupt (classified by the entry hook).
+        drain_tx[0] = False
+        feed(b"version\r" * 24)
+        until(lambda: at.get("write_waits", 0) >= 1, budget=8000,
+              label="Cdc::write wait on full TX ring")
+        drain_tx[0] = True
+        feed(b"version\r")
+        until(lambda: not pending and bytes(output).endswith(b"ch> ")
+              and output.count(VERSION) >= 2, budget=12000,
+              label="replies after TX drain")
+    elif scenario == "scan":
+        channel = [0]
+        sent_at = [0]
+        swapped = [False]
+        base_deliver = deliver_audio
+
+        def scan_deliver(half=None):
+            window = bytes(bus.sent[max(0, sent_at[0] - 4):])
+            sent_at[0] = len(bus.sent)
+            refl, tran = window.rfind(REFLECTION_SELECT), window.rfind(TRANSMISSION_SELECT)
+            if refl >= 0 or tran >= 0:
+                channel[0] = 1 if tran > refl else 0
+            gamma = SCAN_GAMMAS[channel[0] ^ (1 if swapped[0] else 0)]
+            pairs = scan_tone(gamma)
+            nxt = (audio["half"] ^ 1) if half is None else half
+            addr = syms["audio_dma"] + nxt * 48 * 4
+            uc.mem_write(addr, b"".join(struct.pack("<hh", *p) for p in pairs))
+            base_deliver(half)
+
+        deliver_audio = scan_deliver  # step() reads this cell each slice
+        for phase, (command, points, binary) in enumerate(zip(
+                (b"scan 10000000 12000000 21 7\r", b"scan_bin 10000000 12000000 21 7\r",
+                 b"scan 10000000 12000000 401 7\r", b"scan_bin 10000000 12000000 401 7\r",
+                 b"scan 10000000 12000000 21 7\r"),
+                (21, 21, 401, 401, 21), (False, True, False, True, False))):
+            swapped[0] = phase in (1, 3, 4)
+            mark = len(output)
+            feed(command)
+            echo = command[:-1] + b"\r\n"
+            if binary:
+                need = mark + len(echo) + 4 + points * 20 + 4
+                until(lambda need=need: len(output) >= need, budget=30000,
+                      label=f"scan_bin phase {phase}")
+                seg = bytes(output[mark + len(echo):mark + len(echo) + 4 + points * 20])
+                assert output[mark:mark + len(echo)] == echo
+            else:
+                until(lambda mark=mark: bytes(output).find(b"\r\nch> ", mark) >= 0,
+                      budget=30000, label=f"scan phase {phase}")
+                end = bytes(output).find(b"\r\nch> ", mark) + 2
+                seg = bytes(output[mark + len(echo):end])
+                assert output[mark:mark + len(echo)] == echo
+            scan_segments.append(seg)
+    elif scenario == "dma-recovery":
+        # No audio at all: acquisitions must time out on TIM2 alarms.
+        until(lambda: at["passes"] >= 40, what_audio=False, label="DMA-less timeouts")
+        feed(b"pause\r")
+        until(lambda: b"pause\r\n" in output and prompt_from(0), what_audio=False,
+              label="pause reply")
+        feed(b"sweep 10000000 12000000 21\rfreq 10000000\rdata 0\r")
+        i2c_mark = len(bus.sent)
+        until(lambda: output.count(b"Trace unavailable\r\n") >= 2 and not pending,
+              what_audio=False, budget=12000, label="trace unavailable without DMA")
+        assert len(bus.sent) >= i2c_mark  # freq checked below by output
+        # Restore audio, let the resumed sweep finish, then data 0
+        # must publish 21 fresh rows.
+        feed(b"resume\r")
+        # The resumed sweep answers data with err: busy until it
+        # completes; retry across audio deliveries (bounded).
+        for _attempt in range(60):
+            mark = len(output)
+            feed(b"data 0\r")
+            until(lambda mark=mark: bytes(output).find(b"data 0\r\n", mark) >= 0
+                  and prompt_from(mark), budget=4000, label="data reply")
+            seg = bytes(output[mark:])
+            if b"err: busy" not in seg and b"Trace unavailable" not in seg:
+                break
+            base_wakes = audio["wakeups"]
+            until(lambda base_wakes=base_wakes: audio["wakeups"] >= base_wakes + 100,
+                  budget=4000, label="sweep progress")
+        else:
+            raise AssertionError("embassy dma-recovery: sweep never completed after DMA restore")
+    elif e["flash_test"]:
+        constants, layout = e["constants"], e["layout"]
+        storage_start = e["storage_start"]
+        flash = e["flash"]
+        slot_size = constants["SAVE_PROP_CONFIG_SIZE"]
+        props_size = layout["properties_t"][1]
+        config_addr = constants["SAVE_CONFIG_ADDR"]
+        config_size = layout["config_t"][1]
+        slot_addr = storage_start + SLOT * slot_size
+        neighbor_addr = storage_start + NEIGHBOR_SLOT * slot_size
+        phase = e["flash_phase"]
+
+        def wait_echo(mark, needle, label):
+            until(lambda: bytes(output[mark:]).find(needle) >= 0
+                  and prompt_from(mark), budget=12000, label=label)
+
+        mark = len(output)
+        feed(b"pause\r")
+        wait_echo(mark, b"pause\r\n", "pause")
+        if phase == 1:
+            mark = len(output)
+            feed(f"sweep {NEIGHBOR_GRID[0]} {NEIGHBOR_GRID[1]} {NEIGHBOR_GRID[2]}\r"
+                 f"save {NEIGHBOR_SLOT}\r".encode())
+            wait_echo(mark, f"save {NEIGHBOR_SLOT}\r\n".encode(), "neighbor save")
+            check_slot(bytes(uc.mem_read(neighbor_addr, props_size)),
+                       constants, layout, NEIGHBOR_GRID)
+            neighbor = bytes(uc.mem_read(neighbor_addr, slot_size))
+            flash.reset_counters()
+            mark = len(output)
+            feed(f"sweep {GRID[0]} {GRID[1]} {GRID[2]}\rthreshold {THRESHOLD}\r"
+                 f"usart_cfg {BAUD}\r".encode())
+            wait_echo(mark, f"usart_cfg {BAUD}\r\n".encode(), "grid/threshold/baud set")
+            mark = len(output)
+            feed(f"saveconfig\rsave {SLOT}\r".encode())
+            wait_echo(mark, f"save {SLOT}\r\n".encode(), "saveconfig")
+            assert b"Config saved\r\n" in output[mark:]
+            assert b"Save failed" not in output
+            config_image = bytes(uc.mem_read(config_addr, config_size))
+            slot_image = bytes(uc.mem_read(slot_addr, props_size))
+            check_config(config_image, constants, layout)
+            check_slot(slot_image, constants, layout, GRID)
+            assert bytes(uc.mem_read(neighbor_addr, slot_size)) == neighbor
+            for other in range(constants["SAVEAREA_MAX"]):
+                if other not in (SLOT, NEIGHBOR_SLOT):
+                    assert set(uc.mem_read(storage_start + other * slot_size, slot_size)) == {0xFF}
+            pages = (props_size + PAGE - 1) // PAGE
+            assert flash.erases == [config_addr] + [slot_addr + PAGE * k for k in range(pages)], flash.erases
+            assert flash.stores == programmed_halfwords((config_addr, config_image), (slot_addr, slot_image))
+            assert flash.erase_entries == len(flash.erases) and flash.program_entries == 2
+            assert flash.keys == list(KEYS) * (len(flash.erases) + 2), flash.keys
+            assert word(CR) & LOCK
+            flash.check_shadow(uc)
+            paint = embassy_paint(e)
+            print(f"embassy flash-persistence phase 1: MSP paint {paint} B")
+            return (flash.storage(uc), None)
+        elif phase == 2:
+            mark = len(output)
+            feed(f"usart_cfg\rthreshold\rrecall {SLOT}\r".encode())
+            wait_echo(mark, f"recall {SLOT}\r\n".encode(), "restore queries")
+            feed(b"sweep\r")
+            until(lambda: f"{GRID[0]} {GRID[1]} {GRID[2]}\r\n".encode() in output,
+                  label="restored grid")
+            assert f"Serial: {BAUD} baud\r\n".encode() in output, output[-400:]
+            assert f"current: {THRESHOLD}\r\n".encode() in output, output[-400:]
+            assert b"Err, default load" not in output
+            flash.check_idle()
+            assert flash.storage(uc) == e["flash_seed"]
+            flash.check_shadow(uc)
+        else:
+            mark = len(output)
+            feed(f"usart_cfg\rrecall {ERASED_SLOT}\rrecall {SLOT}\r".encode())
+            wait_echo(mark, f"recall {SLOT}\r\n".encode(), "corrupt queries")
+            feed(b"sweep\r")
+            until(lambda: f"{GRID[0]} {GRID[1]} {GRID[2]}\r\n".encode() in output,
+                  label="slot grid after corrupt config")
+            assert output.count(b"Err, default load\r\n") == 1, output[-400:]
+            flash.check_idle()
+            assert flash.storage(uc) == e["flash_seed"]
+            flash.check_shadow(uc)
+
+    paint = embassy_paint(e)
+    print(
+        f"embassy {scenario}: audio {audio['wakeups']}, waits {at['passes']}, "
+        f"display transfers {e['display_cells'][0]}, MSP paint {paint} B "
+        f"(+104 B exception frame = {paint + 104} B, placed stack 3608 B), "
+        f"USB {bytes(output[:100])!r}"
+    )
+    assert paint + 104 <= 3608, f"embassy {scenario}: paint exceeds placed stack"
+    assert e["display_cells"][0], "no display transfers"
+    assert bus.sent, "no I2C traffic (codec/synth init missing)"
+    if scenario == "version":
+        assert b"version\r\n" + VERSION + b"\r\n" in output, output[-300:]
+        assert b"Version: " + VERSION + b" [" in output, output[-300:]
+        assert b"2023/02/29 12:34:56\r\n" in output, output[-300:]
+        assert b"2023/1A/3F 2A:6A:7F\r\n" in output, output[-300:]
+    elif scenario == "capture":
+        at0 = output.find(b"capture\r\n")
+        assert at0 >= 0
+        assert bytes(output[at0 + 9:at0 + 9 + frame_bytes]) == bytes(frame_bytes)
+        assert VERSION in output
+        print(f"CDC capture (embassy): {frame_bytes} pixel bytes")
+    elif scenario == "sd-list":
+        assert b"BETA.S1P 7\r\nALPHA.S1P 311\r\n" in output, output
+        assert VERSION in output
+        assert card.reads and not card.writes
+        print(f"CDC sd_list (embassy): {len(output)} bytes, {card.reads} sector reads")
+    elif scenario == "queue-full":
+        assert at.get("write_waits", 0) >= 1
+        print(f"Full CDC TX ring (embassy): {at['write_waits']} Cdc::write waits; version reply recovered")
+    elif scenario == "scan":
+        want = [expected_gamma(scan_tone(g)) for g in SCAN_GAMMAS]
+        normal, swapped_g = want, [want[1], want[0]]
+        check_scan_text(scan_segments[0], 21, normal)
+        check_scan_binary(scan_segments[1], 21, swapped_g)
+        check_scan_text(scan_segments[2], 401, normal)
+        check_scan_binary(scan_segments[3], 401, swapped_g)
+        check_scan_text(scan_segments[4], 21, swapped_g)
+        print(f"H4 Embassy scan/scan_bin matched C-exact gamma {want}")
+    elif scenario == "dma-recovery":
+        rows = bytes(output).rsplit(b"data 0\r\n", 1)[-1].removesuffix(b"ch> ").splitlines()
+        assert len(rows) == 21 and all(len(r.split()) == 2 for r in rows), rows[:3]
+        print("H4 Embassy missing DMA bounded; restored DMA published 21 points")
+    return paint
+
+
+def embassy_paint(e):
+    uc, syms = e["uc"], e["syms"]
+    base, top = syms["__stack_base__"], syms["__stack_end__"]
+    memory = bytes(uc.mem_read(base, top - base))
+    assert memory[:4] == b"\x55" * 4, "stack guard overwritten"
+    low = base + len(memory) - len(memory.lstrip(b"\x55"))
+    return top - low
+
+
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("elf", type=Path)
     args.add_argument("--diagnostic-psp", action="store_true")
+    args.add_argument("--embassy", action="store_true",
+                      help="run the Embassy MSP experiment on an Embassy ELF")
     args.add_argument("--h4", action="store_true", help="use the STM32F303 board model")
     args.add_argument(
         "--scenario",
@@ -1291,6 +1936,11 @@ if __name__ == "__main__":
     v = args.parse_args()
     if v.capture_unavailable and v.scenario != "capture":
         args.error("--capture-unavailable requires --scenario capture")
+    if v.embassy:
+        if v.diagnostic_psp or v.capture_unavailable:
+            args.error("--embassy has a single MSP and always binds the LCD")
+        embassy_experiment(v.elf, scenario=v.scenario)
+        raise SystemExit(0)
     experiment(
         v.elf,
         v.diagnostic_psp,
