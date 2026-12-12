@@ -1,4 +1,6 @@
 //! USB-controlled F072 instrument. The normal panel firmware has a separate entry point.
+#[path = "antenna_ui.rs"]
+mod antenna_ui;
 #[path = "calibration_ui.rs"]
 mod calibration_ui;
 #[path = "panel.rs"]
@@ -160,6 +162,7 @@ impl Link {
 
 struct Radio {
     panel: Panel,
+    analyzer: &'static mut antenna_ui::Analyzer,
     local_running: bool,
     link: Link,
     synth: Si5351,
@@ -226,7 +229,9 @@ impl Radio {
         let Some(input) = click else {
             return;
         };
-        if self.wizard.active() {
+        if self.analyzer.active() {
+            self.analyzer_input(state, input);
+        } else if self.wizard.active() {
             self.calibration_input(state, input);
         } else if input == Input::Push && self.panel.available() {
             self.open_calibration(state);
@@ -245,18 +250,33 @@ impl Radio {
         if self.fault {
             self.initialize();
         }
-        let mask = state.reacquire_mask();
+        let mut mask = state.reacquire_mask();
+        if self.analyzer.active() {
+            // The second row holds the previous complete S11 trace in this mode.
+            mask &= !sweep_mask::CH1_MEASURE;
+        }
         if !self.fault && sweep::sweep(state, self, true, mask) {
-            self.panel.measurement(state);
+            if self.analyzer.active() {
+                self.analyzer_reading(state);
+            } else {
+                self.panel.measurement(state);
+            }
         } else if self.fault || state.sweep_point() == 0 {
             self.local_running = false;
-            self.panel.mode(Mode::Fault);
+            if self.analyzer.active() {
+                self.analyzer_fault();
+            } else {
+                self.panel.mode(Mode::Fault);
+            }
         }
         self.system.idle();
     }
 
     fn scan(&mut self, state: &mut State, id: u16, grid: Grid) {
         self.local_running = false;
+        if self.analyzer.active() {
+            self.leave_analyzer(state, false);
+        }
         self.panel.mode(Mode::Host);
         self.last_scan_mask = 0;
         self.last_scan_id = id;
@@ -398,7 +418,10 @@ fn boot(state: &mut State) -> Radio {
     audio::install(&mut board);
     unsafe { crate::vna_start_console() };
     rocker::start();
+    // Only this thread uses the analyzer and its two small plot buffers.
+    static mut ANALYZER: antenna_ui::Analyzer = antenna_ui::Analyzer::new();
     let mut radio = Radio {
+        analyzer: unsafe { &mut *(&raw mut ANALYZER) },
         panel: Panel::new(
             board.pins.lcd_reset,
             board.spi,

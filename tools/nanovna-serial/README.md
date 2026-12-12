@@ -11,11 +11,58 @@ slot or CAL OFF. After a complete sweep it shows the lowest sampled SWR
 and its frequency. A USB sweep takes priority, uses the requested grid and
 returns the unit to HOLD. Rocker right then runs that grid locally.
 
+### Antenna analyzer on the F072
+
+Connect the antenna to port 1. From HOLD or RUN, **press center, nudge left
+twice, then press center** to open Antenna. The main menu still opens on S11
+and a single left nudge still selects Exit. All actions take effect on release.
+
+![Modeled F072 LCD with a band preset, overlaid SWR traces, tuning, a six-band scan, a flat load and a coax result](antenna.png)
+
+* **Select a span.** Start with Active to use the current endpoints, or
+  nudge left or right for 18 preset spans. Center starts a 101-point sweep.
+  After a single-frequency USB scan, the selector starts on 160 m.
+  The presets are measurement windows. For other endpoints, send a USB
+  sweep first. Exit is just before Active.
+* **Check calibration.** S11 CAL means the loaded reflection calibration
+  covers the span. A wide calibration can still be sparse on a narrow band.
+  To calibrate on the exact grid, open the live menu, choose **Use band and
+  exit**, then open S11 from HOLD. The band choice alone writes nothing.
+* **Read the trace.** Teal shows SWR from 1 at the bottom to 4 at the top.
+  Higher readings clip at the top. The horizontal line marks 2. The white
+  line marks the lowest sampled SWR. The display shows its frequency and
+  signed impedance in ohms at a 50 Ω reference. A minimum at either edge
+  may lie outside the span. A reflection magnitude range below 0.03 shows
+  the center sample with NO DIP. Three dashes mean no finite passive SWR.
+  The 2:1 width covers adjacent passing samples around the minimum. An
+  inequality means at least one endpoint still passes.
+* **Tune.** Right after the first full sweep opens live tuning at the marker.
+  Left and right move one grid interval and reset the best reading. The bar
+  spans SWR 1 to 4 with a white tick at 2. Center resumes the sweep.
+* **Compare.** Center during a sweep opens the antenna menu. Hold + marker
+  freezes the last complete sweep. Move with the rocker and press to tune.
+  Save reference keeps an amber overlay in RAM until cleared, a different
+  band is selected or the analyzer closes.
+* **Scan 6 bands.** Each row gives SWR, the frequency of the minimum and
+  calibration coverage. A flat row gives the center reading. Right starts
+  the next group, center returns to the selected span and left opens Bands.
+* **Coax test.** Calibrate at port 1 first. Leave the cable connected there
+  and measure with its far end open, then shorted. Left aborts. The
+  estimate uses the median magnitude of the square root of the product
+  of the two input impedances. It excludes poorly separated readings,
+  impedances outside 5–1000 Ω and strongly complex products. At least 51
+  points must agree within 10% of the median. This works best for low-loss
+  coax over a span with measurable phase change.
+* **Exit.** From a sweep press center, left, center to return to HOLD with
+  the original grid. A USB sweep can take over at any time in the analyzer
+  and reacquires both channels. Calibration still has exclusive use of its
+  grid while collecting standards.
+
 ### Calibrate using the F072 rocker
 
 With the calibration-panel firmware, press the center of the rocker while
 the instrument is on. Nudge left or right to move the highlight between
-**S11**, **S11 + S21**, **Recall slot**, and **Exit**. Press and release the
+**S11**, **S11 + S21**, **Recall slot**, **Antenna** and **Exit**. Press and release the
 center to activate the highlighted choice. **Exit** returns to **HOLD** and
 shows the last measured SWR and frequency if a reading was available. From
 the initial **S11** highlight, one left nudge selects **Exit**. Holding the

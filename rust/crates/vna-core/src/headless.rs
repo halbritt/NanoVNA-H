@@ -1,4 +1,5 @@
 //! Framed binary v1 used by the USB-only F072 instrument.
+pub mod antenna;
 use crate::{
     app::{FREQUENCY_MAX, FREQUENCY_MIN},
     cal::Grid,

@@ -12,6 +12,7 @@ from nanovna_serial import DeviceError, NanoVNA, ProtocolError, ResponseTimeout
 from nanovna_serial.protocol import Message, SWEEP_ARGS, decode, encode
 
 from boot import TIMER
+from headless_antenna import panel_antenna
 from headless_device import LinkedF072, rom_recovery
 from instrument_flash import FlashModel, checksum
 from instrument_stack import REFLECTION_SELECT, SCAN_GAMMAS, scan_frequencies, scan_tone
@@ -248,6 +249,7 @@ def saved_calibration(image, version):
                   f"S11 {max_s11_error:.6g}, S21 {max_s21_error:.6g}. Five-slot storage preserved.")
     rtc_slot_selection(image, storage, start, stop, count)
     panel_calibration(image, storage)
+    panel_antenna(image, storage)
 
 
 def panel_controls(dev, client):
@@ -384,7 +386,7 @@ def panel_calibration(image, storage):
     assert flash.storage(dev.uc) == storage
 
     click(push)
-    for _ in range(3):
+    for _ in range(4):  # right through both calibration jobs, recall and antenna to EXIT
         click(right)
     # A burst with no settled press must not manufacture a selection.
     for _ in range(3):

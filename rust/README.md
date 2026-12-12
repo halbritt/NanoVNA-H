@@ -80,6 +80,11 @@ instrument's actual frequency grid. The lever at reset and the reserved DFU
 word still select the STM32 ROM bootloader. Standalone C is the production
 F072 firmware.
 
+The same image has a [rocker-operated antenna analyzer](../tools/nanovna-serial/README.md#antenna-analyzer-on-the-f072).
+It borrows the idle S21 sample row while sweeping S11 locally. A host sweep
+reacquires both channels. The reference trace and analyzer settings are
+volatile. The analyzer never programs flash.
+
 The USB CDC ACM interface uses framed binary v1. Each message contains version
 1, a one-byte type, a little-endian 16-bit request ID, a payload and a
 little-endian CRC-16/CCITT-FALSE over the preceding bytes. COBS encodes the

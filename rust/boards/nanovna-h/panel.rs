@@ -1,9 +1,11 @@
 //! Small local panel for the USB instrument. All drawing occurs between acquisitions.
+#[path = "antenna_display.rs"]
+mod antenna_display;
 use super::State;
 use crate::{BoardClock, peripherals::Pin, spi::Spi};
 use vna_core::{
     gfx::{FONT_6X10, Pixel, expand_bitmap_scaled_bytes},
-    math::sqrtf_f072,
+    headless::antenna,
 };
 use vna_drivers::lcd::{HPanel, Lcd};
 use vna_hal::{SpiBus, workspace::HWorkspace};
@@ -70,7 +72,7 @@ impl Panel {
             return;
         }
         self.clear();
-        self.controls([b"< HOLD", b"PUSH CAL", b"RUN >"]);
+        self.controls([b"< HOLD", b"MENU", b"RUN >"]);
         let mut label = *b"CAL SLOT 0";
         if let Some(slot) = slot.filter(|_| calibrated) {
             label[9] = b'0' + slot as u8;
@@ -214,7 +216,7 @@ impl Panel {
             Mode::Hold => (b"HOLD", Pixel::from_rgb(134, 77, 0)),
             Mode::Run => (b"RUN", Pixel::from_rgb(0, 110, 32)),
             Mode::Host => (b"USB SWEEP", Pixel::from_rgb(0, 84, 142)),
-            Mode::Calibration => (b"CALIBRATION", Pixel::from_rgb(50, 64, 124)),
+            Mode::Calibration => (b"MENU", Pixel::from_rgb(50, 64, 124)),
             Mode::Fault => (b"ACQUISITION ERROR", Pixel::from_rgb(156, 35, 26)),
         };
         self.lcd.fill(&mut self.spi, 0, 0, 320, 30, bg.0);
@@ -279,8 +281,7 @@ impl Panel {
             return;
         }
         let hz = state.frequency(index as u16);
-        let rho = sqrtf_f072(best);
-        let swr = (rho < 1.0).then(|| (100.0 * (1.0 + rho) / (1.0 - rho) + 0.5) as u32);
+        let swr = antenna::swr(state.measured[0][index]);
         if self.result == Some((hz, swr)) {
             return;
         }

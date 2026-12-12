@@ -60,7 +60,7 @@ impl Wizard {
         }
         match self.page {
             Page::Home => &[],
-            Page::Choose => &[b"S11", b"S11 + S21", b"RECALL SLOT", b"EXIT"],
+            Page::Choose => &[b"S11", b"S11 + S21", b"RECALL SLOT", b"ANTENNA", b"EXIT"],
             Page::Collect(Standard::Open) if self.retry => &[b"RETRY", b"CANCEL"],
             Page::Collect(Standard::Open) => &[b"MEASURE", b"CANCEL"],
             Page::Collect(_) if self.retry => &[b"RETRY", b"PREVIOUS", b"CANCEL"],
@@ -153,7 +153,8 @@ impl Radio {
             return;
         }
         match w.page {
-            Page::Choose | Page::Collect(_) => self.panel.range(w.grid),
+            Page::Choose => self.panel.span(w.grid),
+            Page::Collect(_) => self.panel.range(w.grid),
             Page::Slot => self.draw_slot_status(),
             _ => {}
         }
@@ -245,6 +246,11 @@ impl Radio {
         }
         match self.wizard.page {
             Page::Home => return,
+            Page::Choose if selected == 3 => {
+                self.wizard.page = Page::Home;
+                self.open_analyzer(state, self.wizard.grid, self.wizard.was_scan);
+                return;
+            }
             Page::Choose if selected == 2 => {
                 self.wizard.job = Job::Recall;
                 self.wizard.page = Page::Slot;
