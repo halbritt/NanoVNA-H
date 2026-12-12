@@ -11,6 +11,16 @@
 //! (2000), `hardware.c:108-124` (`initTimers`/`startTimer` for
 //! TIM3), and the retained glue `vna_adc_sample` / `vna_watchdog` /
 //! `vna_touch_mask` (`rust/backend/board_glue.c:57,290-297`).
+//!
+//! Deviation from the transliteration (M8 hardware boot hang,
+//! `docs/rust-port/COMPAT.md`): every hardware poll is bounded by
+//! the TIM2 [`BoardClock`](crate::clock::BoardClock), as in spi.rs,
+//! and calibration runs on the asynchronous PLL kernel clock the C
+//! boot leaves selected (see [`Analog::new`]). A timed-out poll
+//! sets a sticky bit in [`vna_adc_timeout`] and boot proceeds
+//! best-effort; no ADC poll can hang the foreground again.
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use vna_hal as hal;
 use hal::Monotonic as _;
 
@@ -37,6 +47,16 @@ const SQR1: usize = 0x30;
 const DR: usize = 0x40;
 const RCC_AHBENR: usize = 0x4002_1014;
 const RCC_APB1ENR: usize = 0x4002_101C;
+/// RCC CFGR2 (RM0316): ADC12PRES at bits 8:4, PREDIV at 3:0.
+const RCC_CFGR2: usize = 0x4002_102C;
+/// `STM32_ADC12PRES_DIV2` (ChibiOS STM32F3xx hal_lld.h:255):
+/// field 17 = PLL/2 asynchronous kernel clock, 36 MHz at the
+/// 72 MHz PLL. Selected by NANOVNA_STM32_F303/mcuconf.h:53.
+const ADC12PRES_DIV2: u32 = 17 << 4;
+const ADC12PRES_MASK: u32 = 0x1F << 4;
+/// ADC12 CCR CKMODE at bits 17:16; 00 = asynchronous ADCCK
+/// (adc_v3.c `ADC_CCR_CKMODE_ADCCK`), 01 = AHB/1.
+const CCR_CKMODE_MASK: u32 = 3 << 16;
 const NVIC_ISER0: usize = 0xE000_E100;
 const IRQ_ADC1_2: u32 = 18;
 const TIM3: usize = 0x4000_0400;
@@ -62,6 +82,67 @@ const VBAT_INTERVAL: u32 = 500_000;
 /// Factory VREFINT calibration (adc_v3.c:173).
 const VREFINT_CAL: usize = 0x1FFF_F7BA;
 
+// Poll bounds in TIM2 ticks (100 kHz, 10 us per tick, clock.rs).
+// The hardware operations are all single-digit microseconds:
+// calibration takes order 100 ADCCLK cycles (RM0316 ADC
+// calibration), about 3 us even on the 36 MHz asynchronous
+// kernel clock; one conversion is 601.5 + 12.5 cycles, about
+// 9 us at AHB/1 72 MHz, and ADSTP completes within the running
+// conversion. The bounds below keep three orders of magnitude
+// of margin while capping any one fault at 10-20 ms.
+const ADCAL_TIMEOUT: u32 = 2000; // 20 ms
+const ADRDY_TIMEOUT: u32 = 1000; // 10 ms
+const ADSTP_TIMEOUT: u32 = 1000; // 10 ms
+const EOC_TIMEOUT: u32 = 1000; // 10 ms per conversion wait
+
+/// Sticky timeout bits for [`vna_adc_timeout`].
+const TIMEOUT_ADCAL: u32 = 1 << 0;
+const TIMEOUT_ADRDY: u32 = 1 << 1;
+const TIMEOUT_ADSTP: u32 = 1 << 2;
+const TIMEOUT_EOC: u32 = 1 << 3;
+
+/// Sticky ADC poll timeout flags, harness-visible by name like
+/// the probe.rs seam atomics. Bits are the `TIMEOUT_*` values
+/// above; once set a bit stays set until reset, so a console or
+/// harness read after boot can tell which poll gave up even
+/// though boot proceeded.
+#[unsafe(no_mangle)]
+pub static vna_adc_timeout: AtomicU32 = AtomicU32::new(0);
+
+/// The sticky [`vna_adc_timeout`] bits, for Rust callers.
+pub fn timeout_flags() -> u32 {
+    vna_adc_timeout.load(Ordering::Relaxed)
+}
+
+fn now() -> hal::Ticks {
+    crate::clock::BoardClock.now()
+}
+
+fn timed_out(start: hal::Ticks, limit: u32, flag: u32) -> bool {
+    if now().elapsed_since(start).0 >= limit {
+        vna_adc_timeout.fetch_or(flag, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+/// Bounded single-register poll: true once `mask` at `address`
+/// matches `want_set`, false (with the sticky flag set) after
+/// `limit` TIM2 ticks. The condition is tested before the
+/// deadline, so ready hardware returns at once.
+fn poll(address: usize, mask: u32, want_set: bool, limit: u32, flag: u32) -> bool {
+    let start = now();
+    loop {
+        if (rd(address) & mask != 0) == want_set {
+            return true;
+        }
+        if timed_out(start, limit, flag) {
+            return false;
+        }
+    }
+}
+
 fn sqr1(channels: &[u32]) -> u32 {
     // SQR1: L = count-1 at bits 3:0, SQ1 at 10:6, SQ2 at 16:12.
     let mut v = (channels.len() as u32 - 1) & 0xF;
@@ -77,13 +158,22 @@ fn sqr1(channels: &[u32]) -> u32 {
 /// `initADCDriver` (adc_v3.c:107-118): regulator on, calibrate,
 /// enable, and set the 601.5-cycle sample times for the touch
 /// (AN3/AN4) and battery (AN16/17/18) channels on both ADCs.
+/// The two C polls are bounded (module deviation note): on a
+/// timeout the sticky flag is set and the rest of this ADC's
+/// init is skipped, so a dead ADC costs battery/touch sensing
+/// (later measures also time out and read as zero) but never
+/// the boot.
 fn init_driver(adc: usize) {
     wr(adc + CR, 0);
     wr(adc + CR, CR_ADVREGEN_0);
     wr(adc + CR, rd(adc + CR) | CR_ADCAL);
-    while rd(adc + CR) & CR_ADCAL != 0 {}
+    if !poll(adc + CR, CR_ADCAL, false, ADCAL_TIMEOUT, TIMEOUT_ADCAL) {
+        return;
+    }
     wr(adc + CR, rd(adc + CR) | CR_ADEN);
-    while rd(adc + ISR) & ISR_ADRDY == 0 {}
+    if !poll(adc + ISR, ISR_ADRDY, true, ADRDY_TIMEOUT, TIMEOUT_ADRDY) {
+        return;
+    }
     wr(adc + SMPR1, (7 << 9) | (7 << 12)); // AN3, AN4 at 601.5 cycles
     wr(adc + SMPR2, (7 << 18) | (7 << 21) | (7 << 24)); // AN16, AN17, AN18
 }
@@ -105,7 +195,19 @@ fn measure(adc: usize, sequence: u32, samples: &mut [u16]) {
     for _ in 0..16 {
         wr(adc + CR, rd(adc + CR) | CR_ADSTART);
         for s in samples.iter_mut().take(count) {
-            while rd(adc + ISR) & ISR_EOC == 0 && rd(adc + CR) & CR_ADSTART != 0 {}
+            // The C EOC poll, bounded (module deviation note):
+            // on expiry the whole measure aborts with zero
+            // samples (an absent-battery / no-touch reading for
+            // the callers) instead of retrying per conversion.
+            let start = now();
+            while rd(adc + ISR) & ISR_EOC == 0 && rd(adc + CR) & CR_ADSTART != 0 {
+                if timed_out(start, EOC_TIMEOUT, TIMEOUT_EOC) {
+                    for s in samples.iter_mut().take(count) {
+                        *s = 0;
+                    }
+                    return;
+                }
+            }
             *s = s.wrapping_add(rd(adc + DR) as u16);
         }
     }
@@ -120,11 +222,14 @@ fn touch_mask() {
     wr(ADC2 + IER, rd(ADC2 + IER) & !IER_AWD1IE);
 }
 
-/// `adc_stop_analog_watchdog` (adc_v3.c:222-230).
+/// `adc_stop_analog_watchdog` (adc_v3.c:222-230). The ADSTP
+/// poll is bounded (module deviation note); on a timeout the
+/// caller proceeds anyway, rewriting the watchdog registers
+/// exactly as on the healthy path.
 fn stop_watchdog() {
     if rd(ADC2 + CR) & CR_ADSTART != 0 {
         wr(ADC2 + CR, rd(ADC2 + CR) | CR_ADSTP);
-        while rd(ADC2 + CR) & CR_ADSTP != 0 {}
+        let _ = poll(ADC2 + CR, CR_ADSTP, false, ADSTP_TIMEOUT, TIMEOUT_ADSTP);
     }
 }
 
@@ -164,8 +269,29 @@ impl Analog {
     /// CCR set to AHB/1 with the VBAT and VREFINT paths enabled
     /// (STM32_ADC_ADC12_CLOCK_MODE = ADC_CCR_CKMODE_AHB_DIV1,
     /// NANOVNA_STM32_F303/mcuconf.h:124).
+    ///
+    /// Calibration clock, aligned with C: `adc_init` calibrates
+    /// before it writes the CCR, so in C the calibration runs on
+    /// the CCR reset value CKMODE=00 (asynchronous ADCCK), fed
+    /// by the PLL kernel clock ChibiOS clock init selected in
+    /// `RCC->CFGR2 = STM32_ADC34PRES | STM32_ADC12PRES |
+    /// STM32_PREDIV` (STM32F3xx hal_lld.c:189) with
+    /// STM32_ADC12PRES = DIV2 (mcuconf.h:53, hal_lld.h:255) =
+    /// 36 MHz; `rccEnableADC12(FALSE)` itself only sets
+    /// ADC12EN (stm32_rcc.h:175). The Embassy RCC init instead
+    /// leaves CKMODE=SYNC_DIV1 and ADC12PRES=0 (embassy-stm32
+    /// 0.6.0 `src/rcc/f013.rs:157` default `Hclk(Div1)`, applied
+    /// at f013.rs:404-438; the CFGR2 prescaler is written only
+    /// in its `Pll` arm), so the two writes below restore the C
+    /// calibration clock before `init_driver`; the existing CCR
+    /// write afterwards selects AHB/1 exactly as in C. Both
+    /// ADCs are still disabled here, as RM0316 requires for a
+    /// CKMODE change, and the CFGR2 write preserves PREDIV and
+    /// ADC34PRES.
     pub fn new() -> Self {
         wr(RCC_AHBENR, rd(RCC_AHBENR) | (1 << 28)); // ADC12EN
+        wr(RCC_CFGR2, (rd(RCC_CFGR2) & !ADC12PRES_MASK) | ADC12PRES_DIV2);
+        wr(ADC12_CCR, rd(ADC12_CCR) & !CCR_CKMODE_MASK); // ADCCK async
         init_driver(ADC1);
         init_driver(ADC2);
         wr(NVIC_ISER0, 1 << IRQ_ADC1_2);

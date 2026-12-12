@@ -9,6 +9,7 @@
 //! `NANOVNA_STM32_F303/flash.c` (`flash_wait_for_last_operation`,
 //! `flash_unlock`/`flash_lock`, `flash_erase_page0`).
 use vna_hal as hal;
+use hal::Monotonic as _;
 
 fn rd(address: usize) -> u32 {
     unsafe { core::ptr::read_volatile(address as *const u32) }
@@ -51,8 +52,27 @@ fn view<'a>(range: &core::ops::Range<u32>, address: u32, len: usize) -> Result<&
     Ok(unsafe { core::slice::from_raw_parts(address as *const u8, len) })
 }
 
+/// BSY bound in TIM2 ticks (100 kHz): 100 ms. A halfword
+/// program is tens of microseconds and a 2 KiB page erase is
+/// tens of milliseconds worst case (RM0316 flash timings), so
+/// this keeps margin over the slowest operation `wait_idle`
+/// serves. Erase/program run only on the save path
+/// (storage/mod.rs store), never during boot (`load_config`
+/// only reads through `view`), but the C wait is unbounded
+/// (`flash_wait_for_last_operation`), so it is bounded the
+/// same way as the ADC polls in adc.rs.
+const BSY_TIMEOUT: u32 = 10_000; // 100 ms
+
 fn wait_idle() -> u32 {
-    while rd(FLASH_SR) & SR_BSY != 0 {}
+    let start = crate::clock::BoardClock.now();
+    while rd(FLASH_SR) & SR_BSY != 0 {
+        if crate::clock::BoardClock.now().elapsed_since(start).0 >= BSY_TIMEOUT {
+            // Report through the same SR_ERRORS the callers
+            // already test, so a stuck controller fails the
+            // erase/program instead of hanging the foreground.
+            return rd(FLASH_SR) | SR_ERRORS;
+        }
+    }
     rd(FLASH_SR)
 }
 
