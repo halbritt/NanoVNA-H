@@ -875,7 +875,28 @@ All 32,768 bytes of configuration and calibration data were unchanged.
 The full post-flash read has SHA-256
 `feb5408e9c86ce83753819f600ca7102f5a30e8f893119373868a5254b7cecce`.
 Both reads are in `~/nanovna-backups/f072-400/exit.f5cq3lv4/attempt.p7VMQDZI/`
-on Archon. A physical rocker check of Exit remains open.
+on Archon. After a normal boot, USB returned 101 finite S11 and S21
+pairs on slot 0 from 50 kHz to 900 MHz without interpolation. The CSV
+and status replies are in the parent directory. The operator reported
+missed Run, menu and Exit presses on this build. During the failure the
+USB calibration status request returned BUSY, consistent with an active
+calibration menu.
+
+**Rocker contact bounce.** The linked `8be3a9c6` image lost all three
+actions when five transitions arrived before a foreground poll, followed
+by a 65 ms hold and a bouncing release. The fifth transition overflowed
+the four-entry queue. This reproduces the symptoms. The installed firmware
+cannot report the physical contact history.
+
+At `186c88f0` both EXTI and foreground polling sample PA1–3. The same
+trace passed Run, menu entry and Exit, including ten repeated menu/Exit
+cycles. The linked regression also checks a click with both interrupts
+missing. The 39,020 B image is staged in
+`~/nanovna-backups/f072-400/rocker.wH4nJUhL/` on Archon (SHA-256
+`b62a68d85f4d741e1869c5ca052574268cbc259a6347ac05e7728804ccecb85a`).
+After installation, compare `rocker-status` before and after the physical
+sequence right, left, center, left, center. Expect click count changes
+of 2 left, 2 center and 1 right, with the menu closed and HOLD displayed.
 
 ### 8.5 F072 full `131,072 B` internal-flash restore plan & SWD RTC recovery boundary
 Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`), keeping **emergency internal-flash recovery** unblocked by missing/corrupt RTC sidecars and reporting flash vs RTC outcomes separately: **pre-write abort** leaves flash untouched; **corrupt/mismatched flash archive, `.info`, `.unit`, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong `0x08000000 / 64*2048 B / g` layout, or wrong basename/size** aborts before erase/write; under `swd-rtc-bkp`, missing or corrupt `rtc-bkp.bin` / `rtc-cal.bin` emits **`RTC_RECOVERY=pending-or-failed`** and **still executes** the verified `131,072 B` internal-flash restore (`H.bin` `87858bc2...` restores app only, not `0x08018000..` storage):
