@@ -3,7 +3,7 @@
 **Status:** Executable offline preflight ready; **physical H4 bench flashing remains BLOCKED** (`hw-h4-absent`, `hw-rust-write-auth`, `INDEX.md:15,46`).
 **Production firmware split (settled by owner, `INDEX.md:14,21-23,44-48`):**
 - **`NanoVNA-H4` (`STM32F303xC`):** Production Rust target (`nanovna-h4`, `--features instrument`).
-- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. The USB-controlled **headless F072 instrument** runs Rust firmware and pairs with the `nanovna-serial` host client. Archon unit 400 has the 38,656 B calibration Exit repair at `8be3a9c6`. See §8.4 for sweep, calibration and recovery results.
+- **`NanoVNA-H` (`STM32F072xB`):** Production firmware remains standalone C (`cb6427c9c20002ebe26efd55808e50daee837bce`, `1.2.50-37-gcb6427c`). Full-panel Rust overflows F072's `98,304 B` flash window (`127,016+ B`, `INDEX.md:35,46`), and exploratory offline F072 studies (`m9h352`, `ept0cw`, `8r6w99`) and `E8`/`A24` layout experiments have no shipping or hardware-write authorization. The USB-controlled **headless F072 instrument** runs Rust firmware and pairs with the `nanovna-serial` host client. Archon unit 400 has the 40,224 B rocker feedback build at `00e3eb71`. See §8.4 for sweep, calibration and recovery results.
 
 **Integration base (`origin/master`):** `cb87dfd929068d304ae42dad351fc8780a1fff6f` (leaving `rust/` tree `18701b081cf1a9fa095ff025b5064a3d4a0ccedb` unchanged from `347543a7` / `1c3d1635`, adding `tests/host-sim/` F303 host-simulator updates and `INDEX.md` refreshes).
 **Pinned H4 firmware source revision:** `347543a711b7613e6eb7b1f5906113f22685f2bb` (tree `c685dab8`, merge parent `a0486d8c`, receipt `8f292cea`; historical `1c3d1635eef3c5bd3c09976ae2a2cdef8ed4a613` `INDEX.md` pin, `INDEX.md:12,23,483`).
@@ -905,12 +905,22 @@ The linked firmware passed ten repetitions of right, left, center, left,
 center with simulated switch bounce. Each cycle entered Run, held the
 reading, opened calibration, highlighted Exit and returned to HOLD.
 The static stack bounds were 1,548 of 1,792 B for the process stack and
-380 of 640 B for the interrupt stack. The 40,224 B application is staged
-in `~/nanovna-backups/f072-400/feedback.s99paJBk/` on Archon (SHA-256
+380 of 640 B for the interrupt stack.
+
+Archon flashed unit 400 on 2026-12-11 via USB path `3-5.4`. The full
+pre-flash read matched the previous Exit repair readback. All 40,224
+application bytes matched the release image (SHA-256
 `1ffb0e26e2e2e9de11a6a97b69eb449c9e441977216d81d440f1c3d5e6f8f210`).
-After installation, compare `rocker-status` before and after one physical
-cycle. Expect click count changes of 2 left, 2 center and 1 right, with
-the menu closed and HOLD displayed.
+Every byte beyond the last programmed page was unchanged, including
+all 32,768 bytes of configuration and calibration data. The full post-flash
+read has SHA-256
+`439061fc15abebbb1b6325edc12ef71e1d0d690550d35b2004cb91b2055a9b0e`.
+Both reads are in
+`~/nanovna-backups/f072-400/feedback.s99paJBk/attempt.zu6iE1iX/` on Archon.
+
+Compare `rocker-status` before and after one physical cycle. Expect click
+count changes of 2 left, 2 center and 1 right, with the menu closed and
+HOLD displayed.
 
 ### 8.5 F072 full `131,072 B` internal-flash restore plan & SWD RTC recovery boundary
 Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`), keeping **emergency internal-flash recovery** unblocked by missing/corrupt RTC sidecars and reporting flash vs RTC outcomes separately: **pre-write abort** leaves flash untouched; **corrupt/mismatched flash archive, `.info`, `.unit`, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong `0x08000000 / 64*2048 B / g` layout, or wrong basename/size** aborts before erase/write; under `swd-rtc-bkp`, missing or corrupt `rtc-bkp.bin` / `rtc-cal.bin` emits **`RTC_RECOVERY=pending-or-failed`** and **still executes** the verified `131,072 B` internal-flash restore (`H.bin` `87858bc2...` restores app only, not `0x08018000..` storage):
