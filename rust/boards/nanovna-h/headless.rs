@@ -22,7 +22,7 @@ use vna_drivers::{
     si5351::{BandMode, DriveStrength, Si5351, Target, sweep_start_delay},
     tlv320aic3204::{Channel, Tlv320Aic3204},
 };
-use vna_hal::{Cdc, EdgeEvent, InputEdges, Monotonic, SystemControl, Ticks};
+use vna_hal::{Cdc, Edge, EdgeEvent, InputEdges, Monotonic, SystemControl, Ticks};
 
 const _: () = assert!(vna_app::VERSION.len() + 2 <= wire::MAX_PAYLOAD);
 const WRITE_TIMEOUT: Ticks = Ticks::from_ms(100);
@@ -170,46 +170,65 @@ struct Rocker {
 }
 
 impl Rocker {
-    fn click(&mut self, inputs: &mut Inputs) -> Option<Input> {
+    fn new(inputs: &mut Inputs) -> Self {
         unsafe extern "C" {
-            fn vna_rocker_contacts() -> u8;
+            fn vna_rocker_enable_release();
         }
-        let now = BoardClock.now();
+        critical_section::with(|_| {
+            unsafe { vna_rocker_enable_release() };
+            while inputs.poll().is_some() {}
+            let contacts = unsafe { crate::vna_rocker_contacts() };
+            Self {
+                contacts,
+                changed: BoardClock.now(),
+                ambiguous: contacts != 0,
+                ..Self::default()
+            }
+        })
+    }
+
+    fn click(&mut self, inputs: &mut Inputs) -> Option<Input> {
         while let Some(event) = inputs.poll() {
-            let bit = match event {
-                EdgeEvent::Edge {
-                    input: Input::Lever1,
-                    ..
-                } => 2,
-                EdgeEvent::Edge {
-                    input: Input::Push, ..
-                } => 4,
-                EdgeEvent::Edge {
-                    input: Input::Lever2,
-                    ..
-                } => 8,
-                EdgeEvent::Edge {
-                    input: Input::Touch,
-                    ..
-                } => continue,
+            let (input, edge, at) = match event {
+                EdgeEvent::Edge { input, edge, at } => (input, edge, at),
                 EdgeEvent::Overflow => {
+                    // Without a complete history, rearm only after a fresh neutral interval.
+                    while inputs.poll().is_some() {}
+                    self.contacts = unsafe { crate::vna_rocker_contacts() };
+                    self.gesture = self.contacts;
+                    self.pressed = false;
                     self.ambiguous = true;
-                    0
+                    self.changed = BoardClock.now();
+                    continue;
                 }
             };
-            self.gesture |= bit;
-            self.changed = now;
+            let bit = match input {
+                Input::Lever1 => 2,
+                Input::Push => 4,
+                Input::Lever2 => 8,
+                Input::Touch => continue,
+            };
+            // Finish the preceding interval at the interrupt time. A press and
+            // its release can both be queued before an LCD redraw finishes.
+            let click = self.settled(at);
+            match edge {
+                Edge::Rising => self.contacts |= bit,
+                Edge::Falling => self.contacts &= !bit,
+            }
+            self.gesture |= self.contacts;
+            self.changed = at;
+            if click.is_some() {
+                return click;
+            }
         }
-        let levels = unsafe { vna_rocker_contacts() };
-        if levels != self.contacts {
-            self.changed = now;
-            self.contacts = levels;
-        }
-        self.gesture |= levels;
+        self.settled(BoardClock.now())
+    }
+
+    fn settled(&mut self, now: Ticks) -> Option<Input> {
         if now.elapsed_since(self.changed).0 < Ticks::from_ms(20).0 {
             return None;
         }
-        if levels != 0 {
+        if self.contacts != 0 {
             self.pressed = true;
             return None;
         }
@@ -460,6 +479,7 @@ fn boot(state: &mut State) -> Radio {
     audio::BoardAudio.reference(state.config.if_frequency);
     audio::install(&mut board);
     unsafe { crate::vna_start_console() };
+    let switch = Rocker::new(&mut board.inputs);
     let mut radio = Radio {
         panel: Panel::new(
             board.pins.lcd_reset,
@@ -481,7 +501,7 @@ fn boot(state: &mut State) -> Radio {
         storage,
         flash: board.flash,
         wizard: calibration_ui::Wizard::new(),
-        switch: Rocker::default(),
+        switch,
         local_click: None,
         last_scan_mask: 0,
         last_scan_id: 0,

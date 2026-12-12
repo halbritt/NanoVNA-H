@@ -304,7 +304,22 @@ def panel_calibration(image, storage):
     flash.install(dev.uc)
     client = NanoVNA(dev, timeout=30)
     start, stop, points = 1_000_000, 2_000_000, 21
+    # Compare the actual LCD writes for the held SWR and frequency before and after EXIT.
+    reading = bytearray()
+    exchange = dev.spi.exchange
+    def record_display(chip, data, receiving):
+        if len(data) == 320 * 58 * 2:  # measurement area cleared before drawing the reading
+            reading.clear()
+            reading.extend(data)
+        elif reading:
+            reading.extend(data)
+        return exchange(chip, data, receiving)
+
+    dev.spi.exchange = record_display
     reference = client.sweep(start, stop, points)
+    dev.until_output()
+    held_reading = bytes(reading)
+    assert len(held_reading) > 320 * 58 * 2
     left, push, right = 1, 2, 3
 
     def click(key):
@@ -312,6 +327,35 @@ def panel_calibration(image, storage):
 
     def stimulus(channel, gamma):
         dev.tones[channel] = b"".join(struct.pack("<hh", *x) for x in scan_tone(gamma) * 2)
+
+    # A complete center click can land between foreground input polls while
+    # the LCD is redrawing the highlight. EXIT must still return to HOLD.
+    click(push)
+    click(left)  # wrap from S11 to EXIT
+    reading.clear()
+    dev.rocker_levels(1 << push)
+    clock = TIMER + 0x24
+    dev.put(clock, dev.word(clock) + 3500)
+    dev.rocker_levels(0)
+    dev.rocker_wait(35)
+    assert dev.band_colors[-1] == bytes.fromhex("8260"), "EXIT left calibration displayed"
+    assert reading == held_reading, "EXIT lost the held reading"
+    dev.spi.exchange = exchange
+    assert client.calibration_status().slot == 0
+    assert flash.storage(dev.uc) == storage
+
+    click(push)
+    for _ in range(3):
+        click(right)
+    # An overflow while EXIT is highlighted must not manufacture a selection.
+    for _ in range(3):
+        dev.rocker_levels(1 << push)
+        dev.rocker_levels(0)
+    dev.rocker_wait(35)
+    assert dev.band_colors[-1] != bytes.fromhex("8260")
+    click(push)
+    assert dev.band_colors[-1] == bytes.fromhex("8260")
+    assert client.calibration_status().slot == 0
 
     click(push)
     try:
@@ -404,7 +448,7 @@ def panel_calibration(image, storage):
     stimulus(0, 0.4)
     stimulus(1, 0.25)
     check_rows(client.sweep(start, stop, points), start, stop, points, (0.5, 0.5))
-    print("Rocker calibration passed cancel, BUSY, singular-standard retry, offline S11 and S11/S21 "
+    print("Rocker calibration passed EXIT, held-reading restore, cancel, BUSY, singular-standard retry, offline S11 and S11/S21 "
           "capture, confirmed save, neighbor preservation, reboot, recall and corrected traces.")
 
 

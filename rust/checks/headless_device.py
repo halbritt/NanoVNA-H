@@ -168,8 +168,9 @@ class LinkedF072:
         idr = 0x48000010  # F072 GPIOA input register
         old = self.word(idr)
         self.put(idr, (old & ~0x0e) | mask)
+        falling = self.word(0x4001040c)  # EXTI_FTSR
         for channel in (1, 2, 3):
-            if (mask & ~old) & (1 << channel):
+            if ((mask & ~old) | (old & ~mask & falling)) & (1 << channel):
                 self.interrupt("handle_button_interrupt", channel, 6)
 
     def rocker_wait(self, ms):

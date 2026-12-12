@@ -46,6 +46,9 @@ impl Panel {
     fn clear(&mut self) {
         self.lcd
             .fill(&mut self.spi, 0, 30, 320, 210, Pixel::BLACK.0);
+    }
+
+    pub(super) fn forget_measurement(&mut self) {
         self.result = None;
     }
 
@@ -64,6 +67,9 @@ impl Panel {
             self.text(8, 84, b"CAL OFF", Pixel::BLACK);
         }
         self.mode(Mode::Hold);
+        if let Some((hz, swr)) = self.result {
+            self.draw_measurement(hz, swr);
+        }
     }
 
     pub(super) fn prompt(&mut self, title: &[u8]) {
@@ -191,6 +197,10 @@ impl Panel {
         if self.result == Some((hz, swr)) {
             return;
         }
+        self.draw_measurement(hz, swr);
+    }
+
+    fn draw_measurement(&mut self, hz: u32, swr: Option<u32>) {
         self.lcd
             .fill(&mut self.spi, 0, 106, 320, 58, Pixel::BLACK.0);
         let x = self.text(8, 108, b"BEST SWR  ", Pixel::BLACK);

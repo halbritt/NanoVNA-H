@@ -283,6 +283,7 @@ void vna_gpio_set(uint8_t id, bool high) {
   GPIO_TypeDef *port = id >= 16 ? GPIOB : GPIOA;
   port->BSRR = 1U << ((id & 15) + (high ? 0 : 16));
 }
+void vna_rocker_enable_release(void) { EXTI->FTSR |= 0x0e; }
 uint8_t vna_rocker_contacts(void) { return GPIOA->IDR & 0x0e; }
 bool vna_gpio_get(uint8_t id) {
   GPIO_TypeDef *port = id >= 16 ? GPIOB : GPIOA;

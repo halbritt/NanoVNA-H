@@ -387,8 +387,8 @@ static EDGES: Mutex<RefCell<Queue>> = Mutex::new(RefCell::new(Queue {
     len: 0,
     lost: false,
 }));
-pub(super) fn post(input: Input) {
-    let event = (input, Edge::Rising, BoardClock.now());
+pub(super) fn post(input: Input, edge: Edge) {
+    let event = (input, edge, BoardClock.now());
     critical_section::with(|cs| {
         let mut q = EDGES.borrow_ref_mut(cs);
         if q.len == q.events.len() {

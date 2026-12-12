@@ -91,6 +91,8 @@ unsafe extern "C" {
     fn vna_start_console();
     fn vna_start_audio();
     fn vna_ticks() -> u32;
+    #[cfg(f072_headless)]
+    fn vna_rocker_contacts() -> u8;
     #[cfg(not(f072_headless))]
     fn vna_start_touch_timer();
     fn vna_thread_sleep(ticks: u32);
@@ -176,12 +178,20 @@ extern "C" fn handle_button_interrupt(channel: u16) {
         3 => Input::Lever2,
         _ => return,
     };
-    peripherals::post(input);
+    #[cfg(f072_headless)]
+    let edge = if unsafe { vna_rocker_contacts() } & (1 << channel) == 0 {
+        vna_hal::Edge::Falling
+    } else {
+        vna_hal::Edge::Rising
+    };
+    #[cfg(not(f072_headless))]
+    let edge = vna_hal::Edge::Rising;
+    peripherals::post(input, edge);
 }
 #[unsafe(no_mangle)]
 extern "C" fn handle_touch_interrupt() {
     unsafe { vna_touch_mask() };
-    peripherals::post(peripherals::Input::Touch);
+    peripherals::post(peripherals::Input::Touch, vna_hal::Edge::Rising);
 }
 #[panic_handler]
 fn panic(_: &core::panic::PanicInfo) -> ! {

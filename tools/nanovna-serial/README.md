@@ -16,8 +16,10 @@ returns the unit to HOLD. Rocker right then runs that grid locally.
 With the calibration-panel firmware, press the center of the rocker while
 the instrument is on. Nudge left or right to move the highlight between
 **S11**, **S11 + S21**, **Recall slot**, and **Exit**. Press and release the
-center to activate the highlighted choice. Holding the
-center during power-on still starts the USB bootloader.
+center to activate the highlighted choice. **Exit** returns to **HOLD** and
+shows the last measured SWR and frequency if a reading was available. From
+the initial **S11** highlight, one left nudge selects **Exit**. Holding the
+center during power-on starts the USB bootloader.
 
 1. Check the displayed start and stop frequencies and point count. Calibration
    uses the current grid. A sweep from Python can set it before disconnecting

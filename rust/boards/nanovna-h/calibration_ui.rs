@@ -276,6 +276,7 @@ impl Radio {
                 self.storage = candidate;
                 let grid = state.props.sweep();
                 self.use_grid(state, grid);
+                self.panel.forget_measurement();
                 self.home(state);
                 self.panel.message(b"SLOT RECALLED");
                 return;
@@ -305,6 +306,7 @@ impl Radio {
                     return;
                 }
                 self.wizard.dirty = false;
+                self.panel.forget_measurement();
                 self.home(state);
                 self.panel.message(b"CALIBRATION SAVED");
                 return;
