@@ -14,6 +14,7 @@ MAX_DATA_POINTS = 8
 HEADER = Struct("<BBH")
 U16 = Struct("<H")
 SWEEP_ARGS = Struct("<IIH")
+ROCKER_STATUS_FIELDS = Struct("<BB7H")
 CAL_STATUS_FIELDS = Struct("<HHIIHHH")
 POINT = Struct("<Iffff")
 
@@ -22,6 +23,8 @@ class Message(IntEnum):
     HELLO = 0x01
     SWEEP = 0x02
     CAL_STATUS = 0x03
+    ROCKER_STATUS = 0x04
+    ROCKER_STATUS_REPLY = 0x85
     CAL_STATUS_REPLY = 0x84
     HELLO_REPLY = 0x81
     DATA = 0x82

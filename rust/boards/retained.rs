@@ -11,6 +11,9 @@ pub mod peripherals;
 #[cfg(feature = "size-probe")]
 #[path = "retained/probe.rs"]
 mod probe;
+#[cfg(f072_headless)]
+#[path = "nanovna-h/rocker.rs"]
+mod rocker;
 #[path = "retained/spi.rs"]
 pub mod spi;
 
@@ -169,6 +172,13 @@ extern "C" fn i2s_lld_serve_rx_interrupt(flags: u32) {
     AUDIO_LOST.store(false, Ordering::Relaxed);
 }
 
+#[cfg(f072_headless)]
+#[unsafe(no_mangle)]
+extern "C" fn handle_button_interrupt(_channel: u16) {
+    rocker::interrupt();
+}
+
+#[cfg(not(f072_headless))]
 #[unsafe(no_mangle)]
 extern "C" fn handle_button_interrupt(channel: u16) {
     use peripherals::Input;
@@ -178,15 +188,7 @@ extern "C" fn handle_button_interrupt(channel: u16) {
         3 => Input::Lever2,
         _ => return,
     };
-    #[cfg(f072_headless)]
-    let edge = if unsafe { vna_rocker_contacts() } & (1 << channel) == 0 {
-        vna_hal::Edge::Falling
-    } else {
-        vna_hal::Edge::Rising
-    };
-    #[cfg(not(f072_headless))]
-    let edge = vna_hal::Edge::Rising;
-    peripherals::post(input, edge);
+    peripherals::post(input, vna_hal::Edge::Rising);
 }
 #[unsafe(no_mangle)]
 extern "C" fn handle_touch_interrupt() {

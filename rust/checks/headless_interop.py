@@ -96,7 +96,7 @@ def wire_checks(dev):
         reply, = raw_reply(dev, hello)
         assert (reply.kind, reply.request_id) == (Message.HELLO_REPLY, 91)
     for kind, args, code in [
-        (0x7f, b"", 1), (Message.CAL_STATUS, b"?", 2), (Message.HELLO, b"?", 2), (Message.SWEEP, b"", 2),
+        (0x7f, b"", 1), (Message.ROCKER_STATUS, b"?", 2), (Message.CAL_STATUS, b"?", 2), (Message.HELLO, b"?", 2), (Message.SWEEP, b"", 2),
         *((Message.SWEEP, SWEEP_ARGS.pack(a, b, n), 2) for a, b, n in
           [(600, 700, 0), (600, 700, 102), (601, 600, 2),
            (599, 600, 1), (600, 2_000_000_001, 2)]),
@@ -275,6 +275,15 @@ def panel_controls(dev, client):
     dev.rocker_levels(0)
     dev.rocker_wait(30)
     assert dev.band_colors[-1] == hold
+    # The switch can chatter more times than the old raw edge queue held.
+    dev.bouncing_click(3)
+    assert dev.band_colors[-1] == run, "contact bounce lost RUN"
+    # Drop both interrupts. The next live samples must still find the click.
+    dev.rocker_levels(2, irq=False)
+    dev.rocker_wait(35)
+    dev.rocker_levels(0, irq=False)
+    dev.rocker_wait(35)
+    assert dev.band_colors[-1] == hold, "missed EXTI left RUN stuck"
     # Even a long hold acts only once, after the stable release.
     dev.rocker_levels(8)
     dev.rocker_wait(800)
@@ -328,6 +337,15 @@ def panel_calibration(image, storage):
     def stimulus(channel, gamma):
         dev.tones[channel] = b"".join(struct.pack("<hh", *x) for x in scan_tone(gamma) * 2)
 
+    dev.bouncing_click(push)
+    assert client.rocker_status().calibration_menu, "contact bounce lost menu entry"
+    dev.bouncing_click(left)
+    dev.bouncing_click(push)
+    status = client.rocker_status()
+    assert not status.calibration_menu and not status.running, "contact bounce lost EXIT"
+    assert status.contact_mask == 0 and status.rejected == 0
+    assert status.transitions == (10, 20, 0) and status.clicks == (1, 2, 0), status
+    assert dev.band_colors[-1] == bytes.fromhex("8260") and flash.storage(dev.uc) == storage
     # A complete center click can land between foreground input polls while
     # the LCD is redrawing the highlight. EXIT must still return to HOLD.
     click(push)
@@ -347,7 +365,7 @@ def panel_calibration(image, storage):
     click(push)
     for _ in range(3):
         click(right)
-    # An overflow while EXIT is highlighted must not manufacture a selection.
+    # A burst with no settled press must not manufacture a selection.
     for _ in range(3):
         dev.rocker_levels(1 << push)
         dev.rocker_levels(0)

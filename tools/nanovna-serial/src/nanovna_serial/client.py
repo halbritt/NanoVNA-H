@@ -9,7 +9,7 @@ from time import monotonic, sleep
 from typing import Protocol
 
 from .protocol import (
-    CAL_STATUS_FIELDS, MAX_DATA_POINTS, MAX_ENCODED, MAX_POINTS, POINT, SWEEP_ARGS, U16,
+    CAL_STATUS_FIELDS, MAX_DATA_POINTS, MAX_ENCODED, MAX_POINTS, POINT, ROCKER_STATUS_FIELDS, SWEEP_ARGS, U16,
     Frame, Message, NanoVNAError, ProtocolError, decode, encode,
 )
 
@@ -62,6 +62,17 @@ class ScanCorrections:
     electrical_delay_s11: bool
     electrical_delay_s21: bool
     transmission_offset: bool
+
+
+@dataclass(frozen=True, slots=True)
+class RockerStatus:
+    """Raw PA1..3 levels and wrapping counters in left, center, right order."""
+    contact_mask: int
+    running: bool
+    calibration_menu: bool
+    transitions: tuple[int, int, int]
+    clicks: tuple[int, int, int]
+    rejected: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,6 +176,19 @@ class NanoVNA:
         """Read the device's sweep limit and firmware version."""
         with self._lock:
             return self._hello()
+
+    def rocker_status(self) -> RockerStatus:
+        """Read the rocker without leaving the calibration menu."""
+        with self._lock:
+            request_id, deadline = self._request(Message.ROCKER_STATUS)
+            frame = self._response(request_id, deadline)
+            if frame.kind != Message.ROCKER_STATUS_REPLY or len(frame.payload) != ROCKER_STATUS_FIELDS.size:
+                raise ProtocolError("Invalid ROCKER_STATUS_REPLY")
+            raw, flags, *counts = ROCKER_STATUS_FIELDS.unpack(frame.payload)
+            if raw & ~0x0E or flags not in (0, 1, 2):
+                raise ProtocolError("Invalid rocker state")
+            return RockerStatus(raw, bool(flags & 1), bool(flags & 2), tuple(counts[:3]),
+                                tuple(counts[3:6]), counts[6])
 
     def calibration_status(self) -> CalibrationStatus:
         """Read the loaded calibration and corrections used for the latest scan."""

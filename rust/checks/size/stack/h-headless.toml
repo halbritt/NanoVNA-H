@@ -53,6 +53,7 @@ why = "ChibiOS chcoreasm_v6m.s saves 36 bytes in the outgoing thread context and
 "i2s_lld_serve_rx_interrupt+0x38" = {targets=["nanovna_h::plain::audio::audio"], why="headless::boot installs audio::audio as the only AUDIO_SINK before I2S start."}
 
 [jump]
+"vna_rust_main+0xc2" = {entries=5, why="Request dispatch at +0xb6 compares r1 with 4. Only bls reaches the byte table at +0xc4. The five entries precede alignment padding and a literal pool."}
 "__aeabi_fdiv+0x62" = {entries=16, why="libgcc Thumb-1 fdiv r9 is one of 0, 4, 8, 12 and r1=0. The next table begins sixteen words later."}
 "__aeabi_fdiv+0x84" = {entries=13, why="Index guarded by cmp r3,#12; bhi."}
 "__aeabi_fdiv+0xb8" = {entries=14, why="Index is r9 | 1 with r9 in 0, 4, 8, 12."}

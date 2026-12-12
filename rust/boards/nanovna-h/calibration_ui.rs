@@ -324,7 +324,7 @@ impl Radio {
     }
 
     pub(super) fn poll_calibration_cancel(&mut self) {
-        if self.switch.click(&mut self.inputs) == Some(Input::Push) {
+        if crate::rocker::click() == Some(Input::Push) {
             self.wizard.cancelled = true;
         }
     }
@@ -346,9 +346,7 @@ impl Radio {
         let complete = !self.fault && sweep::acquire_standard(state, self, standard);
         self.poll_calibration_cancel();
         // A gesture begun on the busy screen cannot activate the next prompt.
-        if self.switch.gesture != 0 {
-            self.switch.ambiguous = true;
-        }
+        crate::rocker::discard_in_progress();
         state.invalidate_sweep_capture();
         if self.wizard.cancelled {
             self.wizard.cancelled = false;

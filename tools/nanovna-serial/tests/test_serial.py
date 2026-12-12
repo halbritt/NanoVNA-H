@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import struct
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -332,10 +333,37 @@ class ClientTests(unittest.TestCase):
                     self.assertEqual(main(["--port", "test", "sweep", "100", "101", "2", "--format", "s1p"]), 1)
                 self.assertEqual(stdout.getvalue(), "")
 
-    def test_old_firmware_reports_cal_status_unsupported_and_remains_usable(self):
+    def test_rocker_status_cli_and_invalid_snapshots(self):
+        for raw, flags, valid in [(4, 2, True), (1, 0, False), (0, 3, False)]:
+            with self.subTest(raw=raw, flags=flags):
+                peer = PeerStream()
+                device = NanoVNA(peer)
+                response = struct.pack("<BB7H", raw, flags, 12, 65535, 8, 2, 3, 4, 1)
+                def reply(data):
+                    kind, request_id, payload = peer_request(data.strip(b"\0"))
+                    self.assertEqual((kind, payload), (4, b""))
+                    peer.incoming.extend(peer_frame(0x85, request_id, response))
+                    return len(data)
+                peer.write = reply
+                if not valid:
+                    with self.assertRaises(ProtocolError):
+                        device.rocker_status()
+                    continue
+                stdout = io.StringIO()
+                with patch.object(NanoVNA, "open", return_value=device), redirect_stdout(stdout):
+                    self.assertEqual(main(["--port", "test", "rocker-status"]), 0)
+                self.assertEqual(json.loads(stdout.getvalue()), {
+                    "contact_mask": 4, "running": False, "calibration_menu": True,
+                    "transitions": [12, 65535, 8], "clicks": [2, 3, 4], "rejected": 1,
+                })
+
+    def test_old_firmware_reports_status_unsupported_and_remains_usable(self):
         with NanoVNA(PeerStream()) as device:
             with self.assertRaises(DeviceError) as error:
                 device.calibration_status()
+            self.assertEqual(error.exception.code, 1)
+            with self.assertRaises(DeviceError) as error:
+                device.rocker_status()
             self.assertEqual(error.exception.code, 1)
             self.assertEqual(device.version(), "f072-v1")
 

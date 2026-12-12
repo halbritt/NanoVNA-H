@@ -30,6 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="Deadline per request in seconds")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("version", help="Read firmware version")
+    commands.add_parser("rocker-status", help="Read switch contacts and click counters as JSON")
     commands.add_parser("cal-status", help="Read the active calibration and last scan corrections as JSON")
     sweep = commands.add_parser("sweep", help="Export a sweep as CSV or one-port Touchstone")
     sweep.add_argument("--format", choices=("csv", "s1p"), default="csv")
@@ -41,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
         with NanoVNA.open(args.port, timeout=args.timeout) as device:
             if args.command == "version":
                 print(device.version())
+            elif args.command == "rocker-status":
+                print(json.dumps(asdict(device.rocker_status()), indent=2))
             elif args.command == "cal-status":
                 print(json.dumps(asdict(device.calibration_status()), indent=2))
             else:

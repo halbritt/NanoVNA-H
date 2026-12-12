@@ -164,14 +164,33 @@ class LinkedF072:
         generation = self.syms["usb_generation"]
         self.put(generation, self.word(generation) + 1)
 
-    def rocker_levels(self, mask):
+    def rocker_levels(self, mask, *, irq=True):
         idr = 0x48000010  # F072 GPIOA input register
         old = self.word(idr)
         self.put(idr, (old & ~0x0e) | mask)
-        falling = self.word(0x4001040c)  # EXTI_FTSR
-        for channel in (1, 2, 3):
-            if ((mask & ~old) | (old & ~mask & falling)) & (1 << channel):
-                self.interrupt("handle_button_interrupt", channel, 6)
+        if not irq:
+            return
+        exti = 0x40010400
+        rising = self.word(exti + 8)
+        falling = self.word(exti + 12)
+        pending = ((mask & ~old & rising) | (old & ~mask & falling)) & self.word(exti)
+        for bits, vector, number in ((2, "Vector54", 5), (12, "Vector58", 6)):
+            if pending & bits:
+                self.put(exti + 20, pending & bits)
+                self.interrupt(vector, 0, number)
+                self.put(exti + 20, 0)  # PR is write-one-to-clear on the board
+
+    def bouncing_click(self, channel):
+        # Five transitions in 0.5 ms on each edge, with no foreground
+        # input polls at all until the press and release have finished.
+        bit = 1 << channel
+        for level in (bit, 0):
+            for contact in (level, bit ^ level, level, bit ^ level, level):
+                self.rocker_levels(contact)
+                self.put(TIMER + 0x24, self.word(TIMER + 0x24) + 10)
+            if level:
+                self.put(TIMER + 0x24, self.word(TIMER + 0x24) + 6500)
+        self.rocker_wait(35)
 
     def rocker_wait(self, ms):
         self.until_output()

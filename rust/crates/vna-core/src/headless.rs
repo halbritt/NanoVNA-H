@@ -11,6 +11,8 @@ pub const MAX_WIRE: usize = MAX_DECODED + 2; // one COBS code and the delimiter
 pub const HELLO: u8 = 0x01;
 pub const SWEEP: u8 = 0x02;
 pub const CAL_STATUS: u8 = 0x03;
+pub const ROCKER_STATUS: u8 = 0x04;
+pub const ROCKER_STATUS_REPLY: u8 = 0x85;
 pub const CAL_STATUS_REPLY: u8 = 0x84;
 pub const HELLO_REPLY: u8 = 0x81;
 pub const DATA: u8 = 0x82;
@@ -34,6 +36,7 @@ pub struct Request {
 pub enum Operation {
     Hello,
     CalStatus,
+    RockerStatus,
     Sweep(Grid),
 }
 
@@ -120,7 +123,8 @@ fn decode(frame: &mut [u8]) -> Option<Request> {
             }
         }
         (CAL_STATUS, []) => Ok(Operation::CalStatus),
-        (HELLO | SWEEP | CAL_STATUS, _) => Err(Error::Invalid),
+        (ROCKER_STATUS, []) => Ok(Operation::RockerStatus),
+        (HELLO | SWEEP | CAL_STATUS | ROCKER_STATUS, _) => Err(Error::Invalid),
         _ => Err(Error::Unsupported),
     };
     Some(Request {

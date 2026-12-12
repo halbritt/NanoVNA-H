@@ -90,6 +90,7 @@ one sweep runs at a time.
 | Operation | Payload and reply |
 | --- | --- |
 | HELLO (0x01) | Empty. HELLO_REPLY (0x81) gives the maximum count as u16 followed by the UTF-8 firmware version. |
+| ROCKER_STATUS (0x04) | Empty. Reply 0x85 is 16 bytes (`<BB7H`). PA1–3 contact mask, flags (bit 0 running, bit 1 calibration menu), three transition counters and three click counters in left/center/right order, then rejected gestures. Available in the menu. |
 | SWEEP (0x02) | Start and stop in Hz as u32, then count as u16. Both endpoints must be in 600 Hz through 2 GHz, in ascending or equal order. Count is 1 through 101. A single point uses the start frequency. |
 | DATA (0x82) | First index as u16, then 1 through 8 successive records. Each record contains actual Hz as u32 followed by S11 real, S11 imaginary, S21 real and S21 imaginary as IEEE binary32. |
 | DONE (0x83) | Total point count as u16. Accept a sweep only after contiguous DATA and matching DONE for its request ID. |

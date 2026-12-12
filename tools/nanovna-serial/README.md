@@ -51,6 +51,7 @@ nanovna-serial --port /dev/ttyACM0 version
 nanovna-serial --port /dev/ttyACM0 sweep 1000000 5000000 101 > sweep.csv
 nanovna-serial --port /dev/ttyACM0 sweep --format s1p 1000000 5000000 101 > reflection.s1p
 nanovna-serial --port /dev/ttyACM0 cal-status
+nanovna-serial --port /dev/ttyACM0 rocker-status
 ```
 
 Use the corresponding port on your system, for example `COM3` on Windows.
@@ -66,6 +67,17 @@ calibration, interpolation, electrical delays, and transmission offset. It is
 `null` before the first sweep or after a failed acquisition. Keep the port
 exclusive when associating a status reply with a trace. Older firmware
 returns device error 1 for this query and supports both export formats.
+
+`rocker-status` works even in the calibration menu. Compare two readings
+around a single press and release. The `transitions` and `clicks` arrays
+list left, center and right in that order. A clean click adds two transitions
+and one click. Contact bounce can add more transitions. The firmware looks
+for 10 ms of stable contact and 20 ms of neutral before accepting a click.
+`rejected` counts mixed gestures and clicks that arrive while a previous
+click is still pending. Counters wrap at 65,536 and reset on boot.
+`contact_mask` shows the current contacts (left 2, center 4, right 8,
+released 0). `running` and `calibration_menu` report the panel state.
+Older firmware returns device error 1 for this query.
 
 The `--timeout` option sets the per-request deadline in seconds.
 
