@@ -6,7 +6,7 @@ use vna_core::{
     math::sqrtf_f072,
 };
 use vna_drivers::lcd::{HPanel, Lcd};
-use vna_hal::SpiBus;
+use vna_hal::{SpiBus, workspace::HWorkspace};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -20,18 +20,30 @@ pub(super) enum Mode {
 pub(super) struct Panel {
     lcd: Lcd<Pin, HPanel>,
     spi: Spi,
+    workspace: &'static mut HWorkspace,
     available: bool,
     shown: Option<Mode>,
+    pressed: u8,
+    message_visible: bool,
     result: Option<(u32, Option<u32>)>,
 }
 
 impl Panel {
-    pub(super) fn new(reset: Pin, spi: Spi, slot: Option<u16>, calibrated: bool) -> Self {
+    pub(super) fn new(
+        reset: Pin,
+        spi: Spi,
+        workspace: &'static mut HWorkspace,
+        slot: Option<u16>,
+        calibrated: bool,
+    ) -> Self {
         let mut panel = Self {
             lcd: Lcd::for_h(reset),
             spi,
+            workspace,
             available: false,
             shown: None,
+            pressed: 0,
+            message_visible: false,
             result: None,
         };
         panel.available = panel.lcd.init(&mut panel.spi, &BoardClock).is_ok();
@@ -44,8 +56,9 @@ impl Panel {
     }
 
     fn clear(&mut self) {
+        self.message_visible = false;
         self.lcd
-            .fill(&mut self.spi, 0, 30, 320, 210, Pixel::BLACK.0);
+            .fill(&mut self.spi, 0, 30, 320, 184, Pixel::BLACK.0);
     }
 
     pub(super) fn forget_measurement(&mut self) {
@@ -57,18 +70,56 @@ impl Panel {
             return;
         }
         self.clear();
-        self.text(8, 40, b"LEFT: HOLD   RIGHT: RUN", Pixel::BLACK);
-        self.text(8, 62, b"PRESS: CALIBRATION", Pixel::BLACK);
+        self.controls([b"< HOLD", b"PUSH CAL", b"RUN >"]);
         let mut label = *b"CAL SLOT 0";
         if let Some(slot) = slot.filter(|_| calibrated) {
             label[9] = b'0' + slot as u8;
-            self.text(8, 84, &label, Pixel::BLACK);
+            self.text(8, 40, &label, Pixel::BLACK);
         } else {
-            self.text(8, 84, b"CAL OFF", Pixel::BLACK);
+            self.text(8, 40, b"CAL OFF", Pixel::BLACK);
         }
         self.mode(Mode::Hold);
+        self.text(8, 78, b"LOWEST SWR", Pixel::BLACK);
         if let Some((hz, swr)) = self.result {
             self.draw_measurement(hz, swr);
+        } else {
+            self.text(8, 108, b"RIGHT TO START SWEEP", Pixel::BLACK);
+        }
+    }
+
+    // The three labels always line up with left, inward push and right.
+    // Only the thin feedback strip changes while the switch is down.
+    pub(super) fn controls(&mut self, labels: [&[u8]; 3]) {
+        let bg = Pixel::from_rgb(26, 44, 60);
+        self.lcd.fill(&mut self.spi, 0, 214, 320, 26, bg.0);
+        self.pressed = 0;
+        for (center, label) in [51u16, 160, 269].into_iter().zip(labels) {
+            let width = label
+                .iter()
+                .filter_map(|&c| FONT_6X10.glyph(c))
+                .map(|g| u16::from(g.width) * 2)
+                .sum::<u16>();
+            self.text(center - width / 2, 219, label, bg);
+        }
+    }
+
+    pub(super) fn feedback(&mut self, pressed: u8) {
+        if !self.available || self.pressed == pressed {
+            return;
+        }
+        let changed = self.pressed ^ pressed;
+        self.pressed = pressed;
+        for (mask, x) in [(2, 1), (4, 110), (8, 219)] {
+            if changed & mask != 0 || pressed.count_ones() > 1 {
+                let color = if pressed & mask == 0 {
+                    Pixel::from_rgb(26, 44, 60)
+                } else if pressed == mask {
+                    Pixel::from_rgb(30, 236, 208)
+                } else {
+                    Pixel::from_rgb(255, 90, 38)
+                };
+                self.lcd.fill(&mut self.spi, x, 214, 100, 5, color.0);
+            }
         }
     }
 
@@ -76,6 +127,12 @@ impl Panel {
         self.clear();
         self.mode(Mode::Calibration);
         self.text(8, 32, title, Pixel::BLACK);
+    }
+
+    pub(super) fn unselect(&mut self, index: u16, label: &[u8]) {
+        self.lcd
+            .fill(&mut self.spi, 4, 55 + index * 23, 312, 21, Pixel::BLACK.0);
+        self.option(index, false, label);
     }
 
     pub(super) fn option(&mut self, index: u16, selected: bool, label: &[u8]) {
@@ -93,44 +150,57 @@ impl Panel {
     }
 
     pub(super) fn range(&mut self, grid: vna_core::cal::Grid) {
-        for (y, value) in [(150, grid.start), (172, grid.stop)] {
-            let x = self.number(8, y, value, 1);
+        self.text(8, 148, b"START", Pixel::BLACK);
+        self.text(8, 170, b"STOP", Pixel::BLACK);
+        for (y, value) in [(148, grid.start), (170, grid.stop)] {
+            let x = self.frequency(80, y, value);
             self.text(x, y, b" Hz", Pixel::BLACK);
         }
-        let x = self.number(8, 194, grid.points.into(), 1);
-        self.text(x, 194, b" POINTS", Pixel::BLACK);
+        self.number(268, 148, grid.points.into(), 1);
+        self.text(268, 170, b"PTS", Pixel::BLACK);
     }
 
     pub(super) fn message(&mut self, message: &[u8]) {
+        if message.is_empty() && !self.message_visible {
+            return;
+        }
+        self.message_visible = !message.is_empty();
         self.lcd
-            .fill(&mut self.spi, 0, 214, 320, 26, Pixel::BLACK.0);
-        self.text(8, 216, message, Pixel::BLACK);
+            .fill(&mut self.spi, 0, 192, 320, 22, Pixel::BLACK.0);
+        self.text(8, 193, message, Pixel::BLACK);
     }
 
-    fn text(&mut self, mut x: u16, y: u16, text: &[u8], background: Pixel) -> u16 {
-        // Expand half a glyph at a time to keep the instrument stack available to IRQs.
-        let mut pixels = [0; 16 * 10 * 2];
+    fn text(&mut self, x: u16, y: u16, text: &[u8], background: Pixel) -> u16 {
+        self.scaled(x, y, text, background, 2)
+    }
+
+    #[inline(never)]
+    fn scaled(&mut self, mut x: u16, y: u16, text: &[u8], background: Pixel, scale: u16) -> u16 {
+        // The headless panel owns the board display workspace. Send a
+        // complete glyph per transaction without a stack pixel buffer.
+        let pixels = self.workspace.display();
         for &ch in text {
             if let Some(glyph) = FONT_6X10.glyph(ch) {
                 let width = u16::from(glyph.width);
-                let mut top = y;
-                for rows in glyph.rows.chunks(5) {
-                    let height = rows.len() as u16;
-                    let len = expand_bitmap_scaled_bytes(
-                        width,
-                        height,
-                        2,
-                        rows,
-                        Pixel::WHITE,
-                        background,
-                        &mut pixels,
-                    );
-                    let _ =
-                        self.lcd
-                            .bulk(&mut self.spi, x, top, width * 2, height * 2, &pixels[..len]);
-                    top += height * 2;
-                }
-                x += width * 2;
+                let height = glyph.rows.len() as u16;
+                let len = expand_bitmap_scaled_bytes(
+                    width,
+                    height,
+                    scale,
+                    glyph.rows,
+                    Pixel::WHITE,
+                    background,
+                    pixels,
+                );
+                let _ = self.lcd.bulk(
+                    &mut self.spi,
+                    x,
+                    y,
+                    width * scale,
+                    height * scale,
+                    &pixels[..len],
+                );
+                x += width * scale;
             }
         }
         x
@@ -144,7 +214,7 @@ impl Panel {
             Mode::Hold => (b"HOLD", Pixel::from_rgb(134, 77, 0)),
             Mode::Run => (b"RUN", Pixel::from_rgb(0, 110, 32)),
             Mode::Host => (b"USB SWEEP", Pixel::from_rgb(0, 84, 142)),
-            Mode::Calibration => (b"CAL  L/R: MOVE  PUSH: OK", Pixel::from_rgb(50, 64, 124)),
+            Mode::Calibration => (b"CALIBRATION", Pixel::from_rgb(50, 64, 124)),
             Mode::Fault => (b"ACQUISITION ERROR", Pixel::from_rgb(156, 35, 26)),
         };
         self.lcd.fill(&mut self.spi, 0, 0, 320, 30, bg.0);
@@ -169,6 +239,23 @@ impl Panel {
             }
         }
         self.text(x, y, &digits[i..], Pixel::BLACK)
+    }
+
+    fn frequency(&mut self, x: u16, y: u16, hz: u32) -> u16 {
+        // Keep the exact measured frequency legible on the 320 px display.
+        let mut x = x;
+        for divisor in [1_000_000_000, 1_000_000, 1_000, 1] {
+            if hz >= divisor || divisor == 1 {
+                let group = hz / divisor;
+                if group >= 1000 {
+                    x = self.text(x, y, b",", Pixel::BLACK);
+                    x = self.number(x, y, group % 1000, 3);
+                } else {
+                    x = self.number(x, y, group, 1);
+                }
+            }
+        }
+        x
     }
 
     pub(super) fn measurement(&mut self, state: &State) {
@@ -203,16 +290,22 @@ impl Panel {
     fn draw_measurement(&mut self, hz: u32, swr: Option<u32>) {
         self.lcd
             .fill(&mut self.spi, 0, 106, 320, 58, Pixel::BLACK.0);
-        let x = self.text(8, 108, b"BEST SWR  ", Pixel::BLACK);
-        if let Some(v) = swr {
-            let x = self.number(x, 108, v / 100, 1);
-            let x = self.text(x, 108, b".", Pixel::BLACK);
-            self.number(x, 108, v % 100, 2);
+        if let Some(mut v) = swr {
+            let mut value = *b"00000000.00";
+            let mut i = value.len();
+            while v > 0 || i > 7 {
+                i -= 1;
+                if i != 8 {
+                    value[i] += (v % 10) as u8;
+                    v /= 10;
+                }
+            }
+            self.scaled(8, 106, &value[i..], Pixel::BLACK, 3);
         } else {
-            self.text(x, 108, b"OUT OF RANGE", Pixel::BLACK);
+            self.text(8, 108, b"OUT OF RANGE", Pixel::BLACK);
         }
-        let x = self.number(8, 138, hz, 1);
-        self.text(x, 138, b" Hz", Pixel::BLACK);
+        let x = self.frequency(8, 141, hz);
+        self.text(x, 141, b" Hz", Pixel::BLACK);
         self.result = if self.spi.take_fault() {
             None
         } else {

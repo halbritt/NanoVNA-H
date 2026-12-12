@@ -346,10 +346,31 @@ def panel_calibration(image, storage):
     assert status.contact_mask == 0 and status.rejected == 0
     assert status.transitions == (10, 20, 0) and status.clicks == (1, 2, 0), status
     assert dev.band_colors[-1] == bytes.fromhex("8260") and flash.storage(dev.uc) == storage
+    # Center down must be visible before the release, and holding it must
+    # never open a second page. A left nudge then wraps from S11 to EXIT.
+    before = len(dev.spi.submissions)
+    dev.rocker_levels(4)
+    dev.rocker_wait(15)
+    down = client.rocker_status()
+    assert down.contact_mask == 4 and not down.calibration_menu
+    assert [n for n, *_ in dev.spi.submissions[before:] if n > 4] == [100 * 5 * 2]
+    dev.rocker_wait(800)
+    assert client.rocker_status() == down
+    dev.rocker_levels(0)
+    dev.rocker_wait(35)
+    assert client.rocker_status().calibration_menu
+    before = len(dev.spi.submissions)
+    dev.rocker_levels(2)
+    dev.rocker_wait(35)
+    dev.rocker_wait(800)
+    dev.rocker_levels(0)
+    dev.rocker_wait(35)
+    moved = client.rocker_status()
+    assert moved.clicks == (2, 3, 0) and moved.calibration_menu
+    sizes = [n for n, *_ in dev.spi.submissions[before:]]
+    assert sizes.count(312 * 21 * 2) == 2 and sum(sizes) < 320 * 60 * 2, sizes
     # A complete center click can land between foreground input polls while
     # the LCD is redrawing the highlight. EXIT must still return to HOLD.
-    click(push)
-    click(left)  # wrap from S11 to EXIT
     reading.clear()
     dev.rocker_levels(1 << push)
     clock = TIMER + 0x24

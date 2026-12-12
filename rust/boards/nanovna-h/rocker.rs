@@ -92,7 +92,7 @@ impl Switch {
 
 // The interrupt can fire before start(). Read pins and clock under the same
 // lock as the state update so polling cannot replay an older pin sample.
-pub fn interrupt() {
+pub fn sample() {
     critical_section::with(|cs| {
         if let Some(switch) = SWITCH.borrow_ref_mut(cs).as_mut() {
             switch.sample();
@@ -109,8 +109,9 @@ fn poll<T>(f: impl FnOnce(&mut Switch) -> T) -> T {
     })
 }
 
-pub fn click() -> Option<Input> {
-    poll(|switch| switch.pending.take())
+// Preview the contact on press. Commit once after stable release.
+pub fn read() -> (Option<Input>, u8) {
+    poll(|s| (s.pending.take(), if s.blocked { 0 } else { s.gesture }))
 }
 
 pub fn discard_in_progress() {

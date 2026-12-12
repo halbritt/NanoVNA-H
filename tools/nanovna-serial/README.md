@@ -21,6 +21,13 @@ shows the last measured SWR and frequency if a reading was available. From
 the initial **S11** highlight, one left nudge selects **Exit**. Holding the
 center during power-on starts the USB bootloader.
 
+On builds with the control strip, the bottom row labels the three rocker
+positions. A teal line lights above the detected contact while you press.
+Release to act once. A red line across multiple contacts means the press
+was ambiguous. Let the rocker return to neutral and try again.
+
+![Modeled LCD showing HOLD, a left press in the menu, and Exit selected after release](rocker.png)
+
 1. Check the displayed start and stop frequencies and point count. Calibration
    uses the current grid. A sweep from Python can set it before disconnecting
    USB. Use 21–101 points over a nonzero span.

@@ -117,7 +117,7 @@ impl Radio {
         } else {
             match w.page {
                 Page::Home => return,
-                Page::Choose => b"SELECT CALIBRATION",
+                Page::Choose => b"SELECT ACTION",
                 Page::Collect(standard) => {
                     let (number, instruction): (u8, &[u8]) = match standard {
                         Standard::Open => (1, b"PORT 1: OPEN"),
@@ -145,6 +145,7 @@ impl Radio {
             }
         };
         self.panel.prompt(title);
+        self.panel.controls([b"< PREV", b"PUSH OK", b"NEXT >"]);
         for (i, option) in w.options().iter().enumerate() {
             self.panel.option(i as u16, i as u16 == w.focus, option);
         }
@@ -153,15 +154,20 @@ impl Radio {
         }
         match w.page {
             Page::Choose | Page::Collect(_) => self.panel.range(w.grid),
-            Page::Slot if w.focus < storage::H.slots() => {
-                self.panel.message(if self.occupied(w.focus) {
-                    b"STORED DATA"
-                } else {
-                    b"EMPTY SLOT"
-                })
-            }
+            Page::Slot => self.draw_slot_status(),
             _ => {}
         }
+    }
+
+    fn draw_slot_status(&mut self) {
+        let slot = self.wizard.focus;
+        self.panel.message(if slot >= storage::H.slots() {
+            b""
+        } else if self.occupied(slot) {
+            b"STORED DATA"
+        } else {
+            b"EMPTY SLOT"
+        });
     }
 
     fn home(&mut self, state: &State) {
@@ -204,8 +210,17 @@ impl Radio {
         }
         if input != Input::Push {
             let delta = if input == Input::Lever1 { count - 1 } else { 1 };
-            self.wizard.focus = (self.wizard.focus + delta) % count;
-            self.draw_calibration();
+            let old = self.wizard.focus;
+            let next = (old + delta) % count;
+            self.wizard.focus = next;
+            let options = self.wizard.options();
+            self.panel.unselect(old, options[old as usize]);
+            self.panel.option(next, true, options[next as usize]);
+            if self.wizard.page == Page::Slot && !self.wizard.discard_prompt {
+                self.draw_slot_status();
+            } else {
+                self.panel.message(b"");
+            }
             return;
         }
         let selected = self.wizard.focus;
@@ -324,7 +339,7 @@ impl Radio {
     }
 
     pub(super) fn poll_calibration_cancel(&mut self) {
-        if crate::rocker::click() == Some(Input::Push) {
+        if crate::rocker::read().0 == Some(Input::Push) {
             self.wizard.cancelled = true;
         }
     }
@@ -338,6 +353,7 @@ impl Radio {
     #[inline(never)]
     fn capture_standard(&mut self, state: &mut State, standard: Standard) {
         self.panel.prompt(b"MEASURING STANDARD");
+        self.panel.controls([b"", b"PUSH STOP", b""]);
         self.panel.option(0, true, b"STOP MEASUREMENT");
         if self.fault {
             self.initialize();

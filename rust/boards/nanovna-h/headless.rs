@@ -169,7 +169,6 @@ struct Radio {
     flash: FlashPort,
     storage: Storage<H_POINTS>,
     wizard: calibration_ui::Wizard,
-    local_click: Option<Input>,
     last_scan_mask: u16,
     last_scan_id: u16,
 }
@@ -222,7 +221,9 @@ impl Radio {
 
     #[inline(never)]
     fn rocker(&mut self, state: &mut State) {
-        let Some(input) = self.local_click.take().or_else(rocker::click) else {
+        let (click, pressed) = rocker::read();
+        self.panel.feedback(pressed);
+        let Some(input) = click else {
             return;
         };
         if self.wizard.active() {
@@ -353,11 +354,8 @@ impl Instrument<H_POINTS> for Radio {
         if self.wizard.active() {
             self.poll_calibration_cancel();
         } else if self.local_running {
-            // Slow local points can outlast a complete click. Keep sampling
-            // the contacts, then service the click between points.
-            if let Some(click) = rocker::click() {
-                self.local_click.get_or_insert(click);
-            }
+            // Leave the click pending until the point finishes.
+            rocker::sample();
         }
         if !self.local_running {
             self.link.busy();
@@ -404,6 +402,7 @@ fn boot(state: &mut State) -> Radio {
         panel: Panel::new(
             board.pins.lcd_reset,
             board.spi,
+            board.workspace,
             storage.last_slot(),
             state.props.calibration_status & vna_core::cal::APPLY != 0,
         ),
@@ -420,7 +419,6 @@ fn boot(state: &mut State) -> Radio {
         storage,
         flash: board.flash,
         wizard: calibration_ui::Wizard::new(),
-        local_click: None,
         last_scan_mask: 0,
         last_scan_id: 0,
         link: Link {

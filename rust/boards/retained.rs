@@ -175,7 +175,7 @@ extern "C" fn i2s_lld_serve_rx_interrupt(flags: u32) {
 #[cfg(f072_headless)]
 #[unsafe(no_mangle)]
 extern "C" fn handle_button_interrupt(_channel: u16) {
-    rocker::interrupt();
+    rocker::sample();
 }
 
 #[cfg(not(f072_headless))]
