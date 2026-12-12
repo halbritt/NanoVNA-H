@@ -891,12 +891,26 @@ cannot report the physical contact history.
 At `186c88f0` both EXTI and foreground polling sample PA1–3. The same
 trace passed Run, menu entry and Exit, including ten repeated menu/Exit
 cycles. The linked regression also checks a click with both interrupts
-missing. The 39,020 B image is staged in
-`~/nanovna-backups/f072-400/rocker.wH4nJUhL/` on Archon (SHA-256
-`b62a68d85f4d741e1869c5ca052574268cbc259a6347ac05e7728804ccecb85a`).
-After installation, compare `rocker-status` before and after the physical
-sequence right, left, center, left, center. Expect click count changes
-of 2 left, 2 center and 1 right, with the menu closed and HOLD displayed.
+missing. The 39,020 B image was superseded before installation.
+
+**Rocker feedback and navigation.** The combined build `00e3eb71` keeps
+the same controls. While a contact is down the LCD marks its position.
+A settled release commits one action. An ambiguous press marks multiple
+positions in red and leaves the selection alone. Moving from S11 to Exit
+redraws the two affected rows. The modeled SPI trace for that move fell
+from 183,416 to 31,940 bytes including press feedback. These figures measure bus
+traffic. Physical response time remains unmeasured. [LCD example](../../tools/nanovna-serial/rocker.png)
+
+The linked firmware passed ten repetitions of right, left, center, left,
+center with simulated switch bounce. Each cycle entered Run, held the
+reading, opened calibration, highlighted Exit and returned to HOLD.
+The static stack bounds were 1,548 of 1,792 B for the process stack and
+380 of 640 B for the interrupt stack. The 40,224 B application is staged
+in `~/nanovna-backups/f072-400/feedback.s99paJBk/` on Archon (SHA-256
+`1ffb0e26e2e2e9de11a6a97b69eb449c9e441977216d81d440f1c3d5e6f8f210`).
+After installation, compare `rocker-status` before and after one physical
+cycle. Expect click count changes of 2 left, 2 center and 1 right, with
+the menu closed and HOLD displayed.
 
 ### 8.5 F072 full `131,072 B` internal-flash restore plan & SWD RTC recovery boundary
 Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`), keeping **emergency internal-flash recovery** unblocked by missing/corrupt RTC sidecars and reporting flash vs RTC outcomes separately: **pre-write abort** leaves flash untouched; **corrupt/mismatched flash archive, `.info`, `.unit`, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong `0x08000000 / 64*2048 B / g` layout, or wrong basename/size** aborts before erase/write; under `swd-rtc-bkp`, missing or corrupt `rtc-bkp.bin` / `rtc-cal.bin` emits **`RTC_RECOVERY=pending-or-failed`** and **still executes** the verified `131,072 B` internal-flash restore (`H.bin` `87858bc2...` restores app only, not `0x08018000..` storage):
