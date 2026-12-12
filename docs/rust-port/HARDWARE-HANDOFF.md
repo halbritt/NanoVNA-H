@@ -856,7 +856,19 @@ pre-flash read. The full 131,072 B post-flash read has SHA-256
 Both reads are in `~/nanovna-backups/f072-400/click-ui.rZtUDhJx/attempt.lOQEs65T/`
 on Archon. The linked release passed the held, bouncing and mixed-contact
 input checks, failed-standard retry, capture cancellation, and occupied-slot
-confirmation. Physical gesture and RF-standard checks remain open.
+confirmation. After power-on, Archon recorded 101 finite S11 and S21 points
+from 50 kHz to 900 MHz with slot 0 applied on its exact grid. The CSV and
+both calibration status replies are in the parent `click-ui.rZtUDhJx/`
+directory. The operator subsequently reported that Exit was unreliable.
+
+**Calibration Exit repair.** The linked test reproduces a missed center
+click on `45bd0ea6` when both edges arrive between input polls. At
+`8be3a9c6` the F072 records the press and release timestamps in the interrupt
+handler. The same input trace returns the LCD to HOLD, redraws the previous
+SWR and frequency, restores USB access, and preserves the saved slots.
+The 38,656 B candidate is staged on Archon in
+`~/nanovna-backups/f072-400/exit.f5cq3lv4/` (application SHA-256
+`ddb9c049a3804ba20f96e53779a4a39977cc19b5d656c20db7e8b1eead77f2a2`).
 
 ### 8.5 F072 full `131,072 B` internal-flash restore plan & SWD RTC recovery boundary
 Apply the §2.3 boundaries to F072 (`131,072 B` **internal flash only**, `0x08000000..0x0801FFFF`), keeping **emergency internal-flash recovery** unblocked by missing/corrupt RTC sidecars and reporting flash vs RTC outcomes separately: **pre-write abort** leaves flash untouched; **corrupt/mismatched flash archive, `.info`, `.unit`, wrong `unit`/`dfu_serial`/`dfu_port`/`rtc_policy`, wrong `0x08000000 / 64*2048 B / g` layout, or wrong basename/size** aborts before erase/write; under `swd-rtc-bkp`, missing or corrupt `rtc-bkp.bin` / `rtc-cal.bin` emits **`RTC_RECOVERY=pending-or-failed`** and **still executes** the verified `131,072 B` internal-flash restore (`H.bin` `87858bc2...` restores app only, not `0x08018000..` storage):
