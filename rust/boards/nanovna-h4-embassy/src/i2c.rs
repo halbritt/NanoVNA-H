@@ -323,6 +323,61 @@ impl hal::I2c for I2c1Port {
     }
 }
 
+/// Warm-reset bus clear (deliberate difference; C has none:
+/// `i2c_start`, i2c_v2.c:31-34, only enables the clock and loads the
+/// init timing). Only the MCU resets on a warm reset, so a slave
+/// (Si5351 or AIC3204) left mid-byte can hold SDA low waiting for
+/// clocks that never come; the peripheral then sees BUSY forever
+/// and every transfer times out into the error latch. Nine SCL
+/// clocks flush any pending byte plus its ACK bit, and the STOP
+/// that follows resets every slave state machine (the standard
+/// I2C bus-clear sequence). Harmless when not needed: the lines
+/// are sampled first as released open-drain outputs, and on a cold
+/// boot both read high from the pull-ups, so no clock or STOP is
+/// generated and the AF4 setup below is exactly the C one. Bounded
+/// at 9 clocks even if a slave also holds SCL low (open-drain
+/// cannot force it; the peripheral path then reports its usual
+/// timeout instead of hanging here). Runs before the peripheral
+/// clock is enabled, under the startup interrupt mask, so the
+/// half-period is a cycle spin (~5 us at 72 MHz, a 100 kHz clock),
+/// never a WFI delay.
+fn bus_clear() {
+    use crate::gpio::{GPIOB, enable_clock, pad_is_high, set_pad};
+    // GPIOB register offsets (gpio.rs MODER/OTYPER/PUPDR), PB8/PB9.
+    const MODER: usize = 0x00;
+    const OTYPER: usize = 0x04;
+    const PUPDR: usize = 0x0C;
+    enable_clock(GPIOB);
+    for pin in [8u8, 9] {
+        // Released before the mode switch, so open-drain never
+        // drives the bus low on entry (gpio.rs set_pad ordering).
+        set_pad(GPIOB, pin, true);
+        wr(GPIOB + OTYPER, rd(GPIOB + OTYPER) | (1 << pin));
+        let m2 = 3u32 << (pin * 2);
+        wr(GPIOB + PUPDR, (rd(GPIOB + PUPDR) & !m2) | (1 << (pin * 2)));
+        wr(GPIOB + MODER, (rd(GPIOB + MODER) & !m2) | (1 << (pin * 2)));
+    }
+    if pad_is_high(GPIOB, 8) && pad_is_high(GPIOB, 9) {
+        return;
+    }
+    for _ in 0..9 {
+        if pad_is_high(GPIOB, 9) {
+            break;
+        }
+        set_pad(GPIOB, 8, false);
+        cortex_m::asm::delay(360);
+        set_pad(GPIOB, 8, true);
+        cortex_m::asm::delay(360);
+    }
+    // STOP: SDA low, then SCL high, then SDA high.
+    set_pad(GPIOB, 9, false);
+    cortex_m::asm::delay(360);
+    set_pad(GPIOB, 8, true);
+    cortex_m::asm::delay(360);
+    set_pad(GPIOB, 9, true);
+    cortex_m::asm::delay(360);
+}
+
 /// Bus start (`i2c_start`, i2c_v2.c:31-34) plus the board.h pin setup
 /// the retained `boardInit` applied statically: PB8 SCL / PB9 SDA on
 /// AF4, push-pull with pull-up at the 100 MHz speed class
@@ -335,6 +390,7 @@ pub fn init(
     sda: embassy_stm32::Peri<'_, embassy_stm32::peripherals::PB9>,
 ) {
     use embassy_stm32::gpio::{AfType, Flex, OutputType, Pull, Speed};
+    bus_clear();
     let af = AfType::output_pull(OutputType::PushPull, Speed::VeryHigh, Pull::Up);
     let mut scl = Flex::new(scl);
     scl.set_as_af_unchecked(4, af);
