@@ -13,6 +13,10 @@ use vna_drivers::{
     tlv320aic3204::{Channel, Tlv320Aic3204},
 };
 use vna_hal::{InputEdges, Monotonic, SystemControl, Ticks};
+
+/// Synth-output settle between `init_rf_synth` and the codec reset
+/// on H4; see `init_rf_codec`.
+const MCLK_SETTLE_MS: u32 = 20;
 pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) measurements: &'io mut crate::Measurements,
     pub(crate) graph: &'io mut crate::Graph<H::Board, N>,
@@ -77,6 +81,21 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
 
     pub(crate) fn init_rf_codec(&mut self) {
         if N == H4_POINTS {
+            // MCLK settle (deliberate difference): `init_rf_synth`
+            // just reprogrammed the Si5351 output the codec PLL
+            // locks to (C `si5351_init`, si5351.c:151; the codec
+            // reset in C tlv320aic3204_init, tlv320aic3204.c:358-366,
+            // follows its own synth init with no stated settle).
+            // Cold, the codec PLL starts only at INIT_PAIRS, on an
+            // already-running clock. Warm, that PLL was running
+            // through the reprogram glitch, so give the synth
+            // output 20 ms to be a clean, final-frequency clock
+            // before the power-down/reset restarts the codec clock
+            // tree against it. Here, not at the boot call site, so
+            // `recover_rf` gets the same settle on every retry.
+            if !self.rf_failed {
+                self.clock.delay(Ticks::from_ms(MCLK_SETTLE_MS));
+            }
             if !self.rf_failed && Tlv320Aic3204::init_h4(&mut self.i2c, self.clock).is_err() {
                 self.latch_rf_failure();
             }
