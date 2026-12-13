@@ -342,20 +342,6 @@ impl Default for I2c1Port {
 }
 
 impl hal::I2c for I2c1Port {
-    fn rfdbg_mcu(&self) -> hal::RfdbgMcu {
-        // Plain reads only (no writes, no RXDR read), so the
-        // sample leaves ISR exactly as the warm reset left it.
-        // RCC CFGR3 (clock.rs) and GPIOB MODER/IDR/AFRH (gpio.rs).
-        hal::RfdbgMcu {
-            isr: rd(isr()),
-            cr1: rd(cr1()),
-            timingr: rd(timingr()),
-            cfgr3: rd(0x4002_1030),
-            gpiob_idr: rd(crate::gpio::GPIOB + 0x10),
-            gpiob_moder: rd(crate::gpio::GPIOB),
-            gpiob_afrh: rd(crate::gpio::GPIOB + 0x24),
-        }
-    }
     fn write(&mut self, addr: hal::Address7, bytes: &[u8]) {
         self.write_read(addr, bytes, &mut []);
     }

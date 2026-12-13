@@ -137,11 +137,6 @@ pub trait UiControl {
 }
 
 pub trait SynthControl {
-    /// Temporary diagnostic for the H4 warm-reset RF failure (the
-    /// `rfdbg` console command; COMPAT.md tracks its removal). The
-    /// instrument emits its read-only synth/codec register dump
-    /// through `emit`; the default emits nothing.
-    fn rf_debug(&mut self, _emit: &mut dyn FnMut(&[u8]) -> bool) {}
     fn offset(&self) -> i32;
     fn tcxo(&self) -> u32;
     fn threshold(&self) -> u32;

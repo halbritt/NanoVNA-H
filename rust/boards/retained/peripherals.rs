@@ -67,26 +67,6 @@ impl I2cPort {
     }
 }
 impl I2c for I2cPort {
-    fn rfdbg_mcu(&self) -> RfdbgMcu {
-        #[cfg(board_h4)]
-        {
-            // STM32F303 I2C1 (0x4000_5400, ISR +0x18, TIMINGR
-            // +0x10), RCC CFGR3 and GPIOB, plain reads only; the
-            // F072 build never calls this (`rf_debug` is H4-only).
-            let rd = |address: usize| unsafe { (address as *const u32).read_volatile() };
-            RfdbgMcu {
-                isr: rd(0x4000_5418),
-                cr1: rd(0x4000_5400),
-                timingr: rd(0x4000_5410),
-                cfgr3: rd(0x4002_1030),
-                gpiob_idr: rd(0x4800_0410),
-                gpiob_moder: rd(0x4800_0400),
-                gpiob_afrh: rd(0x4800_0424),
-            }
-        }
-        #[cfg(not(board_h4))]
-        RfdbgMcu::default()
-    }
     fn write(&mut self, addr: Address7, bytes: &[u8]) {
         self.write_read(addr, bytes, &mut []);
     }

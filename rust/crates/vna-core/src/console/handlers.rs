@@ -635,30 +635,6 @@ pub(super) fn vbat(
     wire.print(b"%d mV\r\n", &[Signed(i32::from(backend.battery_mv()))])
 }
 
-/// Temporary diagnostic (H4 warm-reset RF failure; dispatch.rs and
-/// COMPAT.md track its removal). Compiled for every target; only
-/// H4 has the retained synth/codec state it dumps.
-pub(super) fn rfdbg(
-    context: &mut Context<'_, '_>,
-    _cmd: Command,
-    _args: &[&[u8]],
-) -> Result<(), Error> {
-    let backend = &mut *context.backend;
-    let wire = context.wire;
-    if context.board.max_points != crate::storage::H4_POINTS {
-        return wire.write(b"rfdbg n/a\r\n");
-    }
-    let mut result = Ok(());
-    backend.rf_debug(&mut |bytes| match wire.write(bytes) {
-        Ok(()) => true,
-        Err(error) => {
-            result = Err(error);
-            false
-        }
-    });
-    result
-}
-
 pub(super) fn tcxo(
     context: &mut Context<'_, '_>,
     _cmd: Command,
@@ -816,11 +792,6 @@ pub(super) fn help(
     let wire = context.wire;
     wire.write(b"Commands:")?;
     for spec in COMMANDS.iter() {
-        // The temporary `rfdbg` diagnostic is not a C command;
-        // listing it would break the byte-exact C help reply.
-        if spec.command == Command::Rfdbg {
-            continue;
-        }
         wire.write(b" ")?;
         wire.write(spec.name())?;
     }

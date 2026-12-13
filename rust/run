@@ -169,6 +169,9 @@ check_embassy() {
         # plus the combined-field bus clear and outlined
         # set_timings/spin funded it exactly, linked
         # re-measured 139,568 B, headroom still 16 B.
+        # rfdbg removed 2026-12-13 (warm-boot diagnosis
+        # complete): linked re-measured 138,648 B,
+        # headroom now 936 B.
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
@@ -178,10 +181,10 @@ check_embassy() {
             echo "check-embassy: $size_out"
             flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
             free=$(echo "$size_out" | sed -n 's/.*free below DFU \([0-9]*\) B.*/\1/p' | head -1)
-            if [[ -n $flash && -n $free ]] && (( flash <= 139568 && flash <= 139584 && free >= 2048 )); then
+            if [[ -n $flash && -n $free ]] && (( flash <= 138648 && flash <= 139584 && free >= 2048 )); then
                 embassy_pass p3-slice-arithmetic "linked flash $flash B + 0 B remaining allowances = $flash B <= 139,584 B ceiling (5,824 B reserve, owner-approved 2026-12-10), headroom $((139584 - flash)) B; $free B main SRAM free (driver P3 final after M5; missing call shapes are named in the board README)"
             else
-                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the final driver P3 (linked <= 139,584 B ceiling with 0 B allowances and <= 139,568 B measured at rfdbg MCU line, >= 2,048 B free)"
+                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the final driver P3 (linked <= 139,584 B ceiling with 0 B allowances and <= 138,648 B measured at rfdbg removal, >= 2,048 B free)"
             fi
             embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound runs below; Unicorn re-pointing still fails by name)"
         else
