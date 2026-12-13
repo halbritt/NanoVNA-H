@@ -215,6 +215,7 @@ const TIM2_DIER: usize = 0x4000_000C;
 const TIM2_SR: usize = 0x4000_0010;
 const TIM2_CNT: usize = 0x4000_0024;
 const TIM2_PSC: usize = 0x4000_0028;
+const TIM2_EGR: usize = 0x4000_0014;
 const TIM2_ARR: usize = 0x4000_002C;
 const TIM2_CCR2: usize = 0x4000_0038;
 const TIM_CC2: u32 = 1 << 2; // CC2IE in DIER, CC2IF in SR.
@@ -232,6 +233,14 @@ impl BoardClock {
         wr(RCC_APB1ENR, rd(RCC_APB1ENR) | 1); // TIM2EN
         wr(TIM2_PSC, 719);
         wr(TIM2_ARR, 0xFFFF_FFFF);
+        // Latch PSC into the active prescaler (the `EGR = UG` in
+        // ChibiOS hal_st_lld.c:285, and TIM3 above at adc.rs). PSC
+        // is shadowed and otherwise loads only at the first CNT
+        // overflow: with ARR at 2^32-1 that is ~60 s of CNT running
+        // at the undivided 72 MHz, so every TIM2 deadline and
+        // delay fires 720x early in that window (the warm-boot I2C
+        // wedge: the 20 ms phase deadline was really 28 us).
+        wr(TIM2_EGR, 1); // UG
         wr(TIM2_DIER, 0);
         wr(TIM2_SR, 0);
         wr(TIM2_CR1, rd(TIM2_CR1) | 1); // CEN
