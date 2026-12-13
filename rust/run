@@ -163,6 +163,12 @@ check_embassy() {
         # sample, COMPAT.md rfdbg row) spent 136 B net after
         # dropping the codec page 1 and routing/gain dump:
         # linked re-measured 139,568 B, headroom now 16 B.
+        # The I2C runtime recovery (unconditional bus clear,
+        # RCC reset + one timeout retry; COMPAT.md warm-reset
+        # row) is size-neutral net: rfdbg register/label trims
+        # plus the combined-field bus clear and outlined
+        # set_timings/spin funded it exactly, linked
+        # re-measured 139,568 B, headroom still 16 B.
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
