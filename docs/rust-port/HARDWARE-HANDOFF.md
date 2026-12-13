@@ -1421,7 +1421,7 @@ report a bench pass).
 | 7 | Diagnostic images (item 5) | The production Embassy ELF exposes no missed-half counter or ISR timing output (same limit as §3.3). Item 5 therefore needs a separately built, hashed diagnostic pair or an SWD DWT sampling method whose added cycles/bytes are recorded beside the production digest. **No such diagnostic Embassy image exists today**; building and naming it is part of the authorization, not an operator improvisation |
 | 8 | Operator-presence actions | Power OFF/ON, `BOOT0` strap fitting/removal, lever and touch input, cable pulls, SD card insert/eject, scope probe placement. None can be done over SSH alone. Name the present operator for the run |
 | 9 | RF acceptance limits (item 8) | Per-band C-vs-Embassy magnitude (dB) and phase (deg) limits or an agreed repeatability procedure, fixed **before** the run. None are agreed today (§3.2 item 3); T02 (`VERIFICATION.md §3.3`) bounds digital arithmetic only and supplies no analog tolerance |
-| 10 | Audio latency bound (item 5) | The offline model target is processing + max latency `<= 200 us` against the `250 us` half-buffer period (`FEASIBILITY.md:1049-1058`; period at §3.3). The F072 E2 figure `<= 150 us` is only a proposed H4 target pending lead/owner agreement (§3.3). Name which bound the run judges before it starts |
+| 10 | Audio latency bound (item 5) | The offline model target is processing + max latency `<= 200 us` against the `250 us` half-buffer period (`FEASIBILITY.md:1049-1058`; period at §3.3). The F072 E2 figure `<= 150 us` is only a proposed H4 target pending lead/owner agreement (§3.3). **Named 2026-12-13: the owner approved `<= 200 us` (max audio ISR entry-to-exit plus max PRIMASK-masked duration, zero missed half-buffers over >= 100,000 blocks) judged on a dedicated diagnostic image (row 7 still to build).** |
 
 ### 9.2 Mint the exact Embassy candidate (offline; runnable today)
 
@@ -1936,3 +1936,48 @@ healthy.
   item 2 remain NOT RUN on their §9.1 instruments and
   bounds; M8 is therefore still **not passed**, and M9 stays
   gated. The unit is left running v8 per the owner's choice.
+
+**Same-day follow-up, 2026-12-13 (v9 cleaned image; item 7
+PASS in full).** With the diagnosis complete, the temporary
+`rfdbg` command was removed (`109cf186`; its COMPAT.md row
+deleted, the warm-reset row's rationale corrected to the
+TIM2 root cause; linked flash re-measured 138,648 B,
+headroom 936 B under the 139,584 B ceiling).
+
+- **Candidate v9** (`f85ba9a6`, 138,648 B, `.bin` SHA-256
+  `eb28a02b…`, owner-authorized by digest; console-DFU
+  flash, `flash9.sh`; app readback matched the authorized
+  digest, storage byte-identical before and after):
+  acquisition re-proved on the final image — `rfdbg` now
+  answers as an unknown command, DFU-leave scan max
+  0.00365, two warm `reset` cycles scanned ~1 s after the
+  reset command max 0.00364/0.00364, all 11/11 points
+  (one host-side short parse repeated clean at 11/11).
+- **Item 7 in full (scratch slot 6, owner-named):** with a
+  401-point foreground sweep live, holding the host reader
+  3 s through `capture`, then `save 6` + `saveconfig`
+  still unread, discarded the stalled reply without
+  wedging (6,281 B drained on release); `info` then
+  answered normally, `data 0` returned 401 finite pairs,
+  and slot 6 recalled cleanly with 401 pairs after. With
+  the reader flowing, host-observed reply latencies were
+  1,202 ms for `save 6` (full 16 KiB slot erase+write,
+  scheduling included) and 201 ms for `saveconfig` — past
+  the 100 ms bound, recorded here as the item's measured
+  finding; per the item text it does not fail the item,
+  because nothing wedged, the save persisted, and
+  post-save sweep data stayed valid (stock erase latency
+  was not measured). DFU readback of
+  `0x08023800..0x08040000` against the pre-run slice:
+  16,340 B differ, all inside slot 6 (`98304..114555`)
+  and the config pages (`114688..114803`), zero in slots
+  0–5 (`item7.py`, `item7.log`, `item7.9A6buUwS/` in the
+  run directory). **Item 7: PASS.**
+
+Items 3, 4, 5, 6, 8 and the Windows half of item 2 remain
+NOT RUN. The owner has approved an item-5 diagnostic image
+judged at the now-named §9.1 row 10 bound (`<= 200 us`) and
+item-8 limits derived from stock repeatability runs; both
+still need execution (and items 3, 4, 6 their bench
+instruments). M8 is therefore still **not passed**, and M9
+stays gated. The unit is left running v9.
