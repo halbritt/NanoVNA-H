@@ -49,6 +49,37 @@ const REG_39_IN3L_TO_RIGHT_N_10K: u8 = 1 << 2;
 // Select Page 0 and issue a software reset.
 const RESET_PAIRS: &[u8] = &[0x00, 0x00, 0x01, 0x01];
 
+/// H4 warm-init power-down prefix for `init_h4` only (deliberate
+/// difference; `init` and the C `tlv320aic3204_init`,
+/// tlv320aic3204.c:358-366, go straight to the software reset). A
+/// warm MCU reset leaves the codec powered on Page 1 with its PLL
+/// locked to the old MCLK; the Si5351 reprogram then glitches that
+/// clock, and a bare software reset against a running, possibly
+/// mis-locked PLL does not reliably restart the clock tree. So
+/// `init_h4` first stops the consumers, then the PLL, using only
+/// Page 0 registers `INIT_PAIRS` already writes, in their
+/// power-down forms (the power bit is bit 7 of each divider value
+/// in the C `conf_data`, tlv320aic3204.c:131-305):
+/// - `0x51`: ADC left/right power down (`0xc2` powers both up,
+///   tlv320aic3204.c:311; `0x02` keeps the soft-stepping bits);
+/// - `0x0b`/`0x0c`: NDAC/MDAC dividers down (`0x82`/`0x84` up);
+/// - `0x12`/`0x13`: NADC/MADC dividers down (`0x82`/`0x84` up);
+/// - `0x05`: PLL power down, the exact C power-down value
+///   (tlv320aic3204.c:155, `0x91` powers it up at :141).
+/// The existing reset and `INIT_PAIRS` then rebuild the clock tree
+/// from stopped dividers on a stable MCLK. On a cold codec every
+/// write is a no-op in effect (all paths start powered down).
+#[rustfmt::skip]
+const POWER_DOWN_PAIRS_H4: &[u8] = &[
+    0x00, 0x00, // Page 0 (a warm codec is left on Page 1 by INIT_PAIRS)
+    0x51, 0x02, // ADC channels power down
+    0x0b, 0x02, // NDAC divider power down (value 2 kept)
+    0x0c, 0x04, // MDAC divider power down (value 4 kept)
+    0x12, 0x02, // NADC divider power down (value 2 kept)
+    0x13, 0x04, // MADC divider power down (value 4 kept)
+    0x05, 0x00, // PLL power down
+];
+
 #[rustfmt::skip]
 const INIT_PAIRS: &[u8] = &[
     // PLL clock: MCLK = 8.000 MHz * 12.2880 = 98.304 MHz
@@ -115,6 +146,8 @@ impl Tlv320Aic3204 {
 
     /// Initialize after the H4 synthesizer has provided the codec clock.
     pub fn init_h4<B: I2c, M: Monotonic>(i2c: &mut B, clock: &M) -> Result<(), I2cError> {
+        write_pairs(i2c, POWER_DOWN_PAIRS_H4);
+        finish_i2c(i2c)?;
         write_pairs(i2c, RESET_PAIRS);
         finish_i2c(i2c)?;
         clock.delay(Ticks(Ticks::from_ms(1).0 + 1));

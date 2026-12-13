@@ -146,10 +146,21 @@ class RfRecovery:
         assert sleeps_ms == expected_sleeps, bus.sleeps
         reset_ticks = self.coordinated["codec_post_reset_delay_ticks"]
         if succeeds:
-            assert len(codec_init) == self.coordinated["boot_h4_codec_i2c_writes"]
-            assert [e[-1] for e in codec_init[:3]] == [b"\x00\x00", b"\x01\x01", b"\x04\x43"]
+            # Deliberate warm-init deviation (COMPAT.md): init_h4 first
+            # powers the ADC/divider/PLL paths down (7 writes, Page 0
+            # registers conf_data already writes, power bit cleared),
+            # then the C reset + init sequence the fixture counts.
+            prefix = [
+                b"\x00\x00", b"\x51\x02", b"\x0b\x02", b"\x0c\x04",
+                b"\x12\x02", b"\x13\x04", b"\x05\x00",
+            ]
+            assert len(codec_init) == self.coordinated["boot_h4_codec_i2c_writes"] + len(prefix)
+            assert [e[-1] for e in codec_init[:len(prefix)]] == prefix
+            assert [e[-1] for e in codec_init[len(prefix):len(prefix) + 3]] == [
+                b"\x00\x00", b"\x01\x01", b"\x04\x43",
+            ]
             assert reset_ticks in bus.sleeps
-            assert codec_init[2][3] - codec_init[1][3] >= reset_ticks
+            assert codec_init[len(prefix) + 2][3] - codec_init[len(prefix) + 1][3] >= reset_ticks
             assert all(not e[4] for e in bus.transfers)
         else:
             assert len(codec_init) == 1 and codec_init[0][4]
@@ -235,7 +246,7 @@ class RfRecovery:
         elif passes == 1:
             assert not wakeups, "RF recovery waited for an audio callback"
             self.check_reinit()
-            print("H4 retry without DMA: synth before 31 codec writes, reset sleep 101 ticks", flush=True)
+            print("H4 retry without DMA: synth before 38 codec writes, reset sleep 101 ticks", flush=True)
             usb.extend(b"pause\rsweep 10000000 12000000 21\r")
         elif passes == 2:
             self.audio = True

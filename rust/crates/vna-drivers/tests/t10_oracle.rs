@@ -686,6 +686,57 @@ fn codec_init_select_write_reg_and_gain_steps_match_c() {
 }
 
 #[test]
+fn codec_init_h4_powers_down_clock_paths_before_the_c_reset() {
+    // Deliberate warm-init deviation (COMPAT.md): init_h4 prepends the
+    // Page 0 power-down forms of registers INIT_PAIRS already writes,
+    // then emits exactly the init() byte sequence. init() itself (the
+    // F072 path and the C oracle above) is unchanged.
+    fn payloads(trace: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < trace.len() {
+            match trace[i] {
+                0x01 => {
+                    let len = trace[i + 2] as usize;
+                    out.extend_from_slice(&trace[i + 3..i + 3 + len]);
+                    i += 3 + len;
+                }
+                0x02 => i += 5, // recorded delay, not a bus write
+                tag => panic!("unexpected trace tag {tag}"),
+            }
+        }
+        out
+    }
+    let plain_trace = Rc::new(RefCell::new(Vec::new()));
+    let mut plain_bus = RecordingBus::new(plain_trace.clone());
+    Tlv320Aic3204::init(&mut plain_bus).unwrap();
+
+    let h4_trace = Rc::new(RefCell::new(Vec::new()));
+    let mut h4_bus = RecordingBus::new(h4_trace.clone());
+    let clock = RecordingClock::new(h4_trace.clone());
+    Tlv320Aic3204::init_h4(&mut h4_bus, &clock).unwrap();
+
+    let prefix: &[u8] = &[
+        0x00, 0x00, 0x51, 0x02, 0x0b, 0x02, 0x0c, 0x04, 0x12, 0x02, 0x13, 0x04, 0x05, 0x00,
+    ];
+    let h4 = payloads(&h4_trace.borrow());
+    assert_eq!(&h4[..prefix.len()], prefix);
+    assert_eq!(h4[prefix.len()..], payloads(&plain_trace.borrow())[..]);
+
+    // A NACK on the first prefix write aborts before the reset, as a
+    // first-write NACK did before this change.
+    let fail_trace = Rc::new(RefCell::new(Vec::new()));
+    let mut fail_bus = RecordingBus::new(fail_trace.clone());
+    fail_bus.fail_on_write = Some((0, I2cError::Nack));
+    let clock = RecordingClock::new(fail_trace);
+    assert_eq!(
+        Tlv320Aic3204::init_h4(&mut fail_bus, &clock),
+        Err(I2cError::Nack)
+    );
+    assert_eq!(fail_bus.write_count, 1);
+}
+
+#[test]
 fn i2c_error_latch_bounded_wait_and_recovery() {
     // HAL 851471c + DECISION.md rev 5: latched I2c skips writes until take_error(),
     // driver checks take_error() after every transfer group, clears cache on failure,
