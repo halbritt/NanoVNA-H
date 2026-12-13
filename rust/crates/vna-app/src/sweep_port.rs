@@ -119,18 +119,19 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
         // Sample MCU state before the first transfer below: any
         // transfer sets PE and clears ISR flags, which would hide
         // exactly the warm-reset state this line exists to expose.
-        // `xisr` packs, most significant digit first: the PB8/PB9
+        // `x` packs, most significant digit first: the PB8/PB9
         // AFRH byte (PB9 high nibble, PB8 low), the PB8/PB9 MODER
         // nibble (PB9 high pair, PB8 low), one digit holding PB9
         // IDR, PB8 IDR, CFGR3 I2C1SW (bit 4) and CR1 PE as bits
         // 3..0, then ISR bits 15:0 (BUSY, OVR, ARLO, BERR, TCR,
         // TC, STOPF, NACKF, RXNE, TXIS, TXE in bits 15,10..0).
-        // `tim` is the full TIMINGR.
+        // `t` is the full TIMINGR. Labels are terse to fund the
+        // I2C runtime recovery under the flash ceiling.
         let mcu = self.i2c.rfdbg_mcu();
-        let mut line = *b"rfdbg mcu xisr=00000000 tim=00000000\r\nrfdbg si";
+        let mut line = *b"rfdbg x=00000000 t=00000000\r\nsi";
         rfdbg_put(
             &mut line,
-            15,
+            8,
             (mcu.gpiob_afrh & 0xff) << 24
                 | ((mcu.gpiob_moder >> 16) & 15) << 20
                 | ((mcu.gpiob_idr >> 8) & 3) << 18
@@ -138,7 +139,7 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
                 | (mcu.cr1 & 1) << 16
                 | mcu.isr & 0xffff,
         );
-        rfdbg_put(&mut line, 28, mcu.timingr);
+        rfdbg_put(&mut line, 19, mcu.timingr);
         emit(&line);
         let mut err = b'-';
         self.rfdbg_regs(
@@ -147,7 +148,7 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
             emit,
             &mut err,
         );
-        emit(b"\r\nrfdbg c0");
+        emit(b"\r\nc0");
         self.rfdbg_page(0, &mut err);
         // Trimmed to PLL/clock and ADC-power registers (4, 5,
         // 27, 81) to fund the I2C runtime recovery under the
@@ -160,9 +161,9 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
             &mut err,
         );
         self.rfdbg_page(1, &mut err);
-        let mut line = *b"\r\nrfdbg board rf_failed=0 i2c_err=-\r\n";
-        line[24] = b'0' + self.rf_failed as u8;
-        line[34] = err;
+        let mut line = *b"\r\nb f=0 e=-\r\n";
+        line[6] = b'0' + self.rf_failed as u8;
+        line[10] = err;
         emit(&line);
     }
 

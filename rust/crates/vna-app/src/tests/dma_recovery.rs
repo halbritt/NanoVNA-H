@@ -654,23 +654,23 @@ fn rfdbg_dump_is_h4_only_and_reports_bus_errors() {
             assert!(
                 contains(
                     &reply,
-                    b"rfdbg mcu xisr=546b8765 tim=00aa2841\r\nrfdbg si "
+                    b"rfdbg x=546b8765 t=00aa2841\r\nsi "
                 ),
                 "{reply:?}"
             );
             assert!(
-                contains(&reply, b"rfdbg si 00=00 03=00\r\n"),
+                contains(&reply, b"si 00=00 03=00\r\n"),
                 "{reply:?}"
             );
             assert!(contains(
                 &reply,
-                b"rfdbg c0 04=00 05=00 1b=00 51=00\r\n"
+                b"c0 04=00 05=00 1b=00 51=00\r\n"
             ));
-            assert!(contains(&reply, b"rfdbg board rf_failed=0 i2c_err=-\r\n"));
+            assert!(contains(&reply, b"b f=0 e=-\r\n"));
             io.bus_down.set(true);
             let reply = shell(app, port, io, b"rfdbg");
-            assert!(contains(&reply, b"rfdbg si 00=--"), "{reply:?}");
-            assert!(contains(&reply, b"i2c_err=N\r\n"), "{reply:?}");
+            assert!(contains(&reply, b"si 00=--"), "{reply:?}");
+            assert!(contains(&reply, b"e=N\r\n"), "{reply:?}");
         },
     );
     with_board::<vna_core::plot::H, { vna_core::storage::H_POINTS }>(
