@@ -83,6 +83,13 @@ const AUTOEND: u32 = 1 << 25;
 const CLEAR: u32 = STOPF | NACKF | BERR | ARLO | OVR;
 /// 20 ms at the 100 kHz TIM2 tick (board_glue.c:208 `>= 2000`).
 const DEADLINE_TICKS: u32 = 2000;
+/// RCC APB1RSTR (RCC base 0x4002_1000, clock.rs:30, RM0316 map;
+/// register offset 0x10 in stm32-metapac rcc_f3v1.rs `apb1rstr`,
+/// the RCC block stm32f303cb/pac.rs selects) and its I2C1RST bit
+/// 21 (rcc_f3v1.rs `set_i2c1rst`, `0x01 << 21`; RM0316 RCC_APB1RSTR
+/// I2C1RST). The sibling APB2RSTR at offset 0x0C is spi.rs:42.
+const RCC_APB1RSTR: usize = 0x4002_1010;
+const I2C1RST: u32 = 1 << 21;
 
 /// `STM32_I2C_TIMINGS` (hardware.h:51-55).
 const fn timings(presc: u32, scldel: u32, sdadel: u32, sclh: u32, scll: u32) -> u32 {
@@ -100,6 +107,10 @@ fn now() -> u32 {
 }
 
 /// `i2c_set_timings` (i2c_v2.c:25-29): PE low, load TIMINGR, PE high.
+/// Outlined: four call sites (both C-ABI timing switches, `init`,
+/// `recover`) share one body under the flash ceiling; the MMIO
+/// sequence the oracle counts is unchanged.
+#[inline(never)]
 fn set_timings(timing: u32) {
     wr(cr1(), rd(cr1()) & !PE);
     wr(timingr(), timing);
@@ -267,25 +278,59 @@ pub extern "C" fn vna_i2c_transfer(
     error
 }
 
+/// Runtime recovery for a slave wedged mid-frame (deliberate
+/// difference; C has none). On real H4 hardware a warm boot can
+/// leave SDA held low with BUSY clear, so the boot `bus_clear`
+/// sample and the PE-drop error path in `vna_i2c_transfer` never
+/// free it and every transfer times out. Sequence: PE off, an
+/// RCC APB1 I2C1 reset pulse (returns the peripheral to its
+/// reset state, TIMINGR included), the shared GPIO bus clear,
+/// AF4 restored on PB8/PB9, then `set_timings` reloads the
+/// current (initial or working) TIMINGR and re-raises PE. The AF
+/// restore only rewrites what `bus_clear` changed (OTYPER
+/// open-drain, MODER output): AFRH, OSPEEDR and the PUPDR
+/// pull-up `init` set survive it, so two combined-field writes
+/// put both pins back to push-pull AF.
+#[inline(never)]
+fn recover(working: bool) {
+    use crate::gpio::GPIOB;
+    wr(cr1(), rd(cr1()) & !PE);
+    wr(RCC_APB1RSTR, rd(RCC_APB1RSTR) | I2C1RST);
+    wr(RCC_APB1RSTR, rd(RCC_APB1RSTR) & !I2C1RST);
+    bus_clear();
+    wr(GPIOB + 0x04, rd(GPIOB + 0x04) & !(0b11 << 8));
+    wr(GPIOB, (rd(GPIOB) & !(0b1111 << 16)) | (0b1010 << 16));
+    set_timings(if working { WORKING_TIMING } else { INIT_TIMING });
+}
+
 /// Board I2C1 port over the transfer core above. The first error
 /// latches until `take_error`, exactly as the retained port
-/// (`rust/boards/retained/peripherals.rs:69-96`).
+/// (`rust/boards/retained/peripherals.rs:69-96`). `working`
+/// remembers which timing this port last loaded (initial at
+/// construction, matching `init()`), so `recover` can restore
+/// it after the RCC reset clears TIMINGR.
 pub struct I2c1Port {
     error: Option<hal::I2cError>,
+    working: bool,
 }
 
 impl I2c1Port {
     pub const fn new() -> Self {
-        Self { error: None }
+        Self {
+            error: None,
+            working: false,
+        }
     }
 
     /// Init timing, before codec setup (board_glue.c:122).
     pub fn use_initial_timing(&mut self) {
+        self.working = false;
         vna_i2c_initial_timing();
     }
 
     /// Working (900 kHz) timing, after codec setup (board_glue.c:125).
     pub fn use_working_timing(&mut self) {
+        self.working = true;
         vna_i2c_working_timing();
     }
 }
@@ -319,13 +364,29 @@ impl hal::I2c for I2c1Port {
             return;
         }
         // Both slices stay borrowed through STOP or peripheral recovery.
-        self.error = match vna_i2c_transfer(
-            addr.get(),
-            write.as_ptr(),
-            write.len(),
-            read.as_mut_ptr(),
-            read.len(),
-        ) {
+        // Timeout only (code 2 is `wait`'s deadline return; NACK 1
+        // and bus/invalid 3 never recover): one recovery and one
+        // whole-transfer retry. Every write on this bus is a
+        // register write, so re-sending it after a mid-frame wedge
+        // is idempotent. A successful retry leaves the latch
+        // clear; a failed one latches exactly as a first-attempt
+        // failure would.
+        let mut retried = false;
+        let code = loop {
+            let code = vna_i2c_transfer(
+                addr.get(),
+                write.as_ptr(),
+                write.len(),
+                read.as_mut_ptr(),
+                read.len(),
+            );
+            if code != 2 || retried {
+                break code;
+            }
+            retried = true;
+            recover(self.working);
+        };
+        self.error = match code {
             0 => None,
             1 => Some(hal::I2cError::Nack),
             2 => Some(hal::I2cError::Timeout),
@@ -345,50 +406,58 @@ impl hal::I2c for I2c1Port {
 /// and every transfer times out into the error latch. Nine SCL
 /// clocks flush any pending byte plus its ACK bit, and the STOP
 /// that follows resets every slave state machine (the standard
-/// I2C bus-clear sequence). Harmless when not needed: the lines
-/// are sampled first as released open-drain outputs, and on a cold
-/// boot both read high from the pull-ups, so no clock or STOP is
-/// generated and the AF4 setup below is exactly the C one. Bounded
-/// at 9 clocks even if a slave also holds SCL low (open-drain
-/// cannot force it; the peripheral path then reports its usual
-/// timeout instead of hanging here). Runs before the peripheral
-/// clock is enabled, under the startup interrupt mask, so the
-/// half-period is a cycle spin (~5 us at 72 MHz, a 100 kHz clock),
-/// never a WFI delay.
+/// I2C bus-clear sequence). Unconditional: an idle-high sample
+/// proved nothing on real hardware (SDA read low with BUSY clear
+/// only in `rfdbg`, after transfers had already wedged), so every
+/// call clocks at least once, stops early once SDA reads
+/// released after a clock, and always ends with the STOP (on an
+/// idle bus the START/STOP pair that forms is ignored by every
+/// slave). Bounded at 9 clocks even if a slave also holds SCL
+/// low (open-drain cannot force it; the peripheral path then
+/// reports its usual timeout instead of hanging here). Shared by
+/// boot `init` and runtime `recover`; at boot it runs before the
+/// peripheral clock is enabled, under the startup interrupt
+/// mask, so the half-period is a cycle spin (~5 us at 72 MHz, a
+/// 100 kHz clock), never a WFI delay.
+#[inline(never)]
 fn bus_clear() {
-    use crate::gpio::{GPIOB, enable_clock, pad_is_high, set_pad};
-    // GPIOB register offsets (gpio.rs MODER/OTYPER/PUPDR), PB8/PB9.
-    const MODER: usize = 0x00;
-    const OTYPER: usize = 0x04;
-    const PUPDR: usize = 0x0C;
+    use crate::gpio::{GPIOB, enable_clock};
+    // GPIOB register offsets (gpio.rs MODER/OTYPER/PUPDR/IDR/BSRR).
+    // PB8/PB9 are written as combined fields: the 2-bit MODER and
+    // PUPDR fields sit at bits 19:16, and one BSRR write sets (low
+    // half) or resets (high half) a pin. Semantics are the
+    // per-pin `set_pad` sequence this replaces.
+    const FIELDS: u32 = 0b1111 << 16;
+    const ONES: u32 = 0b0101 << 16; // field value 1 for both pins
     enable_clock(GPIOB);
-    for pin in [8u8, 9] {
-        // Released before the mode switch, so open-drain never
-        // drives the bus low on entry (gpio.rs set_pad ordering).
-        set_pad(GPIOB, pin, true);
-        wr(GPIOB + OTYPER, rd(GPIOB + OTYPER) | (1 << pin));
-        let m2 = 3u32 << (pin * 2);
-        wr(GPIOB + PUPDR, (rd(GPIOB + PUPDR) & !m2) | (1 << (pin * 2)));
-        wr(GPIOB + MODER, (rd(GPIOB + MODER) & !m2) | (1 << (pin * 2)));
-    }
-    if pad_is_high(GPIOB, 8) && pad_is_high(GPIOB, 9) {
-        return;
-    }
+    // Released before the mode switch, so open-drain never drives
+    // the bus low on entry (gpio.rs set_pad ordering).
+    wr(GPIOB + 0x18, 0b11 << 8);
+    wr(GPIOB + 0x04, rd(GPIOB + 0x04) | (0b11 << 8));
+    wr(GPIOB + 0x0C, (rd(GPIOB + 0x0C) & !FIELDS) | ONES);
+    wr(GPIOB, (rd(GPIOB) & !FIELDS) | ONES);
     for _ in 0..9 {
-        if pad_is_high(GPIOB, 9) {
+        wr(GPIOB + 0x18, 1 << (8 + 16));
+        spin();
+        wr(GPIOB + 0x18, 1 << 8);
+        spin();
+        if rd(GPIOB + 0x10) & (1 << 9) != 0 {
             break;
         }
-        set_pad(GPIOB, 8, false);
-        cortex_m::asm::delay(360);
-        set_pad(GPIOB, 8, true);
-        cortex_m::asm::delay(360);
     }
     // STOP: SDA low, then SCL high, then SDA high.
-    set_pad(GPIOB, 9, false);
-    cortex_m::asm::delay(360);
-    set_pad(GPIOB, 8, true);
-    cortex_m::asm::delay(360);
-    set_pad(GPIOB, 9, true);
+    wr(GPIOB + 0x18, 1 << (9 + 16));
+    spin();
+    wr(GPIOB + 0x18, 1 << 8);
+    spin();
+    wr(GPIOB + 0x18, 1 << 9);
+    spin();
+}
+
+/// One ~5 us half-period at 72 MHz, outlined so `bus_clear`'s
+/// five call sites share the constant load.
+#[inline(never)]
+fn spin() {
     cortex_m::asm::delay(360);
 }
 
