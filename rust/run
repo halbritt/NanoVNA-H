@@ -151,6 +151,10 @@ check_embassy() {
         # selects driven at board setup, board README audit)
         # spent 72 B more: linked re-measured 138,280 B,
         # headroom now 1,304 B.
+        # M8 warm-boot fix (I2C bus clear, codec PLL/divider
+        # power-down prefix, 20 ms MCLK settle; COMPAT.md
+        # warm-reset RF row) spent 320 B more: linked
+        # re-measured 138,600 B, headroom now 984 B.
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
@@ -160,10 +164,10 @@ check_embassy() {
             echo "check-embassy: $size_out"
             flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
             free=$(echo "$size_out" | sed -n 's/.*free below DFU \([0-9]*\) B.*/\1/p' | head -1)
-            if [[ -n $flash && -n $free ]] && (( flash <= 138280 && flash <= 139584 && free >= 2048 )); then
+            if [[ -n $flash && -n $free ]] && (( flash <= 138600 && flash <= 139584 && free >= 2048 )); then
                 embassy_pass p3-slice-arithmetic "linked flash $flash B + 0 B remaining allowances = $flash B <= 139,584 B ceiling (5,824 B reserve, owner-approved 2026-12-10), headroom $((139584 - flash)) B; $free B main SRAM free (driver P3 final after M5; missing call shapes are named in the board README)"
             else
-                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the final driver P3 (linked <= 139,584 B ceiling with 0 B allowances and <= 138,280 B measured at M8 pin-mode fix, >= 2,048 B free)"
+                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the final driver P3 (linked <= 139,584 B ceiling with 0 B allowances and <= 138,600 B measured at M8 warm-boot fix, >= 2,048 B free)"
             fi
             embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound runs below; Unicorn re-pointing still fails by name)"
         else
