@@ -659,12 +659,12 @@ fn rfdbg_dump_is_h4_only_and_reports_bus_errors() {
                 "{reply:?}"
             );
             assert!(
-                contains(&reply, b"rfdbg si 00=00 03=00 10=00 11=00 12=00 b1=00\r\n"),
+                contains(&reply, b"rfdbg si 00=00 03=00\r\n"),
                 "{reply:?}"
             );
             assert!(contains(
                 &reply,
-                b"rfdbg c0 04=00 05=00 06=00 0b=00 0c=00 0d=00 0e=00 13=00 14=00\r\n"
+                b"rfdbg c0 04=00 05=00 1b=00 51=00\r\n"
             ));
             assert!(contains(&reply, b"rfdbg board rf_failed=0 i2c_err=-\r\n"));
             io.bus_down.set(true);

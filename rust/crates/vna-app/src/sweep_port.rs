@@ -143,18 +143,19 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
         let mut err = b'-';
         self.rfdbg_regs(
             vna_drivers::si5351::ADDRESS,
-            &[0, 3, 16, 17, 18, 177],
+            &[0, 3],
             emit,
             &mut err,
         );
         emit(b"\r\nrfdbg c0");
         self.rfdbg_page(0, &mut err);
-        // Clock-tree registers only; the routing/gain registers
-        // and the page 1 line the first rfdbg printed were dropped
-        // to fund the MCU line above under the flash ceiling.
+        // Trimmed to PLL/clock and ADC-power registers (4, 5,
+        // 27, 81) to fund the I2C runtime recovery under the
+        // flash ceiling; earlier trims dropped the page 1 line
+        // and the routing/gain registers for the MCU line.
         self.rfdbg_regs(
             vna_drivers::tlv320aic3204::ADDRESS,
-            &[4, 5, 6, 11, 12, 13, 14, 19, 20],
+            &[4, 5, 27, 81],
             emit,
             &mut err,
         );
