@@ -343,6 +343,11 @@ targets = ["vna_core::console::file::read::{closure#0}"]
 callers = ["vna_core::console::handlers::sd_read"]
 why = "SdFiles::read @ 0x8010584 (vna-app files.rs, inlined files::shell::read) calls its emit: &mut dyn FnMut(&[u8]) -> bool stack argument at slot +16: ldr r3, [r1, #16] at 0x80106c4, blx at +0x146 (0x80106ca); addr2line maps the site to vna-app/src/files.rs:81. The only FnMut<(&[u8]), Output=bool> vtable in the DWARF pair is at 0x8020b6c with file::read::{closure#0} at slot +16, passed by handlers::sd_read through file::read."
 
+[site."<vna_app::sweep_port::Port<nanovna_h4_embassy::stubs::TargetHal, 401: usize>>::rfdbg_regs"]
+calls = 1
+targets = ["vna_core::console::handlers::rfdbg::{closure#0}"]
+why = "Temporary rfdbg diagnostic: rfdbg_regs (vna-app sweep_port.rs, Port::rf_debug register loop) calls its emit: &mut dyn FnMut(&[u8]) -> bool argument at slot +16 through r3. The sole caller chain is handlers::rfdbg -> Backend::rf_debug -> Device::rf_debug -> Port::rf_debug, and handlers::rfdbg constructs the only emit closure ever passed down it. A second FnMut<(&[u8]), Output=bool> vtable (file::read, named at the SdFiles::read site above) now exists in the image, so bound.py's union rule cannot pick between them; each site names its own closure. Remove with rfdbg."
+
 [site."vna_core::files::image::save_bmp+0x2a"]
 targets = ["<vna_app::browser::FileDevice<nanovna_h4_embassy::stubs::TargetHal, 401: usize> as vna_core::files::image::Screen>::prepare_save"]
 why = "save_bmp @ 0x80194c2 loads screen: &mut dyn Screen from the stack argument (ldrd r0, r4, [r7, #8] at 0x80194e6), ldr r1, [r4, #12] at 0x80194ea, blx at +0x2a (0x80194ec). Sole image::Screen vtable at DWARF 0x801e4e4 slot +12 = FileDevice::prepare_save."
