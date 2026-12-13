@@ -1390,7 +1390,7 @@ blocked only on the 8.7.1 items.
 
 ---
 
-## 9. H4 Embassy M8 bench runbook — **first run 2026-12-12, partial (see §9.5)**
+## 9. H4 Embassy M8 bench runbook — **first run 2026-12-12, continued 2026-12-13, partial (see §9.5)**
 
 **Status of this whole section: NOT RUN.** It prepares the eight M8
 bench items (`EMBASSY-PORT-PLAN.md:287-302`, items at lines 290-297;
@@ -1887,3 +1887,52 @@ scope is the flash-only boundary of §2.3 (no `rtc-bkp.bin`).
   `err: no card` (no card inserted). Items 3, 4, 5, 6, 8
   remain NOT RUN on their §9.1 instruments and bounds; M8 is
   therefore **not passed**, and M9 stays gated.
+
+**Continuation run, 2026-12-13 (warm-boot defect closed; items
+3, 4, 5, 6, 8 and the Windows half of item 2 remain NOT RUN).**
+Same unit, path, backup, and run directory as the 2026-12-12
+record. The v2 image's open defect — acquisition broken after
+warm resets (SDA held low, every I2C transfer timing out)
+while true power cycles worked — was chased through
+diagnostic candidates v3–v7 (pin-mode audit, bus clear, codec
+power-down prefix, `rfdbg` register dumps, unconditional
+9-clock clear plus RCC reset pulse), none of which cured it;
+restored stock 1.2.50 then swept cleanly cold and across
+three warm console resets (max ~0.0036), clearing the
+hardware. Root cause: Embassy `BoardClock::start` wrote TIM2
+PSC/ARR but never generated the update event (`EGR = UG`,
+ChibiOS `hal_st_lld.c:285`), so the shadowed prescaler kept
+its reset value and TIM2 CNT ran at the undivided 72 MHz
+until the first overflow ~59.7 s after each reset. Every
+TIM2 deadline fired 720x early in that window (the 20 ms I2C
+phase deadline was really 28 us), aborting the first bulk
+Si5351 write mid-byte and leaving the slave holding SDA;
+retries inside the window re-wedged it, which is why bus
+recovery appeared ineffective and why long-idle boots looked
+healthy.
+
+- **Candidate v8** (`435a2a6b`, 139,568 B, `.bin` SHA-256
+  `3a4c3c0b…`, owner-authorized by digest; jog-hold flash,
+  `flash8.sh` in the run directory; app readback matched the
+  authorized digest and storage was byte-identical before
+  and after): one added write, `TIM2_EGR = UG`. Proof on the
+  unit (load on port 1, `scan 1000000 5000000 11 7`):
+  DFU-leave boot max 0.00362; three warm `reset` cycles each
+  scanned ~1 s after the reset command, max
+  0.00365/0.00365/0.00364; true cold power-switch cycle max
+  0.00366 with the live sweep screen confirmed by the owner;
+  all cycles 11/11 points. `rfdbg` on the warm-booted image:
+  `f=0 e=-`, SDA idle-high, synth and codec registers live.
+  New operator results on v8, owner at the unit: **touch
+  PASS**, **lever (jog) PASS**, **SD PASS** — `sd_list`
+  mounted and listed the card, `sd_read TEST1.S1P` returned
+  the complete staged file, and an owner UI save (`111.s1p`,
+  3,763 B) read back as a valid 101-row S1P over
+  50 kHz–900 MHz. The `rfdbg` diagnostic is removed now that
+  the diagnosis is complete (see COMPAT.md history); the
+  removal re-pins the flash size, and the resulting image
+  needs a fresh named authorization before it replaces v8
+  on the unit. Items 3, 4, 5, 6, 8 and the Windows half of
+  item 2 remain NOT RUN on their §9.1 instruments and
+  bounds; M8 is therefore still **not passed**, and M9 stays
+  gated. The unit is left running v8 per the owner's choice.
