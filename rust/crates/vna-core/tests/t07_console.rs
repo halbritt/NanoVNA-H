@@ -407,6 +407,9 @@ impl UiControl for Fixture<'_> {
     }
 }
 impl SynthControl for Fixture<'_> {
+    fn rf_debug(&mut self, emit: &mut dyn FnMut(&[u8]) -> bool) {
+        emit(b"rfdbg stub\r\n");
+    }
     fn offset(&self) -> i32 {
         self.effects.as_ref().map_or(12000, |e| e.offset)
     }
@@ -1890,8 +1893,22 @@ fn line_echo_limits_and_connection_transport() {
 }
 
 #[test]
+fn rfdbg_is_h4_only_and_stays_out_of_help() {
+    let mut fixture = Fixture::new(0, false);
+    let (_, reply) = run_command_with_fixture(&mut fixture, &H, b"rfdbg");
+    assert_eq!(reply, b"rfdbg n/a\r\n");
+    let mut fixture = Fixture::new(0, false);
+    let (_, reply) = run_command_with_fixture(&mut fixture, &H4, b"rfdbg");
+    assert_eq!(reply, b"rfdbg stub\r\n");
+    let mut fixture = Fixture::new(0, false);
+    let (_, reply) = run_command_with_fixture(&mut fixture, &H4, b"help");
+    assert!(!reply.windows(5).any(|word| word == b"rfdbg"), "{reply:?}");
+}
+
+#[test]
 fn dispatch_and_script_flags_are_applied() {
-    assert_eq!(COMMANDS.len(), 47);
+    // 47 C commands plus the temporary `rfdbg` diagnostic.
+    assert_eq!(COMMANDS.len(), 48);
     for cmd in COMMANDS {
         assert!(cmd.admission(Activity::MEASUREMENT_IO) == Admission::Busy);
     }

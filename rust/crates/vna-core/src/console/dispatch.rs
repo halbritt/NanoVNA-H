@@ -97,6 +97,11 @@ commands! {
     "info", Info, 0, handlers::info;
     "version", Version, 0, handlers::version;
     "color", Color, SCRIPT, handlers::color;
+    // Temporary diagnostic (H4 warm-reset RF failure); not a C
+    // command. Appended last so every C command keeps its index,
+    // and excluded from `help` (handlers::help) so the help reply
+    // stays byte-identical to C. Removal tracked in COMPAT.md.
+    "rfdbg", Rfdbg, SCRIPT, handlers::rfdbg;
 }
 
 pub fn lookup(name: &[u8]) -> Option<&'static CommandSpec> {

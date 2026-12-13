@@ -624,3 +624,36 @@ fn h4_power_is_queued_with_break_and_dispatches_before_rf_recovery() {
         },
     );
 }
+
+#[test]
+fn rfdbg_dump_is_h4_only_and_reports_bus_errors() {
+    with_board::<H4, H4_POINTS>(
+        |_, _| {},
+        |app, port, io| {
+            // The fixture I2C model fills every read with zero.
+            let reply = shell(app, port, io, b"rfdbg");
+            assert!(
+                contains(&reply, b"rfdbg si 00=00 03=00 10=00 11=00 12=00 b1=00\r\n"),
+                "{reply:?}"
+            );
+            assert!(contains(&reply, b"rfdbg c0 04=00 05=00 06=00 0b=00 0c=00"));
+            assert!(contains(&reply, b" 33=00 3f=00 40=00 51=00 52=00\r\n"));
+            assert!(contains(
+                &reply,
+                b"rfdbg c1 01=00 02=00 34=00 36=00 37=00 39=00 3b=00 3c=00\r\n"
+            ));
+            assert!(contains(&reply, b"rfdbg board rf_failed=0 i2c_err=-\r\n"));
+            io.bus_down.set(true);
+            let reply = shell(app, port, io, b"rfdbg");
+            assert!(contains(&reply, b"rfdbg si 00=--"), "{reply:?}");
+            assert!(contains(&reply, b"i2c_err=N\r\n"), "{reply:?}");
+        },
+    );
+    with_board::<vna_core::plot::H, { vna_core::storage::H_POINTS }>(
+        |_, _| {},
+        |app, port, io| {
+            let reply = shell(app, port, io, b"rfdbg");
+            assert!(contains(&reply, b"rfdbg n/a\r\n"), "{reply:?}");
+        },
+    );
+}

@@ -12,11 +12,31 @@ use vna_drivers::{
     si5351::{DriveStrength, Si5351, sweep_start_delay},
     tlv320aic3204::{Channel, Tlv320Aic3204},
 };
-use vna_hal::{InputEdges, Monotonic, SystemControl, Ticks};
+use vna_hal::{Address7, I2c, I2cError, InputEdges, Monotonic, SystemControl, Ticks};
 
 /// Synth-output settle between `init_rf_synth` and the codec reset
 /// on H4; see `init_rf_codec`.
 const MCLK_SETTLE_MS: u32 = 20;
+
+fn rfdbg_hex(nibble: u8) -> u8 {
+    let nibble = nibble & 15;
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' + nibble - 10
+    }
+}
+
+fn rfdbg_note(error: Option<I2cError>, first: &mut u8) {
+    if *first == b'-' {
+        *first = match error {
+            Some(I2cError::Nack) => b'N',
+            Some(I2cError::Timeout) => b'T',
+            Some(I2cError::Bus) => b'B',
+            None => b'-',
+        };
+    }
+}
 pub struct Port<'io, H: Hal<N>, const N: usize> {
     pub(crate) measurements: &'io mut crate::Measurements,
     pub(crate) graph: &'io mut crate::Graph<H::Board, N>,
@@ -65,6 +85,87 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
         if N == H4_POINTS {
             self.rf_failed = true;
             self.synth.reset_cache();
+        }
+    }
+
+    /// Temporary diagnostic behind the `rfdbg` console command
+    /// (H4 warm-reset RF failure; removal tracked in COMPAT.md):
+    /// cold-vs-warm register truth from the two parts an MCU reset
+    /// does not reset. Read-only on the bus: the only writes are
+    /// codec page selects, and the codec is left on page 1, the
+    /// page `Tlv320Aic3204::select` assumes, exactly as
+    /// `write_reg` restores it. Register numbers and values print
+    /// as two hex digits; a failed read prints `--` and the first
+    /// I2C error kind (`N`/`T`/`B`) lands in the board line. Each
+    /// transfer ends with `take_error`, so the port latch is
+    /// clear on exit even after a fault. The audio idle-callback
+    /// flag is omitted on purpose: it can only be read by
+    /// consuming it (`Acquisition::take_idle_callback`), which
+    /// would steal DMA-recovery readiness, and it is cleared on
+    /// every take/cancel, so it is not a since-boot latch.
+    pub(crate) fn rf_debug(&mut self, emit: &mut dyn FnMut(&[u8]) -> bool) {
+        if N != H4_POINTS {
+            return;
+        }
+        let mut err = b'-';
+        emit(b"rfdbg si");
+        self.rfdbg_regs(
+            vna_drivers::si5351::ADDRESS,
+            &[0, 3, 16, 17, 18, 177],
+            emit,
+            &mut err,
+        );
+        emit(b"\r\nrfdbg c0");
+        self.rfdbg_page(0, &mut err);
+        self.rfdbg_regs(
+            vna_drivers::tlv320aic3204::ADDRESS,
+            &[4, 5, 6, 11, 12, 13, 14, 19, 20, 27, 28, 29, 30, 51, 63, 64, 81, 82],
+            emit,
+            &mut err,
+        );
+        emit(b"\r\nrfdbg c1");
+        self.rfdbg_page(1, &mut err);
+        self.rfdbg_regs(
+            vna_drivers::tlv320aic3204::ADDRESS,
+            &[1, 2, 52, 54, 55, 57, 59, 60],
+            emit,
+            &mut err,
+        );
+        self.rfdbg_page(1, &mut err);
+        emit(b"\r\nrfdbg board rf_failed=");
+        emit(&[b'0' + self.rf_failed as u8]);
+        emit(b" i2c_err=");
+        emit(&[err]);
+        emit(b"\r\n");
+    }
+
+    #[inline(never)]
+    fn rfdbg_page(&mut self, page: u8, err: &mut u8) {
+        self.i2c
+            .write(vna_drivers::tlv320aic3204::ADDRESS, &[0, page]);
+        rfdbg_note(self.i2c.take_error(), err);
+    }
+
+    #[inline(never)]
+    fn rfdbg_regs(
+        &mut self,
+        address: Address7,
+        regs: &[u8],
+        emit: &mut dyn FnMut(&[u8]) -> bool,
+        err: &mut u8,
+    ) {
+        for &reg in regs {
+            let mut value = [0u8; 1];
+            self.i2c.write_read(address, &[reg], &mut value);
+            let mut field = [b' ', rfdbg_hex(reg >> 4), rfdbg_hex(reg), b'=', b'-', b'-'];
+            match self.i2c.take_error() {
+                None => {
+                    field[4] = rfdbg_hex(value[0] >> 4);
+                    field[5] = rfdbg_hex(value[0]);
+                }
+                error => rfdbg_note(error, err),
+            }
+            emit(&field);
         }
     }
 

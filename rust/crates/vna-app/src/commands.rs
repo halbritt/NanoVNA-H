@@ -400,6 +400,9 @@ impl<H: Hal<N>, const N: usize> UiControl for Device<'_, '_, H, N> {
 }
 
 impl<H: Hal<N>, const N: usize> SynthControl for Device<'_, '_, H, N> {
+    fn rf_debug(&mut self, emit: &mut dyn FnMut(&[u8]) -> bool) {
+        self.port.rf_debug(emit);
+    }
     fn offset(&self) -> i32 {
         self.port.synth.if_offset()
     }
