@@ -48,6 +48,9 @@ pub struct Signals {
     bus_error: Cell<Option<I2cError>>,
     pub idles: Cell<u32>,
     pub synth_writes: Cell<usize>,
+    pub i2c_xfers: Cell<usize>,
+    pub rfdbg_mcu: Cell<RfdbgMcu>,
+    pub rfdbg_sampled_at: Cell<Option<usize>>,
     pub codec_selections: RefCell<Vec<u8>>,
     pub scan_led_levels: RefCell<Vec<bool>>,
     pub battery: Cell<i16>,
@@ -122,6 +125,9 @@ impl Model {
                 bus_error: Cell::new(None),
                 idles: Cell::new(0),
                 synth_writes: Cell::new(0),
+                i2c_xfers: Cell::new(0),
+                rfdbg_mcu: Cell::new(RfdbgMcu::default()),
+                rfdbg_sampled_at: Cell::new(None),
                 codec_selections: RefCell::default(),
                 scan_led_levels: RefCell::default(),
                 battery: Cell::new(3700),
@@ -179,7 +185,12 @@ impl Audio for Model {
     }
 }
 impl I2c for Model {
+    fn rfdbg_mcu(&self) -> RfdbgMcu {
+        self.0.rfdbg_sampled_at.set(Some(self.0.i2c_xfers.get()));
+        self.0.rfdbg_mcu.get()
+    }
     fn write(&mut self, address: Address7, bytes: &[u8]) {
+        self.0.i2c_xfers.set(self.0.i2c_xfers.get() + 1);
         if address.get() == 0x60 {
             self.0.synth_writes.set(self.0.synth_writes.get() + 1);
         }

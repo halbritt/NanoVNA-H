@@ -27,6 +27,15 @@ fn rfdbg_hex(nibble: u8) -> u8 {
     }
 }
 
+#[inline(never)]
+fn rfdbg_put(line: &mut [u8], at: usize, value: u32) {
+    let mut shift = 32;
+    for slot in line.iter_mut().skip(at).take(8) {
+        shift -= 4;
+        *slot = rfdbg_hex((value >> shift) as u8);
+    }
+}
+
 fn rfdbg_note(error: Option<I2cError>, first: &mut u8) {
     if *first == b'-' {
         *first = match error {
@@ -107,8 +116,31 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
         if N != H4_POINTS {
             return;
         }
+        // Sample MCU state before the first transfer below: any
+        // transfer sets PE and clears ISR flags, which would hide
+        // exactly the warm-reset state this line exists to expose.
+        // `xisr` packs, most significant digit first: the PB8/PB9
+        // AFRH byte (PB9 high nibble, PB8 low), the PB8/PB9 MODER
+        // nibble (PB9 high pair, PB8 low), one digit holding PB9
+        // IDR, PB8 IDR, CFGR3 I2C1SW (bit 4) and CR1 PE as bits
+        // 3..0, then ISR bits 15:0 (BUSY, OVR, ARLO, BERR, TCR,
+        // TC, STOPF, NACKF, RXNE, TXIS, TXE in bits 15,10..0).
+        // `tim` is the full TIMINGR.
+        let mcu = self.i2c.rfdbg_mcu();
+        let mut line = *b"rfdbg mcu xisr=00000000 tim=00000000\r\nrfdbg si";
+        rfdbg_put(
+            &mut line,
+            15,
+            (mcu.gpiob_afrh & 0xff) << 24
+                | ((mcu.gpiob_moder >> 16) & 15) << 20
+                | ((mcu.gpiob_idr >> 8) & 3) << 18
+                | ((mcu.cfgr3 >> 4) & 1) << 17
+                | (mcu.cr1 & 1) << 16
+                | mcu.isr & 0xffff,
+        );
+        rfdbg_put(&mut line, 28, mcu.timingr);
+        emit(&line);
         let mut err = b'-';
-        emit(b"rfdbg si");
         self.rfdbg_regs(
             vna_drivers::si5351::ADDRESS,
             &[0, 3, 16, 17, 18, 177],
@@ -117,26 +149,20 @@ impl<'io, H: Hal<N>, const N: usize> Port<'io, H, N> {
         );
         emit(b"\r\nrfdbg c0");
         self.rfdbg_page(0, &mut err);
+        // Clock-tree registers only; the routing/gain registers
+        // and the page 1 line the first rfdbg printed were dropped
+        // to fund the MCU line above under the flash ceiling.
         self.rfdbg_regs(
             vna_drivers::tlv320aic3204::ADDRESS,
-            &[4, 5, 6, 11, 12, 13, 14, 19, 20, 27, 28, 29, 30, 51, 63, 64, 81, 82],
-            emit,
-            &mut err,
-        );
-        emit(b"\r\nrfdbg c1");
-        self.rfdbg_page(1, &mut err);
-        self.rfdbg_regs(
-            vna_drivers::tlv320aic3204::ADDRESS,
-            &[1, 2, 52, 54, 55, 57, 59, 60],
+            &[4, 5, 6, 11, 12, 13, 14, 19, 20],
             emit,
             &mut err,
         );
         self.rfdbg_page(1, &mut err);
-        emit(b"\r\nrfdbg board rf_failed=");
-        emit(&[b'0' + self.rf_failed as u8]);
-        emit(b" i2c_err=");
-        emit(&[err]);
-        emit(b"\r\n");
+        let mut line = *b"\r\nrfdbg board rf_failed=0 i2c_err=-\r\n";
+        line[24] = b'0' + self.rf_failed as u8;
+        line[34] = err;
+        emit(&line);
     }
 
     #[inline(never)]

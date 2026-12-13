@@ -30,11 +30,34 @@ pub enum I2cError {
     Bus,
 }
 
+/// Raw STM32 I2C1/GPIOB/RCC register words for the temporary
+/// `rfdbg` diagnostic (H4 warm-reset failure; removal tracked in
+/// COMPAT.md with `rfdbg`). On STM32F303 these are I2C1 ISR, CR1
+/// and TIMINGR, RCC CFGR3, and GPIOB IDR, MODER and AFRH.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RfdbgMcu {
+    pub isr: u32,
+    pub cr1: u32,
+    pub timingr: u32,
+    pub cfgr3: u32,
+    pub gpiob_idr: u32,
+    pub gpiob_moder: u32,
+    pub gpiob_afrh: u32,
+}
+
 /// Each transfer waits through STOP or a bounded hardware error. The first error
 /// latches on the port. Later transfers skip the bus until `take_error` clears it.
 /// Drivers and raw I²C/Si5351 console commands must call `take_error` at the
 /// end of every public operation. The synthesizer and codec share I²C1.
 pub trait I2c {
+    /// Temporary `rfdbg` seam: sample the MCU-side registers
+    /// above with plain reads only. It must not transfer, write
+    /// any register, or touch PE, so the caller can sample before
+    /// its first bus transfer alters PE/ISR. Ports without the
+    /// STM32 registers keep the zero default.
+    fn rfdbg_mcu(&self) -> RfdbgMcu {
+        RfdbgMcu::default()
+    }
     /// One START, address, payload and STOP.
     fn write(&mut self, address: Address7, bytes: &[u8]);
     /// A repeated START separates register selection and read. On a fault the

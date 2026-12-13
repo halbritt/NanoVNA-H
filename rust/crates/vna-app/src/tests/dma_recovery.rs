@@ -630,17 +630,41 @@ fn rfdbg_dump_is_h4_only_and_reports_bus_errors() {
     with_board::<H4, H4_POINTS>(
         |_, _| {},
         |app, port, io| {
+            // Canned MCU registers with a distinct value in every
+            // field, and the transfer counter reset so the sample
+            // stamp proves sampling ran before the first transfer:
+            // PB9 AF5/PB8 AF4, PB9 MODER 1/PB8 MODER 2, PB9 IDR
+            // high/PB8 IDR low, I2C1SW 1, PE 1 and ISR low16
+            // 0x8765 pack as xisr=546b8765; TIMINGR is 0x00aa2841.
+            io.rfdbg_mcu.set(vna_hal::RfdbgMcu {
+                isr: 0xffff_8765,
+                cr1: 1,
+                timingr: 0x00aa_2841,
+                cfgr3: 1 << 4,
+                gpiob_idr: 1 << 9,
+                gpiob_moder: (1 << 18) | (2 << 16),
+                gpiob_afrh: 0x54,
+            });
+            io.i2c_xfers.set(0);
+            io.rfdbg_sampled_at.set(None);
             // The fixture I2C model fills every read with zero.
             let reply = shell(app, port, io, b"rfdbg");
+            assert_eq!(io.rfdbg_sampled_at.get(), Some(0), "{reply:?}");
+            assert!(io.i2c_xfers.get() > 0, "{reply:?}");
+            assert!(
+                contains(
+                    &reply,
+                    b"rfdbg mcu xisr=546b8765 tim=00aa2841\r\nrfdbg si "
+                ),
+                "{reply:?}"
+            );
             assert!(
                 contains(&reply, b"rfdbg si 00=00 03=00 10=00 11=00 12=00 b1=00\r\n"),
                 "{reply:?}"
             );
-            assert!(contains(&reply, b"rfdbg c0 04=00 05=00 06=00 0b=00 0c=00"));
-            assert!(contains(&reply, b" 33=00 3f=00 40=00 51=00 52=00\r\n"));
             assert!(contains(
                 &reply,
-                b"rfdbg c1 01=00 02=00 34=00 36=00 37=00 39=00 3b=00 3c=00\r\n"
+                b"rfdbg c0 04=00 05=00 06=00 0b=00 0c=00 0d=00 0e=00 13=00 14=00\r\n"
             ));
             assert!(contains(&reply, b"rfdbg board rf_failed=0 i2c_err=-\r\n"));
             io.bus_down.set(true);
