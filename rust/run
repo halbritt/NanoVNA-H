@@ -159,6 +159,10 @@ check_embassy() {
         # dump for the warm-reset failure; COMPAT.md rfdbg row,
         # removal re-pins back) spent 832 B more: linked
         # re-measured 139,432 B, headroom now 152 B.
+        # The rfdbg MCU line (pre-transfer I2C1/GPIOB/RCC
+        # sample, COMPAT.md rfdbg row) spent 136 B net after
+        # dropping the codec page 1 and routing/gain dump:
+        # linked re-measured 139,568 B, headroom now 16 B.
         # At least 2,048 B main SRAM free after the stack placeholder.
         local flash free
         elf="$CARGO_TARGET_DIR/$h4/release/nanovna-h4-embassy"
@@ -168,10 +172,10 @@ check_embassy() {
             echo "check-embassy: $size_out"
             flash=$(echo "$size_out" | sed -n 's/.*flash \([0-9]*\) B.*/\1/p' | head -1)
             free=$(echo "$size_out" | sed -n 's/.*free below DFU \([0-9]*\) B.*/\1/p' | head -1)
-            if [[ -n $flash && -n $free ]] && (( flash <= 139432 && flash <= 139584 && free >= 2048 )); then
+            if [[ -n $flash && -n $free ]] && (( flash <= 139568 && flash <= 139584 && free >= 2048 )); then
                 embassy_pass p3-slice-arithmetic "linked flash $flash B + 0 B remaining allowances = $flash B <= 139,584 B ceiling (5,824 B reserve, owner-approved 2026-12-10), headroom $((139584 - flash)) B; $free B main SRAM free (driver P3 final after M5; missing call shapes are named in the board README)"
             else
-                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the final driver P3 (linked <= 139,584 B ceiling with 0 B allowances and <= 139,432 B measured at temporary rfdbg diagnostic, >= 2,048 B free)"
+                embassy_fail p3-slice-arithmetic "linked flash ${flash:-?} B and free SRAM ${free:-?} B break the final driver P3 (linked <= 139,584 B ceiling with 0 B allowances and <= 139,568 B measured at rfdbg MCU line, >= 2,048 B free)"
             fi
             embassy_pass embassy-elf "release ELF links for $h4 with draft link_f303.x (P4 bound runs below; Unicorn re-pointing still fails by name)"
         else
