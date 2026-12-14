@@ -617,7 +617,7 @@ $ARM_GCC_BIN/arm-none-eabi-objcopy -O binary \
 ```
 
 Measured at introduction (2026-12-13, worktree `diag-image`):
-diagnostic `.bin` 140,592 B (+1,944 B over production), inside
+diagnostic `.bin` 140,568 B (+1,920 B over production), inside
 the 145,408 B application window. Re-measure on the day; do not
 trust this number for a later tree.
 
