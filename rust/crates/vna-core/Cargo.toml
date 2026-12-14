@@ -7,6 +7,10 @@ publish.workspace = true
 
 [features]
 headless = []
+# Diagnostic image only (M8 items 5-6): compiles the `latdbg`
+# console command and its board hook seam. Never enabled by a
+# production board feature.
+diagnostic = []
 
 [dependencies]
 vna-fatfs.workspace = true

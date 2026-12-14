@@ -26,7 +26,14 @@ macro_rules! commands {
     ($($name:literal, $command:ident, $flags:expr, $handler:path;)*) => {
         #[derive(Clone, Copy, Eq, PartialEq)]
         #[repr(u8)]
-        pub enum Command { $($command,)* }
+        pub enum Command {
+            $($command,)*
+            // Diagnostic-image command (M8 items 5-6). Appended
+            // last and absent without the feature, so the 47
+            // production discriminants and table never change.
+            #[cfg(feature = "diagnostic")]
+            Latdbg,
+        }
 
         const NAMES: &[u8] = concat!($($name,)*).as_bytes();
 
@@ -102,8 +109,28 @@ commands! {
 pub fn lookup(name: &[u8]) -> Option<&'static CommandSpec> {
     // C accepts the first pipe-delimited field in this position.
     let name = name.split(|&b| b == b'|').next()?;
+    #[cfg(feature = "diagnostic")]
+    if name == b"latdbg" {
+        return Some(&LATDBG);
+    }
     COMMANDS.iter().find(|entry| entry.name() == name)
 }
+
+/// The `latdbg` spec (diagnostic feature only). It lives outside
+/// `COMMANDS` so production `help` (which iterates the table)
+/// stays byte-identical; `lookup` finds it by literal name and
+/// diagnostic `help` names it separately. `name_range` is 0
+/// (empty) because its name is not packed in `NAMES`; nothing
+/// calls `name()` on this spec. Flags are `WAIT` only: it runs
+/// at the sweep service point and never breaks the sweep it is
+/// measuring. No `SCRIPT`, so SD scripts cannot invoke it.
+#[cfg(feature = "diagnostic")]
+pub static LATDBG: CommandSpec = CommandSpec {
+    handler: handlers::latdbg,
+    name_range: 0,
+    flags: WAIT,
+    command: Command::Latdbg,
+};
 
 #[derive(Clone, Copy, Default)]
 pub struct Activity(u8);

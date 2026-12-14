@@ -795,7 +795,128 @@ pub(super) fn help(
         wire.write(b" ")?;
         wire.write(spec.name())?;
     }
+    // Diagnostic image only; production help is byte-identical
+    // because this write compiles out with the feature.
+    #[cfg(feature = "diagnostic")]
+    wire.write(b" latdbg")?;
     wire.write(NEWLINE)
+}
+
+/// `latdbg` self-report (diagnostic feature only, M8 items 5-6).
+/// Plain `latdbg` prints the counter summary plus the item-6
+/// synopsis; `latdbg reset` zeroes the board counters;
+/// `latdbg dump` streams the raw `.stack` and CCM regions as
+/// hex between begin/end markers for offline `m8_bench.py`
+/// analysis. All board values and region addresses come from
+/// the registered board hook (`super::diag`); with no hook the
+/// command reports itself unavailable. The dump path uses one
+/// 32-byte line buffer and the normal console write path; it
+/// runs on the measured stack, so its own frames are part of
+/// the historical paint it reports (documented overhead).
+#[cfg(feature = "diagnostic")]
+#[inline(never)]
+pub(super) fn latdbg(
+    context: &mut Context<'_, '_>,
+    _cmd: Command,
+    args: &[&[u8]],
+) -> Result<(), Error> {
+    use super::diag;
+    let wire = context.wire;
+    match args {
+        [] => {}
+        [arg] if *arg == b"reset" => {
+            return match diag::ops() {
+                Some(ops) => {
+                    (ops.reset)();
+                    wire.write(b"latdbg: counters reset\r\n")
+                }
+                None => wire.write(b"latdbg: unavailable (no board diagnostic hook)\r\n"),
+            };
+        }
+        [arg] if *arg == b"dump" => return latdbg_dump(wire),
+        _ => return wire.write(b"usage: latdbg [reset|dump]\r\n"),
+    }
+    let Some(ops) = diag::ops() else {
+        return wire.write(b"latdbg: unavailable (no board diagnostic hook)\r\n");
+    };
+    let snap = (ops.snapshot)();
+    let hz = snap.core_hz;
+    wire.print(
+        b"latdbg halves=%u lost=%u isr_max_us=%u gap_max_us=%u cyccnt_s=%u\r\n",
+        &[
+            Unsigned(snap.halves),
+            Unsigned(snap.lost),
+            Unsigned(diag::cycles_to_us(snap.isr_max_cy, hz)),
+            Unsigned(diag::cycles_to_us(snap.gap_max_cy, hz)),
+            Unsigned(if hz == 0 { 0 } else { snap.cyccnt_now / hz }),
+        ],
+    )?;
+    if snap.mask_valid != 0 {
+        wire.print(
+            b"latdbg mask_max_us=%u\r\n",
+            &[Unsigned(diag::cycles_to_us(snap.mask_max_cy, hz))],
+        )?;
+    } else {
+        wire.write(b"latdbg mask_max_us=n/a\r\n")?;
+    }
+    // Item-6 synopsis: board-computed at snapshot time.
+    wire.print(
+        b"latdbg stack_used=%u stack_placed=%u paint_exhausted=%u ccm_tail=%s\r\n",
+        &[
+            Unsigned(snap.stack_used),
+            Unsigned(snap.stack_end.saturating_sub(snap.stack_base)),
+            Unsigned(snap.paint_exhausted),
+            Str(match snap.ccm_tail {
+                diag::CCM_TAIL_OK => b"ok" as &[u8],
+                diag::CCM_TAIL_FAIL => b"FAIL",
+                _ => b"n/a",
+            }),
+        ],
+    )
+}
+
+#[cfg(feature = "diagnostic")]
+#[inline(never)]
+fn latdbg_dump(wire: &Wire<'_>) -> Result<(), Error> {
+    use super::diag;
+    let Some(ops) = diag::ops() else {
+        return wire.write(b"latdbg: unavailable (no board diagnostic hook)\r\n");
+    };
+    let snap = (ops.snapshot)();
+    latdbg_dump_region(wire, ops, b"stack", snap.stack_base, snap.stack_end)?;
+    latdbg_dump_region(wire, ops, b"ccm", snap.ccm_base, snap.ccm_top)
+}
+
+#[cfg(feature = "diagnostic")]
+fn latdbg_dump_region(
+    wire: &Wire<'_>,
+    ops: &super::diag::LatOps,
+    name: &[u8],
+    base: u32,
+    end: u32,
+) -> Result<(), Error> {
+    use super::diag;
+    let len = end.saturating_sub(base);
+    wire.print(
+        b"latdbg-begin %s addr=0x%08x len=%u\r\n",
+        &[Str(name), Unsigned(base), Unsigned(len)],
+    )?;
+    // One 32-byte line at a time: 64 hex chars plus CRLF. The
+    // board read is volatile: the top of `.stack` is live
+    // while this runs; the painted low region is stable.
+    let mut bytes = [0u8; 32];
+    let mut line = [0u8; 66];
+    let mut offset = 0u32;
+    while offset < len {
+        let chunk = ((len - offset) as usize).min(bytes.len());
+        (ops.read)(base + offset, &mut bytes[..chunk]);
+        let n = diag::encode_hex(&bytes[..chunk], &mut line);
+        line[n] = b'\r';
+        line[n + 1] = b'\n';
+        wire.write(&line[..n + 2])?;
+        offset += chunk as u32;
+    }
+    wire.print(b"latdbg-end %s\r\n", &[Str(name)])
 }
 
 pub(super) fn info(

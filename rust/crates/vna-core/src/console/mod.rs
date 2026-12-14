@@ -1,6 +1,8 @@
 //! Console protocol for the instrument thread's input and sweep service points.
 
 pub mod backend;
+#[cfg(feature = "diagnostic")]
+pub mod diag;
 pub mod dispatch;
 pub mod input;
 pub mod wire;
