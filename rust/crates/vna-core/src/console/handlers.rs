@@ -795,10 +795,6 @@ pub(super) fn help(
         wire.write(b" ")?;
         wire.write(spec.name())?;
     }
-    // Diagnostic image only; production help is byte-identical
-    // because this write compiles out with the feature.
-    #[cfg(feature = "diagnostic")]
-    wire.write(b" latdbg")?;
     wire.write(NEWLINE)
 }
 

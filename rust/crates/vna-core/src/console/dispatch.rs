@@ -117,9 +117,9 @@ pub fn lookup(name: &[u8]) -> Option<&'static CommandSpec> {
 }
 
 /// The `latdbg` spec (diagnostic feature only). It lives outside
-/// `COMMANDS` so production `help` (which iterates the table)
-/// stays byte-identical; `lookup` finds it by literal name and
-/// diagnostic `help` names it separately. `name_range` is 0
+/// `COMMANDS` so `help` (which iterates the table) stays
+/// byte-identical to C in every build, diagnostic included;
+/// `lookup` finds it by literal name. `name_range` is 0
 /// (empty) because its name is not packed in `NAMES`; nothing
 /// calls `name()` on this spec. Flags are `WAIT` only: it runs
 /// at the sweep service point and never breaks the sweep it is
