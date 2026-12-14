@@ -282,10 +282,16 @@ fn TIM2() {
 /// The caller re-tests its condition after every return.
 pub fn wait_for_interrupt() {
     cortex_m::interrupt::disable();
+    // Diagnostic image only: stamp the masked setup span (the
+    // WFI sleep is excluded on purpose; see diag.rs docs).
+    #[cfg(feature = "diagnostic")]
+    let diag_mask_start = crate::diag::cyccnt();
     wr(TIM2_SR, rd(TIM2_SR) & !TIM_CC2);
     wr(TIM2_CCR2, rd(TIM2_CNT).wrapping_add(100));
     wr(TIM2_DIER, rd(TIM2_DIER) | TIM_CC2);
     cortex_m::asm::dsb();
+    #[cfg(feature = "diagnostic")]
+    crate::diag::note_mask_since(diag_mask_start);
     cortex_m::asm::wfi();
     // Only called from Thread mode with interrupts enabled (the
     // SystemControl contract), so unmasking restores the entry state.

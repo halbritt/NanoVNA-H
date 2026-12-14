@@ -49,6 +49,10 @@ pub mod i2c;
 pub mod rtc;
 #[cfg(target_arch = "arm")]
 pub mod system;
+/// M8 items 5-6 diagnostic image support (DWT counters, `latdbg`
+/// board hook). Absent from every production feature set.
+#[cfg(all(target_arch = "arm", feature = "diagnostic"))]
+pub mod diag;
 
 /// The 8,062 B plot state (`vna_app::Graph`, retained at
 /// `rust/boards/nanovna-h/instrument.rs:121`). In the Embassy image it is

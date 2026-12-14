@@ -229,6 +229,50 @@ static AUDIO_SINK: AtomicUsize = AtomicUsize::new(0);
 static AUDIO_SEQUENCE: AtomicU32 = AtomicU32::new(0);
 static AUDIO_LOST: AtomicBool = AtomicBool::new(false);
 
+// Diagnostic counters (feature `diagnostic` only; see diag.rs
+// module docs for exact definitions). Touched only from the
+// DMA1 CH4 IRQ below and the console snapshot/reset path in
+// diag.rs, all Relaxed like the sequence/loss state above.
+// Cost when present: two CYCCNT reads per handler entry plus
+// one fetch_add/fetch_max per counter -- a handful of cycles,
+// and only when a half flag is being served.
+#[cfg(feature = "diagnostic")]
+static DIAG_HALVES: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diagnostic")]
+static DIAG_LOST_COUNT: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diagnostic")]
+static DIAG_ISR_MAX_CY: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diagnostic")]
+static DIAG_GAP_MAX_CY: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diagnostic")]
+static DIAG_LAST_ENTRY: AtomicU32 = AtomicU32::new(0);
+#[cfg(feature = "diagnostic")]
+static DIAG_HAVE_ENTRY: AtomicBool = AtomicBool::new(false);
+
+/// Diagnostic readback for diag.rs: (halves, lost, isr_max_cy,
+/// gap_max_cy).
+#[cfg(feature = "diagnostic")]
+pub(crate) fn diag_counters() -> (u32, u32, u32, u32) {
+    (
+        DIAG_HALVES.load(Ordering::Relaxed),
+        DIAG_LOST_COUNT.load(Ordering::Relaxed),
+        DIAG_ISR_MAX_CY.load(Ordering::Relaxed),
+        DIAG_GAP_MAX_CY.load(Ordering::Relaxed),
+    )
+}
+
+/// Zero the diagnostic counters for diag.rs (`latdbg reset`).
+/// The gap reference is rebased by clearing `DIAG_HAVE_ENTRY`;
+/// CYCCNT itself keeps running.
+#[cfg(feature = "diagnostic")]
+pub(crate) fn diag_reset() {
+    DIAG_HALVES.store(0, Ordering::Relaxed);
+    DIAG_LOST_COUNT.store(0, Ordering::Relaxed);
+    DIAG_ISR_MAX_CY.store(0, Ordering::Relaxed);
+    DIAG_GAP_MAX_CY.store(0, Ordering::Relaxed);
+    DIAG_HAVE_ENTRY.store(false, Ordering::Relaxed);
+}
+
 #[repr(C, align(4))]
 struct AlignedBlock(AudioBlock);
 const _: () = assert!(core::mem::size_of::<AlignedBlock>() == 48 * 4);
@@ -242,6 +286,10 @@ pub extern "C" fn i2s_lld_serve_rx_interrupt(flags: u32) {
     // Only this non-reentrant IRQ modifies the sequence and loss marker.
     let seq = AUDIO_SEQUENCE.load(Ordering::Relaxed);
     AUDIO_SEQUENCE.store(seq.wrapping_add(1), Ordering::Relaxed);
+    #[cfg(feature = "diagnostic")]
+    if flags & (TCIF | HTIF) != 0 {
+        DIAG_HALVES.fetch_add(1, Ordering::Relaxed);
+    }
     let sink = AUDIO_SINK.load(Ordering::Acquire);
     if sink == 0 {
         return;
@@ -249,6 +297,10 @@ pub extern "C" fn i2s_lld_serve_rx_interrupt(flags: u32) {
     let mut block = core::mem::MaybeUninit::<AlignedBlock>::uninit();
     if flags & (TCIF | HTIF) == 0 || !vna_audio_copy(flags, block.as_mut_ptr().cast()) {
         AUDIO_LOST.store(true, Ordering::Relaxed);
+        // Count exactly the callbacks that set AUDIO_LOST;
+        // the marker and discontinuity behavior are unchanged.
+        #[cfg(feature = "diagnostic")]
+        DIAG_LOST_COUNT.fetch_add(1, Ordering::Relaxed);
         return;
     }
     // The single writer stores only a static Rust function of this exact type.
@@ -270,11 +322,30 @@ use stm32_metapac::interrupt;
 /// channels' flags are never touched.
 #[cortex_m_rt::interrupt]
 fn DMA1_CHANNEL4() {
+    // Diagnostic entry stamp (feature `diagnostic` only): one
+    // CYCCNT read, the inter-entry gap max, and the entry value
+    // kept for the exit span. Compiles to nothing otherwise.
+    #[cfg(feature = "diagnostic")]
+    let diag_entry = {
+        let now = crate::diag::cyccnt();
+        if DIAG_HAVE_ENTRY.load(Ordering::Relaxed) {
+            let gap = now.wrapping_sub(DIAG_LAST_ENTRY.load(Ordering::Relaxed));
+            DIAG_GAP_MAX_CY.fetch_max(gap, Ordering::Relaxed);
+        }
+        DIAG_LAST_ENTRY.store(now, Ordering::Relaxed);
+        DIAG_HAVE_ENTRY.store(true, Ordering::Relaxed);
+        now
+    };
     let flags = (rd(dma_isr()) >> CH4_SHIFT) & FLAG_MASK;
     wr(dma_ifcr(), flags << CH4_SHIFT);
     if flags != 0 {
         i2s_lld_serve_rx_interrupt(flags);
     }
+    #[cfg(feature = "diagnostic")]
+    DIAG_ISR_MAX_CY.fetch_max(
+        crate::diag::cyccnt().wrapping_sub(diag_entry),
+        Ordering::Relaxed,
+    );
 }
 
 /// DSP sums bridging the gate to the F303 accumulator
@@ -421,6 +492,10 @@ pub struct BoardAudio;
 impl vna_app::Audio for BoardAudio {
     type Sums = Sums;
     fn start(&mut self) {
+        // Diagnostic image: CYCCNT on and the `latdbg`
+        // operations published before any DMA source is armed.
+        #[cfg(feature = "diagnostic")]
+        crate::diag::init();
         AUDIO_SINK.store(deliver as *const () as usize, Ordering::Release);
         I2s2Audio::start();
     }
