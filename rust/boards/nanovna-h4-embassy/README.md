@@ -590,3 +590,109 @@ input pull-up, GPIOF all input floating) except PC13 LED (output,
 `board.h:368`; no firmware code in either stack drives it), PC14/15
 LSE and PF0/1 HSE, which the Embassy RCC init owns through
 `clock::embassy_config`. No change.
+
+## Diagnostic image (M8 items 5-6)
+
+A separately built, self-reporting image for HARDWARE-HANDOFF.md
+section 9 items 5 and 6. **This image is never the production
+image.** Flashing it needs its own named flash authorization, and
+its digest must be recorded in the run provenance beside the
+production digest (section 9.1 row 7). Everything diagnostic is
+behind the board `diagnostic` cargo feature
+(`diagnostic = ["instrument", "vna-core/diagnostic"]`) and is
+compiled out of the production `instrument` build: production
+linked flash stays 138,648 B and the production console table
+stays 47 commands with byte-identical `help` (the `latdbg`
+command does not exist there at all).
+
+Build (from `rust/`; `rust/run build-h4-embassy` takes no extra
+cargo args, so use the cargo line it wraps):
+
+```sh
+cargo build --locked --release --target thumbv7em-none-eabihf \
+  -p nanovna-h4-embassy --features diagnostic
+$ARM_GCC_BIN/arm-none-eabi-objcopy -O binary \
+  "$CARGO_TARGET_DIR/thumbv7em-none-eabihf/release/nanovna-h4-embassy" \
+  nanovna-h4-embassy-diagnostic.bin
+```
+
+Measured at introduction (2026-12-13, worktree `diag-image`):
+diagnostic `.bin` 140,592 B (+1,944 B over production), inside
+the 145,408 B application window. Re-measure on the day; do not
+trust this number for a later tree.
+
+Readback is console self-report (owner-approved 2026-12-13; no
+ST-Link or analyzer exists at the bench). The command is
+`latdbg`, deliberately not listed by `help`:
+
+- `latdbg` — one summary. Fields, exactly as printed:
+  - `halves`: `i2s_lld_serve_rx_interrupt` callbacks carrying
+    HTIF or TCIF (`src/audio.rs`).
+  - `lost`: callbacks where the existing code sets `AUDIO_LOST`
+    (both half flags set, an incoherent `vna_audio_copy`, or no
+    half flag with the sink set). The diagnostic only counts the
+    event; loss and discontinuity behavior is unchanged.
+  - `isr_max_us`: max DWT `CYCCNT` span of the `DMA1_CHANNEL4`
+    handler body, entry read to exit read, at 72 MHz.
+  - `gap_max_us`: max `CYCCNT` delta between successive
+    `DMA1_CHANNEL4` handler entries. Nominal period is
+    18,000 cycles = 250 us. Excess over nominal is entry
+    deferral from any cause (interrupt masking, higher/equal
+    priority work, flash-erase stall). It is an observed gap,
+    not a PRIMASK measurement.
+  - `mask_max_us`: max span of the one board-owned PRIMASK
+    setup section in `clock::wait_for_interrupt`, from just
+    after `interrupt::disable()` to just before the `wfi`. The
+    WFI sleep is excluded (a pending enabled IRQ wakes WFI and
+    the unmask follows at once, so the sleep adds no latency).
+    This covers that site only; Embassy executor and
+    critical-section masking are not separately instrumented --
+    their effect is visible in `gap_max_us`.
+  - `cyccnt_s`: whole seconds of CYCCNT since it was enabled
+    at audio start, modulo the 2^32-cycle wrap (about 59.65 s).
+    It proves the counter runs; it is not a wall clock.
+  - `stack_used` / `stack_placed` / `paint_exhausted`: item-6
+    paint scan with semantics identical to
+    `rust/checks/m8_bench.py` `stack_high_water` (first
+    non-`0x55555555` word from `__stack_base__`;
+    `paint_exhausted=1` means no paint survives and the stack
+    may have overflowed -- a failure, not a pass).
+  - `ccm_tail`: `ok`, `FAIL`, or `n/a` for the spare-CCM-tail
+    pattern test, run at snapshot time over
+    `[__ccmram_graph_end__, 0x10002000)` only (two patterns
+    written, read back, restored to zero; GRAPH bytes are never
+    touched).
+- `latdbg reset` — zeroes `halves`, `lost`, and all maxima and
+  rebases the gap reference. CYCCNT keeps running. Use it to
+  open a clean counting window before a load run.
+- `latdbg dump` — streams the raw `.stack` region, then the raw
+  8 KiB CCM, as lowercase hex, 32 bytes per line, no separators,
+  each region framed by `latdbg-begin <name> addr=0x........ len=N`
+  and `latdbg-end <name>` lines. A host script strips the
+  markers, unhexifies each region into a binary file, and runs
+  `m8_bench.py stack-paint` offline exactly as for an SWD dump.
+
+Judging rule against the owner-approved bound (HARDWARE-HANDOFF
+section 9.1 row 10, 2026-12-13): over a run of at least 100,000
+half-buffers under the item-5 load, `lost` must be 0 (hard
+requirement), and the conservative composed proxy
+`isr_max_us + max(0, gap_max_us - 250)` must be `<= 200` (all
+microseconds). `mask_max_us` is reported beside it as the named
+board-owned masked site; the composed proxy, not `mask_max_us`,
+carries the masking term, because it also captures masking this
+image does not instrument directly.
+
+Overhead statement: per serviced half, two CYCCNT reads plus one
+relaxed atomic increment/max per counter in the DMA handler and
+callback (a handful of cycles against the 18,000-cycle period);
+one CYCCNT read pair inside the `wait_for_interrupt` masked
+setup. `latdbg` itself runs on the measured stack, and
+`latdbg dump` holds the console for the length of the transfer:
+the paint it reports is the historical high-water including its
+own frames. Counters are plain relaxed atomics touched only from
+the DMA IRQ and the console path; a `latdbg reset` issued while
+audio runs can lose an increment that is in flight at that
+instant. DWT `CYCCNT` is enabled once at audio start
+(`DEMCR.TRCENA`, `DWT_CTRL.CYCCNTENA`, counter zeroed;
+`src/diag.rs`). Before audio starts, `latdbg` reports
+`unavailable (no board diagnostic hook)`.

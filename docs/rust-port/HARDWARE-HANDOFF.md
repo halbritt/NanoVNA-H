@@ -1578,7 +1578,8 @@ Artifacts: analyzer/scope capture files (native format plus a
 decoded CSV or screenshot) for C and Embassy, the stimulus
 description, the `dump` transcripts, and a one-line verdict naming
 the sync type observed. Blocked today on: both blockers, plus the
-analyzer and probe access on a real PCB.
+analyzer and probe access on a real PCB (owner-stated 2026-12-13:
+no oscilloscope or logic analyzer is available at the bench).
 
 #### Item 4 — I2C1 timing capture `0x01545064` -> `0x00AA2841` (plan line 293)
 
@@ -1606,7 +1607,9 @@ because both write the same register values. A rate or rise-time
 mismatch fails the item. Artifacts: capture files for init phase
 and steady state on both firmwares, a measurements table (SCL
 period, tLOW, tHIGH, rise times), and the decoded device addresses
-seen. Blocked today on: both blockers, plus the analyzer.
+seen. Blocked today on: both blockers, plus the analyzer
+(owner-stated 2026-12-13: no oscilloscope or logic analyzer is
+available at the bench).
 
 #### Item 5 — DWT audio latency, max `PRIMASK`, >=100k blocks zero-missed (plan line 294)
 
@@ -1647,9 +1650,16 @@ run must be recorded as **unmeasured**, never as a pass (§3.3).
 Artifacts: diagnostic ELF digest and symbol addresses, the raw
 counter readbacks, the load script/transcript proving USB + SD +
 display load overlapped the counting window, and the computed
-maxima table. Blocked today on: both blockers, plus the diagnostic
-image does not exist (§9.1 row 7), plus the §9.1 row 10 bound is
-unnamed.
+maxima table. Blocked today on: both blockers. The §9.1 row 7
+diagnostic image now exists (board `diagnostic` cargo feature;
+board README "Diagnostic image (M8 items 5-6)") and its
+documented readback method is console self-report via `latdbg`
+(owner-approved 2026-12-13, because no ST-Link exists at the
+bench), judged against the §9.1 row 10 bound as named there;
+SWD readback remains an acceptable alternative where a probe
+exists. The item is still NOT RUN: flashing the diagnostic
+image needs its own named authorization and provenance beside
+the production digest.
 
 #### Item 6 — Stack paint high-water after soak + CCM readback (plan line 295)
 
@@ -1696,7 +1706,15 @@ in CCM is CPU-readable/writable; no DMA master reaches CCM,
 differ only where plot content changed. Artifacts: symbol listing,
 both raw dumps with digests, the `stack-paint` JSON, the SWD
 session log, and the soak transcript. Blocked today on: both
-blockers, plus an ST-Link at the bench.
+blockers. No ST-Link exists at the bench (owner-stated
+2026-12-13); the diagnostic image named under item 5 now
+exists, and its documented readback method for this item is
+console self-report (owner-approved 2026-12-13): the `latdbg`
+synopsis for the paint and CCM-tail figures, and `latdbg dump`
+hex streams rebuilt into the same binary dump files for
+`m8_bench.py stack-paint` (board README "Diagnostic image (M8
+items 5-6)"). The SWD procedure above remains valid where a
+probe exists. The item is still NOT RUN.
 
 #### Item 7 — Save-while-sweeping flash-erase stall vs the 100 ms USB contract (plan line 296)
 
