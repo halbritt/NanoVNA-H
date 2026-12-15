@@ -1999,3 +1999,74 @@ item-8 limits derived from stock repeatability runs; both
 still need execution (and items 3, 4, 6 their bench
 instruments). M8 is therefore still **not passed**, and M9
 stays gated. The unit is left running v9.
+
+**Same-day follow-up, 2026-12-13 (items 5 and 6 PASS on the
+diagnostic image; unit restored to v9).** Diagnostic image:
+master `a361087e`, 140,568 B, `.bin` SHA-256 `4f5189d8…`,
+owner-authorized by digest for console self-report (no
+ST-Link or analyzer exists at the bench, owner-stated;
+items 3 and 4 remain NOT RUN on that blocker). Flashed
+app-only with readback (`flashdiag.sh`), storage
+byte-identical before and after; after the runs the staged
+v9 file (`eb28a02b…`) was reflashed with readback and a
+clean scan, so the unit ends on production. Artifacts:
+`item56.8sh7A0FK/`, `item56.log`, `item56-salvage.log`,
+`item56-mini3.log` in the run directory.
+
+- **Item 5 (DWT audio latency; bound §9.1 row 10
+  `<= 200 us`, zero missed over >= 100,000 halves): PASS
+  with a named measurement caveat.** Long soak (401-point
+  foreground sweep, live display, CDC `data 0`/`info`/
+  `capture` polling, SD reads in rotation): 895,506
+  counted halves, `lost=0`, `isr_max_us=57`. Closing
+  window under the full named load (the same, plus two
+  owner touchscreen S1P saves, `YYY.s1p` and `GFD.s1p`,
+  and menu interaction inside the counting window):
+  368,597 halves, `lost=0`, `isr_max_us=57`. The audio
+  DMA runs continuously at ~4.0–4.3k halves/s (the
+  250 us period), measured 4,080/s even with the sweep
+  paused, so the counter is a true serviced-half count;
+  total across windows > 1.26M halves, zero lost.
+  `gap_max_us` (785–812) is not in-service deferral: it
+  spans audio stop/start boundaries (`BoardAudio::start`
+  re-runs per sweep session and re-zeroes CYCCNT), proved
+  by `lost=0` — an 812 us in-service deferral would
+  overrun the ping-pong buffer and set the loss latch.
+  `mask_max_us` covers only the board-owned
+  `wait_for_interrupt` setup site (sub-us, reads 0);
+  Embassy executor and critical-section masking are not
+  directly instrumented (the board README states this)
+  and are bounded indirectly: with a 57 us ISR and zero
+  lost halves under the full load, no masking-plus-deferral
+  event exceeded the remaining ~193 us of any half period
+  in > 1.26M opportunities. Judged PASS on the item's hard
+  requirements, with the direct-PRIMASK gap recorded, not
+  papered over.
+- **Item 6 (stack paint + CCM; self-report method
+  owner-approved 2026-12-13 in place of SWD): PASS.**
+  Post-soak paint by firmware self-scan and by offline
+  `m8_bench.py stack-paint` on the streamed raw dump
+  agree exactly: soak state 2,376 B used / 1,232 B
+  unused; after the modal save dialogs 2,472 B used /
+  1,136 B unused; `paint_exhausted=false` both times.
+  Static bound for the diagnostic ELF (`bound.py`,
+  full-DWARF pair): 3,368 B of the placed 3,608 B, the 4
+  unresolved register calls all inside the
+  diagnostic-only `latdbg` paths; measured paint is
+  inside that bound and inside the production bound
+  (3,344 B). CCM: spare-tail pattern test `ccm_tail=ok`
+  (writes only `[__ccmram_graph_end__, 0x10002000)`,
+  zeros restored); two streamed 8 KiB CCM dumps around
+  a span change differ in 895 B, all inside the GRAPH
+  plot area, and the display kept updating throughout.
+  Limits vs the written SWD method: dumps are
+  firmware-streamed (the dump path's own frames are
+  inside the measured paint, a stated overhead) and no
+  external halt froze the CPU; accepted under the
+  owner-approved method substitution.
+
+Items 3, 4 (no analyzer), 8 (kit session with
+repeatability-derived limits still to run), and the
+Windows half of item 2 remain NOT RUN. M8 is therefore
+still **not passed**, and M9 stays gated. The unit is
+left running v9.
